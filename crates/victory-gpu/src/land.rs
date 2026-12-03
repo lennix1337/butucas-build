@@ -32,6 +32,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) mod census;
+
 /// The unit pieces are cut in (of title memory), and the guards' blocks.
 pub(crate) const BLOCK: usize = 64 << 10;
 /// The unit title memory is there or not in.

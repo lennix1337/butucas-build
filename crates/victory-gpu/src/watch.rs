@@ -4589,7 +4589,7 @@ pub(crate) fn install() {
         // before the access goes on, whoever makes it, ours included.
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
-            && crate::lazy::fault(r.ExceptionInformation[1])
+            && crate::lazy::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == 1)
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }

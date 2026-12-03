@@ -156,3 +156,32 @@ fn memory_let_go_in_part_lands_the_rest() {
     assert_eq!(side[5], 0x22);
     assert!(!overlaps(title, title + 2 * PIECE));
 }
+
+thread_local! {
+    /// For tests: `VICTORY_LAND_ONLY_READ` on this thread.
+    pub(super) static ONLY_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// With `only_read`, a read of one piece left on the card lands that piece
+/// alone: the others stay on the card (their title memory still no-access,
+/// their CPU side older), and the piece read is not left again while the
+/// rest of the copy is.
+#[test]
+fn a_read_lands_the_piece_it_touched_alone() {
+    assert!(crate::safecopy::on());
+    ONLY_READ.set(true);
+    let (title, side, shadow) = copy(3, 0x11, 0x22, false);
+    assert_eq!(defer(&shadow, &[(0, PIECE), (PIECE, 2 * PIECE), (2 * PIECE, 3 * PIECE)]), [true, true, true]);
+    assert_eq!(read(title + PIECE + 5), 0x22);
+    assert!(side[PIECE..2 * PIECE].iter().all(|&b| b == 0x22));
+    assert!(side[..PIECE].iter().chain(&side[2 * PIECE..]).all(|&b| b == 0x11));
+    assert_eq!(held_in(&shadow, title, title + 3 * PIECE), [(title, title + PIECE), (title + 2 * PIECE, title + 3 * PIECE)]);
+    assert!(!shadow.lazy.touched.load(Ordering::Acquire));
+    // The piece read is fetched from now on; the others stay left.
+    assert_eq!(defer(&shadow, &[(0, PIECE), (PIECE, 2 * PIECE), (2 * PIECE, 3 * PIECE)]), [true, false, true]);
+    assert_eq!(read(title + 2 * PIECE), 0x22);
+    assert_eq!(held_in(&shadow, title, title + 3 * PIECE), [(title, title + PIECE)]);
+    assert_eq!(read(title), 0x22);
+    assert!(held_in(&shadow, title, title + 3 * PIECE).is_empty());
+    ONLY_READ.set(false);
+}

@@ -4753,13 +4753,17 @@ impl HostHeap {
                     views.reset();
                 }
             }
+            // `VICTORY_NO_DEAD_TWINS=1` (off by default, live with `VICTORY_AB`): do not create
+            // raw twin descriptors in `ListViews` when this host heap has no raw-twins block
+            // (`self.twins.is_empty()`), since `listed_write` never copies or reads `at + 1`.
+            let want_twin = !self.twins.is_empty() || !crate::toggled_off!("VICTORY_NO_DEAD_TWINS");
             if persist {
                 let stamp = persist_stamp();
                 match views.persisted(&words, recording, stamp) {
                     Persisted::Hit => {}
                     // Made again in its own slots.
                     Persisted::Stale(at) => {
-                        let Some(made) = views.build(&words, at, recording, stamp, true) else {
+                        let Some(made) = views.build(&words, at, recording, stamp, true, want_twin) else {
                             views.drop_entry(&words);
                             return None;
                         };
@@ -4768,7 +4772,7 @@ impl HostHeap {
                     Persisted::Absent => {
                         view_tally(3);
                         let at = views.alloc(recording)?;
-                        let Some(made) = views.build(&words, at, recording, stamp, true) else {
+                        let Some(made) = views.build(&words, at, recording, stamp, true, want_twin) else {
                             views.release(at);
                             return None;
                         };
@@ -4789,7 +4793,7 @@ impl HostHeap {
             } else {
                 view_tally(3);
                 let at = views.alloc(recording)?;
-                let Some(made) = views.build(&words, at, recording, (0, 0), false) else {
+                let Some(made) = views.build(&words, at, recording, (0, 0), false, want_twin) else {
                     views.release(at);
                     return None;
                 };
@@ -9761,13 +9765,21 @@ impl ListViews {
     /// the pair of slots `at`; `None` if the record is no view that is kept
     /// (a constant buffer's bytes are copied for each draw) or the host
     /// cannot make it.
-    fn build(&self, words: &[u32; 3], at: u32, recording: u64, (mark, gone): (u64, u64), persist: bool) -> Option<ListView> {
+    fn build(
+        &self,
+        words: &[u32; 3],
+        at: u32,
+        recording: u64,
+        (mark, gone): (u64, u64),
+        persist: bool,
+        want_twin: bool,
+    ) -> Option<ListView> {
         let view = super::view_at(words[1], words[2])?;
         if matches!(view, View::Constant(..)) {
             return None;
         }
-        let twin = twinned(&view);
-        let kept = make_twinned(&view, self.slot(at), Some(self.slot(at + 1)), true)?;
+        let twin = want_twin && twinned(&view);
+        let kept = make_twinned(&view, self.slot(at), twin.then(|| self.slot(at + 1)), true)?;
         let stride_word = view_stride_word(&view);
         let listed = Listed {
             kind: crate::draw::view_kind(&view),

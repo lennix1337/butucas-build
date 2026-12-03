@@ -2029,6 +2029,22 @@ pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// Whether `words` starts with `VIEW_TAG`.
+#[inline]
+pub(crate) fn is_view_tag(words: [u32; 3]) -> bool {
+    words[0] == VIEW_TAG
+}
+
+/// If `words` is an inline constant-buffer record, returns `(address, size)` without touching
+/// the views table or title memory again.
+#[inline]
+pub(crate) fn inline_constant(words: [u32; 3]) -> Option<(u64, u32)> {
+    (words[0] == VIEW_TAG && words[2] >> KIND_SHIFT == CONSTANT).then(|| match constant_of(words[1], words[2]) {
+        View::Constant(address, size) => (address, size),
+        _ => unreachable!(),
+    })
+}
+
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {

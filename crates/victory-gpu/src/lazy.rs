@@ -74,6 +74,39 @@ fn learn() -> u32 {
     *AFTER.get_or_init(|| if cfg!(test) { 0 } else { crate::switch::parsed("VICTORY_LAZY_LANDING_AFTER").unwrap_or(8) })
 }
 
+/// Whether a touch of a piece left on the card lands that piece alone, and
+/// ends the leaving of that piece alone (`VICTORY_LAND_ONLY_READ=1`; off by
+/// default, live with `VICTORY_AB`), where otherwise a touch of any piece
+/// lands every piece of the copy and ends the leaving of the whole copy.
+///
+/// What it changes, and why the picture is the same: a piece is left on the
+/// card only after it has been compared the same as the CPU's side, as
+/// before, and any access of the CPU to its pages (a read as much as a write)
+/// faults and lands the card's bytes before the access goes on (rule 2 of the
+/// map: what we owe title memory is settled before the title looks). With the
+/// switch, pieces of the copy the CPU did not touch stay on the card. The
+/// pieces it touched come back every frame, as the copy's did all together.
+/// The cost is a fault per piece touched, once, where one fault did all: the
+/// first touch of each stalls that thread for a fetch from the card.
+/// Pieces the title's CPU never reads, nor writes, are fetched never.
+/// Changes nothing for copies [`private`] refuses (the title's page pool is
+/// mapped memory; its pieces are fetched as before). The line of
+/// `VICTORY_LAND_CENSUS` says how much of the copy-back each copy is.
+pub(crate) fn only_read() -> bool {
+    #[cfg(test)]
+    if tests::ONLY_READ.get() {
+        return true;
+    }
+    crate::asked_for!("VICTORY_LAND_ONLY_READ")
+}
+
+/// Whether the CPU touched a cell of `[lo, hi)` while it was left on the card
+/// ([`Held::read`]).
+fn read_before(held: &Held, lo: usize, hi: usize) -> bool {
+    let cells = held.read.lock().unwrap_or_else(|e| e.into_inner());
+    cells.range(lo >> 16..=(hi.max(lo + 1) - 1) >> 16).next().is_some()
+}
+
 /// A copy's pieces left on the card ([`Shadow::lazy`]).
 #[derive(Default)]
 pub(crate) struct Held {
@@ -83,6 +116,10 @@ pub(crate) struct Held {
     any: AtomicBool,
     /// Something on the CPU touched them: nothing more is left on the card.
     touched: AtomicBool,
+    /// With [`only_read`]: the 64 KiB cells (offset >> 16) the CPU touched
+    /// while they were left on the card. They are landed and not left again;
+    /// the rest of the copy stays eligible.
+    read: Mutex<std::collections::BTreeSet<usize>>,
     /// Whether the copy's title memory is private, read-write and one
     /// region (asked once, before anything here changes its protection):
     /// unknown, yes, no.
@@ -140,6 +177,10 @@ pub(crate) fn fetching<T>(pieces: &mut Vec<T>, of: impl Fn(&T) -> (Arc<Shadow>, 
         for (&i, here) in each.iter().zip(defer(&shadow, &ranges)) {
             left[i] = here;
         }
+        if crate::land::census::on() {
+            let bytes: usize = each.iter().filter(|&&i| !left[i]).map(|&i| of(&pieces[i])).map(|(_, lo, hi)| hi - lo).sum();
+            crate::land::census::fetched(&shadow, bytes as u64);
+        }
     }
     let mut i = 0;
     pieces.retain(|_| {
@@ -152,17 +193,35 @@ pub(crate) fn fetching<T>(pieces: &mut Vec<T>, of: impl Fn(&T) -> (Arc<Shadow>, 
 /// changed on the card, which stay there: for each, whether it does (then
 /// it is not to be fetched). A piece left there before stays.
 pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool> {
+    use crate::land::census::{self, Why};
     let mut left = vec![false; pieces.len()];
     let held = &shadow.lazy;
-    if pieces.is_empty() || !shadow.carded() || held.touched.load(Ordering::Acquire) {
+    if pieces.is_empty() || !shadow.carded() {
+        return left;
+    }
+    // Every byte asked about is counted under one reason (the census).
+    let said = |why: Why, only: &[usize]| {
+        if census::on() {
+            let mut bytes = [0u64; 10];
+            bytes[why as usize] = only.iter().map(|&i| (pieces[i].1 - pieces[i].0) as u64).sum();
+            census::why(shadow, &bytes);
+        }
+    };
+    let every: Vec<usize> = (0..pieces.len()).collect();
+    if held.touched.load(Ordering::Acquire) {
+        said(Why::Touched, &every);
         return left;
     }
     if !warm(held, learn()) {
+        said(Why::Cold, &every);
         return left;
     }
     if !private(shadow) {
+        said(Why::NotPrivate, &every);
         return left;
     }
+    let only = only_read();
+    let mut tally = [0u64; 10];
     let start = shadow.span().0 as usize;
     let side = shadow.card_data();
     // A copy placed over title memory is the title's memory to shaders: they
@@ -181,8 +240,14 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
         let mut runs = held.runs.lock().unwrap_or_else(|e| e.into_inner());
         let mut fresh: Vec<usize> = Vec::new();
         for (i, &(lo, hi)) in pieces.iter().enumerate() {
+            let bytes = (hi - lo) as u64;
+            if only && read_before(held, lo, hi) {
+                tally[Why::Read as usize] += bytes;
+                continue;
+            }
             if runs.iter().any(|&(a, b)| a <= lo && hi <= b) {
                 left[i] = true;
+                tally[Why::Stays as usize] += bytes;
                 continue;
             }
             // A piece that overlaps a run (or a piece taken just now)
@@ -190,10 +255,12 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
             // before: its merge reads the title memory there, which lands
             // the run. Its pages are not touched here: some are no-access.
             if runs.iter().any(|&(a, b)| lo < b && hi > a) || fresh.iter().any(|&j| lo < pieces[j].1 && hi > pieces[j].0) {
+                tally[Why::Overlap as usize] += bytes;
                 continue;
             }
             if placed[i] {
                 STATS[PLACED].fetch_add((hi - lo) as u64, Ordering::Relaxed);
+                tally[Why::Placed as usize] += bytes;
                 continue;
             }
             let whole = (start + lo).is_multiple_of(KERNEL_PAGE) && (start + hi).is_multiple_of(KERNEL_PAGE);
@@ -203,6 +270,8 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
             // pages and decommitted ones are not.
             if lo < hi && whole && !dirty.iter().any(|&(a, b)| a < hi && b > lo) && crate::inplace::private_whole(start + lo, hi - lo) {
                 fresh.push(i);
+            } else {
+                tally[Why::Unfit as usize] += bytes;
             }
         }
         if !fresh.is_empty() {
@@ -253,6 +322,9 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
                 runs.push((lo, hi));
                 STATS[HELD].fetch_add(n as u64, Ordering::Relaxed);
             }
+            for &i in &fresh {
+                tally[if left[i] { Why::Left } else { Why::Changed } as usize] += (pieces[i].1 - pieces[i].0) as u64;
+            }
             let mut all = LEFT.write().unwrap_or_else(|e| e.into_inner());
             for &i in fresh.iter().filter(|&&i| !left[i]) {
                 all.remove(&(start + pieces[i].0));
@@ -276,6 +348,13 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
     }
     let bytes: usize = pieces.iter().zip(&left).filter(|(_, l)| **l).map(|(p, _)| p.1 - p.0).sum();
     STATS[DEFERRED].fetch_add(bytes as u64, Ordering::Relaxed);
+    if census::on() {
+        // Pieces dropped from the list of those to leave because another copy holds that memory.
+        let seen: u64 = tally.iter().sum();
+        let asked: u64 = pieces.iter().map(|p| (p.1 - p.0) as u64).sum();
+        tally[Why::Overlap as usize] += asked.saturating_sub(seen);
+        census::why(shadow, &tally);
+    }
     left
 }
 
@@ -338,18 +417,31 @@ pub(crate) fn cut(shadow: &Shadow, ranges: Vec<(usize, usize)>) -> Vec<(usize, u
 /// The CPU touched `at` (a fault there): if it lies in title memory left on
 /// the card, every piece of that copy left there is landed. Whether it did
 /// lie there (then the access is to be made again).
-pub(crate) fn fault(at: usize) -> bool {
+/// With [`only_read`] only the piece the access lies in lands, and only it
+/// is not left again. `write`: the access is a write (for the census).
+pub(crate) fn fault(at: usize, write: bool) -> bool {
     if !ANY.load(Ordering::Acquire) {
         return false;
     }
-    let shadow = {
+    let found = {
         let all = LEFT.read().unwrap_or_else(|e| e.into_inner());
-        all.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(_, (_, shadow))| shadow.clone())
+        all.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(&from, (end, shadow))| (from, *end, shadow.clone()))
     };
-    let Some(shadow) = shadow else {
+    let Some((from, end, shadow)) = found else {
         return false;
     };
-    land(&shadow);
+    let start = shadow.span().0 as usize;
+    if only_read() {
+        // Noted before the landing: a deferral meanwhile finds the piece read.
+        let (lo, hi) = (from - start, end - start);
+        let cells = (lo >> 16)..=((hi - 1) >> 16);
+        shadow.lazy.read.lock().unwrap_or_else(|e| e.into_inner()).extend(cells.clone());
+        crate::land::census::fault(&shadow, write, cells.count() as u64);
+        land_taking(&shadow, Scope::Only(lo, hi));
+    } else {
+        crate::land::census::fault(&shadow, write, 0);
+        land(&shadow);
+    }
     true
 }
 
@@ -387,7 +479,7 @@ pub(crate) fn forget(at: usize, end: usize) {
     }
     for shadow in copies {
         shadow.lazy.touched.store(true, Ordering::Release);
-        land_taking(&shadow, Some((at, end)));
+        land_taking(&shadow, Scope::Freed(at, end));
     }
 }
 
@@ -395,16 +487,27 @@ pub(crate) fn forget(at: usize, end: usize) {
 /// into the CPU's side and into title memory, which is accessible again.
 fn land(shadow: &Arc<Shadow>) {
     shadow.lazy.touched.store(true, Ordering::Release);
-    land_taking(shadow, None);
+    land_taking(shadow, Scope::All);
 }
 
-/// [`land`]; with `freed` (title addresses), what lies there is let go
-/// instead of landed. Runs on the thread that made the access (or freed the
+/// What [`land_taking`] lands.
+#[derive(Clone, Copy)]
+enum Scope {
+    /// Every piece left.
+    All,
+    /// What lies outside `[from, to)` (title addresses), which is let go.
+    Freed(usize, usize),
+    /// What lies inside `[lo, hi)` (offsets in the copy), one piece the CPU touched.
+    Only(usize, usize),
+}
+
+/// [`land`]; with `Scope::Freed` (title addresses), what lies there is let go
+/// instead of landed; with `Scope::Only`, one piece alone lands. Runs on the thread that made the access (or freed the
 /// memory), which may be any of the title's. One landing of a copy at a
 /// time: another waits, then finds nothing left and its access goes on.
 /// `runs` is not held across the fetch (which waits for the card): the
 /// pieces stay in it, kept from going up, until their bytes are in.
-fn land_taking(shadow: &Arc<Shadow>, freed: Option<(usize, usize)>) {
+fn land_taking(shadow: &Arc<Shadow>, scope: Scope) {
     let held = &shadow.lazy;
     let _one = held.landing.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
@@ -417,13 +520,23 @@ fn land_taking(shadow: &Arc<Shadow>, freed: Option<(usize, usize)>) {
             held.any.store(false, Ordering::Release);
             break;
         }
-        let wanted: Vec<(usize, usize)> = match freed {
-            None => all.clone(),
-            Some((from, to)) => {
+        let wanted: Vec<(usize, usize)> = match scope {
+            Scope::All => all.clone(),
+            Scope::Freed(from, to) => {
                 let gone = vec![(from.saturating_sub(start), to.saturating_sub(start))];
                 all.iter().flat_map(|&(a, b)| crate::shadow::outside(a, b, gone.clone())).collect()
             }
+            Scope::Only(lo, hi) => all.iter().map(|&(a, b)| (a.max(lo), b.min(hi))).filter(|&(a, b)| a < b).collect(),
         };
+        // What leaves the runs: all of them, but for one piece alone.
+        let done = match scope {
+            Scope::Only(..) => wanted.clone(),
+            _ => all.clone(),
+        };
+        if done.is_empty() {
+            // Landed by another thread meanwhile.
+            break;
+        }
         let bytes = fetch_all(shadow, &wanted);
         let side = shadow.card_data().cast_mut();
         for (&(lo, hi), bytes) in wanted.iter().zip(&bytes) {
@@ -454,7 +567,7 @@ fn land_taking(shadow: &Arc<Shadow>, freed: Option<(usize, usize)>) {
         }
         {
             let mut left = LEFT.write().unwrap_or_else(|e| e.into_inner());
-            for &(lo, hi) in &all {
+            for &(lo, hi) in &done {
                 let keys: Vec<usize> = left.range(start + lo..start + hi).map(|(k, _)| *k).collect();
                 for k in keys {
                     left.remove(&k);
@@ -463,7 +576,7 @@ fn land_taking(shadow: &Arc<Shadow>, freed: Option<(usize, usize)>) {
         }
         {
             let mut runs = held.runs.lock().unwrap_or_else(|e| e.into_inner());
-            let rest = runs.iter().flat_map(|&(a, b)| crate::shadow::outside(a, b, all.clone())).collect::<Vec<_>>();
+            let rest = runs.iter().flat_map(|&(a, b)| crate::shadow::outside(a, b, done.clone())).collect::<Vec<_>>();
             *runs = rest;
             held.any.store(!runs.is_empty(), Ordering::Release);
         }
@@ -471,10 +584,13 @@ fn land_taking(shadow: &Arc<Shadow>, freed: Option<(usize, usize)>) {
         // a landed piece finds it changed once more and fetches it, one
         // fetch a landing, as a piece the title wrote does.
         let landed: usize = wanted.iter().map(|r| r.1 - r.0).sum();
-        let before: usize = all.iter().map(|r| r.1 - r.0).sum();
+        let before: usize = done.iter().map(|r| r.1 - r.0).sum();
         STATS[LANDED].fetch_add(landed as u64, Ordering::Relaxed);
         STATS[FAULTS].fetch_add(1, Ordering::Relaxed);
         STATS[HELD].fetch_sub(before as u64, Ordering::Relaxed);
+        if matches!(scope, Scope::Only(..)) {
+            break;
+        }
     }
     STATS[LANDING_US].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
@@ -658,6 +774,7 @@ fn others_held<R>(f: impl FnOnce() -> R) -> R {
 /// the card now.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) {
+    crate::land::census::line(frames);
     if !on() || frames <= 0.0 {
         return;
     }

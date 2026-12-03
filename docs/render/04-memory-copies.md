@@ -456,6 +456,8 @@ and turned on by the launcher.
 | `VICTORY_WC_BAR` | not set | off | write-combined buffer: one copy in BAR memory | once |
 | `VICTORY_LAND_ECHO` | not set | on | `take_landed` leaves equal landed pages | live (`toggled!`) |
 | `VICTORY_LAZY_LANDING` (`_AFTER`) | not set | on if `safecopy` | pieces stay on the card until CPU touches | live; `_AFTER` once, 8 |
+| `VICTORY_LAND_ONLY_READ` | not set | off | a touch lands only the piece touched and only it is not left again (`lazy.rs`) | live (`asked_for!`) |
+| `VICTORY_LAND_CENSUS` | not set | off | per copy fetched, put, lazy reasons, touch faults (diagnostics line) | once |
 | `VICTORY_COMPARE_HOT` | 1 | off | piece history (needed by `DECLARE_LEARNED`); never narrows the compare | live (`toggled_off!`) |
 | `VICTORY_DECLARE_LEARNED` | 1 | off | "under writes" = pieces found changed lately | live (`toggled_off!`) |
 | `VICTORY_DECLARE_PAGES`, `COMPARE_RARE` | not set | off | 4 KiB narrowing; cold piece compared later (unsound) | live |

@@ -4778,6 +4778,15 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // `VICTORY_REFRESH_SKIP_R2=1` (off by default, live with `VICTORY_AB`): a range inside
+        // `native_r2`'s card arena is already in VRAM (`Shadow::update` skips `owns_range` too),
+        // so skip pushing a deferred refresh span on the list thread and walking it on submit.
+        if self.arena_backed()
+            && crate::native_r2::owns(address, len)
+            && crate::toggled_off!("VICTORY_REFRESH_SKIP_R2")
+        {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         victory_core::ring::referenced(list as *const HostList as usize, address as usize, (address + len) as usize);
         list.defer_refresh(self, address as usize, len as usize);
@@ -7427,6 +7436,7 @@ impl Shadow {
             }
             if merged > 0 {
                 self.note_landing(lo, hi);
+                crate::land::census::put(self, merged);
             }
             put += merged;
         }

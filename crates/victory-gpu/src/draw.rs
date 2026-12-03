@@ -6240,6 +6240,13 @@ impl State {
             // of dynamic slots. Slots past 64, or a shader that computes its slots (`wanted`
             // all ones), are hashed whole as before.
             let key_slots = if wanted != u64::MAX && key_wanted() { wanted } else { u64::MAX };
+            // `VICTORY_TABLE_WORDS_REUSE=1` (off by default, live with `VICTORY_AB`): keep the 12-byte
+            // records read while hashing the table key (for slots < 64) so the slot loop avoids
+            // re-reading title memory, skips `make_listed_with` for inline CBV records, and keys
+            // `fresh_tables` `known.ready` by `(wanted, TESTED_DEPTH)` instead of `plan_ptr`.
+            let reuse_words = crate::toggled_off!("VICTORY_TABLE_WORDS_REUSE");
+            let mut table_words = [[0u32; 3]; 64];
+            let mut table_words_mask = 0u64;
             let key = {
                 let mut h = RecordHash::default();
                 if key_slots != u64::MAX {
@@ -6252,12 +6259,20 @@ impl State {
                     if wanted >> k.min(63) & 1 != 0 {
                         crate::list::thin::looked_at(at, words);
                     }
+                    if reuse_words && k < 64 {
+                        table_words[k as usize] = words;
+                        table_words_mask |= 1u64 << k;
+                    }
                     h.add(words);
                 }
                 (table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
-            let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let reader = if reuse_words && selected.is_empty() && !group.has_uav {
+                (wanted as usize, 0, false, TESTED_DEPTH.get().0)
+            } else {
+                (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0)
+            };
             // (The slots to make: all the reader wants, or those of them a table made already lacks.)
             let mut fill = wanted;
             let mut there = None;
@@ -6498,10 +6513,16 @@ impl State {
                     continue;
                 }
                 let index = first + k;
+                let cached = (reuse_words && k < 64 && table_words_mask >> k & 1 != 0).then(|| table_words[k as usize]);
+                let inline_cbv = cached.and_then(crate::descriptor::inline_constant);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+                    && inline_cbv.is_none()
+                    && let Some(words) = match cached {
+                        Some(w) => crate::descriptor::is_view_tag(w).then_some(w),
+                        None => crate::descriptor::record_at(table + u64::from(k) * 32),
+                    }
                     && let Some(mut listed) = host.make_listed_with(recording, words, index, batch.as_deref_mut(), Some(&mut self.holds))
                 {
                     let kind = group
@@ -6561,7 +6582,16 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                let resolved = match inline_cbv {
+                    Some((address, size)) => Some(View::Constant(address, size)),
+                    None => match cached {
+                        Some(w) => crate::descriptor::is_view_tag(w)
+                            .then(|| crate::descriptor::view_at(w[1], w[2]))
+                            .flatten(),
+                        None => crate::descriptor::view(table + u64::from(k) * 32),
+                    },
+                };
+                match resolved {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
