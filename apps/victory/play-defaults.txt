@@ -144,6 +144,8 @@ VICTORY_LINE_SPIN=1
 VICTORY_CARD_FILL_ONCE=1
 # A constant over a card-fill chunk does not make its slot own the chunk (st5-1203: list CPU -1.35 ms a frame at 4 sigma, p50 -0.15, p95 -0.13; picture ch1-1203-1550: 0 pops, ferns absent 0).
 VICTORY_CARD_HELD=1
+# Placed copies whose source lies in native_r2 VRAM skip reading it back over the BAR on victory-submit (pnb1-1203: p95 -0.33, p50 -0.12 ms, CPU -2.41 ms a frame at 2.7 sigma, 72 pairs).
+VICTORY_PLACED_NO_BAR_READ=1
 # Two card arenas over R2 and R3/R4 but the pools and blocks the title's CPU reads: asked bytes -70%, submit chain
 # -1 ms, screen p50/p95 -0.5/-0.8 in two pairs (wd2/bw0, wd3/bw1-1203); no hitch after the load fix (wd4).
 VICTORY_NATIVE_R2_LAYOUT=wide

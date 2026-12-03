@@ -78,10 +78,16 @@ fn frames_asked() -> u32 {
     *N.get_or_init(|| crate::switch::parsed::<u32>("VICTORY_FRAME_GEN_FRAMES").unwrap_or(1).clamp(1, 5))
 }
 
-/// The SDK's folder of DLLs: `VICTORY_STREAMLINE_SDK` (when the program runs) or the folder the build knew.
+/// Resolve the DLL folder shared by frame generation and NGX. An explicit SDK root
+/// takes precedence over the DLL directory selected by the launcher.
 fn sdk_bin() -> PathBuf {
-    let root = std::env::var_os("VICTORY_STREAMLINE_SDK").map_or_else(|| PathBuf::from(env!("VICTORY_STREAMLINE_SDK")), PathBuf::from);
-    root.join("bin").join("x64")
+    if let Some(root) = std::env::var_os("VICTORY_STREAMLINE_SDK").filter(|value| !value.is_empty()) {
+        return PathBuf::from(root).join("bin").join("x64");
+    }
+    if let Some(dir) = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from(env!("VICTORY_STREAMLINE_SDK")).join("bin").join("x64")
 }
 
 /// Where NGX is to look for its features when frame generation is on: Streamline's folder, which has

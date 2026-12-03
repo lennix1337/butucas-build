@@ -11079,7 +11079,13 @@ impl HostList {
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
                     }
-                    let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    // `VICTORY_PLACED_NO_BAR_READ=1` (off by default, live with `VICTORY_AB`): a placed copy
+                    // whose source lies in `native_r2`'s card memory (`p.from.is_none()`) already ran on the
+                    // card and declared `p.dst` as GPU-written (`place.rs:550`). Skip reading `p.src` back
+                    // over the BAR on the submitting thread (`native_r2::stream_read`, ~5.9% of submit).
+                    let skip_bar = p.on_card_source()
+                        && crate::toggled_off!("VICTORY_PLACED_NO_BAR_READ");
+                    let free = !skip_bar && !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     if beside {
                         batch.fill_before((p.dst, p.len), (p.src, p.len));
                     } else {

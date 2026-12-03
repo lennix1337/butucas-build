@@ -1773,6 +1773,7 @@ pub(super) fn present(
         }
     }
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    crate::title_split::at_present(began.elapsed().as_micros() as u64);
 }
 
 /// Milliseconds since the last line that took them: what

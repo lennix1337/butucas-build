@@ -261,7 +261,9 @@ pub(crate) extern "system" fn wait(
         // spend instead of landing after the tick.
         let wait_now = if kind == FLIP && deadline_on() { wait.saturating_sub(lead()) } else { wait };
         if !wait_now.is_zero() {
+            let slept = std::time::Instant::now();
             std::thread::sleep(wait_now);
+            crate::title_split::frame_waited(slept.elapsed().as_micros() as u64);
         }
         if kind == FLIP {
             *FLIP_AT.lock().unwrap_or_else(|e| e.into_inner()) = tick_at(tick);

@@ -52,6 +52,7 @@ pub mod cpus;
 pub use cores::{read_title_bytes, register_off_chain_thread, split_cpu_sets, split_mask};
 #[cfg(windows)]
 mod recorders;
+mod title_split;
 #[cfg(windows)]
 pub use recorders::{note_pinned as note_pinned_thread, note_thread as note_title_thread, wanted as title_record_wanted, wide_named as title_wide_named};
 #[cfg(windows)]

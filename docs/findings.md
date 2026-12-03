@@ -3554,6 +3554,20 @@ One site is left that costs per constant buffer and is not memoized: the slot of
 
 The run: `VICTORY_AB=1.2r,VICTORY_CARD_HELD,VICTORY_TWIN_COPY,VICTORY_TABLE_PREFETCH,VICTORY_LIGHT_LOCKS` on a quick `ab` build of this branch (each switch an arm against the base, 150 s, 73 pairs as cl3 did).
 
+## `TABLES_INPLACE` + `CB_ALIGN256=2` on `NATIVE_R2=2` (`ti2-1203-1559`, 3/12): worse, parked
+
+Quick `ab` build, `VICTORY_CB_ALIGN256=2`, `VICTORY_AB=1.2r,VICTORY_TABLES_INPLACE`, 150 s, 73 pairs, street save (level 20.1 ms, p95 24.3, CPU 246.0 ms):
+- `p50 +1.40 ± 0.10 ms`, `mean +1.28 ± 0.10`, `p95 +0.46 ± 0.15`, `cpu +12.08 ± 1.00`, `list +7.17 ± 0.36`, `submit +0.52 ± 0.06`, `ours +3.67 ± 0.13`.
+- Census from `ti2`: 5,461 tables kept in place, 11,849 made afresh (7,141 past the host heap's 500,000 slots — the 8 MiB gap lies in slots 300k–650k; 2,008 unnamed; 2,699 CBV refused, 2,593 off 256 bytes because 68 % of CBVs come from a second allocator at `+0x4da8f63`); `card_fill` lists fell 89.9 -> 66.6. Even with the kept tables, mirroring directly into the shader-visible WC heap and running `constants_inplace` before fallback cost +7.17 ms of list CPU and +3.67 ms of `ours`, and `cbv_made` captured stack traces on every 8th CBV while the switch was on. Stays off.
+
+## `VICTORY_PLACED_NO_BAR_READ` and `VICTORY_PLACE_COPY_TRANSITION_ONLY` (`pnb1-1203-1609`, 3/12)
+
+Profile `uswide-1203-1334` (`u-submit.txt`) showed `native_r2::stream_read` at 5.9 % of `victory-submit`, 81 % of it from `place.rs` (`Placed::prepare`, 19–20 calls / 0.16 MB a frame) reading `native_r2` VRAM over the BAR for copies that already ran on the card and declared `p.dst` via `to.gpu_writes`. Built `VICTORY_PLACED_NO_BAR_READ=1` (off by default, live with `VICTORY_AB`; `Placed::on_card_source` in `host/place.rs`, read in `host.rs`).
+
+Factorial in-run A/B `pnb1-1203-1609` (quick `ab`, 150 s, 72 pairs, level 18.7 ms, p95 24.2, CPU 240.5 ms, 0 crashes, 0 new warnings):
+- `VICTORY_PLACED_NO_BAR_READ`: `p50 -0.12 ± 0.15`, `mean -0.16 ± 0.15`, `p95 -0.33 ± 0.18`, `cpu -2.41 ± 0.89 (-2.7σ)`, `list -0.52 ± 0.41`, `submit -0.08 ± 0.06`, `ours -0.21 ± 0.09 (-2.4σ)`. `place.rs` BAR reads dropped from 19.3 calls / 0.156 MB to ~0. On by default in the launchers (`apps/victory/play-defaults.txt`).
+- `VICTORY_PLACE_COPY_TRANSITION_ONLY`: `p50 +0.05 ± 0.15`, `p95 +0.38 ± 0.18`, `cpu +0.53 ± 0.89`. Stays off.
+
 ## The stack of 3/12 evening (st5-1203, in-run A/B, main 503cdf47 quick+ab, 150 s, 73 pairs, level 19.6 / p95 23.3)
 
 (st4 before it named every switch twice, VICTORY_VICTORY_..., so nothing was switched: its table is noise and is not used.)
@@ -3569,3 +3583,88 @@ The run: `VICTORY_AB=1.2r,VICTORY_CARD_HELD,VICTORY_TWIN_COPY,VICTORY_TABLE_PREF
 
 CARD_HELD goes on in the launcher (picture ch1-1203-1550: 0 pops in 2,713 frames, ferns absent 0; the pot's absence count, 28, is the same as base runs' 24 to 56 with the camera there, so it is not a measure of this switch). ASYNC_COMPUTE stays off (worse, as before); TWIN_COPY stays off (p95 worse); the rest within the noise, off.
 
+
+## The title's frame path at the floor and under load (3/12 evening, from logs only, no run)
+
+Question: the title's frame is over 16.7 ms at p95 even when we draw nothing (ng1: p95 17.4). Is the floor the title's own or ours?
+- [seen] The present thread (lm0 flight dump, tid 2860) presents and submits; our spans on it are 0.5 to 1.8 ms a frame, all waiting for our line to send the previous present. Fastest fifth of lm0 frames 12.5 ms (present wait 0.71), median 18.4 (0.47), slowest 5 % 23.6 (1.79): of the +5.25 ms of a slow frame, 1.3 is our wait and 3.9 is in no span of ours.
+- [seen] Under load (uswide-1203-1334) the title waits 2.0 to 3.1 ms a frame in presents: the cycle is our line (victory-submit about 97 % busy).
+- [seen] At the floor the line is light (submit 8.8, list CPU 21 ms a frame), so the cycle is the title's chain: render thread, five recorders held to logical CPUs 8 to 12, workers at priority +2 on all CPUs. In the one full-load trace, 6.4 of the recorders' 9.85 ms were ready but not running.
+- [seen] PRESENT_DEADLINE (default) puts the floor's calm-phase p95 at 16.84 to 16.90 (pdl-1203-0035), against 17.59 without it.
+- [inf] A ms of our CPU a frame is worth 0.045 to 0.055 ms of p95 (burnq); the floor's 0.2 ms over 16.7 would need 14 ms less of our CPU at the floor, which nothing of ours offers.
+- Open: the placement switches (TITLE_RECORD_PRIORITY, TITLE_RECORD_WIDE, TITLE_WIDE) were measured when the card was the wall (slope 0.02 to 0.03), never with the CPU as the wall. VICTORY_TITLE_SPLIT=1 (claude/title-path, off) splits the present thread's frame into running, our present wait, our frame wait and the rest, every 240 presents, about 1 us a frame. The run that settles it: PROFILE=1 QUICK=1 capture.sh tp1 VICTORY_NULL_DRAWS=1 VICTORY_NULL_GPU_CS=1 VICTORY_FRAME_INTERVAL_MS=16.667 VICTORY_TITLE_SPLIT=1, then waitchain and critpath.py: recorders ready-not-running under 1 ms means the floor is the title's; 1.5 ms or more means an in-run A/B of the three placement switches.
+
+
+### tp1-1203-1632 (VICTORY_TITLE_SPLIT at the floor): void as a floor
+
+# claude/title-path: tp1-1203-1632 (3/12) and the title's present thread
+
+Sources: D:/VIctory-data/profile/tp1-1203-1632 (game.log, report.md, waitchain/report.txt and cache.bin made with pid 19396 of the game; WC_PID env var added to tools/waitchain Extract.cs because the tool took the last victory.exe, a 6-thread launcher process), flight dump runner/flight-19396-freeze-3.json, lm0-1203-1203-1151 presentmon.csv and flight-5548-at-2.json, code of frame.rs, queue/behind.rs, host/send_thread.rs. No new run.
+
+## 1. Why the present thread waited a whole interval in tp1: the run was not at the floor
+
+- The world never loaded: report.md "world starts at never", 0 draws a frame, screen.png 14 KB (black), 9 freezes in load (15 s to 287 s), 62 submissions a frame with 25 MB of copies a frame ("preparing 11.3 ms: copies 8.3 ms 25.6 MB"). It is the title's load/stream phase, not a world with the draws taken out.
+- Paging: Memory Pages Input/sec 168,625 on average (normal runs 2,900 to 4,600: lm0, uswide, cprof2), available 5.9 GB at the end, committed 41.5 GB. The trace shows it: on the critical path 4.7 ms a frame of Ntfs waits (list threads 1.55, dstorage 1.46, the launcher-side 0.91, victory-submit 0.83) and the title's own Sleep (NtDelayExecution) 5.4 ms and WaitForSingleObject 2.3 ms a frame. The title thread's "rest" 14 to 16 ms in title_split is these.
+- It is the line, not our pacing. In the world phase (wall 30 to 34 ms): "threads of the title waited 3.1 ms for room in the line, 15.5 ms at presents"; the line thread worked 15.4 ms and 7.4 ms more taking lists out, 22.8 ms of its 31; flight-19396-freeze-3 (211 frames, p50 29.8, p95 36.9): victory-submit "the line: submissions joined" 15.9 ms a frame, heap-sync records 14.1, six list threads 5.6 to 8.5 ms each (50 lists a frame each), the title's "a present waits for the one before it to be sent" 15.9 ms. The title's present waits for the line to send the frame before, and that takes about a frame and a half here.
+- It is not the clock. (a) The slow-phase lines say "our frame wait 0.00": the title's flip and origin waits ended at once (frame.rs: a wait for an event that happened since the last one ends on the tick that passed, "tick -= 1, wait = ZERO"), so no sleep of ours stands in the frame. (b) `hold_present` holds only when the present arrives before its tick (`arrived < 0`); a late one is not held (frame.rs 454: "nothing to hold"). (c) The frame times are not on the 16.67 grid: the lines' walls are 27.1, 29.5, 30.1, 31.1, 31.9, 32.9, 34.4, 34.7 ms, continuous, not 33.3. (d) Early phases (title idle in a menu) read wall 16.67 with frame wait 16.6: that is the clock doing its job.
+- PROFILE=1 (wpr with stacks, 1.79 M thread activities in 16.5 s) and the quick-diag build (diagnostics inflate thread time about 2.4 times, findings.md) are on top: the process took 98 s of CPU in 16.5 s (6 logical CPUs, about 190 ms a frame) with the trace on. Their share is not separated (no run without them in this state). The paging is not theirs: page-ins are the title's streaming.
+
+Verdict: tp1 says nothing about the floor. Do not use it to size the title's chain. Its only use: the line (submit chain with 25 MB of copies a frame) sets the frame whenever the title streams.
+
+## 2. Does a late frame cost a whole interval?
+
+No, not in the code and not in the data.
+- frame.rs: ticks are absolute; a late wait ends on the tick that passed, so a frame late by x ms costs x ms and the next one starts at once.
+- lm0 PresentMon (4,610 frames after the first 300, all "Composed: Flip"): MsBetweenPresents mean 18.41, p50 18.09, p95 25.90. After a frame over 22 ms (915 cases) the next one averages 16.22 ms (a catch-up, not a second long frame). Pairs of frames sum to 31.4 (p5), 35.7 (p50), 46.1 (p95). Frames of 30 to 40 ms are 1.3 percent, 25 to 30 are 5.7 percent: they do not cluster at 33.3.
+- The 6.25 ms steps are the screen: MsBetweenDisplayChange is 67 percent in 18 to 20 ms and 19 percent in 10 to 14 (a 160 Hz panel, Composed: Flip, so DWM picks the refresh); MsBetweenPresents is not on the grid (20 percent within 0.6 ms of a multiple of 6.25, chance level). The line's own "present" marks in the flight dump look quantized (12.5 / 18.75 / 25) because Present(0,0) in composed flip returns at the panel's refresh: that is the display, and it is why the display-change column of composed runs says nothing about the clock (as in findings.md for pdl-1203-0035).
+- pnb1-1203-1609 has no PresentMon file and no flight dump here: not checked.
+- lm0 is not at the tick: mean 18.4 against 16.67, only 14.5 percent of frames under 14 ms. Its slow 5 percent are CPU (list threads stretched 1.3 times, the wait for a core), as findings.md "The slow 5 percent of lm0" says; present_deadline held 53 of about 54 presents a second there (mean 3.5 ms) on the send thread, which does not delay the title more than the present wait (0.47 ms median, 1.79 in the slow fifth).
+So there is no whole-interval lever in pacing. Nothing built.
+
+## 3. Recorders and the three placement switches (trace of tp1, 530 frames of 31 ms)
+
+- The five title threads that look like the recorders (unnamed, 1.6 to 1.9 s of CPU each in 16.46 s, blocked 12.1 to 12.9 s in 1,459 to 1,740 waits, about 3.2 waits a frame; found by their counts, mask not checked in this log): ready and not running 0.575, 0.484, 0.409, 0.380, 0.372 s: 2.22 s in all, 4.2 ms of thread time a frame, 0.84 ms each a frame (2.3 to 3.5 percent of their time).
+- On the critical path walked from the present (critpath.py, 431 frames of 31.2 ms): running 13.3 ms (victory-submit 4.21, relay 2.30, list 1.61, records 1.48, title 1.30, heap-sync 0.60, aside 0.55, views 0.54), ready and not running 1.5 ms (title 0.61, records 0.29, submit 0.17, list 0.13, relay 0.12), waiting 15.7 ms (title 8.45: Sleep 5.43, WaitForSingleObject 2.30 and 0.67; disk waits 4.7). Title ready on the path is 0.61 ms a frame, all title threads together.
+- Verdict on VICTORY_TITLE_RECORD_PRIORITY, VICTORY_TITLE_RECORD_WIDE, VICTORY_TITLE_WIDE: in this state they cannot win 0.3 ms, because the title's ready time on the chain is 0.61 ms and the chain is held by disk and Sleep waits; at the slope of 0.05 a ms their ceiling is far under the noise. Not run, not repeated. At the real floor they are still open (the full-load trace of 2/12 had the recorders 6.4 of 9.85 ms ready on a 33 ms window; one trace in a loaded world with no paging is what decides). Measure first: a trace of the floor with the world loaded and Pages Input under 5,000 a second.
+
+## 4. What the next floor run needs (one run, only if the owner allows)
+
+Same line as before, with the memory settled: wait until the world is loaded (draws or fps line stable, report.md "world starts" present), check paging.csv (Pages Input under 5,000 a second) and that nothing else is running; quick build with `--features ab` instead of quick-diag when the A/B or title_split is all that is needed (title_split works in both); `PROFILE=1 QUICK=1 capture.sh tp2 VICTORY_NULL_DRAWS=1 VICTORY_NULL_GPU_CS=1 VICTORY_FRAME_INTERVAL_MS=16.667 VICTORY_TITLE_SPLIT=1`, then `WC_PID=<game pid> run.ps1` (the tool now takes the pid from that variable) and critpath.py. If the loaded world cannot be reached in the trace run, the title_split lines alone without PROFILE=1 give the present thread's split.
+
+### tp2-1203-1645 (the same floor, no trace, memory settled: 23.4 GB free, Pages Input under 750/s)
+
+p50 26.4, p95 31.8 ms. The present thread a frame: running 0.2, our present wait 12.7 to 15.7, our frame wait 0, rest 11 to 14. The black screen and "world starts at never" of tp1 and tp2 are the NULL_DRAWS switch itself (0 draws a frame), not a load that never ended, so tp1's "void" reading was about its paging, not the world. With today's defaults NULL_DRAWS + NULL_GPU_CS no longer gives the floor ng1 gave (16.5 mean): the line holds the present 13 ms a frame without draws, more than the 2 to 3 ms it holds with draws (uswide), so the switches now leave the line a slower path than the real one and the floor cannot be read with them. Not chased further: the real frame's lever is the line under load, which is the other fronts' work.
+
+
+### The p95 tail as such (3/12, claude/tail, from logs only)
+
+# tail (claude/tail, 3/12): a cauda p95 - p50, classificada. Sem codigo, sem corrida.
+
+Dados: presentmon.csv de lm0-1203-1203-1151 (4.609 frames, p50 18,09, p90 24,02, p95 25,92), 40 runs de 3/12 com presentmon + paging.csv, 8 dumps de voo (flight-*-at-N, 47 frames acima do p95 de 951), game.log de lm0. Tudo lido; nada rodado.
+
+## Resposta curta
+Nao ha causa discreta nem tarefa periodica nossa que caia num frame e explique a cauda. Nenhuma correcao prevista acima de 0,3 ms de p95. Nada foi construido; nada a empurrar.
+
+## O que foi medido
+1. **Periodicidade (lm0, PresentMon).** Fase dos frames acima do p90 dentro do segundo: 37 a 59 por faixa de 100 ms (media 46), plana. ACF do frame-time sem a tendencia: lag 1 -0,60, lag 2 +0,26 (par longo/curto), depois |r| <= 0,08 em todo lag ate 240 frames (maiores: lag 4 0,08, lag 16 0,076). Sem pico em 1 s, 5 s ou N frames. Frames acima do p90: 351 isolados, 50 em par, 3 em trio. Um trabalho periodico nosso (sweep, stats, trim) apareceria como pico; nao ha.
+2. **Eventos discretos na janela medida de lm0 (85 s, game.log).** Traducoes de shader: 0. Pipelines de host criados: 7 (3 s distintos). Copias de buffer do host: 26 linhas. Readback de textura: 8 por segundo, constante, sem correlacao com frame lento (r -0,77 so porque cai no fim). Nada disso chega perto de 5 % dos frames (230).
+3. **Paradas grandes nas spans do voo (8 dumps, p95 de cada dump, 47 frames lentos contra 951).** Frames com uma span da categoria acima de 5 ms (lento / resto): espera por voos que ele le 2/47 (4 %) contra 51/951 (5 %); a varredura 0/47 contra 0/951; espera do fecho da lista pelas views do heap 18/47 (38 %) contra 146/951 (15 %); apresentacao do titulo esperando o envio anterior 14/47 (30 %) contra 80/951 (8 %); records do heap-sync 23/47 (49 %) contra 145/951 (15 %). Voos e varredura nao discriminam. As tres que discriminam sao sintomas de fila (o titulo e as listas esperam a linha), no mesmo sentido do achado de 3/12 (ate +1,3 ms de espera de present).
+4. **Em lm0, os 2 frames de 23 a 25 ms com espera de 13 a 15 ms em "waiting for landings: title memory read" (linha esperando voos que leem memoria do titulo)** sao 2 de 141; o interval deles foi so 24,6 e 23,3: a fila absorve. Pertence a retorno/relay (fora do meu escopo).
+5. **Frame lento = mais listas entre dois presents, na mesma taxa.** Listas fechadas por ms: 4,8 (lento) contra 4,8 (resto) em lm0 e nos dumps 9056 (4,82/4,79), 9112 (4,22/4,37), 11268 (4,63/4,77), 7592 (3,94/3,90). Listas por frame lento 125 a 145 contra 83 a 87; o interval segue (24 listas = 10 ms, 85 = 18, 138 = 28). O present da linha vem 0,2 ms depois do ultimo fecho de lista. Leitura (inferida, nao provada): as listas saem a taxa quase fixa; o present da linha as agrupa de forma irregular (par longo/curto). A taxa e o teto da cadeia de listas (6 threads 90 % em span, 22 de 23,6 ms), nao um bloco de trabalho nosso que cresce. Alinhado com a conta de CPU de 3/12 (0,05 ms de p95 por ms de CPU).
+6. **Paginacao do PC (paging.csv, 40 runs de 3/12).** Em lm0 49 % dos 5 % mais lentos (113 de 230) estao nos ultimos 8 s (Pages Input 9 a 21 mil por s contra mediana 855; fps cai de 55 para 45 e fica; disponivel 4,5 GB). Sem esses segundos o p95 de lm0 e 24,86 em vez de 25,92 (-1,06). Nas outras runs o p95 sem os segundos de paginacao (> 3.000 paginas/s) muda -0,1 a -0,6 (ms1 -0,6, ms2 -0,5, pdl-0052 -0,6, lm1 -0,3, o resto <= 0,2). Media sobre as 40 runs: < 0,2 ms. E memoria (outra frente), nao se constroi aqui.
+7. **Tarefas periodicas de ns no codigo (lista, custo).** Todas fora do caminho do frame ou sem custo de frame:
+   - varredura 1 s (host.rs sweep, 6 partes; SWEEP_WORKER=1 ja liga; antes 19 a 24 ms de uma vez): no dump de lm0 a span "submit: the sweep" tem 11 marcas, max 3,2 ms, 1 frame por segundo (1,7 % dos frames, abaixo dos 5 % que movem o p95: previsto 0,0). SWEEP_SPREAD existe, desligada.
+   - frame meter 1 s: 0,024 ms por frame, max 0,28 ms.
+   - linha de voo / stats a cada 1 s (flight.rs, anel + estampas da placa; log async), memcensus (so com MEM_CENSUS), upcheck 1 s, watch.rs 1 s, texture let_go_idle 1 s, pipeline trim_library 1 s: dentro da varredura ou da thread de apresentacao, nenhuma span acima de 0,3 ms nos dumps.
+   - 5 s: fg.rs, frame.rs, dirty.rs, host.rs:5140, draw.rs:4444 (sala da placa); 10 s: streamline, bvh, ambient, inplace: so linhas de log, sem span visivel.
+   Previsao de cada uma: <= 1 frame por segundo, abaixo do 1/20 de frames que um p95 exige: 0,0 ms.
+
+## Modelo
+p95 so cai se mais de 5 % dos frames perderem a causa. Causas medidas: varredura 1,7 % dos frames (+<= 3 ms) = 0; espera de voos/retorno 4 % (+<= 8 ms) = 0 a 0,1; paginacao: lm0 -1,06 so la, < 0,2 de media; traducao/pipeline 0. O que resta e o trecho 3,9 ms fora de span de ns de findings, que a conta de CPU (burnq: 1 CPU = 0,9 ms de p50, 1,0 a 1,2 de p95) atribui a espera por nucleo, ja sem corte >= 6 ms de CPU a oferecer.
+
+## Unica corrida (so se o dono liberar)
+Duas chaves ja no codigo que miram a espera por nucleo na cadeia e nunca foram medidas (cores.rs: HELPERS_LOW poe abaixo do titulo as threads sem espera de frame; TITLE_BOOST religa o boost do processo). Previsao: 3 a 5 ms de CPU movida de ordem = 0,15 a 0,25 ms de p95, perto do ruido (0,3); medir antes de ligar.
+
+    bash D:/VIctory-data/abrun.sh tl2 150 "HELPERS_LOW TITLE_BOOST"
+
+(build quick com --features ab; ver docs/measuring.md.)

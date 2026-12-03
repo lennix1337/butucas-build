@@ -104,6 +104,12 @@ impl Placed {
         }
     }
 
+    /// Whether the copy's source already lives in `native_r2`'s card memory (no upload scratch
+    /// to fill on the CPU, and `to.gpu_writes` already declared `dst` for copy-back).
+    pub(super) fn on_card_source(&self) -> bool {
+        self.from.is_none() && crate::native_r2::owns(self.src as u64, self.len as u64)
+    }
+
     /// At submission, in the order of the steps: the list's upload memory
     /// takes the source's bytes and, if `free` (no flight in the air may write
     /// source or destination), title memory at the destination does. Gives
