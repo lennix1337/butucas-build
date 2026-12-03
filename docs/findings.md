@@ -3689,3 +3689,18 @@ Duas chaves ja no codigo que miram a espera por nucleo na cadeia e nunca foram m
     bash D:/VIctory-data/abrun.sh tl2 150 "HELPERS_LOW TITLE_BOOST"
 
 (build quick com --features ab; ver docs/measuring.md.)
+
+## PGO confirmation (Series S) and Series X ceiling / fixes (3/12 evening)
+
+- **`pgo1203-1203-1746` (PGO release, Series S, PresentMon 1,491 frames clean 25 s window):** `MsBetweenPresents` **mean 16.70 ms, p50 16.67 ms (60.0 fps), p95 18.66 ms**, p99 23.17 ms, max 31.7 ms; `MsCPUBusy` p50 16.35 / p95 18.13 ms; `MsGPUBusy` mean 14.33 ms; 0 freezes, 0 crashes; 73.6 % of frames arrived before the 16.67 ms tick (median -3.0 ms). First 15 s (~3,300-3,430 draws/frame): p95 16.82-16.91 ms; last 5 s (3,696 draws/frame + paging 3-4k/s): p95 23.14 ms.
+- **`pgo1203u-1203-1810` (`ustack` 15 s @ 200 Hz on PGO release, 69 threads, 2,125 running samples):** excluding 12.3 % `NtUserGetMessage`, `victory-list-*` is 62.7 % of active `victory-*` CPU (`State::tables` 23.8 % incl / 8.2 % self, `make_twinned` 8.1 %, `readable_now` 4.9 %, `mirror_after/inner` 3.6 %, `D3D12CoreCreateLayeredDevice` 3.3 %, `close_bookkeeping` 2.5 %), `land::Pool::help` + `relay_worker` 14.5 %, `victory-submit` 8.9 %, `shadow::lookup` 5.8 % incl / 4.7 % self across all threads.
+- **Series X boot & ring fixes (`upload.rs`, `memory.rs`, `console.rs`, `native_r2.rs`):**
+  - `sx0`/`sx3`/`sx4`: Series X filled `[4 GiB, 2^37)` before `Upload::new` allocated its arenas (`E-GPU-UPLOAD-MEMORY-LISTS-UPLOADS-WHERE`, error=8). Pre-reserving 96 MiB in `upload::pre_reserve()` on `Console::SeriesX` and keeping unreachable `memory.rs` arenas above `2^37` fixed the boot crash cleanly (`sx5`, `sx6`).
+  - `sx5`: Series X allocates ~2.63 MB/frame of descriptor tables (vs ~1.80 MB on Series S), overflowing the 8 MiB `native_r2` ring into 18,632 waits of 16 ms (297.5 s total) and 10,259 BAR reads/frame (0.1 fps). Defaulting `VICTORY_NATIVE_R2_GAP_MB` to 16 on `Console::SeriesX` eliminated all give-ups and BAR reads (`sx6`: 0 give-ups, 0 BAR reads, 0 freezes, 34.4 fps).
+- **`sxab1-1203-1846` (Series X factorial A/B, 78-81 pairs, quick ab, level 31.0 ms p50 / 35.7 ms p95 / 268.9 ms CPU / 88.0 ms list / 14.4 ms submit):**
+  - `VICTORY_LOOSE_CACHE=1`: `p50 -0.21 ± 0.08 (-2.7σ)`, `mean -0.24 ± 0.09 (-2.7σ)`, `p95 -0.48 ± 0.29 (-1.6σ)`, `cpu -1.57 ± 0.99`, `list -0.83 ± 0.35 (-2.4σ)`, `submit -0.11 ± 0.06 (-1.7σ)`, `ours -0.41 ± 0.18 (-2.3σ)`. Enabled in `apps/victory/play-defaults.txt`.
+  - `VICTORY_HELPERS_LOW`: `p50 +0.02`, `p95 +0.50`, `cpu +1.80`: rejected.
+  - `VICTORY_TITLE_BOOST`: `p50 +0.21 ± 0.08 (+2.6σ)`, `mean +0.28 ± 0.09 (+3.0σ)`: rejected.
+- **Series X GPU hardware ceiling (`sx6`, `sx7`, `sxvram`, `sxtop-1203-1855`):**
+  - `sx6`/`sx7`/`sxvram` (quick release, 3840x2160 DLSS Performance = 1920x1080 internal): p50 **29.2 ms (34.2 fps)**, p95 **33.7-34.0 ms**, GPU **94.8 % SM at 146 W**, VRAM 9.0-9.1 GB (+3.5-3.7 GB shared).
+  - `sxtop-1203-1855` (`TIMING=lite`, `VICTORY_CARD_BUFFERS_MB=2048`): **25.3 ms/frame** across **1,360 flat title GPU command kinds** (`indirect` 13.2 ms in 4,319, `dispatch` 8.2 ms in 1,441, `mesh` 1.8 ms in 594, `draw` 1.5 ms in 162, `alias` 0.4 ms, `indexed` 0.2 ms, `copy` 0.1 ms; top command 3.23 ms, #2 0.89 ms, #3 0.87 ms) plus **3.22 ms DLSS 4K** (`sxdiag`). The title's own 4K GPU shaders alone exceed the 14.28 ms (70 fps) budget by ~2x on an RTX 4070 SUPER without lowering picture quality.

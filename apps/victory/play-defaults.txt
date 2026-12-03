@@ -154,6 +154,8 @@ VICTORY_REFRESH_SKIP_R2=1
 VICTORY_TABLE_WORDS_REUSE=1
 # Skip creating unused raw twin descriptors in ListViews when the host heap has no raw-twins block (lt1-1203: p95 -0.24, list -1.28 at 3.9 sigma, submit -0.09, CPU -0.90 ms, 74 pairs).
 VICTORY_NO_DEAD_TWINS=1
+# Remember LOOSE_READ_FIRST hits in LOOSE_FOUND and key sized loose asks in unregistered 1 MiB cells by loose window (sxab1-1203: p50 -0.21 at 2.7 sigma, mean -0.24 at 2.7 sigma, p95 -0.48, list -0.83 at 2.4 sigma, ours -0.41 at 2.3 sigma, CPU -1.57 ms, 78-81 pairs).
+VICTORY_LOOSE_CACHE=1
 # Two card arenas over R2 and R3/R4 but the pools and blocks the title's CPU reads: asked bytes -70%, submit chain
 # -1 ms, screen p50/p95 -0.5/-0.8 in two pairs (wd2/bw0, wd3/bw1-1203); no hitch after the load fix (wd4).
 VICTORY_NATIVE_R2_LAYOUT=wide

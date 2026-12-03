@@ -8076,7 +8076,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     // map (`VICTORY_BUFFER_COPY_FAST`).
     // (The mark is read before the walk: a buffer made after it leaves the answer old.)
     let mark = if loose_fast() { loose_mark(address, end) } else { None };
-    if mark.is_some() && let Some(shadow) = loose_remembered(address, end, len <= 1, any) {
+    if let Some((mark_val, unreg)) = mark
+        && let Some(shadow) = loose_remembered(address, end, len <= 1, any, mark_val, unreg)
+    {
         find_tally(1);
         return Some(shadow);
     }
@@ -8818,8 +8820,18 @@ fn registered(start: u64, end: u64) {
     }
 }
 
-/// The count of changes an ask outside buffers is answered at; none for a long ask.
-fn loose_mark(address: u64, end: u64) -> Option<u64> {
+/// `VICTORY_LOOSE_CACHE=1` (off by default, live with `VICTORY_AB`):
+/// 1) remembers `VICTORY_LOOSE_READ_FIRST` hits in `LOOSE_FOUND` (previously skipped),
+/// 2) keys sized non-`any` asks in unregistered 1 MiB cells by their loose window `(start, len)`
+///    instead of exact `(address, end)`, so dynamic buffer views at different offsets in the same
+///    loose window hit the thread-local cache without walking `BUFFERS` and `LOOSE`.
+fn loose_cache() -> bool {
+    crate::toggled_off!("VICTORY_LOOSE_CACHE")
+}
+
+/// The count of changes an ask outside buffers is answered at, and whether no buffer has ever
+/// been registered in the 1 MiB cell(s) covering `[address, end)`; none for a long ask.
+fn loose_mark(address: u64, end: u64) -> Option<(u64, bool)> {
     let (first, last) = (address >> 20, (end - 1) >> 20);
     let cell = |c: u64| u64::from(REGISTERED[c as usize & 0xfff].load(Ordering::SeqCst));
     let made = match last - first {
@@ -8827,29 +8839,46 @@ fn loose_mark(address: u64, end: u64) -> Option<u64> {
         1 => cell(first).wrapping_add(cell(last)),
         _ => return None,
     };
-    Some(copies_mark().wrapping_add(made))
+    Some((copies_mark().wrapping_add(made), made == 0))
 }
 
 fn loose_flags(unsized_ask: bool, any: bool) -> u8 {
     u8::from(unsized_ask) | u8::from(any) << 1
 }
 
+/// Key for [`LOOSE_FOUND`]: `(k0, k1, flags)`. With [`loose_cache`], sized non-`any` asks in
+/// 1 MiB cells with zero registered buffers key by their loose window instead of exact `(address, end)`.
+fn loose_cache_key(address: u64, end: u64, unsized_ask: bool, any: bool, unreg: bool) -> (u64, u64, u8) {
+    if loose_cache() && unreg && !unsized_ask && !any {
+        let (ws, wl) = window_of(address, end, window());
+        (ws, wl, loose_flags(false, false) | 4)
+    } else {
+        (address, end, loose_flags(unsized_ask, any))
+    }
+}
+
 /// The window this thread remembers for an ask, if nothing that could have
 /// changed the answer happened since (a buffer made or let go, a window let
 /// go or replaced: [`copies_mark`]; a copy let go for good: `dead`). It
 /// leaves on the window what the ask would have ([`note_ask`]).
-fn loose_remembered(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
-    let mark = loose_mark(address, end)?;
-    let flags = loose_flags(unsized_ask, any);
+fn loose_remembered(
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    mark: u64,
+    unreg: bool,
+) -> Option<Arc<Shadow>> {
+    let (k0, k1, flags) = loose_cache_key(address, end, unsized_ask, any, unreg);
     let shadow = LOOSE_FOUND.with(|f| {
         let f = f.borrow();
-        let (a, e, fl, at, shadow) = f.get(found_at(address, end))?;
-        ((*a, *e, *fl, *at) == (address, end, flags, mark)).then(|| shadow.upgrade()).flatten()
+        let (a, e, fl, at, shadow) = f.get(found_at(k0, k1))?;
+        ((*a, *e, *fl, *at) == (k0, k1, flags, mark)).then(|| shadow.upgrade()).flatten()
     })?;
     // As in [`found`]: whoever lets a copy go finds it held now, or had
     // counted before.
     std::sync::atomic::fence(Ordering::SeqCst);
-    if shadow.dead.load(Ordering::Acquire) || loose_mark(address, end) != Some(mark) {
+    if shadow.dead.load(Ordering::Acquire) || loose_mark(address, end) != Some((mark, unreg)) {
         return None;
     }
     note_ask(&shadow, address, end, unsized_ask);
@@ -8857,17 +8886,26 @@ fn loose_remembered(address: u64, end: u64, unsized_ask: bool, any: bool) -> Opt
 }
 
 /// Remembers the window that answered an ask while `mark` was the count.
-fn loose_remember(address: u64, end: u64, unsized_ask: bool, any: bool, mark: u64, shadow: &Arc<Shadow>) {
+fn loose_remember(
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    mark: u64,
+    unreg: bool,
+    shadow: &Arc<Shadow>,
+) {
+    let (k0, k1, flags) = loose_cache_key(address, end, unsized_ask, any, unreg);
     LOOSE_FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.len() < found_most() {
             f.resize_with(found_most(), || (0, 0, 0, 0, std::sync::Weak::new()));
         }
-        f[found_at(address, end)] = (address, end, loose_flags(unsized_ask, any), mark, Arc::downgrade(shadow));
+        f[found_at(k0, k1)] = (k0, k1, flags, mark, Arc::downgrade(shadow));
     });
 }
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, mark: Option<u64>) -> Option<Arc<Shadow>> {
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, mark: Option<(u64, bool)>) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
@@ -8878,8 +8916,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, mark: Option<u64>
         if let Some(shadow) = map.get(&named) {
             note(shadow);
             let shadow = shadow.clone();
-            if let Some(mark) = mark {
-                loose_remember(address, end, unsized_ask, any, mark, &shadow);
+            if let Some((mark_val, unreg)) = mark {
+                loose_remember(address, end, unsized_ask, any, mark_val, unreg, &shadow);
             }
             return Some(shadow);
         }
@@ -8905,7 +8943,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, mark: Option<u64>
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&key_in(&map)) {
             note(shadow);
-            return Some(shadow.clone());
+            let shadow = shadow.clone();
+            if loose_cache()
+                && let Some((mark_val, unreg)) = mark
+            {
+                loose_remember(address, end, unsized_ask, any, mark_val, unreg, &shadow);
+            }
+            return Some(shadow);
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());

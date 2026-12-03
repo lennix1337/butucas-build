@@ -24,6 +24,7 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    registered: bool,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -79,8 +80,33 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
 /// ran out at the nineteenth and `allocate_upload` answered null to the
 /// structure builder, which then ended the run. Unset, the order is as it was.
 pub(crate) fn reserve_out_of_reach(len: usize) -> Option<usize> {
-    let [first, second] = out_of_reach_order(wide());
+    // Series X reserves more of [4 GiB, 2^37) than Series S; keeping our own
+    // unreachable arenas above 2^37 leaves room for `Upload::new` (sx0-1203-1815).
+    let [first, second] = out_of_reach_order(keep_below_37_free());
     reserve_between(len, first.0, first.1).or_else(|| reserve_between(len, second.0, second.1))
+}
+
+/// Whether unreachable allocations try above 2^37 first so `[4 GiB, 2^37)` stays
+/// free for [`Upload::new`] (wide outputs and Series X).
+pub(crate) fn keep_below_37_free() -> bool {
+    wide() || crate::console::current() == crate::console::Console::SeriesX
+}
+
+/// Pre-reserves upload space (96 MiB) in `[4 GiB, 2^37)` before the title fills
+/// that window (Series X reserves nearly all of it before the first `allocate_upload`,
+/// and world load allocates >8 MiB of live upload blocks at once: sx4-1203-1825).
+pub(crate) fn pre_reserve() {
+    if !low() {
+        return;
+    }
+    let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    if !arenas.is_empty() {
+        return;
+    }
+    const PRE_BYTES: usize = 24 * ARENA;
+    if let Some(at) = reserve(PRE_BYTES) {
+        arenas.push(Arena { at, taken: vec![false; PRE_BYTES / BLOCK], registered: false });
+    }
 }
 
 /// The two windows [`reserve_out_of_reach`] tries, in order.
@@ -171,11 +197,17 @@ impl Upload {
                 };
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
+                arenas.push(Arena { at, taken: vec![false; blocks], registered: true });
                 (arenas.len() - 1, 0)
             }
         };
         let arena = &mut arenas[a];
+        if !arena.registered {
+            let bytes = arena.taken.len() * BLOCK;
+            crate::shadow::register(arena.at, arena.at as u64, bytes as u64);
+            tracing::info!(at = format_args!("{:#x}", arena.at), bytes, "memory for lists' uploads, where shaders reach it by address");
+            arena.registered = true;
+        }
         arena.taken[first..first + n].fill(true);
         let at = arena.at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.

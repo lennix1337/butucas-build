@@ -123,7 +123,10 @@ fn gap_bytes() -> usize {
     if level() < 2 {
         return 0;
     }
-    let mb = std::env::var("VICTORY_NATIVE_R2_GAP_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
+    // Series X allocates ~2.6 MB/frame of descriptor tables (vs ~1.8 MB on Series S),
+    // overflowing an 8 MiB ring into 16 ms slab waits and BAR reads (sx5-1203-1828).
+    let default_mb = if crate::console::current() == crate::console::Console::SeriesX { 16 } else { 8 };
+    let mb = std::env::var("VICTORY_NATIVE_R2_GAP_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default_mb);
     mb.clamp(1, 24) * MIB
 }
 

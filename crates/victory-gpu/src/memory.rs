@@ -1174,7 +1174,7 @@ impl Memory {
             // Zeroed, and watched for writes as the title's memory is.
             // The CPU and the card's shadow copy read it, never a title address,
             // so a wide output (little room below 2^37) keeps it out of reach.
-            let entries = if crate::upload::wide() {
+            let entries = if crate::upload::keep_below_37_free() {
                 crate::upload::reserve_out_of_reach(bytes as usize)?
             } else {
                 crate::upload::reserve(bytes as usize)?

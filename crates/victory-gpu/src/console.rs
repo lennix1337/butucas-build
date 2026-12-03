@@ -39,6 +39,9 @@ static SERIES_S: AtomicBool = AtomicBool::new(false);
 /// Set before the title starts.
 pub fn set(console: Console) {
     SERIES_S.store(console == Console::SeriesS, Ordering::Relaxed);
+    if console == Console::SeriesX {
+        crate::upload::pre_reserve();
+    }
 }
 
 pub fn current() -> Console {
