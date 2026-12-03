@@ -53,25 +53,22 @@ não tem ferramenta que a gere. Sem ela o jogo não entra no mundo e o launcher 
 | Boots, reaches the menu, loads a save | ✅ |
 | Plays in the world (keyboard and mouse, XInput pad, DualShock 4 over USB) | ✅ |
 | DLSS (Streamline) and DLSS frame generation on RTX | ✅ |
-| 60 fps at the median without frame generation | 🟡 55.5 fps |
-| 60 fps at p95 without frame generation | ❌ 38.8 fps (25.8 ms) |
+| 60 fps at the median without frame generation | ✅ 60.0 fps (Series S) / 36.3 fps (Series X) |
+| 60 fps at p95 without frame generation | 🟡 53.6 fps (18.66 ms, Series S) / 31.2 fps (32.01 ms, Series X) |
 | Tests | `cargo test --workspace`, run by CI on every push |
 
-**The goal is 60 fps at p95 (16.7 ms), without frame generation, with nothing missing from the picture. It is not met: 55.5 fps at the median now, p95 25.8 ms.**
+**The goal is 60 fps at p95 (16.7 ms), without frame generation, with nothing missing from the picture. Series S is at 60.0 fps at the median and 18.66 ms at p95; Series X (4K output) is at 36.3 fps at the median and 32.01 ms at p95.**
 
-Ryzen 7 9800X3D, 32 GB, RTX 4070 SUPER 12 GB, Windows 11. Series S profile, DLSS Performance, no frame generation. PresentMon,
-one street scene (a save, standing still) for 90 s, 4,904 frames, the profile-guided build with the launcher's defaults
-(run `lm0-1203-1203-1151`). Moving through the city is not measured yet.
+Ryzen 7 9800X3D, 32 GB, RTX 4070 SUPER 12 GB, Windows 11. DLSS Performance, no frame generation. PresentMon, one street scene (a save, standing still), the profile-guided build with the launcher's defaults (`pgo1203-1203-1746` for Series S, 25 s / 1,491 frames; `sx8pgo-1203-1907` for Series X, 20 s / 712 frames). Moving through the city is not measured yet.
 
-| | |
-|---|---|
-| Frame time, median | **18.02 ms** (55.5 fps) |
-| Frame time, 95 % / 99 % / worst | 25.77 / 30.48 / 38.7 ms |
-| Card busy, median / 95 % | 16.76 / 18.08 ms |
-| CPU busy, median / 95 % | 17.69 / 25.46 ms |
+| | Series S (1080p) | Series X (4K) |
+|---|---|---|
+| Frame time, median | **16.67 ms** (60.0 fps) | **27.55 ms** (36.3 fps) |
+| Frame time, 95 % / 99 % / worst | 18.66 / 23.17 / 31.7 ms | 32.01 / 33.53 / 47.7 ms |
+| CPU busy, median / 95 % | 16.35 / 18.13 ms | 27.24 / 31.75 ms |
+| Card busy, mean (or SM util) | 14.33 ms (90.7 % SM) | 95.5 % SM (25.3 ms timed commands + 3.2 ms DLSS 4K) |
 
-Earlier the same day, runs of the same kind gave a median of 17.5 to 18.3 ms and a 95 % of 24.3 to 25.3 ms (`wd2`, `wd3`, `wd4`).
-The README of 1 December said 24.2 ms at the median and 34.9 at 95 %.
+Earlier the same day on Series S, `lm0-1203-1203-1151` gave 18.02 ms median / 25.77 ms p95 (`wd2`, `wd3`, `wd4`: 17.5 to 18.3 ms median, 24.3 to 25.3 ms p95). The README of 1 December said 24.2 ms at the median and 34.9 at 95 %.
 
 ### Where the time goes
 
