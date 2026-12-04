@@ -262,7 +262,8 @@ With it off the code in `upload_from` (`on_demand`, `waiting`), `card_writes` an
 1. Budget: bytes per frame, time span, catch-up, `prefetch_limit` (not for a bake
    pass or an explicit `VICTORY_TEXTURE_STAGE_MB`).
 2. `resource::room` and `blocks_room` (asked again every 32 MiB uploaded). No
-   room: `E-DRAW-TEX-NO-CARD-ROOM` once; new textures are held back for about
+   room: `E-DRAW-TEX-NO-CARD-ROOM` on the first pass and then every 30 s, with the count of passes without room since
+   the start and the card's use, budget and the PC's shared memory in use; new textures are held back for about
    four seconds (`Told::Held`), but a texture already on the card is still
    brought up to date (`E-GPU-DRAW-TEXTURE-ALREADY-CARD-BROUGHT`).
 3. Due slots come from the texture queue (`HostHeap::texture_slots_due_known`,

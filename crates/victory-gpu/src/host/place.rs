@@ -350,10 +350,25 @@ impl HostList {
     /// heap when the copies run, after the title submitted (it writes them until then and not after). Recorded on the
     /// thread that records the list.
     pub(crate) fn card_fill(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        if !from.arena_backed() {
+            return None;
+        }
+        self.card_fill_from(from, address, len)
+    }
+
+    /// Like [`Self::card_fill`], accepting any host `Shadow` buffer (including
+    /// non-`native_r2` shader-written buffers) so promoted root-SRV constants
+    /// copy on the GPU instead of stalling `victory-submit` on a CPU readback.
+    pub(crate) fn card_fill_any(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        self.keep(&from.buffer);
+        self.card_fill_from(from, address, len)
+    }
+
+    fn card_fill_from(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         let host = host()?;
         let len = len.max(1);
         let size = len.next_multiple_of(256);
-        if size > CARD_CHUNK || !from.arena_backed() || from.offset_in(address).is_none() {
+        if size > CARD_CHUNK || from.offset_in(address).is_none() || from.left(address) < len {
             return None;
         }
         let mut card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
@@ -373,7 +388,11 @@ impl HostList {
             let buffer = match spare {
                 Some(b) => b,
                 None => {
-                    let b = host.uav_buffer(cap)?;
+                    let b = if super::uav_pool() {
+                        host.hash_buffer(cap)?
+                    } else {
+                        host.uav_buffer(cap)?
+                    };
                     name(&b, || "list card scratch".into());
                     b
                 }

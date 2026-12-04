@@ -181,6 +181,7 @@ pub(crate) fn plan(
         let bases: Vec<usize> = (0..n)
             .filter(|&g| {
                 kinds[g].is_none()
+                    && !groups[g].loose
                     && tfs[g].is_some_and(|f| f.sx.abs() >= BASE_SCALE)
                     && near(centre(g).unwrap_or_default(), c0, BASE_NEAR)
             })
@@ -242,7 +243,7 @@ pub(crate) fn plan(
                 }
                 // What sits on an arrow goes with it.
                 for &a in glyphs.iter().filter(|&&g| kinds[g] == Some(Kind::Arrow)) {
-                    for g in (0..n).filter(|&g| g != at && near(centre(g).unwrap_or((9.0, 9.0)), centre(a).unwrap_or_default(), ARROW_NEAR)) {
+                    for g in (0..n).filter(|&g| g != at && !groups[g].loose && near(centre(g).unwrap_or((9.0, 9.0)), centre(a).unwrap_or_default(), ARROW_NEAR)) {
                         edits[g] = Some(Edit::Drop);
                     }
                 }
@@ -264,6 +265,14 @@ pub(crate) fn plan(
                 let Some(glyph) = glyph else { continue };
                 let Some(to) = tfs[glyph] else { continue };
                 edits[glyph] = Some(Edit::Replace(vec![convert(&shape, design, to, BLACK, groups[glyph].elem)]));
+                // The title spells a trigger as two letters, L or R and T; the
+                // text made is the whole of the PlayStation name (L2, R2), and
+                // the T left standing would read "L2T".
+                if matches!(control, Control::Lt | Control::Rt) {
+                    for &g in glyphs.iter().filter(|&&g| kinds[g] == Some(Kind::T)) {
+                        edits[g] = Some(Edit::Drop);
+                    }
+                }
             }
         }
     }
@@ -328,7 +337,7 @@ mod tests {
             for p in [(0.0, 0.0), (100.0, 0.0), (0.0, 100.0)] {
                 verts.push(Vertex { colour, aux: 255 << 24 | u32::from(elem) << 16, x: p.0, y: p.1 });
             }
-            groups.push(Group { elem, verts: vec![base, base + 1, base + 2], tris: vec![[base, base + 1, base + 2]], hash });
+            groups.push(Group { elem, verts: vec![base, base + 1, base + 2], tris: vec![[base, base + 1, base + 2]], hash, loose: false });
             let _ = k;
         }
         let colours = groups.iter().map(|g| verts[g.verts[0] as usize].colour).collect();
@@ -351,12 +360,14 @@ mod tests {
     const GLYPH_L: u64 = 12;
     const OUTLINE_T: u64 = 13;
     const GLYPH_LB: u64 = 14;
+    const GLYPH_T: u64 = 15;
 
     fn glyph(h: u64) -> Option<Kind> {
         match h {
             GLYPH_A => Some(Kind::A),
             GLYPH_L => Some(Kind::L),
             GLYPH_LB => Some(Kind::Lb),
+            GLYPH_T => Some(Kind::T),
             _ => None,
         }
     }
@@ -429,6 +440,13 @@ mod tests {
         let (_, groups, colours) = draw(&[(1, 0, WHITE), (OUTLINE_T, 3, BLACK), (GLYPH_L, 1, BLACK)]);
         let e = plan(&groups, &colours, &tf_of, Device::Keyboard, &tables(), 0.0005);
         assert_eq!(edit_kinds(&e), ["replace", "drop", "drop"]);
+    }
+
+    #[test]
+    fn a_trigger_loses_its_t_on_a_playstation_pad() {
+        let (_, groups, colours) = draw(&[(1, 0, WHITE), (OUTLINE_T, 3, BLACK), (GLYPH_L, 1, BLACK), (GLYPH_T, 1, BLACK)]);
+        let e = plan(&groups, &colours, &tf_of, Device::PlayStation, &tables(), 0.0005);
+        assert_eq!(edit_kinds(&e), ["keep", "keep", "replace", "drop"], "L2, not L2T");
     }
 
     #[test]

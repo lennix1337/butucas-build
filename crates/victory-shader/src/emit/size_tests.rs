@@ -72,6 +72,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
+        table_cbvs: lowered.table_cbvs,
         root_indexed_views: Vec::new(),
         table_reads: Vec::new(),
     };

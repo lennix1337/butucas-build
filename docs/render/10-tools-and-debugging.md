@@ -258,7 +258,8 @@ ours). `target/` is git-ignored, so `cargo clean` or a fresh clone loses them.
   `VICTORY_FLIGHT_CARD=0` leaves out the card's timestamp lists). One run tells what each
   part did, with no A/B and no diagnostics build:
   - a line a second, target `victory_gpu::flight`: `flight: <fps> fps over <s> s; card <ms>
-    ms/frame (<n> submissions: ours <ms>, title compute queue <ms>), <ms> idle between ours,
+    ms/frame (<n> submissions: ours <ms>, title compute queue <ms>), <ms> idle between ours (cut by
+    what it waited for: the title's next call, ours before the hand-over, the send thread, after the call),
     longest <ms>, <n> stamps lost; <n> sends, <n> events kept and <n> spans too short to keep a frame; recorder
     about <ms> ms/frame of CPU; counters/sum: name=n/sum`. The card's figures are over the frames stamped (one in
     four: `VICTORY_FLIGHT_CARD_EVERY`, 1 for all; a stamp list costs the sending thread 7 to 15 us); a submission is

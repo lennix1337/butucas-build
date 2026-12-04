@@ -9,7 +9,15 @@
 //! colour, the vertex has. The same shape has the same bytes wherever it is
 //! drawn, so a shape is known by a hash of them ([`groups`]).
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+
+static MOVIE_PROMPTS: AtomicBool = AtomicBool::new(false);
+
+/// The title has received the redrawn icon movie; its complete button
+/// symbols now arrive in the title's draws. Never rewrite those again.
+pub fn movie_installed() {
+    MOVIE_PROMPTS.store(true, Ordering::Release);
+}
 
 mod plan;
 mod shapes;
@@ -56,7 +64,9 @@ pub fn mode() -> Mode {
     static CODE: AtomicU8 = AtomicU8::new(0);
     static AT: AtomicU32 = AtomicU32::new(u32::MAX);
     let generation = crate::keybinds::generation();
-    if AT.swap(generation, Ordering::Relaxed) != generation {
+    // The generation is published after the code it belongs to: a thread that
+    // finds it current reads the new code, not the 0 (xbox) the static starts as.
+    if AT.load(Ordering::Acquire) != generation {
         let mode = parse_mode(crate::keybinds::setting("VICTORY_PROMPTS").as_deref());
         CODE.store(
             match mode {
@@ -67,6 +77,7 @@ pub fn mode() -> Mode {
             },
             Ordering::Relaxed,
         );
+        AT.store(generation, Ordering::Release);
     }
     match CODE.load(Ordering::Relaxed) {
         1 => Mode::Auto,
@@ -109,6 +120,9 @@ pub(crate) struct Group {
     pub tris: Vec<[u32; 3]>,
     /// The shape's hash ([`shape_hash`]).
     pub hash: u64,
+    /// Triangles that are not of the title's shapes (another kind of vertex,
+    /// a word out of the constant buffer): kept as they are, never matched.
+    pub loose: bool,
 }
 
 /// One vertex of the title's UI meshes.
@@ -141,12 +155,14 @@ impl Vertex {
     }
 }
 
-/// The shapes of a draw's triangles, by element, if the draw is of the
-/// title's UI meshes: every vertex a triangle names has `aux` bytes 0 and 3
-/// of the kind the meshes have (byte 0 zero, byte 3 either 0 or 255), an
-/// element the constant buffer holds (`elements` of them), a position in the
-/// shape's box, and a triangle's vertices are of one element. `verts` are the
-/// draw's vertices, the first being the one `lowest` of the indices names.
+/// The shapes of a draw's triangles, by element. A triangle is of a shape if
+/// every vertex it names has `aux` bytes 0 and 3 of the kind the meshes have
+/// (byte 0 zero, byte 3 either 0 or 255), an element the constant buffer holds
+/// (`elements` of them), a position in the shape's box, and its vertices are
+/// of one element; the others go to one `loose` group, so a prompt drawn
+/// together with other kinds of mesh (a HUD) is still found. `None` only if a
+/// triangle names a vertex the draw does not hold. `verts` are the draw's
+/// vertices, the first being the one `lowest` of the indices names.
 pub(crate) fn groups(verts: &[Vertex], lowest: u32, ids: &[u32], elements: usize) -> Option<Vec<Group>> {
     if ids.len() < 3 || !ids.len().is_multiple_of(3) || elements == 0 {
         return None;
@@ -155,26 +171,24 @@ pub(crate) fn groups(verts: &[Vertex], lowest: u32, ids: &[u32], elements: usize
     let mut out: Vec<Group> = Vec::new();
     for t in ids.chunks_exact(3) {
         let first = at(t[0])?;
+        let mut valid = true;
         for &i in t {
             let v = at(i)?;
             let flag = v.aux >> 24;
-            if v.aux & 0xff != 0
-                || !(flag == 0 || flag == 255)
-                || usize::from(v.element()) >= elements
-                || v.element() != first.element()
-                || !v.x.is_finite()
-                || !v.y.is_finite()
-                || v.x.abs() > 100_000.0
-                || v.y.abs() > 100_000.0
-            {
-                return None;
-            }
+            valid &= v.aux & 0xff == 0
+                && (flag == 0 || flag == 255)
+                && usize::from(v.element()) < elements
+                && v.element() == first.element()
+                && v.x.is_finite()
+                && v.y.is_finite()
+                && v.x.abs() <= 100_000.0
+                && v.y.abs() <= 100_000.0;
         }
-        let e = first.element();
-        let g = match out.iter().position(|g| g.elem == e) {
+        let e = if valid { first.element() } else { 0 };
+        let g = match out.iter().position(|g| g.elem == e && g.loose != valid) {
             Some(g) => g,
             None => {
-                out.push(Group { elem: e, verts: Vec::new(), tris: Vec::new(), hash: 0 });
+                out.push(Group { elem: e, verts: Vec::new(), tris: Vec::new(), hash: 0, loose: !valid });
                 out.len() - 1
             }
         };
@@ -185,7 +199,9 @@ pub(crate) fn groups(verts: &[Vertex], lowest: u32, ids: &[u32], elements: usize
         seen.sort_unstable();
         seen.dedup();
         g.verts = seen;
-        g.hash = shape_hash(verts, lowest, g);
+        if !g.loose {
+            g.hash = shape_hash(verts, lowest, g);
+        }
     }
     Some(out)
 }
@@ -276,12 +292,95 @@ fn mode_name() -> &'static str {
 
 /// Whether the prompts may differ from the title's now.
 pub(crate) fn active() -> bool {
+    if MOVIE_PROMPTS.load(Ordering::Acquire) {
+        return false;
+    }
     device() != Device::Xbox
+}
+
+/// Where a UI draw's bytes are in the title's memory.
+#[derive(Clone, Copy)]
+struct Source {
+    index: u64,
+    vertex: u64,
+    cbv: (u64, u32),
+    width: f32,
+    indices: u32,
+    first: u32,
+    base: i32,
+}
+
+/// What a UI draw becomes: vertices and 16-bit indices, the first vertex being
+/// the draw's lowest one (indices are relative to it, the draw's base is 0).
+struct Built {
+    vertices: Vec<u8>,
+    indices: Vec<u16>,
+    /// Icons replaced; 0 when the draw is the title's own.
+    changed: usize,
+}
+
+/// Reads the draw's indices, vertices and constants from the title's memory
+/// and makes the draw for `device`: the icons replaced if it has some,
+/// else its own shapes unchanged. `None` if the bytes cannot be read.
+///
+/// Bytes: title memory -> this call's buffers -> the list's scratch (upload
+/// memory); no other copy. Called twice for a draw: at recording, to size the
+/// scratch, and at the list's submission, for what is drawn (rule 1 of the
+/// frame: the title may write these bytes until it submits the list).
+fn remake(src: &Source, device: Device) -> Option<Built> {
+    let mut raw = vec![0u8; src.indices as usize * 2];
+    let at = src.index + u64::from(src.first) * 2;
+    if src.index == 0 || !crate::host::read_into(at as *const u8, &mut raw) {
+        return None;
+    }
+    let ids: Vec<u32> = raw.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect();
+    let (lo, hi) = ids.iter().fold((u32::MAX, 0), |(lo, hi), &i| (lo.min(i), hi.max(i)));
+    let from = i64::from(src.base) + i64::from(lo);
+    if from < 0 || src.vertex == 0 {
+        return None;
+    }
+    let mut vb = vec![0u8; (hi - lo + 1) as usize * VERTEX_BYTES];
+    if !crate::host::read_into((src.vertex + from as u64 * VERTEX_BYTES as u64) as *const u8, &mut vb) {
+        return None;
+    }
+    let plain = |vb: Vec<u8>| -> Option<Built> {
+        let indices = ids.iter().map(|&i| u16::try_from(i - lo).ok()).collect::<Option<Vec<u16>>>()?;
+        Some(Built { vertices: vb, indices, changed: 0 })
+    };
+    let verts: Vec<Vertex> = vb.chunks_exact(VERTEX_BYTES).map(Vertex::read).collect();
+    let (caddr, csize) = src.cbv;
+    let Some(found) = groups(&verts, lo, &ids, (csize / 64) as usize) else {
+        return plain(vb);
+    };
+    // Most draws have no glyph of ours.
+    if !found.iter().any(|g| glyph_kind(g.hash).is_some()) {
+        return plain(vb);
+    }
+    let mut cb = vec![0u8; csize as usize];
+    if !crate::host::read_into(caddr as *const u8, &mut cb) {
+        return plain(vb);
+    }
+    let colours: Vec<u32> = found.iter().map(|g| verts[(g.verts[0] - lo) as usize].colour).collect();
+    let labels = |control: &str| crate::keyicons::cap(control);
+    let tables = plan::Tables { glyph: &glyph_kind, trigger: &|h| TRIGGER_OUTLINES.contains(&h), label: &labels };
+    let edits = plan::plan(&found, &colours, &|e| plan::transform(&cb, e), device, &tables, 2.0 / src.width);
+    let changed = edits.iter().filter(|e| matches!(e, Some(plan::Edit::Replace(_)))).count();
+    if changed == 0 {
+        return plain(vb);
+    }
+    let (vertices, indices) = plan::build(&verts, lo, &found, &edits)?;
+    Some(Built { vertices, indices, changed })
 }
 
 /// A draw of the title's UI meshes (the device is not an Xbox pad): its
 /// icons made for the device, and the draw issued from them. False if the
 /// draw has none, or cannot be remade: the caller issues it as it is.
+///
+/// Recording only looks: it reads the bytes as they stand to decide that the
+/// draw has icons and how much scratch memory it needs (room for what was
+/// seen and a quarter more). What the card draws is made when the list is
+/// submitted, from the bytes the title holds then; if those do not fit the
+/// room, or cannot be read, the draw is what recording saw.
 pub(crate) fn redraw(
     state: &crate::draw::State,
     list: &crate::host::HostList,
@@ -300,73 +399,63 @@ pub(crate) fn redraw(
     let Some(mesh) = state.ui_mesh() else {
         return false;
     };
-    let mut raw = vec![0u8; indices as usize * 2];
-    let at = mesh.index.address + u64::from(first) * 2;
-    if mesh.index.address == 0 || !crate::host::read_into(at as *const u8, &mut raw) {
-        return false;
-    }
-    let ids: Vec<u32> = raw.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect();
-    let (lo, hi) = ids.iter().fold((u32::MAX, 0), |(lo, hi), &i| (lo.min(i), hi.max(i)));
-    let from = i64::from(base) + i64::from(lo);
-    if from < 0 || mesh.vertex.address == 0 {
-        return false;
-    }
-    let mut vb = vec![0u8; (hi - lo + 1) as usize * VERTEX_BYTES];
-    if !crate::host::read_into((mesh.vertex.address + from as u64 * VERTEX_BYTES as u64) as *const u8, &mut vb) {
-        return false;
-    }
-    let verts: Vec<Vertex> = vb.chunks_exact(VERTEX_BYTES).map(Vertex::read).collect();
-    let (caddr, csize) = mesh.cbv;
-    let Some(found) = groups(&verts, lo, &ids, (csize / 64) as usize) else {
+    let src = Source {
+        index: mesh.index.address,
+        vertex: mesh.vertex.address,
+        cbv: mesh.cbv,
+        width: mesh.width,
+        indices,
+        first,
+        base,
+    };
+    let Some(seen) = remake(&src, device).filter(|b| b.changed > 0) else {
         return false;
     };
-    // Most draws have no glyph of ours.
-    if !found.iter().any(|g| glyph_kind(g.hash).is_some()) {
+    // Room: what was seen, and a quarter more (and at least the draw's own
+    // indices, which a submission that finds no icon draws unchanged).
+    let room = |n: usize| n + n / 4 + 3;
+    let vroom = room(seen.vertices.len().max(indices as usize * VERTEX_BYTES / 3));
+    let iroom = room(seen.indices.len().max(indices as usize)).div_ceil(3) * 3;
+    if iroom > 65_535 {
         return false;
     }
-    let mut cb = vec![0u8; csize as usize];
-    if !crate::host::read_into(caddr as *const u8, &mut cb) {
-        return false;
-    }
-    let colours: Vec<u32> = found.iter().map(|g| verts[(g.verts[0] - lo) as usize].colour).collect();
-    let labels = |control: &str| crate::keyicons::cap(control);
-    let tables = plan::Tables { glyph: &glyph_kind, trigger: &|h| TRIGGER_OUTLINES.contains(&h), label: &labels };
-    let edits = plan::plan(&found, &colours, &|e| plan::transform(&cb, e), device, &tables, 2.0 / mesh.width);
-    let changed = edits.iter().filter(|e| matches!(e, Some(plan::Edit::Replace(_)))).count();
-    if changed == 0 {
-        return false;
-    }
-    let Some((vertices, new_indices)) = plan::build(&verts, lo, &found, &edits) else {
+    let Some((vgpu, vptr)) = list.scratch(vroom as u64) else {
         return false;
     };
-    let Some((vgpu, vptr)) = list.scratch(vertices.len() as u64) else {
+    let Some((igpu, iptr)) = list.scratch(iroom as u64 * 2) else {
         return false;
     };
-    let Some((igpu, iptr)) = list.scratch(new_indices.len() as u64 * 2) else {
-        return false;
-    };
-    // SAFETY: scratch memory of the sizes asked for, the list's until it is
-    // reset; the views name it.
+    let (vptr_at, iptr_at) = (vptr as usize, iptr as usize);
+    // (no range: the step waits for no flight, as the rectangle path's does not by default)
+    list.defer_host_read(src.vertex as usize, 0, move || {
+        let made = remake(&src, device).filter(|b| b.vertices.len() <= vroom && b.indices.len() <= iroom);
+        let made = made.as_ref().unwrap_or(&seen);
+        // SAFETY: scratch memory of the sizes asked for, the list's until it
+        // is reset; every index below is written, the vertices up to what the
+        // indices name.
+        unsafe {
+            std::ptr::copy_nonoverlapping(made.vertices.as_ptr(), vptr_at as *mut u8, made.vertices.len());
+            let out = std::slice::from_raw_parts_mut(iptr_at as *mut u16, iroom);
+            out[..made.indices.len()].copy_from_slice(&made.indices);
+            // degenerate triangles fill the rest of the draw
+            out[made.indices.len()..].fill(0);
+        }
+        STATS[3].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        STATS[4].fetch_add(made.changed as u64, Ordering::Relaxed);
+    });
+    // SAFETY: an open list; the views name the scratch memory above.
     unsafe {
-        std::ptr::copy_nonoverlapping(vertices.as_ptr(), vptr, vertices.len());
-        std::ptr::copy_nonoverlapping(new_indices.as_ptr().cast::<u8>(), iptr, new_indices.len() * 2);
         list.list.IASetVertexBuffers(
             0,
-            Some(&[D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: vgpu,
-                SizeInBytes: vertices.len() as u32,
-                StrideInBytes: VERTEX_BYTES as u32,
-            }]),
+            Some(&[D3D12_VERTEX_BUFFER_VIEW { BufferLocation: vgpu, SizeInBytes: vroom as u32, StrideInBytes: VERTEX_BYTES as u32 }]),
         );
         list.list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
             BufferLocation: igpu,
-            SizeInBytes: new_indices.len() as u32 * 2,
+            SizeInBytes: iroom as u32 * 2,
             Format: DXGI_FORMAT_R16_UINT,
         }));
-        list.list.DrawIndexedInstanced(new_indices.len() as u32, 1, 0, 0, first_instance);
+        list.list.DrawIndexedInstanced(iroom as u32, 1, 0, 0, first_instance);
     }
-    STATS[3].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    STATS[4].fetch_add(changed as u64, Ordering::Relaxed);
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| tracing::info!(device = ?device, "button prompts remade for the device in use"));
     true
@@ -433,7 +522,7 @@ pub(crate) fn collect(state: &crate::draw::State, indices: u32, first: u32, base
             pipes.push(key);
         }
     }
-    for g in &found {
+    for g in found.iter().filter(|g| !g.loose) {
         {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
             if seen.contains(&g.hash) || seen.len() > 6000 {
@@ -509,7 +598,7 @@ mod tests {
             let tris: Vec<[u32; 3]> = (0..nt)
                 .map(|t| std::array::from_fn(|k| u32::from(u16::from_le_bytes([b[at + (t * 3 + k) * 2], b[at + (t * 3 + k) * 2 + 1]]))))
                 .collect();
-            let g = Group { elem: 0, verts: (0..nv as u32).collect(), tris, hash: 0 };
+            let g = Group { elem: 0, verts: (0..nv as u32).collect(), tris, hash: 0, loose: false };
             println!("HASH {label} {:#018x} tris {} stem {stem}", shape_hash(&verts, 0, &g), g.tris.len());
         }
     }
@@ -529,6 +618,16 @@ mod tests {
             assert_eq!(glyph_kind(hash), Some(kind));
         }
         assert_eq!(glyph_kind(0), None);
+    }
+
+    #[test]
+    fn a_triangle_of_another_kind_is_loose_and_the_rest_still_grouped() {
+        let v = |aux: u32, x: f32| Vertex { colour: 0, aux, x, y: x };
+        // vertices 0..3 a shape of element 0; 3..6 a word with byte 0 set
+        let verts = [v(255 << 24, 0.0), v(255 << 24, 1.0), v(255 << 24, 2.0), v(7, 0.0), v(7, 1.0), v(7, 2.0)];
+        let found = groups(&verts, 0, &[0, 1, 2, 3, 4, 5], 1).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(!found[0].loose && found[1].loose);
     }
 
     #[test]

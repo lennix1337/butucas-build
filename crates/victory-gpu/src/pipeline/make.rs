@@ -68,6 +68,12 @@ pub(crate) struct Pending {
     /// [`skip_wait`].
     asked_ms: AtomicU64,
     queued_ms: AtomicU64,
+    /// How long its last make took, in ms (`u64::MAX`: not made by us yet);
+    /// said by [`waits_text`].
+    compile_ms: AtomicU64,
+    /// When a dropped draw of it was last noted ([`stamp`]): a drop is noted
+    /// once in [`NOTE_EVERY_MS`], not once for each of the hundreds of draws.
+    noted_ms: AtomicU64,
 }
 
 /// Whether a compute shader of the pipeline carries `name`, a pipeline from
@@ -287,6 +293,8 @@ impl Pending {
             used: AtomicBool::new(false),
             asked_ms: AtomicU64::new(0),
             queued_ms: AtomicU64::new(0),
+            compile_ms: AtomicU64::new(u64::MAX),
+            noted_ms: AtomicU64::new(0),
         }
     }
 
@@ -298,7 +306,9 @@ impl Pending {
         self.make_with(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            let ms = began.elapsed().as_millis() as u64;
+            self.compile_ms.store(ms, Ordering::Relaxed);
+            super::library::note_time(&self.key, ms);
             made
         });
     }
@@ -409,6 +419,115 @@ pub(crate) fn state(p: &Pending) -> &'static str {
 pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
     hashes.join("+")
+}
+
+/// One draw or dispatch that waited for a pipeline, or was dropped for it
+/// (the freeze and perf-drop lines name them: [`waits_text`]).
+struct Note {
+    /// When ([`crate::host::now_us`]).
+    at: u64,
+    key: String,
+    hashes: String,
+    waited_ms: u64,
+    dropped: bool,
+    made: bool,
+    compile_ms: Option<u64>,
+    /// Where the pipeline stood and why it was not ready.
+    why: String,
+}
+
+/// The newest notes; a note older than the freeze or window asking is left to age out.
+static NOTES: Mutex<VecDeque<Note>> = Mutex::new(VecDeque::new());
+const NOTES_KEPT: usize = 256;
+/// A waited-for pipeline's dropped draws are noted once in this many ms.
+const NOTE_EVERY_MS: u64 = 500;
+/// A wait shorter than this is not noted (a load from the library).
+const NOTE_WAIT_MS: u64 = 20;
+
+/// Notes a wait of `waited` for `p` that began when it was in queue state `state0`,
+/// or a draw dropped for it (`dropped`). Which thread: the waiting one; a lock
+/// only for a wait of [`NOTE_WAIT_MS`] or more or a first drop in [`NOTE_EVERY_MS`].
+fn note_wait(p: &Pending, state0: u8, waited: Duration, dropped: bool) {
+    if dropped {
+        let now = stamp();
+        let before = p.noted_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(before) < NOTE_EVERY_MS
+            || p.noted_ms.compare_exchange(before, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        {
+            return;
+        }
+    } else if waited < Duration::from_millis(NOTE_WAIT_MS) {
+        return;
+    }
+    let state = match state0 {
+        NOT_QUEUED => "not queued",
+        EARLY => "early list, no worker had it",
+        REQUESTED => "asked for late, no worker had it",
+        _ => "a worker was making it",
+    };
+    let made = p.made.get().is_some();
+    let refused = matches!(p.made.get(), Some(None));
+    let slow = super::library::slow_ms(&p.key);
+    let why = format!(
+        "state={state}{} early_list={} slow_mark={} translated={}",
+        if refused { " refused" } else { "" },
+        if super::library::wanted_early(&p.key) { "yes" } else { "no" },
+        slow.map_or_else(|| "no".to_string(), |ms| format!("{ms}ms")),
+        if p.shaders.iter().all(|s| s.translated.get().is_some()) { "yes" } else { "no" },
+    );
+    let compile = p.compile_ms.load(Ordering::Relaxed);
+    let note = Note {
+        at: crate::host::now_us(),
+        key: p.key[..16.min(p.key.len())].to_owned(),
+        hashes: hashes(p),
+        waited_ms: waited.as_millis() as u64,
+        dropped,
+        made,
+        compile_ms: (compile != u64::MAX).then_some(compile),
+        why,
+    };
+    let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    if notes.len() >= NOTES_KEPT {
+        notes.pop_front();
+    }
+    notes.push_back(note);
+}
+
+/// What the pipelines waited for since `since` ([`crate::host::now_us`]) were: the
+/// total waited and the draws dropped, with the text of the worst `most`
+/// (key, the title's shader hashes, time waited, compile time, why not ready).
+/// `None` if no draw waited or was dropped.
+pub(crate) fn waits_text(since: u64, most: usize) -> Option<(u64, u64, String)> {
+    let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    // (key, waits, ms, drops, last made, the last note's index)
+    let mut by: Vec<(&str, u64, u64, u64, usize)> = Vec::new();
+    for (i, n) in notes.iter().enumerate().filter(|(_, n)| n.at >= since) {
+        match by.iter_mut().find(|b| b.0 == n.key) {
+            Some(b) => (b.1, b.2, b.3, b.4) = (b.1 + u64::from(!n.dropped), b.2 + n.waited_ms, b.3 + u64::from(n.dropped), i),
+            None => by.push((&n.key, u64::from(!n.dropped), n.waited_ms, u64::from(n.dropped), i)),
+        }
+    }
+    if by.is_empty() {
+        return None;
+    }
+    let (ms, drops) = by.iter().fold((0, 0), |a, b| (a.0 + b.2, a.1 + b.3));
+    by.sort_by_key(|b| std::cmp::Reverse(b.2 + b.3));
+    let said: Vec<String> = by
+        .iter()
+        .take(most)
+        .map(|&(key, waits, ms, drops, i)| {
+            let n = &notes[i];
+            format!(
+                "{key}[{}] waited={ms}ms x{waits} dropped={drops} made={} compile={} {}",
+                n.hashes,
+                if n.made { "yes" } else { "no" },
+                n.compile_ms.map_or_else(|| "-".to_string(), |c| format!("{c}ms")),
+                n.why,
+            )
+        })
+        .collect();
+    let more = by.len().saturating_sub(most);
+    Some((ms, drops, format!("{}{}", said.join(" | "), if more > 0 { format!(" | +{more} more") } else { String::new() })))
 }
 
 /// Signalled whenever a worker has made a pipeline.
@@ -708,6 +827,7 @@ fn compute_waits() -> bool {
 /// Waits for a worker to make the compute pipeline `p` (queued by the caller),
 /// at most [`COMPUTE_WAIT_CAP`]; one given up ([`give_up`]) ends the wait.
 fn wait_for_worker(p: &Pending) {
+    let state0 = p.queue_state.load(Ordering::Relaxed);
     let _phase = crate::freeze::enter("waiting for a host compute pipeline (up to 10 s)");
     let started = Instant::now();
     let (lock, done) = &DONE;
@@ -728,6 +848,7 @@ fn wait_for_worker(p: &Pending) {
     }
     drop(held);
     let waited = started.elapsed();
+    note_wait(p, state0, waited, false);
     if p.made.get().is_none() {
         tracing::warn!(
             ms = waited.as_millis() as u64,
@@ -958,6 +1079,7 @@ fn backlog() -> Option<u64> {
 /// Waits for `p` while frame `frame` has budget left; `first` is whether this
 /// is the first time a draw or dispatch asks for it.
 fn wait(p: &Pending, frame: u64, first: bool) {
+    let state0 = p.queue_state.load(Ordering::Relaxed);
     let compute = p.compute && !compute_budget().is_zero();
     let screen = !compute && p.screen && screens_first();
     let budget = if compute {
@@ -1006,6 +1128,7 @@ fn wait(p: &Pending, frame: u64, first: bool) {
             budget,
         );
         if let Some(skip) = skip {
+            note_wait(p, state0, Duration::ZERO, true);
             if counted {
                 WAITS[if skip == Skip::Old { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
                 if skip == Skip::Behind && first {
@@ -1048,6 +1171,7 @@ fn wait(p: &Pending, frame: u64, first: bool) {
     };
     if left.is_zero() {
         // The frame's budget is spent, and this draw is dropped.
+        note_wait(p, state0, Duration::ZERO, true);
         note_starved(p);
         return;
     }
@@ -1080,6 +1204,7 @@ fn wait(p: &Pending, frame: u64, first: bool) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    note_wait(p, state0, waited, false);
     if counted {
         WAITS[0].fetch_add(1, Ordering::Relaxed);
         WAITS[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);

@@ -35,6 +35,19 @@ const LONGEST: Duration = Duration::from_secs(900);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+/// A pipeline whose compile took this long goes into the host pipeline
+/// library at the preload ([`into_library`]), drawn before or not. The driver's
+/// own cache is no store to lean on for it: its files are capped (5.6 GB on
+/// the PC of the play session of 3/12, against some 150,000 known pipelines)
+/// and a name in the `made` list only says it was compiled once. In that
+/// session 223 pipelines no earlier run had drawn were compiled at their
+/// first draw, 203 of them listed as made; of 377 title pipelines made
+/// again on a cold cache, 49 took over 500 ms (their translated code a median
+/// of 89 KB, against 15 KB for those under 50 ms), and each one a draw waited
+/// for was a freeze of the whole frame budget. A load from the library is a
+/// few milliseconds. Under 100 ms the blob costs more room than a hitch of a
+/// few frames is worth.
+const STORE_MS: f64 = 100.0;
 
 /// What ends a process that Ctrl+C reached (`STATUS_CONTROL_C_EXIT`): nothing of
 /// its pipeline's doing.
@@ -55,13 +68,17 @@ fn hashed(parts: &[&[u8]]) -> String {
 /// What a finished preload depends on: the translator with its settings, the
 /// driver, and this program's path.
 fn fingerprint() -> String {
-    hashed(&[known::fingerprint().as_bytes()])
+    // ("store2": what a preload stores changed, heavy compiles of STORE_MS too; a preload
+    // finished before it stored too little, and --if-needed must not take it as done.)
+    hashed(&[b"store2", known::fingerprint().as_bytes()])
 }
 
 /// What a pipeline made under its name ([`known::Kept::name`]) depends on
 /// besides: the driver, and this program's path.
 fn made_under() -> String {
-    hashed(&[b"made", &known::driver().to_le_bytes()])
+    // ("made2": the lists of "made" names of before kept no time, so no pipeline of
+    // them could be told heavy; they are made again, once, at the next preload.)
+    hashed(&[b"made2", &known::driver().to_le_bytes()])
 }
 
 fn folder() -> Result<PathBuf> {
@@ -73,6 +90,8 @@ fn folder() -> Result<PathBuf> {
 /// under (one a line, the last [`KEPT_PRELOADS`]: going back to other settings
 /// or an earlier translator preloads nothing again), for `victory preload --if-needed` (the launcher's start).
 const PRELOADED: &str = "preloaded.txt";
+/// The title pipelines whose compile took [`STORE_MS`] or more, one key a line.
+const HEAVY_FILE: &str = "heavy-pipelines.txt";
 const KEPT_PRELOADS: usize = 16;
 
 /// Whether a preload finished under this translator, its settings, the
@@ -223,6 +242,8 @@ pub fn run(
     let made_out = Mutex::new(append(&made_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(append(&dir.join("slow-pipelines.txt"))?);
+    // (Read back by `into_library`: the pipelines worth a place in the library.)
+    let heavy_out = Mutex::new(append(&dir.join(HEAVY_FILE))?);
     let mut bad_out = append(&bad_file)?;
     let each = |n: usize, ms: f64, there: bool| {
         if let Some(line) = no_host_line(list_no_host, there, &fingerprint, &book.key(n)) {
@@ -230,6 +251,9 @@ pub fn run(
         }
         if ms >= SLOW_MS {
             let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", book.key(n));
+        }
+        if ms >= STORE_MS {
+            let _ = writeln!(lock(&heavy_out), "\n{}", book.key(n));
         }
         let _ = lock(&made_out).write_all(&names[n].unwrap_or_default());
         tell(&state, ms, there, all.len(), began);
@@ -358,7 +382,7 @@ fn no_host_line(list: bool, made_host: bool, fingerprint: &str, key: &str) -> Op
 }
 
 /// `victory preload`'s last step: the pipelines a run makes while it loads
-/// (the early list) and those that take a second or more, made again in this
+/// (the early list) and those that take [`STORE_MS`] or more, made again in this
 /// process and stored in the host pipeline library the runs load at their
 /// start. `run` made them in processes of their own first, so the driver has
 /// them and they come quickly; those that ended a process are left out. Not
@@ -370,17 +394,20 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     known::use_library(cfg.cache_subdir("shaders")?);
     let Some(book) = known::Kept::open(&dir) else { return Ok(()) };
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-    let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
+    let (bad, early, slow, heavy) =
+        (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"), read(HEAVY_FILE));
     // (Only the refusals of this driver: `run` just made them.)
     let bad: HashSet<Name> = recorded_keys(&bad, &made_under()).into_iter().filter_map(name_bytes).collect();
     let (early, slow) = (early_list(&early), slow_list(&slow));
+    let heavy: HashSet<&str> = heavy.lines().map(str::trim).filter(|k| !k.is_empty()).collect();
     let began = Instant::now();
     // One of each host pipeline, the early ones first.
     let mut wanted: Vec<(usize, usize)> = (0..book.count())
         .filter_map(|n| {
             let key = book.key(n);
             let early = early.get(key.as_str()).copied();
-            (early.is_some() || slow.contains(key.as_str())).then_some((early.unwrap_or(usize::MAX), n))
+            (early.is_some() || slow.contains(key.as_str()) || heavy.contains(key.as_str()))
+                .then_some((early.unwrap_or(usize::MAX), n))
         })
         .collect();
     wanted.sort_unstable();

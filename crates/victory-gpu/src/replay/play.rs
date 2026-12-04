@@ -84,6 +84,317 @@ fn census_cuts() -> Option<Vec<u64>> {
     Some(v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
 }
 
+/// `VICTORY_REPLAY_X=<word>[+<word>..]` (replay only, bounds for what the card waits for; the picture can be
+/// wrong): `census` counts what lists change between works; the others leave out `nobuf`, `bufcopy`, `bufind`,
+/// `bufrest` (buffer transitions: all, copy states, indirect-argument state, the rest), `notex` (texture moves
+/// between unordered access and shader read), `nouav`, `nocopy`, `noclear`, `nowrite`, `dupheaps` (a heap or root
+/// signature set that repeats the one before) or cut dispatches to one group (`tiny`); `noind`, `nodisp`, `nodraw`
+/// leave out the executions, plain dispatches, draws and mesh dispatches; `eitiny` makes each execution the cheapest
+/// direct command of its kind; `eimerge` joins adjacent executions of one buffer and signature (the floor of the
+/// command stream, claude/card-power); `duppso` and `dupconst` drop a pipeline or root constants set again;
+/// `bufenh` turns the moves into
+/// and out of the indirect-argument state into enhanced buffer barriers with the same sync.
+fn xcut() -> Option<String> {
+    std::env::var("VICTORY_REPLAY_X").ok()
+}
+
+impl Player {
+    /// Counts what a list's commands change between works (`VICTORY_REPLAY_X=census`).
+    fn x_census(&self, cmds: &[Cmd], compute: &HashSet<u32>, t: &mut BTreeMap<String, u32>) {
+        let mut bound = NONE;
+        let mut last_class = 0u8;
+        let mut heaps: Option<Vec<u32>> = None;
+        let mut sig = [NONE; 2];
+        let mut last_ind: Option<(u32, u32, u64)> = None;
+        let mut since: Vec<&str> = Vec::new();
+        let is_buf = |res: u32| {
+            self.objects
+                .get(&res)
+                .is_some_and(|o| self.frame.resources[o.index].desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0)
+        };
+        let mut add = |k: String| *t.entry(k).or_default() += 1;
+        for c in cmds {
+            since.push(match c {
+                Cmd::Pipeline { .. } => "pipeline",
+                Cmd::Constants { .. } => "constants",
+                Cmd::Table { .. } => "table",
+                Cmd::RootView { .. } => "view",
+                Cmd::RootSignature { .. } => "rootsig",
+                Cmd::Barriers { .. } | Cmd::EnhancedBarriers { .. } => "barrier",
+                Cmd::Dispatch { .. } | Cmd::DispatchMesh { .. } | Cmd::Draw { .. } | Cmd::DrawIndexed { .. } => "work",
+                Cmd::Targets { .. } => "targets",
+                _ => "other",
+            });
+            match c {
+                Cmd::Pipeline { pso } => {
+                    if bound == *pso {
+                        add("pipeline sets, same as before".into());
+                    }
+                    bound = *pso;
+                    add("pipeline sets".into());
+                }
+                Cmd::Constants { .. } => add("root constant sets".into()),
+                Cmd::Table { .. } => add("root table sets".into()),
+                Cmd::RootView { .. } => add("root view sets".into()),
+                Cmd::IndexBuffer { .. } | Cmd::VertexBuffers { .. } => add("index and vertex buffer sets".into()),
+                Cmd::Indirect { signature, most, args, at, count, .. } => {
+                    if let Some((s2, a2, end)) = last_ind
+                        && s2 == *signature
+                        && a2 == *args
+                        && *count == NONE
+                    {
+                        let gap = (*at as i64 - end as i64).clamp(-1, 4096);
+                        let mut kinds: Vec<&str> = since.clone();
+                        kinds.sort_unstable();
+                        kinds.dedup();
+                        add(format!("same buffer and signature as the execution before, between them: {}", kinds.join(" ")));
+                        add(format!("executions of one buffer and signature after the one before, gap {}", if gap < 0 { "back".to_string() } else if gap > 64 { "over 64".to_string() } else { gap.to_string() }));
+                    }
+                    if let Some((s2, a2, end)) = last_ind
+                        && s2 == *signature
+                        && a2 == *args
+                        && end == *at
+                        && *count == NONE
+                    {
+                        let mut kinds: Vec<&str> = since.clone();
+                        kinds.sort_unstable();
+                        kinds.dedup();
+                        add(format!("executions that follow the one before in the buffer, between them: {}", kinds.join(" ")));
+                    }
+                    let stride = self.frame.signatures.iter().find(|s| s.id == *signature).map_or(0, |s| u64::from(s.stride));
+                    last_ind = Some((*signature, *args, *at + u64::from(*most) * stride));
+                    since.clear();
+                    // What the signature of an execution changes besides the work itself: root constants,
+                    // views and buffer views a record carries (the layer's own scratch records have none).
+                    let (work, state) = self.frame.signatures.iter().find(|s| s.id == *signature).map_or((0, 0), |s| {
+                        let w = s.args.iter().filter(|a| matches!(a[0], 0..=2 | 10)).count();
+                        (w, s.args.len() - w)
+                    });
+                    add("indirect executions".into());
+                    add(format!("indirect executions, signature with {state} state arguments besides {work} work"));
+                    let class = if compute.contains(&bound) { 1 } else { 2 };
+                    add(format!("work, class {class}"));
+                    if last_class != 0 && last_class != class {
+                        add("class switches".into());
+                    }
+                    last_class = class;
+                }
+                Cmd::Heaps { heaps: h } => {
+                    add("heap sets".into());
+                    if heaps.as_ref() == Some(h) {
+                        add("heap sets, same as before".into());
+                    }
+                    heaps = Some(h.clone());
+                }
+                Cmd::RootSignature { graphics, root } => {
+                    add("root signature sets".into());
+                    if sig[usize::from(*graphics)] == *root {
+                        add("root signature sets, same as before".into());
+                    }
+                    sig[usize::from(*graphics)] = *root;
+                }
+                Cmd::Targets { .. } => add("target sets".into()),
+                Cmd::Barriers { all } => {
+                    add("barrier calls".into());
+                    for b in all {
+                        match b {
+                            Barrier::Transition { res, before, after, .. } => {
+                                let kind = if is_buf(*res) { "buffer" } else { "texture" };
+                                add(format!("transition {kind} {before:#x} -> {after:#x}"));
+                                if before == after {
+                                    add("transition with the same state".into());
+                                }
+                            }
+                            Barrier::Uav { res, .. } => add(if *res == NONE { "uav global".into() } else { "uav resource".into() }),
+                            Barrier::Alias { .. } => add("alias".into()),
+                        }
+                    }
+                }
+                Cmd::EnhancedBarriers { .. } => add("enhanced barrier calls".into()),
+                c if c.runs_shaders() => {
+                    let class = if matches!(c, Cmd::Dispatch { .. }) || (matches!(c, Cmd::Indirect { .. }) && compute.contains(&bound)) {
+                        1
+                    } else {
+                        2
+                    };
+                    add(format!("work, class {class}"));
+                    if last_class != 0 && last_class != class {
+                        add("class switches".into());
+                    }
+                    last_class = class;
+                }
+                Cmd::CopyBuffer { .. } | Cmd::CopyTexture { .. } | Cmd::CopyResource { .. } => add("copies".into()),
+                Cmd::ClearDepth { .. } | Cmd::ClearTarget { .. } | Cmd::ClearUav { .. } => add("clears".into()),
+                _ => {}
+            }
+        }
+    }
+
+    /// Drops what `VICTORY_REPLAY_X` names (words joined by +: `nobuf`, `notex` (texture moves between
+    /// the two shader states), `nocopy`, `noclear`, `nowrite`, `dupheaps`); how many commands or barriers.
+    fn x_edit(&self, cmds: Vec<Cmd>, what: &str) -> (Vec<Cmd>, u32) {
+        let has = |w: &str| what.split('+').any(|x| x == w);
+        let is_buf = |res: u32| {
+            self.objects
+                .get(&res)
+                .is_some_and(|o| self.frame.resources[o.index].desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0)
+        };
+        let mut n = 0;
+        let mut heaps: Option<Vec<u32>> = None;
+        let mut sig = [NONE; 2];
+        let mut bound = NONE;
+        let mut kept: HashMap<(u8, u32, u32, u8), Vec<u32>> = HashMap::new();
+        let mut out = Vec::with_capacity(cmds.len());
+        for c in cmds {
+            match c {
+                Cmd::Barriers { mut all } if what.split('+').any(|w| matches!(w, "nobuf" | "notex" | "nouav" | "bufcopy" | "bufind" | "bufrest" | "bufenh")) => {
+                    let before = all.len();
+                    let mut enhanced = Vec::new();
+                    if has("bufenh") {
+                        // The clamp scratch buffers' moves into and out of the indirect-argument state, as
+                        // enhanced buffer barriers with the same sync (compute to indirect and back).
+                        all.retain(|b| {
+                            if let Barrier::Transition { res, before, after, .. } = b
+                                && is_buf(*res)
+                                && (*before == 0x200 || *after == 0x200)
+                            {
+                                let scopes = if *after == 0x200 {
+                                    [0x80, 0x800, 0x10, 0x200]
+                                } else {
+                                    [0x800, 0x80, 0x200, 0x10]
+                                };
+                                let size = self.width_of(*res).unwrap_or(0);
+                                enhanced.push(wire::BufferBarrier { scopes, res: *res, offset: 0, size });
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    all.retain(|b| match b {
+                        Barrier::Transition { res, before, after, .. } => {
+                            if is_buf(*res) {
+                                let copy = |s: i32| matches!(s, 0x400 | 0x800 | 0x801 | 0x840);
+                                let ind = *before == 0x200 || *after == 0x200;
+                                let kc = copy(*before) || copy(*after);
+                                !(has("nobuf")
+                                    || (has("bufcopy") && kc)
+                                    || (has("bufind") && ind && !kc)
+                                    || (has("bufrest") && !ind && !kc))
+                            } else {
+                                !(has("notex") && matches!((*before, *after), (8, 192) | (192, 8)))
+                            }
+                        }
+                        Barrier::Uav { .. } => !has("nouav"),
+                        _ => true,
+                    });
+                    n += (before - all.len()) as u32;
+                    if !all.is_empty() {
+                        out.push(Cmd::Barriers { all });
+                    }
+                    if !enhanced.is_empty() {
+                        out.push(Cmd::EnhancedBarriers { groups: vec![wire::EnhancedGroup::Buffers { all: enhanced }] });
+                    }
+                }
+                Cmd::CopyBuffer { .. } | Cmd::CopyTexture { .. } | Cmd::CopyResource { .. } if has("nocopy") => n += 1,
+                Cmd::ClearDepth { .. } | Cmd::ClearTarget { .. } | Cmd::ClearUav { .. } if has("noclear") => n += 1,
+                Cmd::WriteImmediate { .. } if has("nowrite") => n += 1,
+                // The floor of the command stream: an execution replaced by the cheapest direct command of its
+                // kind (one group, zero instances), the pipeline and root state around it kept (`eitiny`), or
+                // dropped (`noind`). Their difference to `tiny` is what the executions are worth.
+                Cmd::Dispatch { .. } if has("nodisp") => n += 1,
+                Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } if has("nodraw") => n += 1,
+                // Executions that follow each other with nothing between, of one signature, from one buffer, with
+                // contiguous records and no count buffer, as one execution of `most` records (`eimerge`).
+                Cmd::Indirect { signature, most, args, at, count, count_at }
+                    if has("eimerge")
+                        && count == NONE
+                        && matches!(out.last(), Some(Cmd::Indirect { signature: s2, most: m2, args: a2, at: t2, count: c2, .. })
+                            if *s2 == signature && *a2 == args && *c2 == NONE
+                                && self.frame.signatures.iter().find(|s| s.id == signature).is_some_and(|s| *t2 + u64::from(*m2) * u64::from(s.stride) == at)) =>
+                {
+                    n += 1;
+                    if let Some(Cmd::Indirect { most: m2, .. }) = out.last_mut() {
+                        *m2 += most;
+                    }
+                    let _ = count_at;
+                }
+                Cmd::Indirect { signature, .. } if has("noind") => {
+                    let _ = signature;
+                    n += 1;
+                }
+                Cmd::Indirect { signature, .. } if has("eitiny") => {
+                    n += 1;
+                    let kinds: Vec<u32> = self.frame.signatures.iter().find(|s| s.id == signature).map_or(Vec::new(), |s| s.args.iter().map(|a| a[0]).collect());
+                    let has_kind = |k: i32| kinds.contains(&(k as u32));
+                    if has_kind(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0) {
+                        out.push(Cmd::Dispatch { groups: [1, 1, 1] });
+                    } else if has_kind(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0) {
+                        out.push(Cmd::DispatchMesh { groups: [1, 1, 1] });
+                    } else if has_kind(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0) {
+                        out.push(Cmd::DrawIndexed { indices: 3, instances: 0, first: 0, base: 0, first_instance: 0 });
+                    } else {
+                        out.push(Cmd::Draw { vertices: 3, instances: 0, first: 0, first_instance: 0 });
+                    }
+                }
+                // Root constants, tables and views set to what the slot holds already, with the root signature
+                // not set again and no execution between (an execution may change them): a no-op for the card.
+                Cmd::Constants { graphics, param, offset, values } if has("dupconst") => {
+                    let key = (u8::from(graphics), param, offset, 0u8);
+                    if kept.get(&key) == Some(&values) {
+                        n += 1;
+                        continue;
+                    }
+                    kept.insert(key, values.clone());
+                    out.push(Cmd::Constants { graphics, param, offset, values });
+                }
+                Cmd::RootSignature { graphics, root } if has("dupconst") => {
+                    kept.clear();
+                    out.push(Cmd::RootSignature { graphics, root });
+                }
+                c @ Cmd::Indirect { .. } if has("dupconst") => {
+                    kept.clear();
+                    out.push(c);
+                }
+                Cmd::Pipeline { pso } if has("duppso") => {
+                    if bound == pso {
+                        n += 1;
+                        continue;
+                    }
+                    bound = pso;
+                    out.push(Cmd::Pipeline { pso });
+                }
+                Cmd::Dispatch { .. } if has("tiny") => {
+                    n += 1;
+                    out.push(Cmd::Dispatch { groups: [1, 1, 1] });
+                }
+                Cmd::DispatchMesh { .. } if has("tiny") => {
+                    n += 1;
+                    out.push(Cmd::DispatchMesh { groups: [1, 1, 1] });
+                }
+                Cmd::Heaps { heaps: h } if has("dupheaps") => {
+                    if heaps.as_ref() == Some(&h) {
+                        n += 1;
+                        continue;
+                    }
+                    heaps = Some(h.clone());
+                    out.push(Cmd::Heaps { heaps: h });
+                }
+                Cmd::RootSignature { graphics, root } if has("dupheaps") => {
+                    if sig[usize::from(graphics)] == root {
+                        n += 1;
+                        continue;
+                    }
+                    sig[usize::from(graphics)] = root;
+                    out.push(Cmd::RootSignature { graphics, root });
+                }
+                c => out.push(c),
+            }
+        }
+        (out, n)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub loops: u32,
@@ -188,6 +499,7 @@ impl Options {
     fn edited(&self) -> bool {
         self.no_barriers
             || self.merge_barriers
+            || xcut().is_some()
             || self.skip_clamps
             || self.batch_clamps > 0
             || self.skip_hash_passes
@@ -2320,6 +2632,8 @@ impl Player {
         let mut bar_counts = [0u32; 5];
         let mut dropped = (0u32, 0u64);
         let census = census_cuts();
+        let mut xtable: BTreeMap<String, u32> = BTreeMap::new();
+        let mut xdone = 0u32;
         let mut table: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         // Executions of a clamp's scratch buffer: sent to the kept results, and left reading it.
         let mut clamp_reads = (0u32, 0u32);
@@ -2403,6 +2717,14 @@ impl Player {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
                 }
+                if let Some(x) = xcut() {
+                    if x == "census" {
+                        self.x_census(&cmds, &compute, &mut xtable);
+                    } else {
+                        (cmds, n) = self.x_edit(cmds, &x);
+                        xdone += n;
+                    }
+                }
                 if let Some(cuts) = &census {
                     self.copy_census(&cmds, cuts, &mut table);
                 }
@@ -2418,6 +2740,12 @@ impl Player {
                 "VICTORY_REPLAY_NATIVE: {} copies from PC memory ({} bytes) into [{lo}, {hi}) of the buffer of {w} bytes left out; CPU writes go to the card's copy at once",
                 dropped.0, dropped.1
             ));
+        }
+        for (k, v) in &xtable {
+            report.notes.push(format!("census {v:>6}  {k}"));
+        }
+        if xcut().is_some_and(|x| x != "census") {
+            report.notes.push(format!("VICTORY_REPLAY_X left out {xdone}"));
         }
         if census.is_some() {
             let mut rows: Vec<_> = table.into_iter().collect();

@@ -197,6 +197,7 @@ fn lower_cs(native: &NativeProgram) -> HostShader {
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
+        table_cbvs: lowered.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
     };
@@ -2018,6 +2019,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
+        table_cbvs: lowered.table_cbvs,
         root_indexed_views: Vec::new(),
         table_reads: Vec::new(),
     };
@@ -2231,6 +2233,7 @@ fn build_table_typed_cs(
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
+        table_cbvs: lowered.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
     };

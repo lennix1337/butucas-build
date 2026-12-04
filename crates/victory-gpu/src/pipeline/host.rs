@@ -913,6 +913,9 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Table CBVs promoted to direct root SRVs (`VICTORY_ROOT_CBV=1`):
+    /// `(title_root_slot, table_offset_dwords, host_root_param)`.
+    pub(crate) table_cbvs: Vec<(u8, u32, u32)>,
     /// Its immediate samplers as a table of the sampler heap's tail
     /// ([`sampler_table`]): the root parameter, the offset of the block in
     /// the tail and its length; none for static samplers or no samplers.
@@ -1060,6 +1063,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                table_cbvs: Vec::new(),
                 samplers: None,
             };
             let dwords = t.user_data_dwords();
@@ -1168,6 +1172,25 @@ impl HostPipeline {
                         ShaderVisibility: visibility,
                     });
                 }
+            }
+            for (reg, &(slot, offset_dwords)) in t.table_cbvs.iter().enumerate() {
+                let data_static = static_bits & if translated.stores { 4 } else { 2 } != 0;
+                stage.table_cbvs.push((slot, offset_dwords, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: reg as u32,
+                            RegisterSpace: victory_shader::emit::TABLE_CBV_SPACE,
+                            Flags: if data_static {
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                            } else {
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                            },
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             // With the sampler tables on, a stage whose samplers a heap can
             // hold (and for which the tail has room) gets a table; else its

@@ -304,7 +304,7 @@ function Why([string]$id, [string]$v) {
             if ($now.fg -eq '0') { return (T 'Com a geração de quadros ligada.' 'With frame generation on.') }
         }
         'mip' { if ($v -and $now.dlss -eq 'off') { return (T 'Com o DLSS ligado.' 'With DLSS on.') } }
-        'reflex' { if ($v -and (-not $x -or $now.dlss -eq 'off')) { return (T 'Só no Series X, com o DLSS ligado.' 'Series X with DLSS on only.') } }
+        'reflex' { if ($v -and $now.dlss -eq 'off') { return (T 'Com o DLSS ligado.' 'With DLSS on.') } }
         'aspect' { if ($now.screen -eq '0' -and $v -eq '0') { return (T 'Só em borderless.' 'Borderless only.') } }
         'sens' { if ($now.mouse -eq '0') { return (T 'Com o mouse ligado.' 'With mouse look on.') } }
     }
@@ -324,7 +324,8 @@ function Vars {
     $e = [ordered]@{
         VICTORY_CONSOLE = $now.console; VICTORY_FULLSCREEN = $now.screen; VICTORY_KEEP_ASPECT = $now.aspect; VICTORY_FRAME_INTERVAL_MS = $now.cap
         VICTORY_AMBIENT = $now.light; VICTORY_LOD_SCALE = $now.lod; VICTORY_FPS_LINE = $now.fps
-        VICTORY_LOG = 'warn,victory_gpu::frames=info'
+        # warn only: the log holds what should not happen (perf-drop and freeze lines name their cause); diagnostics runs add victory_gpu::frames=info (docs/measuring.md)
+        VICTORY_LOG = 'warn'
     }
     if ($now.card) { $e.VICTORY_ADAPTER = $now.card }
     if ($now.hdr) { $e.VICTORY_HDR = '1' }
@@ -333,7 +334,7 @@ function Vars {
     if ($now.aniso) { $e.VICTORY_FORCE_ANISO = $now.aniso }
     if ($now.stats) { $e.VICTORY_PANEL = '1' }
     if ($now.tudo) { $e.VICTORY_TUDO = '1' }
-    if ($now.reflex -and $now.console -eq 'series-x' -and $now.dlss -ne 'off') { $e.VICTORY_REFLEX = $now.reflex }
+    if ($now.reflex -and $now.dlss -ne 'off') { $e.VICTORY_REFLEX = $now.reflex }
     if ($now.rt -eq '1') { $e.VICTORY_BVH_BUILDER = '1' }
     if ($now.rt -eq 'native') { $e.VICTORY_RT_NATIVE = '1'; $e.VICTORY_BVH_BUILDER = '1' }
     if ($now.model) { $e.VICTORY_DLSS_PRESET = $now.model }
@@ -351,6 +352,8 @@ function Vars {
     } elseif ($prebuilt -and $now.dlss -ne 'off') {
         $e.VICTORY_DLSS = '1'; $e.VICTORY_DLSS_MODE = $now.dlss
         if ($sdk) { $e.VICTORY_STREAMLINE_DIR = $sdk }
+        # (this path never asks for frame generation, so Streamline is always shown the presents, or it says it saw none)
+        $e.VICTORY_STREAMLINE_PRESENT = '1'
     } elseif ($now.dlss -ne 'off') {
         $e.VICTORY_DLSS = 'ngx'; $e.VICTORY_DLSS_MODE = $now.dlss
         if ($now.fg -ne '0') { $e.VICTORY_FRAME_GEN = '1'; $e.VICTORY_FRAME_GEN_FRAMES = "$([int]$now.fg - 1)"; $e.VICTORY_FRAME_GEN_UI = $now.fgui }

@@ -517,13 +517,43 @@ pub enum Marker {
     PresentEnd = 5,
 }
 
+/// Streamline's guide (2.10) says `slGetNewFrameToken` is not thread safe, and its tokens are few objects
+/// used in turn: a token made on one thread can name another frame by the time a second thread has made its
+/// own. The tokens here are made on the title's recording threads (the upscale's constants and tags), on the
+/// presenting one (markers) and on the one that composes, so one is made and used at a time. A second
+/// `slSetConstants` in a frame (`eErrorDuplicatedConstants`), a present Streamline skips as "out of order" or
+/// for a mutex it "couldn't lock" came from tokens made across threads. Taken last: nothing of ours is
+/// taken while it is held, and the sleep (which blocks) is called after the token is let go.
+static TOKENS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A frame token and the lock that keeps another from being made while this one is used.
+pub struct Token {
+    token: FrameToken,
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Token {
+    /// The token by itself, for a call that blocks (the sleep): another may be made from here on.
+    pub fn let_go(self) -> FrameToken {
+        self.token
+    }
+}
+
+impl std::ops::Deref for Token {
+    type Target = FrameToken;
+    fn deref(&self) -> &FrameToken {
+        &self.token
+    }
+}
+
 /// `sl::FrameToken`: an object Streamline owns; the pointer is what every
 /// call takes by reference.
 #[derive(Clone, Copy)]
 pub struct FrameToken(*mut c_void);
 
 // SAFETY: the token is Streamline's, valid for the frame it names and for its
-// few frames after; every call that takes it is thread safe by the headers.
+// few frames after. The calls that take it are made while [`Token`] holds
+// [`TOKENS`] (the one that makes tokens is not thread safe, see there).
 unsafe impl Send for FrameToken {}
 // SAFETY: as above.
 unsafe impl Sync for FrameToken {}
@@ -695,12 +725,14 @@ impl Sl {
         SlResult(unsafe { (self.upgrade_interface)(interface) })
     }
 
-    /// `slGetNewFrameToken` for frame `index`.
-    pub fn new_frame_token(&self, index: u32) -> Result<FrameToken, SlResult> {
+    /// `slGetNewFrameToken` for frame `index`, with [`TOKENS`] held: the caller makes its calls with
+    /// the token (constants, tags, markers) and drops it, nothing else is waited for meanwhile.
+    pub fn new_frame_token(&self, index: u32) -> Result<Token, SlResult> {
+        let held = TOKENS.lock().unwrap_or_else(|e| e.into_inner());
         let mut token: *mut c_void = std::ptr::null_mut();
         // SAFETY: a slot for the pointer and a frame index that lives through the call.
         let r = SlResult(unsafe { (self.get_new_frame_token)(&mut token, &index) });
-        if r.is_ok() && !token.is_null() { Ok(FrameToken(token)) } else { Err(r) }
+        if r.is_ok() && !token.is_null() { Ok(Token { token: FrameToken(token), _held: held }) } else { Err(r) }
     }
 
     /// `slSetTagForFrame`.
@@ -771,7 +803,40 @@ impl Sl {
     }
 }
 
-/// Streamline's log lines in our log: warnings and errors as warnings, the rest for debugging.
+/// Warnings of Streamline that tell of no fault of ours or of the PC, seen in
+/// a play session of 14 minutes (124 lines): the plugin we do not use, which it
+/// skips; advice on how the host should call it; what it corrects itself (a
+/// backbuffer extent we do not give, the alignment of a clone it makes); and
+/// its own timer reset after a long frame, which the freeze watchdog reports
+/// with its cause. A warning not listed here stays a warning.
+const HARMLESS: [&str; 5] = [
+    "Ignoring plugin 'sl.dlss' since it is was not requested",
+    "must be synchronized with the present thread",
+    "Invalid backbuffer resource extent, IF optionally specified",
+    "unsupported alignment that is being overridden",
+    "Frame rate over 100.00ms, reseting frame timer",
+];
+
+/// The level a Streamline log line keeps in our log.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Told {
+    Error,
+    Warn,
+    /// A line of no fault.
+    Debug,
+}
+
+pub(crate) fn told(kind: u32, line: &str) -> Told {
+    match kind {
+        LOG_ERROR => Told::Error,
+        LOG_WARN if HARMLESS.iter().any(|h| line.contains(h)) => Told::Debug,
+        LOG_WARN => Told::Warn,
+        _ => Told::Debug,
+    }
+}
+
+/// Streamline's log lines in our log: its errors as errors, its warnings as
+/// warnings (those of no fault, [`HARMLESS`], and the rest for debugging).
 pub extern "C" fn log_to_tracing(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -779,9 +844,10 @@ pub extern "C" fn log_to_tracing(kind: u32, message: *const c_char) {
     // SAFETY: Streamline passes a NUL-terminated line, valid for the call.
     let line = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let line = line.trim_end();
-    match kind {
-        LOG_WARN | LOG_ERROR => tracing::warn!(id = "E-GPU-FG-SL-STREAMLINE", "Streamline: {line}"),
-        _ => tracing::debug!("Streamline: {line}"),
+    match told(kind, line) {
+        Told::Error => tracing::error!(id = "E-GPU-FG-SL-STREAMLINE", "Streamline: {line}"),
+        Told::Warn => tracing::warn!(id = "E-GPU-FG-SL-STREAMLINE", "Streamline: {line}"),
+        Told::Debug => tracing::debug!("Streamline: {line}"),
     }
 }
 
@@ -789,6 +855,13 @@ pub extern "C" fn log_to_tracing(kind: u32, message: *const c_char) {
 mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn only_streamlines_real_faults_are_warnings() {
+        assert_eq!(told(LOG_WARN, "Ignoring plugin 'sl.dlss' since it is was not requested by the host"), Told::Debug);
+        assert_eq!(told(LOG_WARN, "Out of order frame - will skip the present."), Told::Warn);
+        assert_eq!(told(LOG_ERROR, "Frame rate over 100.00ms, reseting frame timer"), Told::Error);
+    }
 
     /// Sizes and offsets as a C++ compiler (MSVC, x64) prints them for the
     /// 2.14.16 headers: the layout the DLLs read.

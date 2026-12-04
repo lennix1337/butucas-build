@@ -262,7 +262,9 @@ by the F1 menu's PRELOAD SHADERS):
 2. `warm::run`: the book's pipelines are made in two worker processes of many threads each (`CHUNK` 24, `HEAVY`
    2 GiB, `LONGEST` 900 s); a crashing compiler costs one pipeline (named in `warm-bad.txt`). Names are kept by driver and
    by the program's path, so a translator change costs only the pipelines whose shaders changed.
-3. `warm::into_library`: the loading pipelines are stored into the library the game starts from (sampler tails unbounded so
+3. `warm::into_library`: the loading pipelines, the slow ones and every pipeline whose compile took 100 ms or more in step 2
+   (`heavy-pipelines.txt`, `STORE_MS`) are stored into the library the game starts from (a pipeline no run drew yet but whose
+   compile is long is a load, not a freeze of the frame's budget, at its first draw; the driver's own cache is capped and is no store for it) (sampler tails unbounded so
    every stage gets a table: `sampler_tail_unbounded`).
 4. `mark_preloaded`: fingerprint of translator, settings, driver and the program's path.
 

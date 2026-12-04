@@ -337,8 +337,13 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return None;
     }
     // Any other host DLL (wininet, urlmon, ...) is beyond what we guard, and
-    // the console does not have it.
-    refuse(&file);
+    // the console does not have it. Only a load is told of: `GetModuleHandle` of a DLL not
+    // loaded is a probe that answers "not there" on Windows too (the title's FidelityFX loader
+    // asks for its upscaler that way before it loads it, and the load maps it from the title's
+    // folder, as `LateDlls::load` does).
+    if load {
+        refuse(&file);
+    }
     host::set_last_error(ERROR_MOD_NOT_FOUND);
     Some(std::ptr::null_mut())
 }

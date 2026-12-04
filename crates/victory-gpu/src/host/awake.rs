@@ -244,6 +244,9 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 if result.is_ok() {
                     WaitForSingleObject(event, 1000);
                     result = device.GetDeviceRemovedReason();
+                    if result.is_ok() {
+                        super::note_alive();
+                    }
                 }
                 // Done: the wait is read and cleared together with its slot,
                 // so a wait that is kept never outlives its list. The thread

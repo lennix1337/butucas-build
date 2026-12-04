@@ -8,7 +8,9 @@
 //! - the title's table allocation ([`tables`]) takes its bytes from a ring in the gap: the front of R2, which the layer
 //!   leaves as PC memory when it places the card's heap after it. The ring is sixteen slabs of bump memory; a slab is written
 //!   again only after the lists that could read its tables have run (three presents after it was left, and the submissions begun
-//!   by then finished), else the call waits a few milliseconds and then goes to the title's allocator ([`busy`] counts both, [`counts`] the wraps);
+//!   by then finished). A slab short of its three presents cannot become ready while the frame records, so the call goes to
+//!   the title's allocator at once; a slab whose lists have not run is waited for up to 16 ms, once a frame, and then the
+//!   rest of that frame goes to the title's allocator too ([`busy`] counts both, [`counts`] the wraps);
 //! - after the title built its chunk records ([`trimmed`]) the records of the gap's chunks are marked taken, so the
 //!   title's chunk allocator never hands them out. The title's own bases are not moved: its card addresses, chunk
 //!   indices and offsets of R2 stay what they were.
@@ -46,9 +48,12 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static SUB_AT: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 /// The layer's count of submissions finished (all before it too), as a function: set by the layer.
 static FINISHED: AtomicUsize = AtomicUsize::new(0);
-/// Calls that had to wait for the next slab, and those that went to the title's allocator after the wait.
+/// Calls that had to wait for the next slab, and those that went to the title's allocator (after a wait or at once, so the
+/// second may pass the first).
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static FELL: AtomicU64 = AtomicU64::new(0);
+/// The frame (`FRAME`) on which a wait last hit `WAIT_MOST`; further misses in that same frame fall back immediately.
+static FELL_FRAME: AtomicU64 = AtomicU64::new(NEVER);
 /// Microseconds the waiting calls stood, in all.
 static WAIT_US: AtomicU64 = AtomicU64::new(0);
 /// The last tables the title's allocator made for calls that gave up (start, end), to tell reads of them from other reads of
@@ -143,53 +148,71 @@ pub fn fallen(at: usize) -> bool {
     FALLEN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, to)| at >= from && at < to)
 }
 
+enum SlabReady {
+    Ready,
+    WaitFrames,
+    WaitGpu,
+}
+
 /// Whether slab `s` can be written again: never used, or left at least three presents ago and every submission counted at the
 /// third present has finished (so each list that could read its tables has run).
-fn ready(s: usize) -> bool {
+fn ready(s: usize) -> SlabReady {
     let left = CLOSED[s].load(Relaxed);
     if left == NEVER {
-        return true;
+        return SlabReady::Ready;
     }
     let now = FRAME.load(Acquire);
     let f = FINISHED.load(Relaxed);
     if now < left + 3 || f == 0 {
-        return false;
+        return SlabReady::WaitFrames;
     }
     // (Its stamp is kept for 64 presents; after that the newest one is asked, which is later and so stricter.)
     let left = if now >= left + 64 { now - 3 } else { left };
     // SAFETY: `set_finished` stored a `fn() -> u64`.
     let finished = unsafe { std::mem::transmute::<usize, fn() -> u64>(f) }();
-    finished >= SUB_AT[((left + 3) % 64) as usize].load(Relaxed)
+    if finished >= SUB_AT[((left + 3) % 64) as usize].load(Relaxed) {
+        SlabReady::Ready
+    } else {
+        SlabReady::WaitGpu
+    }
+}
+
+enum Take {
+    Hit(usize),
+    WaitFrames,
+    WaitGpu,
 }
 
 /// Takes `size` bytes from the current slab, or from the next one if it is ready (the cursor moves on, the slab left is stamped).
-fn take(size: usize, lo: usize, slab: usize) -> Option<usize> {
+fn take(size: usize, lo: usize, slab: usize) -> Take {
     while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
         std::hint::spin_loop();
     }
     let mut cur = CUR.load(Relaxed);
     let mut pos = CURSOR.load(Relaxed);
-    let mut at = None;
-    if pos + size <= lo + (cur + 1) * slab {
-        at = Some(pos);
+    let res = if pos + size <= lo + (cur + 1) * slab {
+        CURSOR.store(pos + size, Relaxed);
+        Take::Hit(pos)
     } else {
         let next = (cur + 1) % SLABS;
-        if ready(next) {
-            CLOSED[cur].store(FRAME.load(Relaxed), Relaxed);
-            if next == 0 {
-                WRAPS.fetch_add(1, Relaxed);
+        match ready(next) {
+            SlabReady::Ready => {
+                CLOSED[cur].store(FRAME.load(Relaxed), Relaxed);
+                if next == 0 {
+                    WRAPS.fetch_add(1, Relaxed);
+                }
+                cur = next;
+                pos = lo + cur * slab;
+                CUR.store(cur, Relaxed);
+                CURSOR.store(pos + size, Relaxed);
+                Take::Hit(pos)
             }
-            cur = next;
-            pos = lo + cur * slab;
-            CUR.store(cur, Relaxed);
-            at = Some(pos);
+            SlabReady::WaitFrames => Take::WaitFrames,
+            SlabReady::WaitGpu => Take::WaitGpu,
         }
-    }
-    if let Some(at) = at {
-        CURSOR.store(at + size, Relaxed);
-    }
+    };
     LOCK.store(false, Release);
-    at
+    res
 }
 
 /// The title's table allocation, replaced: `*out = alloc(count * descriptor size)`, any thread of the title.
@@ -221,31 +244,48 @@ unsafe fn put(allocator: usize, out: *mut u64, count: u32, orig: usize, ctx: usi
     if ON.load(Acquire) && size != 0 && size <= slab {
         let mut began: Option<std::time::Instant> = None;
         loop {
-            if let Some(at) = take(size, lo, slab) {
-                if let Some(began) = began {
-                    WAIT_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            match take(size, lo, slab) {
+                Take::Hit(at) => {
+                    if let Some(began) = began {
+                        WAIT_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                    }
+                    ALLOCS.fetch_add(1, Relaxed);
+                    BYTES.fetch_add(size as u64, Relaxed);
+                    // SAFETY: the title's out pointer.
+                    unsafe { out.write_unaligned(at as u64) };
+                    return;
                 }
-                ALLOCS.fetch_add(1, Relaxed);
-                BYTES.fetch_add(size as u64, Relaxed);
-                // SAFETY: the title's out pointer.
-                unsafe { out.write_unaligned(at as u64) };
-                return;
+                Take::WaitFrames => {
+                    // Three presents cannot pass while the current frame is still recording; fall back immediately.
+                    FELL.fetch_add(1, Relaxed);
+                    waited_fell = true;
+                    break;
+                }
+                Take::WaitGpu => {
+                    let frame = FRAME.load(Acquire);
+                    if began.is_none() && FELL_FRAME.load(Relaxed) == frame {
+                        FELL.fetch_add(1, Relaxed);
+                        waited_fell = true;
+                        break;
+                    }
+                    // The next slab is still read by lists not run. A table in the title's allocator would be card memory (the
+                    // layer's CPU reads each record at 0.5 to 1.6 microseconds), so the thread waits a little first: the lists
+                    // run on other threads and the wait ends with them. A bound keeps a thread that the lists wait for from a
+                    // deadlock; past it the call goes to the title's allocator and is counted.
+                    let began = *began.get_or_insert_with(|| {
+                        WAITED.fetch_add(1, Relaxed);
+                        std::time::Instant::now()
+                    });
+                    if began.elapsed() > WAIT_MOST {
+                        FELL_FRAME.store(frame, Relaxed);
+                        FELL.fetch_add(1, Relaxed);
+                        WAIT_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                        waited_fell = true;
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
             }
-            // The next slab is still read by lists not run. A table in the title's allocator would be card memory (the
-            // layer's CPU reads each record at 0.5 to 1.6 microseconds), so the thread waits a little first: the lists
-            // run on other threads and the wait ends with them. A bound keeps a thread that the lists wait for from a
-            // deadlock; past it the call goes to the title's allocator and is counted.
-            let began = *began.get_or_insert_with(|| {
-                WAITED.fetch_add(1, Relaxed);
-                std::time::Instant::now()
-            });
-            if began.elapsed() > WAIT_MOST {
-                FELL.fetch_add(1, Relaxed);
-                WAIT_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-                waited_fell = true;
-                break;
-            }
-            std::thread::yield_now();
         }
     } else {
         PASSED.fetch_add(1, Relaxed);

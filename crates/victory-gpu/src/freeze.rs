@@ -10,20 +10,21 @@
 //! presented-frame stamp and the slots, and:
 //!
 //! - when no frame was presented for `VICTORY_FREEZE_MS` (see
-//!   [`threshold_ms`]), says once which phase each thread is in and since
-//!   when, and whether the PC was paging (hard page reads, faults, working set, free RAM);
-//! - says again when the freeze has lasted 2, 4, 8 ... seconds;
-//! - when a frame comes, says how long it was and where the threads spent
-//!   it, as sampled every 50 ms (a freeze of seconds is rarely one phase).
-//!
-//! - with each of those lines, a second one says how the card and the PC
-//!   stood: the card's memory as the system counts it, the queues' fences,
-//!   the paging counters and the driver calls that ran long just before
+//!   [`threshold_ms`]), notes it at info, and says again (a warning) when the
+//!   freeze has lasted 2, 4, 8 ... seconds, in case the run ends in it;
+//! - when a frame comes, says in one line how long the freeze was, which pipelines the
+//!   draws waited for (name, the title's shader hashes, compile time, why it was not ready:
+//!   `pipeline::waits_text`), where the threads spent it, as sampled every 50 ms
+//!   (a freeze of seconds is rarely one phase), and paging only when it was not trivial;
+//! - keeps the same sampling per window of the frame-time line, for the perf-drop
+//!   line of [`crate::frames`] ([`take_phases`]);
+//! - at info, a second line says how the card and the PC stood: the card's
+//!   memory as the system counts it, the queues' fences, the paging
+//!   counters and the driver calls that ran long just before
 //!   ([`call`]), so that a freeze with an idle card can be told from one
 //!   behind a fence or a memory budget.
 //!
-//! Both builds have it: the lines are warnings of the target
-//! `victory_gpu::freeze`.
+//! Both builds have it: the lines are of the target `victory_gpu::freeze`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Once, OnceLock};
@@ -187,8 +188,10 @@ impl Drop for Held {
 /// A thread inside a phase.
 struct Row {
     tid: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
     thread: String,
     what: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     since: u64,
 }
 
@@ -280,30 +283,20 @@ impl Watch {
         None
     }
 
-    /// Where the threads spent the frame: for each thread the phases it was
-    /// seen in, the longest first, the busiest threads first.
-    fn spent_text(spent: &[(u32, u64, u64)]) -> String {
-        let mut threads: Vec<(u32, Vec<(u64, u64)>)> = Vec::new();
-        for &(tid, what, us) in spent {
-            match threads.iter_mut().find(|t| t.0 == tid) {
-                Some(t) => t.1.push((what, us)),
-                None => threads.push((tid, vec![(what, us)])),
+    /// Where the threads spent the frame, by phase over all threads (thread
+    /// time, so more than the frame when threads wait side by side): the
+    /// `most` longest, "'phase' ms".
+    fn top_phases(spent: &[(u32, u64, u64)], most: usize) -> String {
+        let mut by: Vec<(u64, u64)> = Vec::new();
+        for &(_, what, us) in spent {
+            match by.iter_mut().find(|p| p.0 == what) {
+                Some(p) => p.1 += us,
+                None => by.push((what, us)),
             }
         }
-        for t in &mut threads {
-            t.1.sort_by_key(|p| std::cmp::Reverse(p.1));
-        }
-        threads.sort_by_key(|t| std::cmp::Reverse(t.1.iter().map(|p| p.1).sum::<u64>()));
-        let lines: Vec<String> = threads
-            .iter()
-            .take(6)
-            .map(|(tid, phases)| {
-                let said: Vec<String> =
-                    phases.iter().take(4).map(|&(what, us)| format!("'{}' {:.0} ms", unpack(what), us as f64 / 1e3)).collect();
-                format!("{}: {}", who(*tid, &thread_name(*tid)), said.join(", "))
-            })
-            .collect();
-        if lines.is_empty() { "no thread was inside a named phase".into() } else { lines.join("; ") }
+        by.sort_by_key(|p| std::cmp::Reverse(p.1));
+        let said: Vec<String> = by.iter().take(most).map(|&(what, us)| format!("'{}' {:.0} ms", unpack(what), us as f64 / 1e3)).collect();
+        if said.is_empty() { "no thread was inside a named phase".into() } else { said.join(", ") }
     }
 }
 
@@ -361,21 +354,51 @@ fn mem_now() -> Mem {
     Mem::default()
 }
 
-/// What paging did between `from` and `to`, and what is free.
-fn paging_text(from: &Mem, to: &Mem) -> String {
+/// Pages the PC read from disk within a freeze or window from which paging is said
+/// (10 MiB), and the commit left below which it is said whatever was read (2 GiB).
+const PAGED_PAGES: u64 = 2560;
+const COMMIT_LOW_PAGES: u64 = 524_288;
+
+/// What paging did between `from` and `to`, only when it was not trivial: the
+/// PC read a good deal from disk, `hard_faults` of ours (the process's look, if
+/// there is one) were many, or the commit is nearly at its limit.
+fn paging_text(from: &Mem, to: &Mem, hard_faults: Option<u32>) -> Option<String> {
     const PAGE: f64 = 4096.0;
     let gib = |pages: u64| pages as f64 * PAGE / (1u64 << 30) as f64;
-    format!(
-        "paging: {} pages read from disk in {} reads (the whole PC), {} page faults of ours (soft and hard), working set {:+.0} MB; \
-         {:.1} GiB of RAM free, commit {:.1} of {:.1} GiB",
-        to.read_pages.wrapping_sub(from.read_pages) as u32,
-        to.reads.wrapping_sub(from.reads) as u32,
-        to.faults.wrapping_sub(from.faults) as u32,
-        (to.working_set as f64 - from.working_set as f64) / 1e6,
+    let read = to.read_pages.wrapping_sub(from.read_pages);
+    let hard = hard_faults.unwrap_or(0);
+    let left = to.limit.saturating_sub(to.committed);
+    // (No figures at all, as off Windows: nothing to say.)
+    if to.limit == 0 || (read < PAGED_PAGES && hard < 50 && left >= COMMIT_LOW_PAGES) {
+        return None;
+    }
+    Some(format!(
+        "paging: disk_pages_read={read} hard_faults={hard} commit_left={:.1}GiB ram_free={:.1}GiB",
+        gib(left),
         gib(to.avail),
-        gib(to.committed),
-        gib(to.limit),
-    )
+    ))
+}
+
+/// The paging counters now, and this process's hard faults, to give [`paging_since`] later.
+pub(crate) struct PagingMark(Mem, Option<u32>);
+
+pub(crate) fn paging_mark() -> PagingMark {
+    PagingMark(mem_now(), look().map(|l| l.hard_faults))
+}
+
+/// The paging text since `mark` ([`paging_text`]): `None` when it was trivial. The flag says whether the
+/// paging was ours (50 hard faults of this process, or commit nearly gone): the disk pages the whole PC
+/// read are mostly the title's streaming reading its files through the system's cache, which is not
+/// paging and is no cause of a slow window by itself (a spinning run of 3/12 read 66,756 pages a window
+/// with 0 hard faults of ours, and the line blamed paging).
+pub(crate) fn paging_since(mark: &PagingMark) -> Option<(String, bool)> {
+    let now = mem_now();
+    let hard = match (mark.1, look().map(|l| l.hard_faults)) {
+        (Some(before), Some(after)) => Some(after.wrapping_sub(before)),
+        _ => None,
+    };
+    let ours = hard.is_some_and(|h| h >= 50) || (now.limit != 0 && now.limit.saturating_sub(now.committed) < COMMIT_LOW_PAGES);
+    paging_text(&mark.0, &now, hard).map(|text| (text, ours))
 }
 
 // --- the process's threads ----------------------------------------------------
@@ -466,26 +489,12 @@ fn look() -> Option<Look> {
     None
 }
 
-/// Why a thread waits, for those that say the PC is short of memory or the
-/// thread waits on the address space; `None`: nothing worth a line.
-fn wait_name(reason: u32) -> Option<&'static str> {
-    Some(match reason {
-        1 | 8 => "for a free page",
-        2 | 9 => "for a page read from disk (a hard fault)",
-        18 => "for virtual memory (a kernel call on the address space)",
-        19 => "for a page written to disk",
-        27 => "for a resource lock",
-        28 => "for a push lock",
-        _ => return None,
-    })
-}
-
 /// Where the threads of a freeze that wait for a page of the disk, or stand in our handler of faults,
 /// stand: the addresses of our code on their stacks (`llvm-symbolizer --relative-address`), three
 /// threads at most. A line of its own, written by a thread of its own: a context is not given
 /// before a page waited for is there.
 #[cfg(windows)]
-fn say_standing(now: &Look, inside: &[(u32, u64)]) {
+fn say_standing(now: &Look, inside: &[(u32, u64)], loud: bool) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
     use windows_sys::Win32::System::LibraryLoader::{
@@ -555,49 +564,25 @@ fn say_standing(now: &Look, inside: &[(u32, u64)]) {
                 words[..n].iter().filter_map(|w| w.checked_sub(base)).filter(|at| (0x1000..0x200_0000).contains(at)).take(40).map(|at| format!("{at:#x}")).collect();
             said.push(format!("{} at {}: {}", who(tid, &thread_name(tid)), module(rip), ours.join(" ")));
         }
-        tracing::warn!(id = "E-GPU-FREEZE-STANDING", "where threads stand in a freeze: {}", said.join("; "));
+        // Addresses of our code, not names: `llvm-symbolizer --relative-address -e victory.exe`
+        // (with its .pdb beside it) names them; a table of names in this process would be read
+        // from a 50 MB file in the moment the PC is short of memory.
+        let text = said.join("; ");
+        if loud {
+            tracing::warn!(id = "E-GPU-FREEZE-STANDING", "where threads stand in a freeze (offsets in victory.exe, for llvm-symbolizer --relative-address): {text}");
+        } else {
+            tracing::info!(id = "E-GPU-FREEZE-STANDING", "where threads stand in a freeze (offsets in victory.exe, for llvm-symbolizer --relative-address): {text}");
+        }
     };
     let _ = std::thread::Builder::new().name("victory-freeze-look".into()).spawn(work);
 }
 
 #[cfg(not(windows))]
-fn say_standing(_now: &Look, _inside: &[(u32, u64)]) {}
+fn say_standing(_now: &Look, _inside: &[(u32, u64)], _loud: bool) {}
 
-/// The threads of `now` that run, are ready or wait for memory.
-fn moving_text(now: &Look) -> String {
-    let mut said: Vec<String> = Vec::new();
-    for t in &now.threads {
-        let what = match t.state {
-            2 => "running".to_string(),
-            1 => "ready to run".to_string(),
-            5 => match wait_name(t.wait) {
-                Some(w) => format!("waiting {w}"),
-                None => continue,
-            },
-            _ => continue,
-        };
-        said.push(format!("{} {what}", who(t.tid, &thread_name(t.tid))));
-    }
-    if said.is_empty() { "no thread of ours runs or waits for memory".into() } else { said.join("; ") }
-}
-
-/// Of a freeze from the look at its beginning to `now`: the hard faults of
-/// ours and the threads that had the most CPU time.
-fn spent_cpu_text(begun: &Look, now: &Look) -> String {
-    let mut used: Vec<(u32, u64)> = now
-        .threads
-        .iter()
-        .map(|t| (t.tid, t.cpu.saturating_sub(begun.threads.iter().find(|b| b.tid == t.tid).map_or(t.cpu, |b| b.cpu))))
-        .filter(|&(_, cpu)| cpu >= 100_000)
-        .collect();
-    used.sort_by_key(|&(_, cpu)| std::cmp::Reverse(cpu));
-    let busy: Vec<String> =
-        used.iter().take(6).map(|&(tid, cpu)| format!("{} {:.0} ms of CPU", who(tid, &thread_name(tid)), cpu as f64 / 1e4)).collect();
-    format!(
-        "{} hard page faults of ours since the freeze's first look; {}",
-        now.hard_faults.wrapping_sub(begun.hard_faults),
-        if busy.is_empty() { "no thread had CPU time".to_string() } else { busy.join(", ") }
-    )
+/// The hard page faults of ours between two looks.
+fn hard_faults_between(begun: &Look, now: &Look) -> u32 {
+    now.hard_faults.wrapping_sub(begun.hard_faults)
 }
 
 // --- driver calls that ran long ------------------------------------------------
@@ -820,7 +805,7 @@ mod card {
 /// have begun. Before that the title is loading (mapping, streaming and
 /// making memory and pipelines on every core, 250 to 1,500 ms without a
 /// present in a normal boot), so its freeze reports are info.
-fn in_world() -> bool {
+pub(crate) fn in_world() -> bool {
     #[cfg(windows)]
     {
         crate::pipeline::failures::world_up()
@@ -884,15 +869,53 @@ pub(crate) fn presented() {
     }
 }
 
+/// Thread time spent in each phase since the last [`take_phases`], summed over
+/// the threads, sampled by the watchdog at every tick (the sampling it does for
+/// a freeze, kept for every window): the perf-drop line's stage.
+static WINDOW: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// The phases the threads were seen in since the last call, the longest first:
+/// (name, thread milliseconds). Which thread: any (the present line's).
+pub(crate) fn take_phases() -> Vec<(&'static str, u64)> {
+    let mut all = std::mem::take(&mut *WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
+    all.sort_by_key(|p| std::cmp::Reverse(p.1));
+    all.into_iter().map(|(what, us)| (unpack(what), us / 1000)).collect()
+}
+
+/// The pipelines the draws waited for between `since` ([`crate::host::now_us`]) and
+/// now, as the freeze and perf-drop lines say them: (ms waited, draws dropped, text).
+pub(crate) fn pipeline_waits(since: u64) -> Option<(u64, u64, String)> {
+    #[cfg(windows)]
+    {
+        crate::pipeline::waits_text(since, 3)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = since;
+        None
+    }
+}
+
 fn watch(threshold: u64) {
     let mut watch = Watch::new(now_us());
     let mut base = mem_now();
     // The threads as the first line of the freeze found them.
     let mut begun: Option<Look> = None;
+    let mut ticked = now_us();
     loop {
         std::thread::sleep(TICK);
         let (now, last) = (now_us(), LAST_PRESENT.load(Relaxed));
         let inside = rows();
+        let spell = now.saturating_sub(std::mem::replace(&mut ticked, now));
+        if !inside.is_empty() {
+            let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            for r in &inside {
+                match window.iter_mut().find(|p| p.0 == r.what) {
+                    Some(p) => p.1 += spell,
+                    None => window.push((r.what, spell)),
+                }
+            }
+        }
         let phases: Vec<(u32, u64)> = inside.iter().map(|r| (r.tid, r.what)).collect();
         let before = watch.seen;
         let Some(event) = watch.tick(now, last, threshold, &phases) else {
@@ -901,37 +924,34 @@ fn watch(threshold: u64) {
             }
             continue;
         };
-        let paging = paging_text(&base, &mem_now());
         match event {
             Event::Begin(idle) | Event::Still(idle) => {
+                let began = matches!(event, Event::Begin(_));
                 let found = look();
-                let moving = found.as_ref().map_or_else(String::new, |l| format!("; {}", moving_text(l)));
                 if let Some(l) = &found {
-                    say_standing(l, &phases);
+                    // A warning only where the freeze lines are (a freeze still going in the world):
+                    // a load stands in faults and page waits as a matter of course.
+                    say_standing(l, &phases, !began && in_world());
                 }
                 if begun.is_none() {
                     begun = found;
                 }
-                let mut inside = inside;
-                inside.sort_by_key(|r| r.since);
-                let threads: Vec<String> = inside
-                    .iter()
-                    .take(12)
-                    .map(|r| format!("{} in '{}' for {:.0} ms", who(r.tid, &r.thread), unpack(r.what), now.saturating_sub(r.since) as f64 / 1e3))
-                    .collect();
+                // One line per freeze, said when it ends. The first, at the threshold, is for
+                // the log of a run that ends inside it, and only info: a run that ends there has
+                // the later lines; one that goes on has the line of its end.
                 macro_rules! say {
                     ($level:ident) => {
                         tracing::$level!(
                             target: "victory_gpu::freeze",
                             id = "E-GPU-FREEZE-FRAME-PRESENTED-MS",
-                            "{}: no frame presented for {:.0} ms; {}{moving}; {paging}",
-                            if matches!(event, Event::Begin(_)) { "frozen" } else { "still frozen" },
+                            "{}: no frame presented for {:.0} ms; in: {}",
+                            if began { "frozen" } else { "still frozen" },
                             idle as f64 / 1e3,
-                            if threads.is_empty() { "no thread is inside a named phase".to_string() } else { threads.join("; ") },
+                            Watch::top_phases(&watch.spent, 3),
                         )
                     };
                 }
-                if in_world() {
+                if !began && in_world() {
                     say!(warn);
                 } else {
                     say!(info);
@@ -940,31 +960,30 @@ fn watch(threshold: u64) {
                 // The rings of the flight recorder: what every thread did up to here
                 // (the first three freezes of a run).
                 static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if matches!(event, Event::Begin(_)) && DUMPED.fetch_add(1, Relaxed) < 3 {
+                if began && DUMPED.fetch_add(1, Relaxed) < 3 {
                     crate::flight::dump_async("freeze");
                 }
-                snapshot(
-                    if matches!(event, Event::Begin(_)) { "frozen" } else { "still frozen" },
-                    now,
-                    begun.as_ref().map(|l| l.hard_faults),
-                );
+                snapshot(if began { "frozen" } else { "still frozen" }, now, begun.as_ref().map(|l| l.hard_faults));
             }
             Event::End(total) => {
                 let ended = look();
                 let hard_faults = ended.as_ref().map(|l| l.hard_faults);
-                let cpu = match (begun.take(), ended) {
-                    (Some(begun), Some(now)) => format!("; {}", spent_cpu_text(&begun, &now)),
-                    _ => String::new(),
+                let hard = match (begun.take(), &ended) {
+                    (Some(begun), Some(now)) => Some(hard_faults_between(&begun, now)),
+                    _ => None,
                 };
+                let paging = paging_text(&base, &mem_now(), hard).map_or_else(String::new, |p| format!("; {p}"));
+                // The pipelines the draws waited for in the freeze.
+                let pipes = pipeline_waits(crate::host::now_us().saturating_sub(total))
+                    .map_or_else(String::new, |(ms, drops, text)| format!("; pipelines waited {ms} ms, {drops} draws dropped: {text}"));
                 macro_rules! say {
                     ($level:ident) => {
                         tracing::$level!(
                             target: "victory_gpu::freeze",
                             id = "E-GPU-FREEZE-FREEZE-OVER-FRAME-TOOK",
-                            "freeze over: the frame took {:.0} ms; seen every {} ms in: {}{cpu}; {paging}",
+                            "freeze: the frame took {:.0} ms; threads' time by phase: {}{pipes}{paging}",
                             total as f64 / 1e3,
-                            TICK.as_millis(),
-                            Watch::spent_text(&watch.finished),
+                            Watch::top_phases(&watch.finished, 4),
                         )
                     };
                 }
@@ -1115,9 +1134,9 @@ mod tests {
         assert_eq!(spent(7, copy), Some(750_000));
         assert_eq!(spent(7, wait), Some(250_000));
         assert_eq!(spent(9, wait), Some(1_000_000));
-        let text = Watch::spent_text(&w.spent);
-        assert!(text.contains("thread 7: 'a copy's refresh' 750 ms, 'the guards' lock' 250 ms"), "{text}");
-        assert!(text.contains("thread 9: 'the guards' lock' 1000 ms"), "{text}");
+        // By phase over the threads: the wait of both (1,250 ms) before the copy (750 ms).
+        let text = Watch::top_phases(&w.spent, 4);
+        assert_eq!(text, "'the guards' lock' 1250 ms, 'a copy's refresh' 750 ms");
     }
 
     #[test]
@@ -1164,14 +1183,20 @@ mod tests {
     }
 
     #[test]
-    fn cpu_time_of_a_freeze_is_the_difference_of_two_looks() {
-        let t = |tid, cpu| ThreadLook { tid, cpu, state: 5, wait: 0 };
-        let begun = Look { hard_faults: 10, threads: vec![t(1, 1_000_000), t(2, 5_000_000)] };
-        let now = Look { hard_faults: 40, threads: vec![t(1, 31_000_000), t(2, 5_000_000), t(3, 2_000_000)] };
-        let text = spent_cpu_text(&begun, &now);
-        assert!(text.starts_with("30 hard page faults of ours"), "{text}");
-        assert!(text.contains("thread 1 3000 ms of CPU"), "{text}");
-        assert!(!text.contains("thread 2"), "{text}");
+    fn hard_faults_of_a_freeze_are_the_difference_of_two_looks() {
+        let begun = Look { hard_faults: 10, threads: vec![] };
+        let now = Look { hard_faults: 40, threads: vec![] };
+        assert_eq!(hard_faults_between(&begun, &now), 30);
+    }
+
+    #[test]
+    fn paging_is_said_only_when_it_was_not_trivial() {
+        let (gib, mem) = (262_144u64, |read_pages, committed| Mem { read_pages, committed, limit: 8 * 262_144, avail: 262_144, ..Mem::default() });
+        let from = mem(0, 4 * gib);
+        assert_eq!(paging_text(&from, &mem(100, 4 * gib), Some(3)), None);
+        assert!(paging_text(&from, &mem(5000, 4 * gib), None).unwrap().contains("disk_pages_read=5000"));
+        assert!(paging_text(&from, &mem(0, 4 * gib), Some(80)).unwrap().contains("hard_faults=80"));
+        assert!(paging_text(&from, &mem(0, 7 * gib + gib / 2), None).unwrap().contains("commit_left=0.5GiB"));
     }
 
     #[cfg(windows)]

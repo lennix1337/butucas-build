@@ -387,6 +387,7 @@ pub(crate) fn sent(t0: u64, fence: u64, _stamp: Option<usize>, compute: bool) {
         );
         SUBMITTED.fetch_add(1, Relaxed);
         if let Some(s) = _stamp {
+            HANDED[s % HANDED.len()].store(t0, Relaxed);
             note_sent(s);
         }
     }
@@ -398,6 +399,36 @@ static SENT: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 /// The lists of the submission with the stamps at `slot` were just sent.
 pub(crate) fn note_sent(slot: usize) {
     SENT[slot % SENT.len()].store(now(), Relaxed);
+}
+
+/// When the submission at each stamp slot was handed over by the line's thread to the one that sends
+/// (or began to be sent where there is no send thread), and when the send thread took it up (0: not
+/// known). With [`SENT`] they cut the card's idle stretch before that submission into its causes
+/// ([`idle_why`]).
+static HANDED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+static STARTED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+/// The stamp slot `slot` was given to a submission: what is noted of its past use goes.
+pub(crate) fn slot_given(slot: usize) {
+    HANDED[slot % HANDED.len()].store(0, Relaxed);
+    STARTED[slot % STARTED.len()].store(0, Relaxed);
+}
+
+/// The send thread took up the submission with the stamps at `slot`.
+pub(crate) fn note_started(slot: usize) {
+    STARTED[slot % STARTED.len()].store(now(), Relaxed);
+}
+
+/// When the title called ExecuteCommandLists, on any queue, the last 256 ([`now`]).
+static TITLE_CALLS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+static TITLE_CALLED: AtomicU64 = AtomicU64::new(0);
+
+/// The title called ExecuteCommandLists (on its thread, at the call): one clock read and a store.
+pub(crate) fn title_called() {
+    if on() {
+        let n = TITLE_CALLED.fetch_add(1, Relaxed) as usize;
+        TITLE_CALLS[n % TITLE_CALLS.len()].store(now(), Relaxed);
+    }
 }
 
 /// Presents so far, and the frames whose submissions carry stamps: one in `VICTORY_FLIGHT_CARD_EVERY`
@@ -491,6 +522,17 @@ pub(crate) fn part(label: u8, ns: u64) {
     PART_N[at].fetch_add(1, Relaxed);
 }
 static CARD_IDLE: AtomicU64 = AtomicU64::new(0);
+/// What each idle stretch of the direct queue waited for, in ticks, in the order of [`WHY_LABEL`].
+const WHY: usize = 6;
+const WHY_LABEL: [&str; WHY] = [
+    "the title had not called yet",
+    "ours before the hand-over",
+    "handed over, not taken up",
+    "the send thread's work and call",
+    "after the call returned",
+    "sent by another path",
+];
+static CARD_IDLE_WHY: [AtomicU64; WHY] = [const { AtomicU64::new(0) }; WHY];
 static CARD_LONGEST: AtomicU64 = AtomicU64::new(0);
 static CARD_SUBS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CARD_LOST: AtomicU64 = AtomicU64::new(0);
@@ -521,6 +563,7 @@ pub(crate) fn card(kind: u8, from: Option<u64>, to: u64, slot: u64) {
         // (A gap over 25 ms is the frames between two stamped ones, not idle time.)
         if last != 0 && t0 > last && (t0 - last) as f64 / hz_cached() < 0.025 {
             CARD_IDLE.fetch_add(t0 - last, Relaxed);
+            idle_why(last, t0, slot);
         }
     }
     let ring = card_ring(compute);
@@ -531,6 +574,42 @@ pub(crate) fn card(kind: u8, from: Option<u64>, to: u64, slot: u64) {
         dt: (dt >> 4).min(u64::from(u32::MAX)) as u32,
         kind: CARD,
     });
+}
+
+/// The card stood idle from `last` to `t0`, when the stamp at `slot` began to run: cut into what came
+/// between, in order. The title's first call of ExecuteCommandLists after `last` (and before the
+/// hand-over) ends "the title had not called yet": a submission standing in the line before the card
+/// went idle has none of it, so its wait is ours from the start. Then, for a submission the line handed
+/// to the send thread: the line's work and the lists' translation up to the hand-over, the hand-over
+/// until the send thread took it up, its work and the call until the lists were sent, and what is left
+/// to the stamp (queue waits, the driver). A submission sent by another path ([`K_SENDS`], [`K_FETCH`],
+/// no hand-over noted) has the rest in one. The stretches add up to the idle time; stamps without a
+/// hand-over time (diagnostics builds) end in the last. Read by the thread that reads the stamps.
+fn idle_why(last: u64, t0: u64, slot: u64) {
+    let i = slot as usize % SENT.len();
+    let (handed, started, sent) = (HANDED[i].load(Relaxed), STARTED[i].load(Relaxed), SENT[i].load(Relaxed));
+    let upto = if handed != 0 { handed } else { t0 };
+    let title = TITLE_CALLS
+        .iter()
+        .map(|c| c.load(Relaxed))
+        .filter(|&c| c >= last && c <= upto)
+        .min()
+        .unwrap_or(last);
+    let mut at = last;
+    let mut mark = |to: u64, why: usize| {
+        let to = to.clamp(at, t0);
+        CARD_IDLE_WHY[why].fetch_add(to - at, Relaxed);
+        at = to;
+    };
+    mark(title, 0);
+    if handed == 0 {
+        mark(t0, 5);
+        return;
+    }
+    mark(handed, 1);
+    mark(if started != 0 { started } else { handed }, 2);
+    mark(sent, 3);
+    mark(t0, 4);
 }
 
 // --- counters and the switches ---------------------------------------------------
@@ -643,6 +722,8 @@ struct Sec {
     kinds_ms: [f64; KINDS],
     dlss_ms: f64,
     idle_ms: f64,
+    /// [`idle_ms`] cut by [`WHY_LABEL`].
+    idle_why_ms: [f64; WHY],
     subs: f64,
     longest_ms: f64,
     lost: u64,
@@ -813,6 +894,7 @@ pub(crate) fn presented() {
     PART_N.iter().for_each(|n| n.store(0, Relaxed));
     let dlss_ms = parts[usize::from(P_DLSS)];
     let idle = ms(CARD_IDLE.swap(0, Relaxed)) / sampled;
+    let why = std::array::from_fn::<f64, WHY, _>(|k| ms(CARD_IDLE_WHY[k].swap(0, Relaxed)) / sampled);
     let subs = CARD_SUBS.swap(0, Relaxed) as f64 / sampled;
     let longest = ms(CARD_LONGEST.swap(0, Relaxed));
     let lost = CARD_LOST.swap(0, Relaxed);
@@ -846,7 +928,7 @@ pub(crate) fn presented() {
     }
     let card = if subs > 0.0 {
         format!(
-            "card {:.2} ms/frame ({:.1} submissions: {}), of which DLSS {dlss_ms:.2} ms ({dlss_n} timed) inside the title lists; in the list of our sends {:.2} ms (copies {:.2}, gather and pairs {:.2}, hashes {:.2}; the rest of its kind is waits before it and drains), in the present's list {:.2} ms (composite {:.2}, rest {:.2}); {idle:.2} ms/frame idle between sends, longest {longest:.2} ms, {lost} stamps lost",
+            "card {:.2} ms/frame ({:.1} submissions: {}), of which DLSS {dlss_ms:.2} ms ({dlss_n} timed) inside the title lists; in the list of our sends {:.2} ms (copies {:.2}, gather and pairs {:.2}, hashes {:.2}; the rest of its kind is waits before it and drains), in the present's list {:.2} ms (composite {:.2}, rest {:.2}); {idle:.2} ms/frame idle between sends ({}), longest {longest:.2} ms, {lost} stamps lost",
             busy[0] + busy[1],
             subs,
             kinds
@@ -862,6 +944,7 @@ pub(crate) fn presented() {
             parts[4] + parts[5],
             parts[4],
             parts[5],
+            WHY_LABEL.iter().zip(why).map(|(name, v)| format!("{name} {v:.2}")).collect::<Vec<_>>().join(", "),
         )
     } else {
         "card ? ms (no stamps read yet)".to_owned()
@@ -901,6 +984,7 @@ pub(crate) fn presented() {
         kinds_ms: kinds,
         dlss_ms,
         idle_ms: idle,
+        idle_why_ms: why,
         subs,
         longest_ms: longest,
         lost,
@@ -1104,13 +1188,19 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
         }
         write!(
             w,
-            "{{\"at_us\":{:.0},\"secs\":{:.2},\"frames\":{},\"card_ours_ms\":{:.3},\"card_compute_ms\":{:.3},\"idle_ms\":{:.3},\"card_kinds_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3}],\"dlss_ms\":{:.3},\"subs\":{:.2},\"longest_ms\":{:.2},\"lost\":{},\"events\":{:.1},\"counters\":{{",
+            "{{\"at_us\":{:.0},\"secs\":{:.2},\"frames\":{},\"card_ours_ms\":{:.3},\"card_compute_ms\":{:.3},\"idle_ms\":{:.3},\"idle_why_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],\"card_kinds_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3}],\"dlss_ms\":{:.3},\"subs\":{:.2},\"longest_ms\":{:.2},\"lost\":{},\"events\":{:.1},\"counters\":{{",
             sec.at_us,
             sec.secs,
             sec.frames,
             sec.busy_ms[0],
             sec.busy_ms[1],
             sec.idle_ms,
+            sec.idle_why_ms[0],
+            sec.idle_why_ms[1],
+            sec.idle_why_ms[2],
+            sec.idle_why_ms[3],
+            sec.idle_why_ms[4],
+            sec.idle_why_ms[5],
             sec.kinds_ms[0],
             sec.kinds_ms[1],
             sec.kinds_ms[2],
@@ -1357,6 +1447,35 @@ mod tests {
         println!(
             "flight: push {push_ns:.1} ns, a recorded span end {span_ns:.1} ns, a span too short to keep (open and close) {short_ns:.1} ns"
         );
+    }
+
+    /// The causes of an idle stretch add up to the stretch, whatever order the noted times come in.
+    #[test]
+    fn an_idle_stretch_is_cut_into_causes_that_add_up() {
+        let total = || CARD_IDLE_WHY.iter().map(|c| c.load(Relaxed)).sum::<u64>();
+        CARD_IDLE_WHY.iter().for_each(|c| c.store(0, Relaxed));
+        let slot = 7u64;
+        let i = slot as usize;
+        // title call 100 after the card went idle, handed over at 300, taken up at 350, sent at 500, stamp at 520
+        TITLE_CALLS[0].store(1_100, Relaxed);
+        HANDED[i].store(1_300, Relaxed);
+        STARTED[i].store(1_350, Relaxed);
+        SENT[i].store(1_500, Relaxed);
+        idle_why(1_000, 1_520, slot);
+        let cut: Vec<u64> = CARD_IDLE_WHY.iter().map(|c| c.swap(0, Relaxed)).collect();
+        assert_eq!(cut, vec![100, 200, 50, 150, 20, 0]);
+        // Times noted out of order (a stale slot): still within the stretch and adding up.
+        HANDED[i].store(9_000, Relaxed);
+        STARTED[i].store(10, Relaxed);
+        SENT[i].store(0, Relaxed);
+        idle_why(1_000, 1_520, slot);
+        assert_eq!(total(), 520);
+        CARD_IDLE_WHY.iter().for_each(|c| c.store(0, Relaxed));
+        // No hand-over noted: all of it after the title's call goes to the other paths.
+        HANDED[i].store(0, Relaxed);
+        idle_why(1_000, 1_520, slot);
+        assert_eq!(CARD_IDLE_WHY[5].swap(0, Relaxed), 420);
+        TITLE_CALLS[0].store(0, Relaxed);
     }
 
     fn span_end_forced(name: &'static str, began: u64) {

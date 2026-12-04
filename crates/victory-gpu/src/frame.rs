@@ -48,6 +48,14 @@ fn asked() -> Option<Duration> {
     })
 }
 
+/// The frame time the run aims at, in microseconds: the interval asked for
+/// with `VICTORY_FRAME_INTERVAL_MS` (the cap) when it is longer than a sixtieth
+/// of a second, else a sixtieth (no cap, or one above 60). The perf-drop line
+/// ([`crate::frames`]) measures against it.
+pub(crate) fn target_us() -> u64 {
+    asked().map_or(16_667, |d| (d.as_micros() as u64).max(16_667))
+}
+
 /// `16.667` → 16,667 us; 0 → zero; negative, more than a second or not a
 /// number → `None`.
 fn parse_ms(spec: &str) -> Option<Duration> {

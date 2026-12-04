@@ -217,6 +217,177 @@ pub fn flow(
     Ok(())
 }
 
+/// An upper look at how many of the title's unordered-access waits could go: for
+/// every wait between two commands that run shaders, whether the second touches
+/// anything the first (and the commands joined to it since the last kept wait)
+/// wrote, or writes what they read. What a command touches is read from the
+/// capture alone, as [`flow`] does: its root views and the heap slots that a root
+/// constant leads to (32 bytes a slot), `most` slots from each place, a
+/// unordered-access slot a write and a shader-resource or constant-buffer slot a
+/// read. A command with a root view of an address the capture does not know, a
+/// command with nothing it can resolve, and any copy, clear or resolve are taken as
+/// touching everything. Programs that choose their views by an index they compute
+/// reach more than the slots this sees, so the answer is a bound on what an exact
+/// scheme could drop, not a scheme.
+pub fn hazards(folder: &Path, most: u32, line: &mut dyn FnMut(&str)) -> Result<()> {
+    #[derive(Default, Clone)]
+    struct Reach {
+        read: std::collections::HashSet<u32>,
+        write: std::collections::HashSet<u32>,
+        blind: bool,
+    }
+    impl Reach {
+        fn meets(&self, next: &Reach) -> bool {
+            self.blind
+                || next.blind
+                || self.write.iter().any(|r| next.read.contains(r) || next.write.contains(r))
+                || self.read.iter().any(|r| next.write.contains(r))
+        }
+        fn join(&mut self, next: Reach) {
+            self.blind |= next.blind;
+            self.read.extend(next.read);
+            self.write.extend(next.write);
+        }
+    }
+    let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    let heaps: HashMap<u32, &wire::DescriptorHeap> = frame.descriptor_heaps.iter().map(|h| (h.id, h)).collect();
+    let mut late: HashMap<(u32, u32), Slot> = HashMap::new();
+    let (mut waits, mut kept, mut dropped, mut empty, mut blind_waits, mut tail) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut shaders = 0u32;
+    let mut blind_shaders = 0u32;
+    for s in &frame.submits {
+        for (heap, at, slot) in &s.views {
+            late.insert((*heap, *at), *slot);
+        }
+        let slot_at = |heap: u32, at: u32| -> Slot {
+            if let Some(s) = late.get(&(heap, at)) {
+                return *s;
+            }
+            let Some(h) = heaps.get(&heap) else {
+                return Slot::EMPTY;
+            };
+            let after = h.runs.partition_point(|r| r.0 <= at);
+            match after.checked_sub(1).map(|n| &h.runs[n]) {
+                Some((first, count, slot)) if at - first < *count => *slot,
+                _ => Slot::EMPTY,
+            }
+        };
+        for &l in s.lists.iter().filter(|&&l| l != MISSING) {
+            let mut heap = NONE;
+            let mut binds: BTreeMap<(bool, u32), (Vec<(u8, Va)>, Vec<u32>)> = BTreeMap::new();
+            // The commands joined since the last kept wait, and whether a wait stands before the next command.
+            let mut pending: Option<Reach> = None;
+            let mut wait_stands = false;
+            let mut waits_here = 0u32;
+            for c in Cmd::all(&frame.lists[l as usize].commands.0)? {
+                match &c {
+                    Cmd::Heaps { heaps } => heap = heaps.first().copied().unwrap_or(NONE),
+                    Cmd::RootSignature { graphics, .. } => binds.retain(|k, _| k.0 != *graphics),
+                    Cmd::RootView { graphics, kind, param, va } => {
+                        binds.insert((*graphics, *param), (vec![(*kind, va.clone())], Vec::new()));
+                    }
+                    Cmd::Constants { graphics, param, offset, values } => {
+                        let (_, all) = binds.entry((*graphics, *param)).or_default();
+                        let end = *offset as usize + values.len();
+                        if all.len() < end {
+                            all.resize(end, 0);
+                        }
+                        all[*offset as usize..end].copy_from_slice(values);
+                    }
+                    Cmd::Barriers { all } => {
+                        if all.iter().any(|b| matches!(b, wire::Barrier::Uav { .. })) {
+                            waits += 1;
+                            waits_here += 1;
+                            if wait_stands {
+                                empty += 1;
+                            }
+                            wait_stands = true;
+                        }
+                    }
+                    Cmd::EnhancedBarriers { groups } => {
+                        if groups.iter().any(|g| matches!(g, wire::EnhancedGroup::Global { .. })) {
+                            waits += 1;
+                            waits_here += 1;
+                            wait_stands = true;
+                        }
+                    }
+                    c if c.works() => {
+                        let mut r = Reach::default();
+                        if c.runs_shaders() {
+                            shaders += 1;
+                            for ((graphics, _), (views, words)) in &binds {
+                                let _ = graphics;
+                                for (kind, va) in views {
+                                    match va {
+                                        Va::At { res, .. } if *kind == 3 => {
+                                            r.write.insert(*res);
+                                        }
+                                        Va::At { res, .. } => {
+                                            r.read.insert(*res);
+                                        }
+                                        Va::Null {} => {}
+                                        Va::Unknown { .. } => r.blind = true,
+                                    }
+                                }
+                                for v in words {
+                                    if v & 31 != 0 || v >> 5 < 64 || heaps.get(&heap).is_none_or(|h| v >> 5 >= h.count) {
+                                        continue;
+                                    }
+                                    for m in 0..most {
+                                        let s = slot_at(heap, (v >> 5) + m);
+                                        match s.kind {
+                                            slot::UAV if s.res != NONE => {
+                                                r.write.insert(s.res);
+                                            }
+                                            slot::SRV | slot::CBV if s.res != NONE => {
+                                                r.read.insert(s.res);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            if let Cmd::Indirect { args, .. } = c {
+                                r.read.insert(*args);
+                            }
+                            if r.read.is_empty() && r.write.is_empty() {
+                                r.blind = true;
+                            }
+                            if r.blind {
+                                blind_shaders += 1;
+                            }
+                        } else {
+                            r.blind = true;
+                        }
+                        match pending.as_mut() {
+                            Some(p) if wait_stands => {
+                                if p.meets(&r) {
+                                    kept += 1;
+                                    blind_waits += u32::from(p.blind || r.blind);
+                                    *p = r;
+                                } else {
+                                    dropped += 1;
+                                    p.join(r);
+                                }
+                            }
+                            Some(p) => p.join(r),
+                            None => pending = Some(r),
+                        }
+                        wait_stands = false;
+                    }
+                    _ => {}
+                }
+            }
+            tail += u32::from(wait_stands);
+            let _ = waits_here;
+        }
+    }
+    line(&format!(
+        "{waits} waits (unordered-access barriers and global enhanced barriers), {shaders} shader commands ({blind_shaders} touching everything); of the waits with commands on both sides: {kept} kept, {dropped} could go (of the kept, {blind_waits} because a side touches everything); {empty} followed another wait with no command between; {tail} end a list"
+    ));
+    Ok(())
+}
+
 fn half(b: &[u8]) -> f32 {
     let h = u32::from(u16::from_le_bytes([b[0], b[1]]));
     small(h & 0x7fff, 10) * if h >> 15 == 1 { -1.0 } else { 1.0 }

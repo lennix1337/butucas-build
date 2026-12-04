@@ -135,6 +135,13 @@ pub(crate) enum C {
     WaitsSkippedAccess,
     WaitsSkippedQuiet,
     ClampWaitsSkipped,
+    /// Calls of groups that wait only for a render target pair, a render
+    /// target to unordered access move (both left out under
+    /// `VICTORY_GROUP_WAIT_SHAPES`), or a texture group of several barriers
+    /// each one of them (left out too).
+    WaitsShapeRtRt,
+    WaitsShapeRtUav,
+    WaitsShapeManyTextures,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1640,6 +1647,12 @@ pub(crate) fn log(frames: f64) {
         c[C::WaitsSkippedAccess as usize],
         c[C::WaitsSkippedQuiet as usize],
         c[C::ClampWaitsSkipped as usize]
+    );
+    tracing::info!(
+        "  waits by shape of the title's groups, per frame (counted when the call waits for nothing else): {:.1} render target to render target, {:.1} render target to unordered access (both left out with VICTORY_GROUP_WAIT_SHAPES), {:.1} texture groups of several barriers, each one of them (left out too)",
+        c[C::WaitsShapeRtRt as usize],
+        c[C::WaitsShapeRtUav as usize],
+        c[C::WaitsShapeManyTextures as usize]
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.

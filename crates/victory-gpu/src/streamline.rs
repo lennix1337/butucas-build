@@ -606,12 +606,13 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: a NUL-terminated message for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
-    // (Every plugin in the folder that was not asked for says so.)
-    let noise = text.contains("since it is was not requested by the host");
-    match kind {
-        abi::LOG_ERROR => tracing::error!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
-        abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
-        _ => tracing::debug!(target: "streamline", "{text}"),
+    // The one list of what Streamline says that is no fault (the plugin not asked for, its own
+    // reset of a timer, a backbuffer extent it fills in, the alignment of a clone), shared with
+    // the other frame generation path: what is not on it stays a warning.
+    match crate::fg_sl::told(kind, text) {
+        crate::fg_sl::Told::Error => tracing::error!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
+        crate::fg_sl::Told::Warn => tracing::warn!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
+        crate::fg_sl::Told::Debug => tracing::debug!(target: "streamline", "{text}"),
     }
 }
 
@@ -1697,7 +1698,16 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         calls.optimal.push((output, mode, size));
         size
     };
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+    // Smallest first, up to the first mode whose render size holds the title's: the larger modes
+    // are not asked for (the choice below is the smallest that holds, so they cannot change it).
+    let mut sizes: Vec<(u32, Option<[u32; 2]>)> = Vec::new();
+    for &m in &plan::MODES {
+        let size = optimal(&mut calls, m);
+        sizes.push((m, size));
+        if size.is_some_and(|s| s[0] >= camera.render[0] && s[1] >= camera.render[1] && s[0] <= output[0] && s[1] <= output[1]) {
+            break;
+        }
+    }
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
     let mode = plan::pick_mode(camera.render, output, optimal_of_mode)
         .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?;
@@ -2350,6 +2360,11 @@ unsafe extern "C" fn present_error(error: *const i32) {
     // SAFETY: the error for the call.
     let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
     once!(warn, hresult = format_args!("{:#x}", code as u32), "DLSS Frame Generation: a present failed");
+    // A removed or hung device is named at the first place that sees it, which is often this one
+    // (Streamline's own present thread), before any thread of ours finds it.
+    if matches!(code as u32, 0x887a0005 | 0x887a0006 | 0x887a0007 | 0x887a0020) {
+        crate::host::log_removal_context();
+    }
 }
 
 /// Frames shown for each one rendered with frame generation on, as asked at the start:

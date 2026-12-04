@@ -924,6 +924,16 @@ pub fn present(texture: &ID3D12Resource, state: D3D12_RESOURCE_STATES) {
     }
 }
 
+/// Starts the capture as the trigger file does: writes `go` in the recorder's folder
+/// (the present path looks for it every frame). Returns the folder the capture
+/// goes to, or `None` if the recorder is off or the file could not be written.
+/// Used by the perf-drop line (`VICTORY_RECORD_ON_DROP`). One capture per process.
+pub fn trigger() -> Option<PathBuf> {
+    let r = recorder()?;
+    std::fs::write(r.settings.folder.join("go"), b"perf drop").ok()?;
+    Some(r.folder.clone())
+}
+
 /// Where the capture is, once it is done.
 pub fn finished() -> Option<PathBuf> {
     let r = recorder()?;

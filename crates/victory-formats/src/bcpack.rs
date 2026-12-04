@@ -94,15 +94,7 @@ struct Bc7Ix {
 
 /// The format's constant tables.
 pub struct Tables {
-    freq: [[u32; BUCKETS]; MODELS],
-    /// Each bucket's first slot; 65536 past the model's last, and one more
-    /// 65536 at the end so a bucket always has a next start.
-    start: [[u32; BUCKETS + 1]; MODELS],
-    /// Per model, the bucket of the first slot of each 256-slot window: the
-    /// search for a slot's bucket starts there and seldom moves on.
-    bucket: Box<[[u8; 256]; MODELS]>,
-    /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
-    recip: [[u64; BUCKETS]; MODELS],
+    models: Box<[Model; MODELS]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -117,6 +109,35 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+}
+
+/// One model's decoding tables, kept together so a lane step touches one
+/// place (and a lane holds a reference to its model, no index).
+#[derive(Clone, Copy)]
+struct Model {
+    /// The first slot of buckets 1 to 9 (65536 past the model's last, so a
+    /// bucket always has a next start).
+    starts: [u32; BUCKETS],
+    /// The bucket of the first slot of each 256-slot window: the search for a
+    /// slot's bucket starts there and seldom moves on.
+    window: [u8; 256],
+    bucket: [Entry; 16],
+}
+
+/// What decoding a symbol needs of its bucket. Bucket 0 holds symbol 0, which
+/// owns slots 1 .. f[0] - 1 (slot 0 is never used): its entry has a zero
+/// reciprocal (the quotient is always 0), its frequency is f[0] - 1 and `adj` 1.
+/// Bucket b > 0 holds 2^(b-1) symbols of frequency f[b] from `start` on.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    start: u32,
+    freq: u32,
+    /// The first symbol of the bucket.
+    base: u32,
+    adj: u32,
+    /// ceil(2^32 / freq): exact division for the offsets inside a bucket
+    /// (offset and frequency are below 2^16).
+    recip: u64,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -167,7 +188,6 @@ impl Tables {
         let mut r = Reader(bytes);
         let mut freq = [[0u32; BUCKETS]; MODELS];
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
-        let mut bucket = Box::new([[0u8; 256]; MODELS]);
         let mut recip = [[0u64; BUCKETS]; MODELS];
         for m in 0..MODELS {
             for f in &mut freq[m] {
@@ -188,10 +208,6 @@ impl Tables {
                 return Err(Error("a model does not tile 65536"));
             }
             start[m][used..].fill(1 << 16);
-            for (window, b) in bucket[m].iter_mut().enumerate() {
-                let first = (window as u32) << 8;
-                *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
-            }
         }
         let rank1 = r.bytes();
         let rank3a = r.bytes();
@@ -271,11 +287,41 @@ impl Tables {
                 ix: r.bytes(),
             })
             .collect();
+        let models: Vec<Model> = (0..MODELS)
+            .map(|m| {
+                let mut model = Model {
+                    starts: start[m][1..].try_into().unwrap_or([0; BUCKETS]),
+                    window: std::array::from_fn(|w| {
+                        let first = (w as u32) << 8;
+                        start[m][1..].iter().filter(|&&s| s <= first).count() as u8
+                    }),
+                    bucket: [Entry::default(); 16],
+                };
+                for b in 0..m / 16 + 2 {
+                    model.bucket[b] = if b == 0 {
+                        Entry {
+                            start: 0,
+                            freq: freq[m][0] - 1,
+                            base: 0,
+                            adj: 1,
+                            recip: 0,
+                        }
+                    } else {
+                        Entry {
+                            start: start[m][b],
+                            freq: freq[m][b],
+                            base: 1 << (b - 1),
+                            adj: 0,
+                            recip: recip[m][b],
+                        }
+                    };
+                }
+                model
+            })
+            .collect();
+        let models: Box<[Model; MODELS]> = models.into_boxed_slice().try_into().map_err(|_| Error("model count"))?;
         Ok(Tables {
-            freq,
-            start,
-            bucket,
-            recip,
+            models,
             rank1,
             rank3a,
             rank3c,
@@ -336,15 +382,15 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
 
 // Lanes.
 
-#[derive(Clone, Copy, Default)]
-struct Lane {
+#[derive(Clone, Copy)]
+struct Lane<'t> {
     /// Symbol bits - 1 at the full alphabet.
     width: u8,
     /// 0 header, 1 length (low byte), 2 length high byte, 3 payload.
     phase: u8,
     long: bool,
     reset: bool,
-    model: u8,
+    model: &'t Model,
     need: bool,
     latch: Option<u8>,
     out: Option<u8>,
@@ -353,20 +399,38 @@ struct Lane {
     left: u32,
 }
 
-impl Lane {
+impl<'t> Lane<'t> {
+    fn new(width: u8, model: &'t Model) -> Self {
+        Lane {
+            width,
+            phase: 0,
+            long: false,
+            reset: false,
+            model,
+            need: true,
+            latch: None,
+            out: None,
+            stalled: false,
+            x: 0,
+            left: 0,
+        }
+    }
+
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
+    #[inline(always)]
+    fn step(&mut self, t: &'t Tables) {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else {
-                return Ok(());
+                return;
             };
             self.need = true;
             match self.phase {
                 0 => {
                     // The top two bits shrink the alphabet; width >= 3.
                     let group = self.width - (b >> 6);
-                    self.model = group * 16 + (b & 15);
+                    // group <= 7, so the index is below 128 (the mask only tells the compiler).
+                    self.model = &t.models[usize::from(group * 16 + (b & 15)) & (MODELS - 1)];
                     self.reset = b & 0x10 != 0;
                     self.long = b & 0x20 != 0;
                     self.left = 0;
@@ -385,7 +449,7 @@ impl Lane {
                     self.phase = 3;
                 }
             }
-            return Ok(());
+            return;
         }
         let mut x = self.x;
         if x < LOW
@@ -396,24 +460,16 @@ impl Lane {
         }
         self.need = self.left != 0 && self.latch.is_none();
         if x > LOW {
-            let freq = &t.freq[usize::from(self.model)];
-            let start = &t.start[usize::from(self.model)];
+            let m = self.model;
             let slot = x & 0xffff;
-            // The bucket: starts are ascending, and 65536 past the model's last.
-            let b = bucket_of(t, self.model, slot);
-            // Bucket 0 holds symbol 0, which owns slots 1 .. f[0] - 1 (slot 0
-            // is never used). Bucket b > 0 holds 2^(b-1) symbols of frequency
-            // f[b] from start[b] on; offset and frequency are below 2^16, where
-            // the reciprocal divides exactly.
-            let (sym, f, rem) = if b == 0 {
-                (0, freq[0] - 1, slot.wrapping_sub(1))
-            } else {
-                let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
-                ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
-            };
-            self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
-            self.out = Some(sym as u8);
+            // The bucket: the last whose start is at or below the slot; later
+            // buckets that start inside the window are stepped over.
+            let e = &m.bucket[bucket_of(m, slot) & 15];
+            let offset = slot - e.start;
+            let q = ((u64::from(offset) * e.recip) >> 32) as u32;
+            let rem = offset.wrapping_sub(e.adj).wrapping_sub(q.wrapping_mul(e.freq));
+            self.x = (x >> 16).wrapping_mul(e.freq).wrapping_add(rem);
+            self.out = Some((e.base + q) as u8);
         } else if self.left != 0 {
             // At exactly 2^24 the lane neither reads nor decodes again; only a
             // lane that has delivered its symbols may end up there.
@@ -426,18 +482,16 @@ impl Lane {
                 self.x = 0;
             }
         }
-        Ok(())
     }
 }
 
 /// The bucket holding `slot` (below 65536): the last whose start is at or
 /// below it. The window table gives the bucket of the window's first slot;
 /// later buckets that start inside the window are stepped over.
-#[inline]
-fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
-    let start = &t.start[usize::from(model)];
-    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
-    while start[b + 1] <= slot {
+#[inline(always)]
+fn bucket_of(m: &Model, slot: u32) -> usize {
+    let mut b = usize::from(m.window[(slot >> 8) as usize]);
+    while m.starts[b] <= slot {
         b += 1;
     }
     b
@@ -447,9 +501,14 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
 /// of `widths.len() * per` symbols per block), taking input from `fetch`
 /// (given the lane that takes the byte) in the order of the schedule: each
 /// round the lanes step in order and take at most 8 bytes between them.
-// shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
-// on one core); if texture streaming needs more, run the schedule only to
-// split the input per lane and decode the lanes apart.
+// shortcut: one lane step at a time; if texture streaming needs more, run the
+// schedule only to split the input per lane and decode the lanes apart.
+// Measured offline on one core (x86-64-v3, 295 recorded streams, output MB/s,
+// before -> after the model/bucket tables were merged into one record per
+// model, the bucket search made free of the b == 0 branch, and the source read
+// by index): BC1 102 -> 133, BC2 70 -> 85, BC3 107 -> 138, BC4 109 -> 135,
+// BC5 114 -> 144, BC6 44 -> 53, BC7 50 -> 61. The lane stage is 75-85 % of a
+// decode; zlib over the packed bytes (about 650 MB/s) is the rest of a request.
 fn lanes(
     t: &Tables,
     widths: &[u8],
@@ -458,11 +517,10 @@ fn lanes(
     mut fetch: impl FnMut(usize) -> Option<u8>,
     records: &mut [u8],
 ) -> Result<(), Error> {
-    let mut lanes = [Lane::default(); 16];
+    let mut lanes = [Lane::new(0, &t.models[0]); 16];
     let lanes = &mut lanes[..widths.len()];
     for (lane, &width) in lanes.iter_mut().zip(widths) {
         lane.width = width;
-        lane.need = true;
     }
     let stride = widths.len() * per;
     let full = (1u32 << widths.len()) - 1;
@@ -475,7 +533,7 @@ fn lanes(
             let bit = 1 << j;
             let before = taken;
             if !lane.stalled {
-                lane.step(t)?;
+                lane.step(t);
             }
             let waiting = lane.out.is_some() && done & bit != 0;
             if lane.need && !waiting && taken < ROUND_BYTES {
@@ -513,7 +571,7 @@ fn lanes(
     Ok(())
 }
 
-// Blocks.
+// Blocks.// Blocks.
 
 /// The record's endpoint and index references.
 fn references(s: &[u8], paired: bool) -> (usize, usize) {
@@ -528,8 +586,21 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
 
 /// Two 4-bit symbols, the first on the even bits.
 fn interleave(a: u8, b: u8) -> u8 {
-    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
-    spread(a) | spread(b) << 1
+    /// A nibble's bits moved to the even bit places.
+    const SPREAD: [u8; 16] = {
+        let mut t = [0u8; 16];
+        let mut v = 0;
+        while v < 16 {
+            let mut k = 0;
+            while k < 4 {
+                t[v] |= ((v >> k & 1) << (2 * k)) as u8;
+                k += 1;
+            }
+            v += 1;
+        }
+        t
+    };
+    SPREAD[usize::from(a & 15)] | SPREAD[usize::from(b & 15)] << 1
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
@@ -750,9 +821,29 @@ fn bc5_pack(v: &Plain, out: &mut [u8]) {
 
 /// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
 fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
-    let half = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
-    let z = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
-    let (even, odd) = (z(half(b)), z(half(b >> 1)));
+    /// Per byte: the zigzag residuals of its even bits and of its odd bits.
+    const PAIRS: [[i16; 2]; 256] = {
+        const fn half(v: u8) -> u8 {
+            let mut acc = 0u8;
+            let mut k = 0;
+            while k < 4 {
+                acc |= (v >> (2 * k) & 1) << k;
+                k += 1;
+            }
+            acc
+        }
+        const fn z(u: u8) -> i16 {
+            (u >> 1) as i16 ^ -((u & 1) as i16)
+        }
+        let mut t = [[0i16; 2]; 256];
+        let mut b = 0;
+        while b < 256 {
+            t[b] = [z(half(b as u8)), z(half(b as u8 >> 1))];
+            b += 1;
+        }
+        t
+    };
+    let [even, odd] = PAIRS[usize::from(b)];
     if odd_first { [odd, even] } else { [even, odd] }
 }
 
@@ -1274,7 +1365,7 @@ mod tests {
     #[test]
     fn the_shipped_tables_parse() {
         if let Some(t) = shipped() {
-            assert_eq!(t.start.len(), MODELS);
+            assert_eq!(t.models.len(), MODELS);
         }
     }
 
@@ -1661,11 +1752,11 @@ mod tests {
         }
         for t in shipped().into_iter().chain([Tables::parse(&tables()).unwrap(), Tables::parse(&narrow).unwrap()]) {
             for model in 0..MODELS as u8 {
-                let start = &t.start[usize::from(model)];
+                let m = &t.models[usize::from(model)];
                 for slot in 0..1u32 << 16 {
-                    let scan = start[1..].iter().filter(|&&s| s <= slot).count();
+                    let scan = m.starts.iter().filter(|&&s| s <= slot).count();
                     assert_eq!(
-                        bucket_of(&t, model, slot),
+                        bucket_of(m, slot),
                         scan,
                         "model {model} slot {slot}"
                     );
@@ -1677,7 +1768,9 @@ mod tests {
     /// One rANS decode as first written: scan for the bucket, divide for the
     /// symbol, rebuild its frequency and start from the symbol.
     fn reference_decode(t: &Tables, model: u8, x: u32) -> (u8, u32) {
-        let (freq, start) = (&t.freq[usize::from(model)], &t.start[usize::from(model)]);
+        let m = &t.models[usize::from(model)];
+        let freq: [u32; BUCKETS] = std::array::from_fn(|b| m.bucket[b].freq + u32::from(b == 0));
+        let start: [u32; BUCKETS + 1] = std::array::from_fn(|b| if b == 0 { 0 } else { m.starts[b - 1] });
         let slot = x & 0xffff;
         let b = start[1..BUCKETS].iter().filter(|&&s| s <= slot).count();
         let sym = match b {
@@ -1713,14 +1806,12 @@ mod tests {
                         if x <= LOW {
                             continue;
                         }
-                        let mut lane = Lane {
-                            phase: 3,
-                            model,
-                            x,
-                            left: 1,
-                            ..Default::default()
-                        };
-                        lane.step(&t).unwrap();
+                        let mut lane = Lane::new(0, &t.models[usize::from(model)]);
+                        lane.need = false;
+                        lane.phase = 3;
+                        lane.x = x;
+                        lane.left = 1;
+                        lane.step(&t);
                         let (sym, next) = reference_decode(&t, model, x);
                         assert_eq!(
                             (lane.out, lane.x),

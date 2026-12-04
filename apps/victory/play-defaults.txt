@@ -86,6 +86,14 @@ VICTORY_SCRATCH_BAR_MB=1024
 # The stand-in for the traced bounce light at 1.5 of its estimate: at 0.8 the sunset cell's walls, bunk and posters stayed
 # near black against the console's picture; at 1.5 they show (amb-a15 against lt-play, same scene, same 33 ms p50).
 VICTORY_AMBIENT=1.5
+# Without rays the title's reflection miss program writes the sky's light (10 to 30 against 0.01 to 0.3 in a room) for every
+# reflection ray that found nothing: noisy white floors, glass and halos round bright doors indoors (docs/interior-light.md,
+# steps 1 and 2; VICTORY_REFLECT_FIX=1 below runs those passes since 28/11, and the launcher never set the stand-in for them).
+# The stand-in puts the room's light along the reflected direction; the bound holds a variant with no depth, and the glass
+# layer, to 3 times the room's mean. Outdoors the room's mean is near the sky's, so little changes. Not run in the game yet.
+VICTORY_AMBIENT_SPECULAR=1
+VICTORY_AMBIENT_SPECULAR_NODEPTH=1
+VICTORY_AMBIENT_SPECULAR_ALPHA=2
 # Pipelines left out (pipeline/make.rs leave_out; F1 menu): without VICTORY_LEAVE_OUT the list is the title's facts' leave_out (a decal heap's defrag and a heat haze pass).
 # Ray tracing off by default: the title's own builder and traversal (docs/fork-ray-tracing.md) make the stand-in light above step
 # aside, and the cell came out dark with it (runs air15, fg1: dark; kemset-dlss, nowait-fg with the builder off: lit, 38.6 ms p50,
@@ -124,14 +132,10 @@ VICTORY_LOOP_LANE_EXIT=1
 # 28.7 -> 24.7 on the street (fl3/fl5-1203, picture checked).
 VICTORY_STORE_MARKS_TYPED=1
 VICTORY_STORE_MARKS_NARROW=1
-VICTORY_CLAMP_GONE=1
 VICTORY_SWEEP_WORKER=1
-# The title's naming of an argument copy holds for later lists too: 1706 of 3961 executions read straight, no hang
-# (fl7-1203); marks of computed-index views: whole compares 5134 -> 314 a frame, CHECK 0.00.
-VICTORY_CLAMP_CARRY=1
-# A record inside an address range the title barred for indirect reads is read where it lies: all 3946 executions
-# straight, card busy p50 17.07 -> 16.55 (pm1-1203, picture checked).
-VICTORY_CLAMP_RANGE=1
+# marks of computed-index views: whole compares 5134 -> 314 a frame, CHECK 0.00.
+# VICTORY_CLAMP_GONE, _CARRY and _RANGE (argument clamps skipped on the title's naming) are off: the 4/12 in-run A/B
+# (spinab2-1204-0010) ended in a card stall right after a phase with them, and the owner's two device removals ran with all three on.
 # The present clears only the bars beside the picture; same picture (cl2-1203).
 VICTORY_PRESENT_LEAN=1
 # R2's chunk area in CPU-visible card memory, the title's tables in a ring of PC memory in front of it, R3 and R4
@@ -156,6 +160,8 @@ VICTORY_TABLE_WORDS_REUSE=1
 VICTORY_NO_DEAD_TWINS=1
 # Remember LOOSE_READ_FIRST hits in LOOSE_FOUND and key sized loose asks in unregistered 1 MiB cells by loose window (sxab1-1203: p50 -0.21 at 2.7 sigma, mean -0.24 at 2.7 sigma, p95 -0.48, list -0.83 at 2.4 sigma, ours -0.41 at 2.3 sigma, CPU -1.57 ms, 78-81 pairs).
 VICTORY_LOOSE_CACHE=1
+# A buffer ask in 1 MiB cells that never held a buffer skips the buffer-map walk (sn1-1203: p95 -0.58 at 2.3 sigma, mean -0.09, ours -0.24 at 2.9 sigma, 85 pairs). Needs FOUND_KEEP.
+VICTORY_LOOSE_SKIP_WALK=1
 # Two card arenas over R2 and R3/R4 but the pools and blocks the title's CPU reads: asked bytes -70%, submit chain
 # -1 ms, screen p50/p95 -0.5/-0.8 in two pairs (wd2/bw0, wd3/bw1-1203); no hitch after the load fix (wd4).
 VICTORY_NATIVE_R2_LAYOUT=wide
@@ -375,3 +381,5 @@ VICTORY_REFRESH_SET=1
 VICTORY_TITLE_WRITE_RANGE=1
 VICTORY_UNDER_PARTS=1
 VICTORY_SEND_THREAD=1
+# Walk multi-texture enhanced barrier groups at 64-byte stride and elide global UAV drains on non-UAV texture transitions (f23ab3-1204-1010, 54 spinning pairs: mean -0.33, p50 -0.15, p90 -0.40, p95 -0.70, p99 -2.20 ms, 0 crashes, 0 freezes).
+VICTORY_ENHANCED_TEX_CLEAN=1

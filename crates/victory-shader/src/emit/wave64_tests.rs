@@ -144,6 +144,7 @@ fn lowered_counted(
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
+        table_cbvs: lowered.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
     })
@@ -320,6 +321,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
+        table_cbvs: lowered.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
     };
@@ -815,6 +817,7 @@ fn lowered_with_wave(
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
+        table_cbvs: lowered.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
     };

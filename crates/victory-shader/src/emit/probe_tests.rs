@@ -33,6 +33,7 @@ fn probe() {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            table_cbvs: Vec::new(),
             root_indexed_views: Vec::new(),
             table_reads: Vec::new(),
         };

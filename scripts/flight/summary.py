@@ -48,6 +48,8 @@ def window_stats(other, threads, spans, marks, t0, t1):
     nf = sum(s["frames"] for s in secs) or frames
     card = sum((s["card_ours_ms"] + s["card_compute_ms"]) * s["frames"] for s in secs) / nf if nf else 0.0
     idle = sum(s["idle_ms"] * s["frames"] for s in secs) / nf if nf else 0.0
+    # the card's idle time by cause (dumps from 4/12 on; older ones have none)
+    why = [sum(s.get("idle_why_ms", [0] * 6)[k] * s["frames"] for s in secs) / nf if nf else 0.0 for k in range(6)]
     counters = collections.Counter()
     for s in secs:
         for k, (n, v) in s["counters"].items():
@@ -60,7 +62,7 @@ def window_stats(other, threads, spans, marks, t0, t1):
         for a, d, name in items:
             if t0 <= a < t1:
                 byname[(threads.get(tid, str(tid)), name)] += d
-    return dict(frames=nf, wall=(sec_total or (t1 - t0)), card=card, idle=idle, counters=counters, busy=busy, byname=byname)
+    return dict(frames=nf, wall=(sec_total or (t1 - t0)), card=card, idle=idle, why=why, counters=counters, busy=busy, byname=byname)
 
 
 def main():
@@ -105,6 +107,9 @@ def main():
     last = other["seconds"][-1]["at_us"] / 1e6 if other["seconds"] else 0
     W = window_stats(other, threads, spans, marks, t0, min(t1, last + 2))
     nf = max(W["frames"], 1)
+    if any(W["why"]):
+        labels = ["title had not called", "ours before the hand-over", "handed over, not taken up", "send thread work and call", "after the call", "other paths"]
+        print("\ncard idle between sends, ms/frame by cause: " + ", ".join(f"{n} {v:.2f}" for n, v in zip(labels, W["why"])))
     print("\nthreads: busy ms/frame (union of spans), by thread in the window:")
     for name, v in sorted(W["busy"].items(), key=lambda kv: -kv[1])[: a.top]:
         print(f"  {name:40s} {v * 1e3 / nf:7.2f}")

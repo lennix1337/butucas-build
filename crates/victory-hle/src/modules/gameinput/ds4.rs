@@ -6,11 +6,19 @@
 //! gone. The prompts show PlayStation buttons while a Sony pad was the
 //! last device used (`Host::sony`).
 //!
-//! shortcut: no rumble and no light bar (output report 0x05), no Bluetooth
-//! for the DualShock 4 (report 0x11, two bytes further on). The DualSense
-//! is decoded from the layout Sony's reports are documented with and has
-//! not been tried on a pad here: its Bluetooth report 0x31 is read, and its
-//! short Bluetooth report 0x01 as the DualShock 4's.
+//! On Bluetooth the DualShock 4 sends report 0x11, its data two bytes
+//! further on; until the pad is asked for its feature report 0x02 it sends
+//! the short report 0x01 instead (no triggers' analog range worth trusting,
+//! no rumble), so the feature report is read once at the open. The
+//! title's vibration reaches the pad as output report 0x05 (USB) or 0x11
+//! with a CRC-32 (Bluetooth), see [`Reader::rumble`].
+//!
+//! shortcut: no light bar (the title never sets a colour: the pad keeps its
+//! own). The DualSense is decoded from the layout Sony's reports are
+//! documented with and has not been tried on a pad here: its Bluetooth
+//! report 0x31 is read, and its short Bluetooth report 0x01 as the DualShock
+//! 4's. None of this was tried on a pad: the layouts are Sony's, as the
+//! open drivers for the pad document them.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,13 +27,17 @@ use super::*;
 
 /// Sony's vendor number and the DualShock 4's products: first model, second
 /// model, the wireless adapter.
-const VENDOR: &str = "vid_054c";
-const PRODUCTS: [&str; 3] = ["pid_05c4", "pid_09cc", "pid_0ba0"];
+const VENDOR: u16 = 0x054c;
+const PRODUCTS: [u16; 3] = [0x05c4, 0x09cc, 0x0ba0];
 /// The DualSense and the DualSense Edge.
-const DUALSENSE: [&str; 2] = ["pid_0ce6", "pid_0df2"];
-/// Input reports on USB.
+const DUALSENSE: [u16; 2] = [0x0ce6, 0x0df2];
+/// Input reports: the full one on USB, the one of Bluetooth (its data two
+/// bytes on).
 const REPORT_ID: u8 = 0x01;
+const REPORT_ID_BLUETOOTH: u8 = 0x11;
 const REPORT_LEN: usize = 64;
+/// The bluetooth HID service in a device path.
+const BLUETOOTH_HID: &str = "00001124-0000-1000-8000-00805f9b34fb";
 /// How long to wait before looking for a pad again.
 const RESCAN: Duration = Duration::from_secs(1);
 
@@ -33,7 +45,7 @@ const RESCAN: Duration = Duration::from_secs(1);
 /// (byte, bit, console button). Cross, circle, square and triangle stand
 /// where A, B, X and Y do on a console pad; the touchpad's click is View, as
 /// Share is.
-const BUTTONS: [(usize, u8, u32); 11] = [
+const BUTTONS: [(usize, u8, u32); 12] = [
     (5, 0x10, X), // square
     (5, 0x20, A), // cross
     (5, 0x40, B), // circle
@@ -44,6 +56,7 @@ const BUTTONS: [(usize, u8, u32); 11] = [
     (6, 0x20, MENU), // options
     (6, 0x40, LEFT_STICK),
     (6, 0x80, RIGHT_STICK),
+    (7, 0x01, MENU), // PS button, as the DualSense's
     (7, 0x02, VIEW), // touchpad click
 ];
 
@@ -60,10 +73,21 @@ const HAT: [u32; 8] = [
     UP | LEFT,
 ];
 
-/// One USB input report as a console pad, `None` for another report.
+/// One input report as a console pad, `None` for another report: 0x01 (USB,
+/// and the short one of Bluetooth: the same first ten bytes) or 0x11
+/// (Bluetooth: the same layout from byte 2 on).
 /// Sticks: 0 is left and up, 255 right and down, 128 the middle.
 pub(super) fn decode(report: &[u8]) -> Option<PadState> {
-    if report.len() < 10 || report[0] != REPORT_ID {
+    match *report.first()? {
+        REPORT_ID => decode_body(report),
+        REPORT_ID_BLUETOOTH => decode_body(report.get(2..)?),
+        _ => None,
+    }
+}
+
+/// A USB-layout report (its id, or the two bytes standing in its place).
+fn decode_body(report: &[u8]) -> Option<PadState> {
+    if report.len() < 10 {
         return None;
     }
     let axis = |v: u8| ((f32::from(v) - 128.0) / 127.0).clamp(-1.0, 1.0);
@@ -83,21 +107,43 @@ pub(super) fn decode(report: &[u8]) -> Option<PadState> {
     })
 }
 
+/// The vendor and product of a HID interface path: `vid_054c&pid_09cc` on
+/// USB, `vid&0002054c_pid&09cc` on Bluetooth (the vendor there carries its
+/// source in the high half).
+fn ids(path: &str) -> Option<(u16, u16)> {
+    let path = path.to_ascii_lowercase();
+    let field = |name: &str| {
+        let at = path.find(&format!("{name}_")).or_else(|| path.find(&format!("{name}&")))?;
+        let hex: String = path[at + 4..].chars().take_while(char::is_ascii_hexdigit).collect();
+        u32::from_str_radix(&hex, 16).ok().map(|v| (v & 0xFFFF) as u16)
+    };
+    Some((field("vid")?, field("pid")?))
+}
+
 /// Whether a HID interface path names a DualShock 4.
 fn is_ds4(path: &str) -> bool {
-    let path = path.to_ascii_lowercase();
-    path.contains(VENDOR) && PRODUCTS.iter().any(|p| path.contains(p))
+    ids(path).is_some_and(|(vid, pid)| vid == VENDOR && PRODUCTS.contains(&pid))
 }
 
 /// Whether a HID interface path names a DualSense.
 fn is_dualsense(path: &str) -> bool {
-    let path = path.to_ascii_lowercase();
-    path.contains(VENDOR) && DUALSENSE.iter().any(|p| path.contains(p))
+    ids(path).is_some_and(|(vid, pid)| vid == VENDOR && DUALSENSE.contains(&pid))
+}
+
+/// Whether a HID interface path is a pad over Bluetooth.
+fn is_bluetooth(path: &str) -> bool {
+    path.to_ascii_lowercase().contains(BLUETOOTH_HID)
 }
 
 /// Whether a HID interface path names a Sony pad this module reads.
 fn is_sony_pad(path: &str) -> bool {
     is_ds4(path) || is_dualsense(path)
+}
+
+/// Whether Windows has a connected Sony gamepad. Only enumerates interfaces:
+/// no pad is opened and no second input polling thread is started.
+pub(super) fn present() -> bool {
+    windows::find(is_sony_pad).is_some()
 }
 
 /// A DualSense's input report as a console pad, `None` for another report:
@@ -151,31 +197,96 @@ fn decode_for(dualsense: bool, report: &[u8]) -> Option<PadState> {
     if dualsense { decode_dualsense(report) } else { decode(report) }
 }
 
+/// CRC-32 (the zip one) of `parts` one after another: what the DualShock 4
+/// checks its Bluetooth output reports with.
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in parts.iter().copied().flatten() {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+/// The output report that sets the DualShock 4's two motors, `low` the big
+/// one on the left and `high` the small one on the right (the title's
+/// levels, 0 to 65535). Only the rumble flag is set: the light bar and the
+/// rest of the pad are left as they are. Layout as the open drivers for the
+/// pad have it: 0x05 of 32 bytes on USB (flags in byte 1, motors in 4 and
+/// 5); 0x11 of 78 bytes on Bluetooth (flags in 3, motors in 6 and 7, the
+/// CRC-32 of 0xA2 and the first 74 bytes in the last four).
+fn output_report(bluetooth: bool, low: u16, high: u16) -> Vec<u8> {
+    let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
+    if !bluetooth {
+        let mut report = vec![0u8; 32];
+        report[0] = 0x05;
+        report[1] = 0x01;
+        report[4] = high;
+        report[5] = low;
+        return report;
+    }
+    let mut report = vec![0u8; 78];
+    report[0] = 0x11;
+    report[1] = 0xC0; // HID report, with a CRC
+    report[2] = 0xA0;
+    report[3] = 0x01;
+    report[6] = high;
+    report[7] = low;
+    let crc = crc32(&[&[0xA2], &report[..74]]);
+    report[74..].copy_from_slice(&crc.to_le_bytes());
+    report
+}
+
+/// Where to write the pad's output reports, set while it is connected.
+#[derive(Clone)]
+struct Output {
+    path: String,
+    bluetooth: bool,
+}
+
 /// The latest state of a connected DualShock 4, kept by its thread.
 pub(super) struct Reader {
     latest: Arc<Mutex<Option<PadState>>>,
+    /// The last motor levels sent to the writer thread (8 bits each).
+    last: Mutex<(u8, u8)>,
+    motors: std::sync::mpsc::Sender<(u16, u16)>,
 }
 
 impl Reader {
-    /// Starts the thread that looks for a pad and reads it.
+    /// Starts the thread that looks for a pad and reads it, and the one that
+    /// writes its motors (a write can wait on Bluetooth: not on the title's
+    /// thread).
     pub(super) fn start() -> Reader {
         let latest = Arc::new(Mutex::new(None));
         let shared = Arc::clone(&latest);
+        let output: Arc<Mutex<Option<Output>>> = Arc::default();
+        let current = Arc::clone(&output);
         let spawned = std::thread::Builder::new()
             .name("victory dualshock 4".into())
             .spawn(move || {
+                let mut failed = String::new();
                 loop {
                     if let Some(path) = windows::find(is_sony_pad) {
                         let dualsense = is_dualsense(&path);
-                        tracing::info!(%path, dualsense, "Sony pad connected");
-                        windows::read(&path, |report| {
+                        let bluetooth = is_bluetooth(&path);
+                        tracing::info!(%path, dualsense, bluetooth, "Sony pad connected");
+                        *lock(&current) = (!dualsense).then(|| Output { path: path.clone(), bluetooth });
+                        let opened = windows::read(&path, bluetooth && !dualsense, failed != path, |report| {
                             if let Some(pad) = decode_for(dualsense, report) {
                                 *lock(&shared) = Some(pad);
                             }
                             true
                         });
+                        // A pad another program keeps to itself (a remapper
+                        // hiding it) fails the same way each second: said once.
+                        failed = if opened { String::new() } else { path };
+                        *lock(&current) = None;
                         *lock(&shared) = None;
-                        tracing::info!("Sony pad disconnected");
+                        if opened {
+                            tracing::info!("Sony pad disconnected");
+                        }
                     }
                     std::thread::sleep(RESCAN);
                 }
@@ -183,12 +294,45 @@ impl Reader {
         if let Err(error) = spawned {
             tracing::warn!(%error, id = "E-HLE-GAMEINPUT-DS4-DUALSHOCK-4-THREAD", "no DualShock 4 thread");
         }
-        Reader { latest }
+        let (motors, levels) = std::sync::mpsc::channel::<(u16, u16)>();
+        let writer = std::thread::Builder::new()
+            .name("victory dualshock 4 motors".into())
+            .spawn(move || {
+                while let Ok(mut levels_now) = levels.recv() {
+                    // Only the latest level matters.
+                    while let Ok(newer) = levels.try_recv() {
+                        levels_now = newer;
+                    }
+                    let out = lock(&output).clone();
+                    if let Some(out) = out {
+                        windows::write(&out.path, &output_report(out.bluetooth, levels_now.0, levels_now.1));
+                    }
+                    // At most about a hundred reports a second to the pad.
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+        if let Err(error) = writer {
+            tracing::warn!(%error, id = "E-HLE-GAMEINPUT-DS4-DUALSHOCK-4-THREAD", "no DualShock 4 thread");
+        }
+        Reader { latest, last: Mutex::new((0, 0)), motors }
     }
 
     /// The pad as it was last read; `None` while none is connected.
     pub(super) fn pad(&self) -> Option<PadState> {
         *lock(&self.latest)
+    }
+
+    /// Sets the motors of a connected DualShock 4 (a DualSense has none here):
+    /// `low` the big one, `high` the small one. Sent only when a level
+    /// changed at the pad's 8 bits; the pad keeps it until the next report.
+    pub(super) fn rumble(&self, low: u16, high: u16) {
+        let now = ((low >> 8) as u8, (high >> 8) as u8);
+        let mut last = lock(&self.last);
+        if *last != now {
+            *last = now;
+            // A closed channel means the writer thread never started.
+            let _ = self.motors.send((low, high));
+        }
     }
 }
 
@@ -198,9 +342,15 @@ mod windows {
         CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW,
         CM_Get_Device_Interface_ListW, CR_SUCCESS,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+        HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetFeature,
+        HidD_GetPreparsedData, HidP_GetCaps,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
     };
     use windows_sys::core::GUID;
 
@@ -243,15 +393,14 @@ mod windows {
             .find(|p| wanted(p))
     }
 
-    /// Reads input reports from the interface at `path` while `each` says
-    /// so and the reads work (they fail once the pad is unplugged).
-    pub(super) fn read(path: &str, mut each: impl FnMut(&[u8]) -> bool) {
+    /// Opens the interface at `path`; its handle is closed by the caller.
+    fn open(path: &str, access: u32) -> Option<HANDLE> {
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
-        // SAFETY: a 0-ended path; the handle is closed below.
+        // SAFETY: a 0-ended path.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_READ,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -259,26 +408,83 @@ mod windows {
                 std::ptr::null_mut(),
             )
         };
-        if handle == INVALID_HANDLE_VALUE {
-            tracing::warn!(error = %std::io::Error::last_os_error(), id = "E-HLE-GAMEINPUT-DS4-SONY-PAD-OPENED", "Sony pad not opened");
-            return;
+        (handle != INVALID_HANDLE_VALUE).then_some(handle)
+    }
+
+    /// The input and feature report sizes the device declares (a read must
+    /// be at least as long as its input report: 78 or more over Bluetooth).
+    fn sizes(handle: HANDLE) -> Option<(usize, usize)> {
+        let mut preparsed = 0isize;
+        // SAFETY: an open HID handle and room for the preparsed data, freed below.
+        if !unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } {
+            return None;
         }
-        let mut report = [0u8; REPORT_LEN];
+        let mut caps = HIDP_CAPS::default();
+        // SAFETY: the preparsed data got above; room for the capabilities.
+        let ok = unsafe { HidP_GetCaps(preparsed, &mut caps) } == HIDP_STATUS_SUCCESS;
+        // SAFETY: ours, got above.
+        unsafe { HidD_FreePreparsedData(preparsed) };
+        ok.then_some((usize::from(caps.InputReportByteLength), usize::from(caps.FeatureReportByteLength)))
+    }
+
+    /// Reads input reports from the interface at `path` while `each` says
+    /// so and the reads work (they fail once the pad is unplugged). With
+    /// `wake` the pad's feature report 0x02 is read first: a DualShock 4 on
+    /// Bluetooth sends its short report until then. Whether the pad opened
+    /// (`warn` says a failure to open); false: it did not.
+    pub(super) fn read(path: &str, wake: bool, warn: bool, mut each: impl FnMut(&[u8]) -> bool) -> bool {
+        let Some(handle) = open(path, GENERIC_READ) else {
+            if warn {
+                tracing::warn!(error = %std::io::Error::last_os_error(), id = "E-HLE-GAMEINPUT-DS4-SONY-PAD-OPENED", "Sony pad not opened");
+            }
+            return false;
+        };
+        let (input, feature) = sizes(handle).unwrap_or((REPORT_LEN, 0));
+        if wake {
+            // The report is 37 bytes; a stack may ask for the longest feature report.
+            let mut report = vec![0u8; feature.clamp(37, 1024)];
+            report[0] = 0x02;
+            // SAFETY: a buffer of the length given, an open HID handle.
+            let ok = unsafe { HidD_GetFeature(handle, report.as_mut_ptr().cast(), report.len() as u32) };
+            tracing::debug!(ok, "DualShock 4 feature report 0x02");
+        }
+        // Reports are never longer than a few hundred bytes (547 at most).
+        let mut report = vec![0u8; input.clamp(REPORT_LEN, 1024)];
         loop {
             let mut got = 0u32;
-            // SAFETY: room for `REPORT_LEN` bytes; a synchronous handle.
+            // SAFETY: room for `report.len()` bytes; a synchronous handle.
             let ok = unsafe {
                 ReadFile(
                     handle,
                     report.as_mut_ptr(),
-                    REPORT_LEN as u32,
+                    report.len() as u32,
                     &mut got,
                     std::ptr::null_mut(),
                 )
             };
-            if ok == 0 || !each(&report[..got as usize]) {
+            if ok == 0 || !each(&report[..(got as usize).min(report.len())]) {
                 break;
             }
+        }
+        // SAFETY: ours, opened above.
+        unsafe { CloseHandle(handle) };
+        true
+    }
+
+    /// Writes one output report to the interface at `path`, on a handle of
+    /// its own (a synchronous read on the reading handle would hold the write).
+    pub(super) fn write(path: &str, report: &[u8]) {
+        let Some(handle) = open(path, GENERIC_READ | GENERIC_WRITE) else {
+            tracing::debug!(error = %std::io::Error::last_os_error(), "Sony pad not opened for writing");
+            return;
+        };
+        let mut put = 0u32;
+        // SAFETY: `report.len()` bytes to read; a synchronous handle.
+        let ok = unsafe {
+            WriteFile(handle, report.as_ptr(), report.len() as u32, &mut put, std::ptr::null_mut())
+        };
+        if ok == 0 {
+            tracing::debug!(error = %std::io::Error::last_os_error(), "Sony pad output report not written");
         }
         // SAFETY: ours, opened above.
         unsafe { CloseHandle(handle) };
@@ -372,9 +578,42 @@ mod tests {
     #[test]
     fn other_reports_and_short_ones_are_not_read() {
         let mut r = idle();
-        r[0] = 0x11;
+        r[0] = 0x31;
         assert_eq!(decode(&r), None);
         assert_eq!(decode(&idle()[..9]), None);
+        assert_eq!(decode(&[0x11; 11]), None);
+    }
+
+    #[test]
+    fn a_dualshock_4_over_bluetooth_reads_the_same() {
+        let usb = idle();
+        let mut bt = [0u8; 78];
+        bt[0] = 0x11;
+        bt[2..2 + 63].copy_from_slice(&usb[..63]);
+        bt[2 + 5] = 0x80 | 0x04; // triangle, hat down
+        bt[2 + 7] = 0x01; // PS button
+        bt[2 + 8] = 255;
+        let pad = decode(&bt).unwrap();
+        assert_eq!(pad.buttons, Y | DOWN | MENU);
+        assert_eq!(pad.left_trigger, 1.0);
+        assert_eq!((pad.left_x, pad.left_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn output_reports_carry_the_motors_and_a_valid_crc() {
+        assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
+        let usb = output_report(false, 0xFF00, 0x4000);
+        assert_eq!((usb.len(), usb[0], usb[4], usb[5]), (32, 0x05, 0x40, 0xFF));
+        let bt = output_report(true, 0xFF00, 0x4000);
+        assert_eq!((bt.len(), bt[0], bt[6], bt[7]), (78, 0x11, 0x40, 0xFF));
+        assert_eq!(bt[74..], crc32(&[&[0xA2], &bt[..74]]).to_le_bytes());
+    }
+
+    #[test]
+    fn paths_name_the_pad_on_usb_and_bluetooth() {
+        let bt = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&09cc#9&2&0&0#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert!(is_ds4(bt) && is_bluetooth(bt) && !is_dualsense(bt));
+        assert!(!is_bluetooth(r"\\?\HID#VID_054C&PID_09CC&MI_03#x#{4d1e55b2-f16f-11cf-88cb-001111000030}"));
     }
 
     /// With a DualShock 4 on USB: `cargo test -p victory-hle --lib ds4::tests::a_connected -- --ignored --nocapture`
@@ -385,7 +624,7 @@ mod tests {
         let mut n = 0;
         let mut last = None;
         let started = std::time::Instant::now();
-        windows::read(&path, |report| {
+        windows::read(&path, is_bluetooth(&path), true, |report| {
             n += 1;
             last = decode(report);
             n < 250 && started.elapsed() < Duration::from_secs(3)

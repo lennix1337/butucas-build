@@ -1229,6 +1229,13 @@ pub(crate) fn module() -> HleModule {
 #[cfg(windows)]
 mod ds4;
 
+/// Detect a PlayStation pad before the title loads its button-icon movie.
+/// This also recognises a Sony pad when an XInput pad is attached beside it.
+#[cfg(windows)]
+pub fn playstation_pad_present() -> bool {
+    ds4::present()
+}
+
 /// Host input: XInput pads, a DualShock 4 ([`ds4`]), the keyboard while our
 /// process has focus.
 #[cfg(windows)]
@@ -1407,6 +1414,13 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            // A Sony pad in its stand-in slot is not one of XInput's.
+            if self.sony[slot] {
+                if let Some(ds4) = &self.ds4 {
+                    ds4.rumble(low, high);
+                }
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,

@@ -105,6 +105,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
         root_cbvs: result.root_cbvs,
         root_srvs: result.root_srvs,
         root_uavs: result.root_uavs,
+        table_cbvs: result.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
     };

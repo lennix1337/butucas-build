@@ -68,6 +68,7 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    pub table_cbvs: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -2503,6 +2504,7 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let table_cbvs = self.s.table_cbvs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         Ok(Lowered {
@@ -2511,6 +2513,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            table_cbvs,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -6833,6 +6836,29 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// Like [`Self::raw_dwords`], clamping dynamic offsets to `[0, bound - 4*count]`
+    /// and returning 0 when out of bounds so unbounded root SRVs (`VICTORY_ROOT_CBV=1`)
+    /// never page-fault on out-of-bounds or masked-lane offsets. Constant offsets
+    /// inside `bound` emit no extra instructions.
+    fn bounded_raw_dwords(&mut self, h: V, addr: V, count: u32, bound: u32) -> Vec<V> {
+        let max_off = bound.saturating_sub(4 * count);
+        if let V::Const(off) = addr {
+            if off <= max_off {
+                return self.raw_dwords(h, addr, count);
+            }
+            return vec![self.s.m.i32(0); count as usize];
+        }
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let limit = self.s.m.i32(max_off);
+        let ok = self.s.m.cmp(c, pred::IULE, addr, limit);
+        let safe_addr = self.s.m.select(c, ok, addr, zero);
+        self.raw_dwords(h, safe_addr, count)
+            .into_iter()
+            .map(|x| self.s.m.select(c, ok, x, zero))
+            .collect()
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
@@ -7031,8 +7057,13 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if let Some(h) = self.constants_raw(site, src)? {
-            for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+        if let Some((h, bounded)) = self.constants_raw(site, src)? {
+            let dwords = if bounded {
+                self.bounded_raw_dwords(h, addr, count, 65536)
+            } else {
+                self.raw_dwords(h, addr, count)
+            };
+            for (k, x) in dwords.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -7149,7 +7180,35 @@ impl<'a> Lower<'a> {
     ///
     /// Anything else (a descriptor built otherwise, or chosen between kinds of
     /// parameter) stays a constant buffer.
-    fn constants_raw(&mut self, site: Site, src: &Source) -> Result<Option<V>, Why> {
+    fn constants_raw(&mut self, site: Site, src: &Source) -> Result<Option<(V, bool)>, Why> {
+        // `VICTORY_ROOT_CBV=1`: promote a static descriptor-table CBV to a
+        // direct 2-dword root SRV (`TABLE_CBV_SPACE`) so the host binds its
+        // 4-byte-aligned address directly without rebuilding the table.
+        if super::shader::root_cbv() {
+            let leaves = src.leaves();
+            if leaves.len() == 1
+                && let Some(Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaves.first()
+                && let Some(a) = self.scalar.get(load)
+                && a.dynamic.is_none()
+                && a.second.is_none()
+                && a.offset.is_multiple_of(4)
+                && let Some(&rp) = self.x.native.layout.get(a.param)
+                && rp.root == RootType::Table
+            {
+                let key = (rp.slot, a.offset / 4);
+                let is_cbv = self.x.native.used.iter().any(|u| {
+                    u.root == RootType::Table
+                        && u.slot == key.0
+                        && u.table_offset_dwords == key.1
+                        && u.kind == ResourceType::Cbv
+                });
+                // Cap per stage at 12 root descriptors (24 dwords) so multi-stage
+                // pipelines stay safely inside the 64-dword root signature budget.
+                if is_cbv && (self.s.table_cbvs.iter().any(|r| r.0 == key) || self.s.table_cbvs.len() < 12) {
+                    return Ok(Some((self.s.table_cbv_handle(key.0, key.1), true)));
+                }
+            }
+        }
         if !super::shader::constants_raw() {
             return Ok(None);
         }
@@ -7162,7 +7221,7 @@ impl<'a> Lower<'a> {
             };
             let kind = self.x.native.used.iter().find(|u| u.user_data == rp.user_data).map(|u| u.kind);
             if rp.root == RootType::Descriptor && matches!(kind, Some(ResourceType::Cbv) | None) {
-                return Ok(Some(self.s.root_srv_handle(rp.slot)));
+                return Ok(Some((self.s.root_srv_handle(rp.slot), false)));
             }
             return Ok(None);
         }
@@ -7182,7 +7241,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         // (Raw, so `raw_twin` gives the twin's index.)
-        Ok(Some(self.handle(site, src, false, (11, 0))?))
+        Ok(Some((self.handle(site, src, false, (11, 0))?, false)))
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -12541,7 +12600,7 @@ impl<'a> Lower<'a> {
             // stride, as the vector loads of whole rows suggest.
             let raw = self.constants_raw(site, src)?;
             let h = match raw {
-                Some(h) => h,
+                Some((h, _)) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
             let byte = match index {
@@ -12556,7 +12615,11 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             if let Some((bits, signed)) = narrow {
-                let x = self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at));
+                let x = match raw {
+                    Some((_, true)) => self.load_subword(byte, bits, signed, |l, at| l.bounded_raw_dwords(h, at, 1, 65536)[0]),
+                    Some((_, false)) => self.load_subword(byte, bits, signed, |l, at| l.raw_dwords(h, at, 1)[0]),
+                    None => self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at)),
+                };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
@@ -12564,7 +12627,8 @@ impl<'a> Lower<'a> {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match raw {
-                    Some(_) => self.raw_dwords(h, a, 1)[0],
+                    Some((_, true)) => self.bounded_raw_dwords(h, a, 1, 65536)[0],
+                    Some((_, false)) => self.raw_dwords(h, a, 1)[0],
                     None => self.cbuffer_dword(h, a),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);

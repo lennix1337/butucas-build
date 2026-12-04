@@ -12,6 +12,10 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Register space of table constant buffers promoted to direct 2-dword root
+/// SRVs (`VICTORY_ROOT_CBV=1`): `t0..` in this space map 1-to-1 to
+/// `HostShader::table_cbvs`.
+pub const TABLE_CBV_SPACE: u32 = 2;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -235,6 +239,23 @@ pub fn set_raw_views(first: u32) {
 thread_local! {
     /// For a test's thread alone: [`constants_raw`].
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`root_cbv`].
+    pub(crate) static ROOT_CBV_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Step D of `docs/design-list-translation.md` (`VICTORY_ROOT_CBV=1`; off by
+/// default): static constant buffers read through descriptor tables are
+/// promoted to direct 2-dword root SRVs (`t0..` in [`TABLE_CBV_SPACE`]), so
+/// the host binds their 4-byte-aligned GPU addresses directly and skips
+/// dynamic table allocation and descriptor copying for tables whose CBVs are
+/// all promoted. Part of the translation: the shader cache keys on it.
+pub fn root_cbv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ROOT_CBV_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ROOT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
@@ -314,6 +335,9 @@ pub(crate) struct Shader {
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    /// Table CBVs promoted to direct root SRVs `t0..` in [`TABLE_CBV_SPACE`]:
+    /// `((title_root_slot, table_offset_dwords), handle)`.
+    pub table_cbvs: Vec<((u8, u32), V)>,
     /// The index buffer's handle ([`index_tables`]), made once in the entry block.
     pub index_table: Option<V>,
     /// Root UAVs (raw buffers) read or written, likewise.
@@ -379,6 +403,7 @@ impl Shader {
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            table_cbvs: Vec::new(),
             index_table: None,
             root_uavs: Vec::new(),
             flags: 0,
@@ -503,6 +528,32 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The handle of a table CBV `(slot, table_offset_dwords)` promoted to a
+    /// direct root SRV `t<reg>` in [`TABLE_CBV_SPACE`] (`VICTORY_ROOT_CBV=1`).
+    pub fn table_cbv_handle(&mut self, slot: u8, table_offset_dwords: u32) -> V {
+        if let Some(&(_, h)) = self.table_cbvs.iter().find(|r| r.0 == (slot, table_offset_dwords)) {
+            return h;
+        }
+        let reg = self.table_cbvs.len() as u32;
+        let r = self.m.i32(reg);
+        let bind = [r, r, self.m.i32(TABLE_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.table_cbvs.push(((slot, table_offset_dwords), h));
         h
     }
 
@@ -724,6 +775,7 @@ impl Shader {
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
+            || !self.table_cbvs.is_empty()
             || !self.root_uavs.is_empty()
         {
             let empty = self.m.md_str("");
@@ -779,16 +831,17 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            if !self.root_srvs.is_empty() || !self.table_cbvs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                let mut id = 0u32;
+                for (slot, _) in self.root_srvs.clone() {
                     let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
+                        Some(i32c(&mut self, id)),
                         Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
@@ -805,6 +858,28 @@ impl Shader {
                         register: u32::from(slot),
                         dxil_kind: 11,
                     });
+                    id += 1;
+                }
+                for (reg, _) in self.table_cbvs.clone().into_iter().enumerate() {
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, TABLE_CBV_SPACE)),
+                        Some(i32c(&mut self, reg as u32)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, 0)),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 4,
+                        space: TABLE_CBV_SPACE,
+                        register: reg as u32,
+                        dxil_kind: 11,
+                    });
+                    id += 1;
                 }
                 srvs = Some(self.m.md_node(list));
             }

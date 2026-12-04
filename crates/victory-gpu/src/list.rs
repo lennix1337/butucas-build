@@ -3016,6 +3016,23 @@ pub(crate) fn groups_wait(count: u32, groups: *const u8) -> bool {
     if count > 0 && !wait {
         crate::copystat::add(crate::copystat::C::WaitsSkippedAccess, 1);
     }
+    // Which shapes the call waits for alone (counted with the switch on or
+    // off: with it on they are the calls it just left out).
+    #[cfg(feature = "diagnostics")]
+    if count > 0
+        // SAFETY: as above.
+        && let Some(class) = unsafe { enhanced::shape_waiting(count, groups) }
+    {
+        use crate::copystat::C;
+        crate::copystat::add(
+            match class {
+                0 => C::WaitsShapeRtRt,
+                1 => C::WaitsShapeRtUav,
+                _ => C::WaitsShapeManyTextures,
+            },
+            1,
+        );
+    }
     wait
 }
 

@@ -18,6 +18,8 @@
 //! full a line is dropped and counted, never waited for. Lines still queued
 //! when the process ends are lost, so leave it off to read a crash.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::Layer;
@@ -67,6 +69,55 @@ fn pump<W: std::io::Write + Send + 'static>(mut sink: W) -> std::io::Result<(Que
     Ok((Queued(tx), thread))
 }
 
+/// Warnings and errors this process has logged, by `id` (`-` for a line
+/// with none), counted as the log file's lines are written (a run with no `VICTORY_LOG_FILE` counts none; `victory play` always names one), so a line the filter hides is not counted.
+static COUNTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// The warnings and errors logged so far, by id, the most frequent first.
+pub fn warning_counts() -> Vec<(String, u64)> {
+    let mut all: Vec<(String, u64)> = COUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect();
+    all.sort_by_key(|(id, n)| (std::cmp::Reverse(*n), id.clone()));
+    all
+}
+
+/// Counts the warning or error that a formatted line holds, by its `id="..."` field (the layers' own text:
+/// `<time>  WARN <target>: <message> id="E-..."`). Done on the text, as `victory-core` has no `tracing` of its own
+/// to name an event with, and a new dependency would change `Cargo.lock`, which every translation is keyed on.
+fn count_line(line: &[u8]) {
+    let text = String::from_utf8_lossy(line);
+    if !text.split_whitespace().nth(1).is_some_and(|level| level == "WARN" || level == "ERROR") {
+        return;
+    }
+    let id = text.rfind("id=\"").and_then(|at| text[at + 4..].split('"').next()).unwrap_or("-");
+    *COUNTS.lock().unwrap_or_else(|e| e.into_inner()).entry(id.to_owned()).or_default() += 1;
+}
+
+/// A writer that counts each line before it goes on ([`count_line`]).
+struct Counted<W>(W);
+
+impl<W: std::io::Write> std::io::Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        count_line(buf);
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// A file shared by the writers a layer asks for, locked for each write.
+#[derive(Clone)]
+struct Shared(std::sync::Arc<Mutex<std::fs::File>>);
+
+impl std::io::Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).flush()
+    }
+}
+
 pub fn init(default_level: &str) {
     let filter = std::env::var("VICTORY_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
@@ -98,8 +149,11 @@ pub fn init(default_level: &str) {
         .map(|file| {
             let layer = tracing_subscriber::fmt::layer().with_target(true).with_ansi(false);
             match queued.then(|| file.try_clone().and_then(pump)).transpose() {
-                Ok(Some((q, _))) => layer.with_writer(move || q.clone()).boxed(),
-                _ => layer.with_writer(std::sync::Mutex::new(file)).boxed(),
+                Ok(Some((q, _))) => layer.with_writer(move || Counted(q.clone())).boxed(),
+                _ => {
+                    let shared = Shared(std::sync::Arc::new(Mutex::new(file)));
+                    layer.with_writer(move || Counted(shared.clone())).boxed()
+                }
             }
         });
     let stderr = tracing_subscriber::fmt::layer().with_target(true);
@@ -129,6 +183,16 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn warnings_and_errors_are_counted_by_id() {
+        let before = |id: &str| warning_counts().iter().find(|(i, _)| i == id).map_or(0, |(_, n)| *n);
+        let (a, b) = (before("E-TEST-COUNT"), before("-"));
+        count_line(b"2026-12-04T00:37:51.9Z  WARN victory_gpu::x: a thing id=\"E-TEST-COUNT\"\n");
+        count_line(b"2026-12-04T00:37:51.9Z ERROR victory_gpu::x: no id here\n");
+        count_line(b"2026-12-04T00:37:51.9Z  INFO victory_gpu::x: fine id=\"E-TEST-COUNT\"\n");
+        assert_eq!((before("E-TEST-COUNT") - a, before("-") - b), (1, 1));
     }
 
     #[test]

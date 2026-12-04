@@ -69,11 +69,13 @@ pub mod external;
 #[cfg(windows)]
 pub mod fg;
 #[cfg(windows)]
+mod fg_cam;
+#[cfg(windows)]
 mod fg_sl;
 pub mod fence;
 pub mod frame;
 mod freeze;
-#[cfg(all(windows, not(feature = "diagnostics")))]
+#[cfg(windows)]
 mod frames;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
@@ -99,6 +101,7 @@ mod prompts;
 pub use keyicons::set_mouse as set_mouse_prompts;
 #[cfg(windows)]
 pub use prompts::{Device as PromptDevice, set_device as set_prompt_device};
+pub use prompts::movie_installed as set_prompt_movie_installed;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]

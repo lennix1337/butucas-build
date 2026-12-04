@@ -5,9 +5,10 @@
 //! texture, 2 buffer; the barriers' pointer at +8). Every barrier starts with
 //! the four words `SyncBefore, SyncAfter, AccessBefore, AccessAfter`; the
 //! buffer barrier is 40 bytes (seen in the title's bytes), the global one 16.
-//! The texture barrier is 64 bytes in D3D12's header; whether the console's
-//! is the same is not known, so a texture group is read only when it holds
-//! one barrier, and waits otherwise.
+//! The texture barrier is 64 bytes, as in D3D12's header: the title's routine
+//! that appends one (the group builder whose barriers the flush hands to
+//! method 0x490) steps 64 bytes a barrier. Without the shape switch a texture
+//! group is still read only when it holds one barrier, and waits otherwise.
 //!
 //! What the host needs from them is one thing: whether the card waits for
 //! every earlier shader write (a global unordered access barrier). Textures
@@ -70,6 +71,174 @@ pub(crate) fn needs_wait(
     after == 0 || after & !ACCESS_KNOWN & !NO_ACCESS != 0 || after & WRITES != 0
 }
 
+/// The two texture-group shapes the global wait adds nothing to
+/// (`VICTORY_GROUP_WAIT_SHAPES=1`, off by default, read once; with
+/// `VICTORY_AB` live in `ab` and diagnostics builds). Both name only render
+/// target writes before them (sync 0x40, access 0x8):
+///
+/// - render target to render target (after: sync 0x40, access 0x8): writes of
+///   the output merger are ordered by the card, whatever the title says.
+/// - render target to unordered access (after: sync 0x1000, access 0x10): the
+///   host moves a texture to the unordered-access state itself where a
+///   dispatch or draw binds it (`draw.rs`, `ensure_state` with
+///   `UNORDERED_ACCESS`), and that transition waits for the render target
+///   writes.
+///
+/// The global unordered-access barrier we record orders unordered-access
+/// accesses only, never render target writes, so for these shapes it orders
+/// nothing the title asked for. Read for texture groups of one barrier, and of
+/// several when every barrier is a shape. A shape that has an unordered-access write
+/// before it is not one of these: its access_before would have bit 0x10.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shape {
+    RenderTargetToRenderTarget,
+    RenderTargetToUnorderedAccess,
+}
+
+fn shape_of(words: [u32; 4]) -> Option<Shape> {
+    match words {
+        [0x40, 0x40, 0x8, 0x8] => Some(Shape::RenderTargetToRenderTarget),
+        [0x40, 0x1000, 0x8, 0x10] => Some(Shape::RenderTargetToUnorderedAccess),
+        _ => None,
+    }
+}
+
+/// Whether the shapes are left out of the wait (`VICTORY_GROUP_WAIT_SHAPES`).
+fn shapes_skipped() -> bool {
+    #[cfg(windows)]
+    {
+        crate::toggled_off!("VICTORY_GROUP_WAIT_SHAPES")
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Whether texture barrier groups of any count are walked at 64 bytes and
+/// elided when no barrier in the group involves `UNORDERED_ACCESS`
+/// (`VICTORY_ENHANCED_TEX_CLEAN=1`, off by default, live with `VICTORY_AB`).
+///
+/// The title's texture barriers are 64 bytes apart (`all_shapes`). A legacy
+/// global UAV barrier (`pResource = NULL`) only orders `UNORDERED_ACCESS`
+/// (`0x10`); non-UAV texture transitions (`SRV -> RT`, `SRV -> DEPTH`,
+/// `RT -> SRV`, `DEPTH -> SRV`, `COPY -> SRV`, `sync_before == 0`) are
+/// ordered by `HostList::transition` and do not need a global GPU drain.
+fn tex_clean() -> bool {
+    #[cfg(windows)]
+    {
+        crate::toggled_off!("VICTORY_ENHANCED_TEX_CLEAN")
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Whether one texture barrier needs a global UAV barrier under [`tex_clean`].
+fn texture_barrier_needs_uav_wait(words: [u32; 4]) -> bool {
+    let [sync_before, sync_after, access_before, access_after] = words;
+    if !needs_wait(sync_before, sync_after, access_before, access_after) {
+        return false;
+    }
+    if shape_of(words).is_some() {
+        return false;
+    }
+    if (sync_before | sync_after) & SYNC_SPLIT != 0
+        || (sync_before | sync_after) & !SYNC_KNOWN & !SYNC_SPLIT != 0
+    {
+        return true;
+    }
+    if access_before == 0
+        || access_after == 0
+        || access_before & !ACCESS_KNOWN != 0
+        || access_after & !ACCESS_KNOWN & !NO_ACCESS != 0
+    {
+        return true;
+    }
+    (access_before & UNORDERED_ACCESS != 0) || (access_after & UNORDERED_ACCESS != 0)
+}
+
+/// [`needs_wait`] for a barrier of a group of type `kind` with `n` barriers,
+/// less the shapes of [`Shape`].
+///
+/// Texture barriers are 64 bytes apart (the title's own writer, the routine
+/// that appends one to the open group, steps 64 bytes a barrier and fills
+/// the six words, the resource and the subresource range as D3D12's header
+/// lays them out), so a group of several is read like a group of one.
+fn barrier_needs_wait(kind: u32, n: u32, words: [u32; 4]) -> bool {
+    if kind == TEXTURE && tex_clean() {
+        return texture_barrier_needs_uav_wait(words);
+    }
+    needs_wait(words[0], words[1], words[2], words[3])
+        && !(kind == TEXTURE && n == 1 && shape_of(words).is_some() && shapes_skipped())
+}
+
+/// Diagnostics: if the call `(count, groups)` waits only because of shapes
+/// the switch leaves out, which of them (0 render target pair, 1 render
+/// target to unordered access), and, 2, a texture group of several barriers
+/// each one of them (left out too, as one barrier groups are).
+///
+/// # Safety
+/// As [`wait_needed`].
+#[cfg(feature = "diagnostics")]
+pub(crate) unsafe fn shape_waiting(count: u32, groups: *const u8) -> Option<usize> {
+    if groups.is_null() || count == 0 || count > MOST {
+        return None;
+    }
+    let mut found = None;
+    for i in 0..count as usize {
+        // SAFETY: the caller's groups; unaligned reads of plain words.
+        let (kind, n, barriers) = unsafe {
+            let group = groups.add(i * 16);
+            (
+                group.cast::<u32>().read_unaligned(),
+                group.add(4).cast::<u32>().read_unaligned(),
+                group.add(8).cast::<usize>().read_unaligned() as *const u8,
+            )
+        };
+        if barriers.is_null() || n > MOST {
+            return None;
+        }
+        if kind == TEXTURE && n > 1 {
+            // SAFETY: the caller's barriers, 64 bytes apart.
+            if unsafe { all_shapes(barriers, n) } {
+                found = found.or(Some(2));
+                continue;
+            }
+            return None;
+        }
+        let stride = match kind {
+            GLOBAL => 16,
+            BUFFER => 40,
+            TEXTURE => 64,
+            _ => return None,
+        };
+        for j in 0..n as usize {
+            // SAFETY: the caller's barriers; unaligned reads of their words.
+            let words = unsafe { barriers.add(j * stride).cast::<[u32; 4]>().read_unaligned() };
+            if !needs_wait(words[0], words[1], words[2], words[3]) {
+                continue;
+            }
+            match (kind == TEXTURE, shape_of(words)) {
+                (true, Some(Shape::RenderTargetToRenderTarget)) => found = found.or(Some(0)),
+                (true, Some(Shape::RenderTargetToUnorderedAccess)) => found = found.or(Some(1)),
+                _ => return None,
+            }
+        }
+    }
+    found
+}
+
+/// Whether the `n` texture barriers at `barriers` are every one a [`Shape`].
+///
+/// # Safety
+/// `barriers` points to `n` texture barriers of 64 bytes.
+unsafe fn all_shapes(barriers: *const u8, n: u32) -> bool {
+    // SAFETY: the caller's barriers; unaligned reads of their first words.
+    (0..n as usize).all(|j| shape_of(unsafe { barriers.add(j * 64).cast::<[u32; 4]>().read_unaligned() }).is_some())
+}
+
 /// The most barriers or groups looked into: more wait.
 const MOST: u32 = 4096;
 
@@ -113,21 +282,26 @@ pub(crate) unsafe fn wait_needed(count: u32, groups: *const u8) -> bool {
 /// `barriers` points to `n` barriers of the type `kind`, if it is a type
 /// known.
 unsafe fn group_needs_wait(kind: u32, n: u32, barriers: *const u8) -> bool {
-    let stride = match kind {
-        GLOBAL => 16,
-        BUFFER => 40,
-        // The console's size is not known (see above): one barrier needs
-        // none.
-        TEXTURE if n == 1 => 64,
-        _ => return true,
-    };
     if barriers.is_null() || n > MOST {
         return true;
     }
+    // Several texture barriers wait unless each one is a shape left out
+    // (`VICTORY_GROUP_WAIT_SHAPES`), or `VICTORY_ENHANCED_TEX_CLEAN` walks all
+    // `n` barriers at 64-byte stride.
+    if kind == TEXTURE && n > 1 && !tex_clean() {
+        // SAFETY: the caller's barriers, 64 bytes apart.
+        return !(shapes_skipped() && unsafe { all_shapes(barriers, n) });
+    }
+    let stride = match kind {
+        GLOBAL => 16,
+        BUFFER => 40,
+        TEXTURE if n == 1 || tex_clean() => 64,
+        _ => return true,
+    };
     (0..n as usize).any(|i| {
         // SAFETY: the caller's barriers; unaligned reads of the first words.
         let words = unsafe { barriers.add(i * stride).cast::<[u32; 4]>().read_unaligned() };
-        needs_wait(words[0], words[1], words[2], words[3])
+        barrier_needs_wait(kind, n, words)
     })
 }
 
@@ -252,7 +426,7 @@ pub(crate) unsafe fn plan(count: u32, groups: *const u8) -> Plan {
         let stride = match kind {
             GLOBAL => 16,
             BUFFER => 40,
-            TEXTURE if n == 1 => 64,
+            TEXTURE if n == 1 || tex_clean() => 64,
             _ => return Plan::Global,
         };
         if barriers.is_null() || n > MOST {
@@ -267,7 +441,7 @@ pub(crate) unsafe fn plan(count: u32, groups: *const u8) -> Plan {
                 let resource = if kind == BUFFER { at.add(16).cast::<u64>().read_unaligned() } else { 0 };
                 (words, resource)
             };
-            if !needs_wait(words[0], words[1], words[2], words[3]) {
+            if !barrier_needs_wait(kind, n, words) {
                 continue;
             }
             match (kind, Scoped::of_buffer(words, resource)) {
@@ -516,6 +690,36 @@ mod tests {
             assert!(!wait_needed(1, group(TEXTURE, 1, bytes.as_ptr()).as_ptr()));
             assert!(wait_needed(1, group(TEXTURE, 2, bytes.as_ptr()).as_ptr()));
         }
+    }
+
+    #[test]
+    fn texture_barriers_are_sixty_four_bytes_apart() {
+        // The second barrier's words only line up at +64.
+        let mut bytes = words([0x40, 0x40, 0x8, 0x8]);
+        bytes.resize(64, 0);
+        bytes.extend(words([0x40, 0x1000, 0x8, 0x10]));
+        bytes.resize(128, 0);
+        // SAFETY: two barriers of 64 bytes built here.
+        assert!(unsafe { all_shapes(bytes.as_ptr(), 2) });
+        bytes[64] = 0;
+        // SAFETY: as above.
+        assert!(!unsafe { all_shapes(bytes.as_ptr(), 2) });
+    }
+
+    #[test]
+    fn texture_clean_elides_non_uav_and_keeps_uav() {
+        // Non-UAV texture barriers need no global UAV drain.
+        assert!(!texture_barrier_needs_uav_wait([0x40, 0x1000, 0x8, 0x80])); // RT -> SRV
+        assert!(!texture_barrier_needs_uav_wait([0x1000, 0x40, 0x80, 0x8])); // SRV -> RT
+        assert!(!texture_barrier_needs_uav_wait([0x20, 0x1000, 0x20, 0x80])); // DEPTH -> SRV
+        assert!(!texture_barrier_needs_uav_wait([0x0, 0x40, NO_ACCESS, 0x8])); // NONE -> RT
+        assert!(!texture_barrier_needs_uav_wait([0x40, 0x40, 0x8, 0x8])); // RT -> RT
+        assert!(!texture_barrier_needs_uav_wait([0x40, 0x1000, 0x8, 0x10])); // RT -> UAV (transition)
+        // UAV barriers and unknown/COMMON states must still wait.
+        assert!(texture_barrier_needs_uav_wait([0x1000, 0x1000, 0x10, 0x10])); // UAV -> UAV
+        assert!(texture_barrier_needs_uav_wait([0x1000, 0x1000, 0x10, 0x80])); // UAV -> SRV
+        assert!(texture_barrier_needs_uav_wait([0x1000, 0x1000, 0x80, 0x10])); // SRV -> UAV
+        assert!(texture_barrier_needs_uav_wait([0x1000, 0x1000, 0, 0x80])); // COMMON -> SRV
     }
 
     #[test]

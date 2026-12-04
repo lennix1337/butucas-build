@@ -151,6 +151,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Step D (`VICTORY_ROOT_CBV=1`): static table CBVs promoted to direct
+        // 2-dword root SRVs (`TABLE_CBV_SPACE`). Only when on, so existing
+        // caches keep their key.
+        if victory_shader::emit::root_cbv() {
+            bytes.extend_from_slice(b"VICTORY_ROOT_CBV=3");
+        }
         // `VICTORY_FIRSTLANE_FUSE=1`: one round of group barriers for a first-lane read's two
         // exchanges. Only when on, so the translations cached without it keep their key.
         bytes.extend_from_slice(&switch_entries(
@@ -427,6 +433,13 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    if !s.table_cbvs.is_empty() {
+        word(&mut out, s.table_cbvs.len() as u32);
+        for &(slot, off) in &s.table_cbvs {
+            word(&mut out, u32::from(slot));
+            word(&mut out, off);
+        }
+    }
     out
 }
 
@@ -500,6 +513,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         table_reads.push(TableRead { table_slot: u8::try_from(r.word()?).ok()?, first: r.word()?, count: r.word()? });
     }
+    let mut table_cbvs = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        table_cbvs.reserve(n.min(64));
+        for _ in 0..n {
+            table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -509,6 +530,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_cbvs,
         root_srvs,
         root_uavs,
+        table_cbvs,
         root_indexed_views,
         table_reads,
     })
@@ -554,6 +576,7 @@ mod tests {
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
             root_uavs: vec![1],
+            table_cbvs: vec![(0, 8)],
             root_indexed_views: vec![RootIndexedView {
                 table_slot: 1,
                 constant_slot: 2,

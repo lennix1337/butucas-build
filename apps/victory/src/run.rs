@@ -26,6 +26,16 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
+/// The title loads the controller-icon movie once, so this choice is made
+/// before its first thread runs. The draw-time fallback remains for other modes.
+fn playstation_movie_at_start(choice: Option<&str>, sony_connected: bool) -> bool {
+    match choice.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+        "ps" | "playstation" => true,
+        "auto" => sony_connected,
+        _ => false,
+    }
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -81,6 +91,7 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
+    let prompts_build_known = prepared.is_known_build();
     // The tree names no build (`victory_game::KNOWN_BUILDS` is empty): a build is known by the title folder, whose
     // facts (`image.build`) are of one hash. "unknown" for every player was only this line, not a failed check.
     match victory_game::identify(&hash) {
@@ -306,6 +317,44 @@ pub fn run(
     // with `VICTORY_RT_NATIVE=1` (bound as before otherwise).
     let interposed = victory_hle::modules::bvh_builder::Interpose { inner: &interposed };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    if execute {
+        // The complete PlayStation prompt set is drawn into the title's own
+        // Scaleform icon movie. Its two hook addresses are per-build facts
+        // outside Git; a wrong build or missing fact leaves the movie intact.
+        let choice = victory_gpu::keybinds::setting("VICTORY_PROMPTS");
+        let auto = choice.as_deref().is_none_or(|s| s.trim().eq_ignore_ascii_case("auto"));
+        let found = auto && victory_hle::modules::gameinput::playstation_pad_present();
+        if playstation_movie_at_start(choice.as_deref(), found) {
+            let facts = (
+                victory_core::title::number("prompts.movie_address_builder_rva")
+                    .and_then(|r| u32::try_from(r).ok()),
+                victory_core::title::number("prompts.string_assign_rva")
+                    .and_then(|r| u32::try_from(r).ok()),
+            );
+            match (prompts_build_known, facts) {
+                (true, (Some(pointer), Some(assign))) => {
+                    let offsets = victory_game::prompts::HookOffsets {
+                        movie_address_builder: victory_game::prompts::PointerOffset(pointer),
+                        string_assign: victory_game::prompts::CodeOffset(assign),
+                    };
+                    // SAFETY: the offsets belong to this verified build and
+                    // its imports are bound; no title thread has run yet.
+                    match unsafe { victory_game::prompts::hook::install(
+                        &image,
+                        offsets,
+                        victory_game::prompts::Style::PlayStation,
+                        victory_gpu::set_prompt_movie_installed,
+                    ) } {
+                        Ok(()) => {
+                            println!("prompts        complete PlayStation movie hook installed (restart to change icon mode)");
+                        }
+                        Err(error) => println!("prompts        PlayStation movie hook refused: {error}; draw-time prompts remain"),
+                    }
+                }
+                _ => println!("prompts        PlayStation movie hook needs matching image.build and prompts.* facts in VICTORY_TITLE_DIR; draw-time prompts remain"),
+            }
+        }
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -806,6 +855,22 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod prompt_choice_tests {
+    use super::playstation_movie_at_start;
+
+    #[test]
+    fn playstation_movie_choice_is_fixed_or_detected_on_start() {
+        assert!(playstation_movie_at_start(Some("ps"), false));
+        assert!(playstation_movie_at_start(Some("PlayStation"), false));
+        assert!(playstation_movie_at_start(Some("auto"), true));
+        assert!(playstation_movie_at_start(None, true));
+        assert!(!playstation_movie_at_start(Some("auto"), false));
+        assert!(!playstation_movie_at_start(Some("keys"), true));
+        assert!(!playstation_movie_at_start(Some("xbox"), true));
     }
 }
 

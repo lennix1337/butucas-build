@@ -113,14 +113,16 @@ pub fn sl_mode_name(mode: u32) -> &'static str {
     }
 }
 
-/// The DLSS modes tried for a render size, largest render size first.
+/// The DLSS modes tried for a render size, smallest render size first: the library is asked for a
+/// mode's optimal size only until one holds the title's render (a mode it does not support answers
+/// 0 x 0 and logs a warning each time it is asked).
 pub const MODES: [u32; 6] = [
-    abi::DLSS_DLAA,
-    abi::DLSS_ULTRA_QUALITY,
-    abi::DLSS_MAX_QUALITY,
-    abi::DLSS_BALANCED,
-    abi::DLSS_MAX_PERFORMANCE,
     abi::DLSS_ULTRA_PERFORMANCE,
+    abi::DLSS_MAX_PERFORMANCE,
+    abi::DLSS_BALANCED,
+    abi::DLSS_MAX_QUALITY,
+    abi::DLSS_ULTRA_QUALITY,
+    abi::DLSS_DLAA,
 ];
 
 /// The DLSS mode for a title that renders `render` for an output of

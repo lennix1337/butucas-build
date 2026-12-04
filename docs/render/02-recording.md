@@ -404,6 +404,7 @@ toggled_off! is off unless set and not "0"; asked_for! is on only for "1".
 | VICTORY_JOIN_BARRIERS | 1 | barriers held in Rec and recorded in one call at the next use | toggled_off! |
 | VICTORY_BARRIERS | not set | "full": every enhanced group waits for every shader write | once |
 | VICTORY_BARRIER_PRECISE | not set | buffer barriers in place of the global one for groups of buffers | toggled_off! |
+| VICTORY_GROUP_WAIT_SHAPES | not set | no global wait for a texture group (of one barrier, or of several that are each one of these two; texture barriers are 64 bytes apart, read in the title's group builder) that is render target to render target (0x40/0x8 to 0x40/0x8) or render target to unordered access (0x40/0x8 to 0x1000/0x10); the stats line "waits by shape" counts them | toggled_off! (`enhanced::shape_of`) |
 | VICTORY_CLAMP_SKIP | not set | an execution of one record reads the title's arguments where they lie, after a barrier of ours (`indirect/straight.rs`; tried, live +1.85 ms card) | toggled_off! |
 | VICTORY_CLAMP_GONE | not set | the same, with the wait taken from the title's own buffer barriers that name indirect reads (made buffer barriers on the host copy); a copy not so named is clamped as before (`indirect/straight.rs`, `list::gone_words`) | toggled_off! |
 | VICTORY_BATCH_PAST_WAITS, VICTORY_BATCH_PAST_TEXTURES | not set | groups that need no wait / texture-only groups leave an open clamp batch alone | toggled_off! |

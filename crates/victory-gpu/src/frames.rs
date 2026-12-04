@@ -1,5 +1,21 @@
-//! Frame times in a release build (`VICTORY_FRAME_TIMES=1`, off by
-//! default): the diagnostics build's frame-rate line and its "frame times,
+//! The perf-drop line, always on, and frame times in a release build
+//! (`VICTORY_FRAME_TIMES=1`, off by default).
+//!
+//! The perf-drop line (`E-GPU-PERF-DROP`, a warning): the frame times of each
+//! 5 s window are judged at the window's end, and a window of the world whose p95
+//! is over the target by more than a tenth ([`target_us`] and [`OVER`]: a
+//! sixtieth of a second, or the cap's interval when it is longer) is a bad one.
+//! A run of bad windows with the same cause is one line, said when it ends:
+//! when it began, how long, the worst p50/p95/max, and what held the frame
+//! (pipelines the draws waited for, by name; paging; the phases the threads
+//! were seen in, from the freeze watchdog's sampling). Nothing is said of a
+//! window that meets the target, and none of a loading screen or a menu (fewer
+//! than a quarter of the world's draws a frame). A run's summary line
+//! (`E-GPU-PERF-SUMMARY`) follows every 5 minutes if anything was bad. The cost
+//! is the work of `presented` at a window's end (a sort of 300 numbers, a few
+//! locks, one read of the PC's counters), once in 5 s.
+//!
+//! The rest of this note: the diagnostics build's frame-rate line and its "frame times,
 //! ms:" line, in the same words and at the same pace, so that
 //! `scripts/capture/capture.sh` with `RELEASE=1` measures what players run.
 //! Logged at info under the target `victory_gpu::frames`
@@ -12,6 +28,15 @@
 //! from some 17 s earlier in the title's loading, through its hitches.
 
 use std::sync::Mutex;
+
+/// A window whose p95 is over the target by more than this factor is bad: a
+/// frame at the sixtieth that comes at 16.7 to 18 ms by the display's pace is
+/// not a drop.
+const OVER: f64 = 1.1;
+/// A run of bad windows is said at this many, even if it goes on.
+const RUN_MOST: u32 = 12;
+/// The summary line, one each this often (microseconds of window time).
+const SUMMARY_EVERY_US: u64 = 300_000_000;
 
 /// The frame-rate line: the rate over the last second or more, one each
 /// this often (the diagnostics build's `host::Meter`).
@@ -32,6 +57,7 @@ struct Count {
     last_times: u64,
 }
 
+#[cfg(not(feature = "diagnostics"))]
 /// Said once, with the first frame-rate line: the value each switch of the combined run has in this process (the
 /// layer reads each once; "-" is unset). Without it a log cannot tell a switch the launcher did not pass from one
 /// that was passed and logs nothing.
@@ -112,23 +138,26 @@ static COUNT: Mutex<Count> = Mutex::new(Count::new());
 /// screens by that count (a world frame has thousands, a loading screen a
 /// handful), so a release run can start measuring on the first steady world
 /// lines instead of waiting out a fixed time.
+#[cfg(not(feature = "diagnostics"))]
 static AT_RATE: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
 /// Frames presented so far, counted here.
+#[cfg(not(feature = "diagnostics"))]
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Frames presented so far.
-#[cfg(feature = "ab")]
+#[cfg(all(feature = "ab", not(feature = "diagnostics")))]
 pub(crate) fn presents() -> u64 {
     PRESENTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(not(feature = "diagnostics"))]
 fn on() -> bool {
     crate::toggled_off!("VICTORY_FRAME_TIMES")
 }
 
 /// `VICTORY_PRESENT_LOG=<file>` (`ab` builds): the performance counter at each present, eight
 /// bytes each, for a sampler of stacks outside to tell long frames' samples from the others'.
-#[cfg(feature = "ab")]
+#[cfg(all(feature = "ab", not(feature = "diagnostics")))]
 fn present_log() {
     use std::io::Write;
     static FILE: std::sync::OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
@@ -144,18 +173,25 @@ fn present_log() {
     }
 }
 
-/// A frame was presented: every five seconds the frame-rate line (the last
-/// second's) and the frame times.
+/// A frame was presented: every five seconds the window's frame times are
+/// judged ([`window`]), and with `VICTORY_FRAME_TIMES=1` the frame-rate line
+/// (the last second's) and the frame times are logged.
 pub(crate) fn presented() {
-    if !on() {
-        return;
-    }
+    // (A diagnostics build writes these lines from `host::Meter`; only the perf-drop window runs there.)
+    #[cfg(not(feature = "diagnostics"))]
+    let verbose = on();
     let now = crate::host::now_us();
-    #[cfg(feature = "ab")]
-    present_log();
-    let presents = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    #[cfg(not(feature = "diagnostics"))]
+    let mut presents = 0;
+    #[cfg(not(feature = "diagnostics"))]
+    if verbose {
+        #[cfg(feature = "ab")]
+        present_log();
+        presents = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    }
     let lines = COUNT.lock().unwrap_or_else(|e| e.into_inner()).presented(now);
-    if let Some((fps, ms)) = lines.rate {
+    #[cfg(not(feature = "diagnostics"))]
+    if verbose && let Some((fps, ms)) = lines.rate {
         let drawn = crate::draw::drawn();
         let dropped_ever = crate::draw::dropped_ever();
         let (draws, dropped, window) = {
@@ -196,14 +232,266 @@ pub(crate) fn presented() {
         }
     }
     if let Some(times) = lines.times {
-        let ms: Vec<String> = times.iter().map(|&us| format!("{:.1}", us as f64 / 1e3)).collect();
-        tracing::info!(target: "victory_gpu::frames", "frame times, ms: {}", ms.join(" "));
+        #[cfg(not(feature = "diagnostics"))]
+        if verbose {
+            let ms: Vec<String> = times.iter().map(|&us| format!("{:.1}", us as f64 / 1e3)).collect();
+            tracing::info!(target: "victory_gpu::frames", "frame times, ms: {}", ms.join(" "));
+        }
+        window(times, now);
     }
+}
+
+// --- the perf-drop line -----------------------------------------------------
+
+/// p50, p95 and max of frame times (microseconds), in milliseconds; none for no frames.
+fn percentiles(times: &[u64]) -> Option<[f64; 3]> {
+    let mut sorted = times.to_vec();
+    sorted.sort_unstable();
+    let last = sorted.len().checked_sub(1)?;
+    let at = |p: usize| sorted[(last * p / 100).min(last)] as f64 / 1e3;
+    Some([at(50), at(95), sorted[last] as f64 / 1e3])
+}
+
+/// One window, judged.
+struct Judged {
+    /// Seconds since the start at the window's start, and its length in microseconds.
+    at_s: u64,
+    len_us: u64,
+    /// p50, p95 and max, in milliseconds.
+    ms: [f64; 3],
+    /// What held the frame: a short key to fold runs by, and the details.
+    cause: String,
+    detail: String,
+}
+
+/// A run of bad windows of one cause.
+struct Run {
+    at_s: u64,
+    windows: u32,
+    len_us: u64,
+    worst: [f64; 3],
+    cause: String,
+    /// The details of the worst window.
+    detail: String,
+}
+
+/// What the run of windows has been so far.
+struct Perf {
+    /// The window before's end ([`crate::host::now_us`]; 0: none), the draws then and the paging then.
+    prev: Option<(u64, u64, crate::freeze::PagingMark)>,
+    run: Option<Run>,
+    windows: u64,
+    bad: u64,
+    bad_us: u64,
+    /// The worst p95 and when (seconds).
+    worst: Option<(f64, u64)>,
+    last_summary: u64,
+    /// The capture folder the first bad window of the asked cause started (`VICTORY_RECORD_ON_DROP`).
+    #[cfg_attr(not(all(windows, feature = "diagnostics")), allow(dead_code))]
+    recorded: Option<String>,
+}
+
+/// `VICTORY_RECORD_ON_DROP` (off by default; read once; with `VICTORY_RECORD`, docs/replay.md,
+/// a diagnostics build): `card` (or `1`) starts the frame recorder at the first bad window whose
+/// cause is the card (a thread waiting for it: phase "waiting for the card..."), `any` at the first
+/// bad window of any cause, in the way of the `go` trigger file; the line names the folder. The
+/// capture stands the title still some 25 s, so a run that asks for it is a diagnostics run.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn record_on_drop() -> Option<bool> {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_RECORD_ON_DROP").ok()?.trim() {
+        "any" => Some(true),
+        "card" | "1" => Some(false),
+        _ => None,
+    })
+}
+
+static PERF: Mutex<Perf> = Mutex::new(Perf { prev: None, run: None, windows: 0, bad: 0, bad_us: 0, worst: None, last_summary: 0, recorded: None });
+
+impl Run {
+    fn text(&self, target_ms: f64) -> String {
+        format!(
+            "perf drop: at={}s for={:.0}s windows={} target={target_ms:.1}ms p50={:.1}ms p95={:.1}ms max={:.1}ms cause={} {}",
+            self.at_s,
+            self.len_us as f64 / 1e6,
+            self.windows,
+            self.worst[0],
+            self.worst[1],
+            self.worst[2],
+            self.cause,
+            self.detail,
+        )
+    }
+}
+
+impl Perf {
+    /// A window that met the target, was not the world's, or had no frames: ends the run.
+    fn good(&mut self) -> Option<Run> {
+        self.run.take()
+    }
+
+    /// A bad window: folds into the run of its cause; a run of another cause, or one
+    /// of [`RUN_MOST`] windows, is returned to be said.
+    fn bad(&mut self, w: Judged) -> Option<Run> {
+        self.bad += 1;
+        self.bad_us += w.len_us;
+        if self.worst.is_none_or(|(p95, _)| w.ms[1] > p95) {
+            self.worst = Some((w.ms[1], w.at_s));
+        }
+        let said = match &mut self.run {
+            Some(r) if r.cause == w.cause && r.windows < RUN_MOST => {
+                r.windows += 1;
+                r.len_us += w.len_us;
+                if w.ms[1] > r.worst[1] {
+                    r.detail = w.detail;
+                }
+                for (a, b) in r.worst.iter_mut().zip(w.ms) {
+                    *a = a.max(b);
+                }
+                return None;
+            }
+            run => run.take(),
+        };
+        self.run = Some(Run { at_s: w.at_s, windows: 1, len_us: w.len_us, worst: w.ms, cause: w.cause, detail: w.detail });
+        said
+    }
+}
+
+/// The window of `times` (microseconds each frame took) that ended at `now`.
+/// Which thread: the line's, at a present, once in 5 s.
+fn window(times: Vec<u64>, now: u64) {
+    let target_us = crate::frame::target_us();
+    let draws = crate::draw::drawn();
+    let mut perf = PERF.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = perf.prev.replace((now, draws, crate::freeze::paging_mark()));
+    // What the freeze watchdog saw is emptied every window, bad or not.
+    let phases = crate::freeze::take_phases();
+    let Some((at, drawn_before, mark)) = prev else { return };
+    let Some(ms) = percentiles(&times) else { return };
+    let per_frame = draws.saturating_sub(drawn_before) as f64 / times.len() as f64;
+    let world = crate::freeze::in_world() && per_frame >= crate::pipeline::failures::WORLD_DRAWS / 4.0;
+    let mut said = Vec::new();
+    if !world {
+        said.extend(perf.good());
+    } else {
+        perf.windows += 1;
+        if ms[1] * 1e3 <= target_us as f64 * OVER {
+            said.extend(perf.good());
+        } else {
+            let pipes = crate::freeze::pipeline_waits(at);
+            let paging = crate::freeze::paging_since(&mark);
+            let cause = if pipes.as_ref().is_some_and(|p| p.0 >= 50 || p.1 > 0) {
+                "pipeline".to_string()
+            } else if paging.as_ref().is_some_and(|p| p.1) {
+                "paging".to_string()
+            } else if let Some((name, _)) = phases.first() {
+                format!("phase:{name}")
+            } else {
+                "unattributed".to_string()
+            };
+            let top: Vec<String> = phases.iter().take(3).map(|(n, ms)| format!("'{n}' {ms} ms")).collect();
+            #[cfg_attr(not(all(windows, feature = "diagnostics")), allow(unused_mut))]
+            let mut detail = format!(
+                "pipelines=[{}] phases=[{}]{}",
+                pipes.map_or_else(|| "none waited for".to_string(), |(ms, drops, text)| format!("waited {ms} ms, {drops} draws dropped: {text}")),
+                if top.is_empty() { "no thread was inside a named phase: the title's own CPU or the card".to_string() } else { top.join(", ") },
+                paging.map_or_else(String::new, |p| format!(" {}", p.0)),
+            );
+            #[cfg(all(windows, feature = "diagnostics"))]
+            if perf.recorded.is_none()
+                && let Some(any) = record_on_drop()
+                && (any || cause.strip_prefix("phase:").is_some_and(|p| p.starts_with("waiting for the card")))
+                && let Some(folder) = crate::replay::record::trigger()
+            {
+                perf.recorded = Some(folder.display().to_string());
+                detail.push_str(&format!(" recorded={}", folder.display()));
+            }
+            let judged = Judged { at_s: at / 1_000_000, len_us: now.saturating_sub(at), ms, cause, detail };
+            said.extend(perf.bad(judged));
+        }
+    }
+    let target_ms = target_us as f64 / 1e3;
+    let mut lines: Vec<(&str, String)> = said.iter().map(|r| ("E-GPU-PERF-DROP", r.text(target_ms))).collect();
+    if perf.last_summary == 0 {
+        perf.last_summary = now;
+    } else if now.saturating_sub(perf.last_summary) >= SUMMARY_EVERY_US {
+        perf.last_summary = now;
+        lines.extend(summary(&mut perf, now, target_ms));
+    }
+    drop(perf);
+    // (Said outside the lock: the log's counting takes its own.)
+    for (_, text) in lines {
+        match text.starts_with("perf drop") {
+            true => tracing::warn!(target: "victory_gpu::frames", id = "E-GPU-PERF-DROP", "{text}"),
+            false => tracing::warn!(target: "victory_gpu::frames", id = "E-GPU-PERF-SUMMARY", "{text}"),
+        }
+    }
+}
+
+/// The summary line, with the open run said first, if anything was bad or warned of.
+fn summary(perf: &mut Perf, now: u64, target_ms: f64) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if let Some(run) = perf.run.take() {
+        out.push(("E-GPU-PERF-DROP", run.text(target_ms)));
+    }
+    let warned: Vec<String> = victory_core::logging::warning_counts()
+        .into_iter()
+        .filter(|(id, _)| id != "E-GPU-PERF-SUMMARY")
+        .map(|(id, n)| format!("{id}={n}"))
+        .collect();
+    if perf.bad > 0 || !warned.is_empty() {
+        out.push((
+            "E-GPU-PERF-SUMMARY",
+            format!(
+                "play summary: at={}s windows={} over_target={} time_over={:.0}s worst_p95={} warnings: {}",
+                now / 1_000_000,
+                perf.windows,
+                perf.bad,
+                perf.bad_us as f64 / 1e6,
+                perf.worst.map_or_else(|| "-".to_string(), |(ms, at)| format!("{ms:.1}ms at {at}s")),
+                if warned.is_empty() { "none".to_string() } else { warned.join(" ") },
+            ),
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Count;
+    use super::{Count, Judged, Perf, percentiles};
+
+    fn bad(at_s: u64, p95: f64, cause: &str) -> Judged {
+        Judged { at_s, len_us: 5_000_000, ms: [p95 - 5.0, p95, p95 * 2.0], cause: cause.into(), detail: format!("d{at_s}") }
+    }
+
+    #[test]
+    fn percentiles_of_frame_times() {
+        let times: Vec<u64> = (1..=100).map(|i| i * 1000).collect();
+        assert_eq!(percentiles(&times), Some([50.0, 95.0, 100.0]));
+        assert_eq!(percentiles(&[]), None);
+    }
+
+    #[test]
+    fn bad_windows_of_one_cause_are_one_run_said_when_it_ends() {
+        let mut p = Perf { prev: None, run: None, windows: 0, bad: 0, bad_us: 0, worst: None, last_summary: 0, recorded: None };
+        assert!(p.bad(bad(10, 25.0, "pipeline")).is_none());
+        assert!(p.bad(bad(15, 31.0, "pipeline")).is_none());
+        assert!(p.bad(bad(20, 20.0, "pipeline")).is_none());
+        let run = p.good().expect("the run ends with a good window");
+        assert_eq!((run.at_s, run.windows, run.worst[1], run.detail.as_str()), (10, 3, 31.0, "d15"));
+        assert!(run.text(16.7).contains("for=15s windows=3 target=16.7ms"), "{}", run.text(16.7));
+        assert!(p.good().is_none(), "a good window after a good one says nothing");
+        assert_eq!(p.worst, Some((31.0, 15)));
+    }
+
+    #[test]
+    fn a_new_cause_ends_the_run_before() {
+        let mut p = Perf { prev: None, run: None, windows: 0, bad: 0, bad_us: 0, worst: None, last_summary: 0, recorded: None };
+        assert!(p.bad(bad(10, 25.0, "pipeline")).is_none());
+        let said = p.bad(bad(15, 25.0, "paging")).expect("the pipeline run is said");
+        assert_eq!((said.cause.as_str(), said.windows), ("pipeline", 1));
+        assert_eq!(p.run.as_ref().map(|r| r.cause.as_str()), Some("paging"));
+    }
 
     /// 30 frames a second for `seconds`, from 1 s: the frame-rate lines.
     fn rates(seconds: u64) -> Vec<(u64, f64)> {

@@ -965,15 +965,26 @@ pub(crate) fn slow(key: &str) -> bool {
     slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
 }
 
-/// The title pipeline with `key` took `ms` to make.
+/// How long the slow mark of the title pipeline with `key` says it took, in ms.
+pub(crate) fn slow_ms(key: &str) -> Option<u64> {
+    slow_ones().as_ref().and_then(|s| s.get(key).copied())
+}
+
+/// The title pipeline with `key` took `ms` to make, this time: the last time
+/// counts. A pipeline that was compiled (slowly, and beside a dozen others)
+/// once and is a load from the library since is not slow any more; kept as
+/// slow for good, it waited in the throttled slow queue of the early list and
+/// was taken for a compile by `cheap_known`, with 4,093 of the 7,157 early
+/// pipelines so marked in the play session of 3/12.
 pub(crate) fn note_time(key: &str, ms: u64) {
-    if ms < SLOW_MS {
-        return;
-    }
     let mut slow = slow_ones();
-    let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
-    if ms > *known {
-        *known = ms;
+    let slow = slow.get_or_insert_default();
+    let changed = if ms < SLOW_MS {
+        slow.remove(key).is_some()
+    } else {
+        slow.insert(key.to_owned(), ms) != Some(ms)
+    };
+    if changed {
         // With the next save of the early list.
         USED_CHANGED.store(true, Ordering::Relaxed);
     }

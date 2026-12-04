@@ -129,7 +129,7 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Draws a frame from which a frame is the world's, not a loading screen's
 /// (the same count `scripts/capture/capture.sh` calls `WORLD_DRAWS`).
-const WORLD_DRAWS: f64 = 1000.0;
+pub(crate) const WORLD_DRAWS: f64 = 1000.0;
 
 /// A frame was presented: the first time the frames since the last look held
 /// the world's draws, the lines are written. Costs one atomic add and, every

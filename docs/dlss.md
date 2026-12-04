@@ -124,9 +124,17 @@ over the render size), near, far, vertical field of view, reset; from the
 context's flags: HDR, inverted depth, auto exposure (no exposure texture),
 display-resolution motion vectors, jittered motion vectors. The title passes
 no camera matrices: the projection is made of the field of view, the render
-aspect and the depth range; camera motion is in the motion vectors, so the
-clip-to-previous-clip matrices are the identity and the camera stands at the
-origin. DLSS Super Resolution reads none of the matrices; frame generation may.
+aspect and the depth range. The camera's views come from the title's memory
+(`camera.window.rva` and `camera.window.len` of its facts; `fg_cam.rs`): the
+projection is the block that equals the made one, a view-projection is a block
+whose product with the inverse projection is a rigid transform, and which view is
+this frame's and which the last frame's is learned from time (the slot that holds
+this frame's view holds the next frame's last). From them come
+`clipToPrevClip`, `prevClipToClip` and the camera's position and axes, taken
+once per frame token (one set of constants a frame: a second upscale in a frame is
+left alone). Without the facts, or when no projection of the window matches, the
+matrices are the identity and the log says so once. DLSS Super Resolution reads
+none of the matrices; frame generation does.
 
 **Frame generation.** Streamline is used with manual hooking: nothing of D3D12
 or DXGI is hooked globally. The host device is handed over (`slSetD3DDevice`);
@@ -139,7 +147,7 @@ frame number, the latency markers (simulation, render submit, present), the
 constants and the depth and motion-vector tags in the states the submissions
 left them in (viewport 0), and frame generation is switched on; a present
 without a new upscaling (menus, loads) switches it off and clears the tags.
-Reflex low latency is on (frame generation needs it); without `VICTORY_REFLEX`
+The frame tokens of this path (`fg.rs`) are made one at a time under one lock (`fg_sl::TOKENS`), because the guide (2.10) says `slGetNewFrameToken` is not thread safe and they are made on the recording threads (constants, tags) and the presenting one (markers). Before, three recording threads and the presenting one made them unguarded: the log of a 14-minute play showed 7 `eErrorDuplicatedConstants` (on three different recording threads), 6 "Couldn't lock the mutex on sync present" and 2 "Out of order frame", each a skipped present. "Frame rate over 100 ms, reseting frame timer" (105) is DLSS-G seeing two presents more than 100 ms apart: real slow frames of the title (about half of them also have a `freeze over` line of ours), not an order fault. Reflex low latency is on (frame generation needs it); without `VICTORY_REFLEX`
 `slReflexSleep` is not called and the markers are all sent at the present. On
 Series S, whose interface is a second plane, the scene plane is the colour
 without the interface and the interface plane its colour and alpha
@@ -580,7 +588,13 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
    …`, `DLSS Frame Generation: a present failed hresult=0x887a0005` (removed),
    `0x887a0006` (hung) or `0x887a0007` (reset), the window gone with exit code
    0x887a0005. With `VICTORY_STREAMLINE_LOG=<folder>` Streamline's own log has
-   the plugin's last words.
+   the plugin's last words. In every build the first removal said (ERROR,
+   `E-GPU-HOST-DEVICE-REMOVED-DATA`) the reason, the runtime's device state (hung, fault,
+   page fault), the faulting address and the allocations it lies in (page-fault data is on
+   at the device's creation; `VICTORY_D3D12_DRED=0` leaves it off), before the context line
+   that reads the pipeline library's file. A removal of 4/12 (0x887a0005 in Streamline's own
+   present thread, no timeout event, no driver line, no live kernel report, no list over 41 ms
+   in the flight recorder) had none of this and is still unnamed: the next one names itself.
 
 ## The first run with VICTORY_RR_TARGETS
 
@@ -624,7 +638,15 @@ encodings. The pictures stay outside the repository (`docs/asset-policy.md`).
   seen running in the title. Interface drawn into the frame by another
   pipeline is not told apart. The interface's own colour and alpha are not
   tagged there.
-- Camera matrices are made, not the title's (see above).
+- The camera's views are the title's, found and proved in its memory window; the projection is made
+  (see above). Not seen running yet: the owner's play of 3/12 21:37 (every one of 7,769 constants lines said
+  `clip_to_prev_clip identity`) ran an executable from before `fg_cam` (commit d0e85b60, 22:15), so it says
+  nothing of it. The first run of a newer one must show `E-GPU-FG-FRAME-GENERATION-CAMERA-NOT-FOUND`,
+  `-UNREADABLE` and `-ROLES` absent, a `clip_to_prev_clip set` line, and in the five-second frame generation
+  line "camera of the title read in N upscales: N with this frame's and the last frame's view told apart" with
+  the "not told apart", "no projection found" and "unreadable" counts at 0. The title's camera update
+  (0x14162ddb0, called a view at a time) rewrites the global matrix at window +0x70 after copying its old value to
+  +0xf0 + 64 a view; `fg_cam`'s test builds that layout with one and two views a frame.
 - "presentCommon() was not observed" (Streamline, once a run, with DLSS and no
   frame generation): our swap chain is not Streamline's then, so its common
   plugin sees no present; it frees nothing it retired (what DLSS let go of when

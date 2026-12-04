@@ -513,7 +513,12 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.table_reads);
+    let tables = crate::draw::TablePlan::new_with_root_cbvs(
+        &used,
+        &host.root_indexed_views,
+        &host.table_reads,
+        &host.table_cbvs,
+    );
     let marked = host
         .user_data
         .iter()
@@ -1192,6 +1197,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) use make::waits_text;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]

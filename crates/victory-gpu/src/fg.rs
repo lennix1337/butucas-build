@@ -36,6 +36,7 @@
 use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use crate::fg_cam;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -281,6 +282,9 @@ pub struct Camera {
     pub jittered: bool,
     /// The history is cut (no connection to the last frame).
     pub reset: bool,
+    /// The camera's view this frame and the last, from the title's memory ([`sample_view`]); none until
+    /// they were found.
+    pub view: Option<crate::fg_cam::Views>,
 }
 
 /// The field of view used when the title gives none.
@@ -309,8 +313,9 @@ pub(crate) fn projection(fov: f32, aspect: f32, near: f32, far: f32, inverted: b
 
 /// The constants Streamline is given for a frame, from the title's own numbers: its camera's field of
 /// view, planes, aspect, jitter, motion scale and cut, and how depth and motion vectors are made. The
-/// title gives no camera matrices; its motion vectors hold the camera's motion too, so the
-/// previous frame's clip space is taken to be this one's.
+/// upscale dispatch carries no matrices: the camera's views come from the title's memory
+/// ([`sample_view`]); without them the previous frame's clip space is taken to be this one's (the motion
+/// vectors still hold the camera's motion).
 pub(crate) fn constants(c: &Camera) -> sl::Constants {
     let (w, h) = (c.render[0].max(1) as f32, c.render[1].max(1) as f32);
     let fov = if c.fov.is_finite() && c.fov > 0.01 && c.fov < 3.1 { c.fov } else { DEFAULT_FOV };
@@ -323,6 +328,14 @@ pub(crate) fn constants(c: &Camera) -> sl::Constants {
     k.clip_to_camera_view = clip_to_view;
     k.clip_to_prev_clip = identity;
     k.prev_clip_to_clip = identity;
+    // The camera's own motion between the two frames, from the title's matrices, with the projection
+    // made above (no jitter). A cut has no last frame: the identity stays.
+    if let Some(v) = c.view.filter(|_| !c.reset)
+        && let Some((to_prev, from_prev)) = fg_cam::clip_matrices(&v, &view_to_clip, &clip_to_view)
+    {
+        k.clip_to_prev_clip = to_prev;
+        k.prev_clip_to_clip = from_prev;
+    }
     k.jitter_offset = [finite(c.jitter[0]), finite(c.jitter[1])];
     k.mvec_scale = [scale(c.motion_scale[0]) / w, scale(c.motion_scale[1]) / h];
     k.camera_pinhole_offset = [0.0, 0.0];
@@ -330,6 +343,9 @@ pub(crate) fn constants(c: &Camera) -> sl::Constants {
     k.camera_up = [0.0, 1.0, 0.0];
     k.camera_right = [1.0, 0.0, 0.0];
     k.camera_fwd = [0.0, 0.0, 1.0];
+    if let Some((pos, right, up, fwd)) = c.view.and_then(|v| fg_cam::pose(&v.current)) {
+        (k.camera_pos, k.camera_right, k.camera_up, k.camera_fwd) = (pos, right, up, fwd);
+    }
     k.camera_near = c.near.min(c.far).max(1e-4);
     k.camera_far = c.near.max(c.far).min(1.0e9);
     k.camera_fov = fov;
@@ -342,11 +358,77 @@ pub(crate) fn constants(c: &Camera) -> sl::Constants {
     k
 }
 
+/// Finds the camera's view of this frame and the last in the title's memory (`camera.window.rva` and
+/// `camera.window.len` of the title's facts, from the image at `image_base`) and puts them in `camera.view`
+/// ([`fg_cam`] says how they are found and proved). Called by the title's thread that dispatches the upscale,
+/// so the window is as that frame left it. Says once what is missing when they are not found.
+pub fn sample_view(camera: &mut Camera, image_base: usize) {
+    use std::sync::Once;
+    static NO_FACTS: Once = Once::new();
+    static NOT_FOUND: AtomicU32 = AtomicU32::new(0);
+    let (Some(rva), Some(len)) = (victory_core::title::number("camera.window.rva"), victory_core::title::number("camera.window.len")) else {
+        NO_FACTS.call_once(|| {
+            tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-CAMERA-FACTS", "frame generation: the title's facts have no camera.window.rva and camera.window.len, so the camera's motion is not known to DLSS-G (it gets an identity clip-to-previous-clip)");
+        });
+        return;
+    };
+    let len = len.clamp(64, 0x4000) as usize;
+    let mut window = vec![0u8; len];
+    CAMERA_STATS[0].fetch_add(1, Ordering::Relaxed);
+    if !crate::cores::read_title_bytes((image_base + rva as usize) as *const u8, &mut window) {
+        if CAMERA_STATS[1].fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-CAMERA-UNREADABLE", address = format_args!("{:#x}", image_base + rva as usize), len, "frame generation: the title's camera window could not be read, so the camera's motion is not known to DLSS-G (identity clip-to-previous-clip)");
+        }
+        return;
+    }
+    let (w, h) = (camera.render[0].max(1) as f32, camera.render[1].max(1) as f32);
+    let fov = if camera.fov.is_finite() && camera.fov > 0.01 && camera.fov < 3.1 { camera.fov } else { DEFAULT_FOV };
+    let (p, _) = projection(fov, w / h, camera.near, camera.far, camera.depth_inverted, camera.depth_infinite);
+    let found = fg_cam::views(&window, &p);
+    if found.is_empty() {
+        CAMERA_STATS[2].fetch_add(1, Ordering::Relaxed);
+        if NOT_FOUND.fetch_add(1, Ordering::Relaxed).is_multiple_of(600) {
+            tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-CAMERA-NOT-FOUND", fov, near = camera.near, far = camera.far, "frame generation: no projection of the dispatch's field of view and planes is in the title's camera window, so the camera's motion is not known to DLSS-G (identity clip-to-previous-clip)");
+        }
+        return;
+    }
+    let mut tracker = fg_cam::TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    let tracker = tracker.get_or_insert_with(Default::default);
+    if camera.reset {
+        tracker.forget();
+    }
+    camera.view = tracker.resolve(&found);
+    if camera.view.is_some_and(|v| v.told_apart) {
+        CAMERA_STATS[3].fetch_add(1, Ordering::Relaxed);
+    } else {
+        CAMERA_STATS[4].fetch_add(1, Ordering::Relaxed);
+    }
+    // Views found and moving, but the last frame's slot never learned: the identity is what DLSS-G gets
+    // for as long as that lasts, and nothing else says so.
+    if tracker.untold_frames() >= 120 {
+        static ROLES: std::sync::Once = std::sync::Once::new();
+        ROLES.call_once(|| {
+            let slots: Vec<String> = found.iter().map(|(at, _)| format!("{at:#x}")).collect();
+            tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-CAMERA-ROLES", ?slots, "frame generation: the camera's views are found in the title's window and move, but no slot holds what another held a frame before, so the last frame's view is not known to DLSS-G (identity clip-to-previous-clip)");
+        });
+    }
+}
+
+/// What [`sample_view`] met since the last periodic line of frame generation: upscales sampled, windows
+/// that could not be read, upscales with no projection found, with the two views told apart, with the
+/// views found but not told apart.
+static CAMERA_STATS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+
 /// The frames whose upscale was tagged and whose present has not come yet: the last few.
 #[derive(Default)]
 struct Tagged {
     frames: [Option<u32>; 8],
     next: usize,
+    /// Frames whose constants were already sent, kept after their present took the tag: Streamline
+    /// takes one set of constants a frame token (a second is eErrorDuplicatedConstants), and a second
+    /// upscale of the same frame can be recorded after that frame's present has been looked at.
+    sent: [Option<u32>; 16],
+    next_sent: usize,
 }
 
 impl Tagged {
@@ -359,6 +441,16 @@ impl Tagged {
 
     fn contains(&self, frame: u32) -> bool {
         self.frames.contains(&Some(frame))
+    }
+
+    /// True for the first call with `frame`: its constants are to be sent now, and never again.
+    fn first_constants(&mut self, frame: u32) -> bool {
+        if self.sent.contains(&Some(frame)) {
+            return false;
+        }
+        self.sent[self.next_sent] = Some(frame);
+        self.next_sent = (self.next_sent + 1) % self.sent.len();
+        true
     }
 
     /// Whether `frame` was tagged; its tag is used up (and older ones, whose present never came, are
@@ -374,7 +466,7 @@ impl Tagged {
     }
 }
 
-static TAGGED: Mutex<Tagged> = Mutex::new(Tagged { frames: [None; 8], next: 0 });
+static TAGGED: Mutex<Tagged> = Mutex::new(Tagged { frames: [None; 8], next: 0, sent: [None; 16], next_sent: 0 });
 
 fn tagged() -> std::sync::MutexGuard<'static, Tagged> {
     TAGGED.lock().unwrap_or_else(|e| e.into_inner())
@@ -441,10 +533,10 @@ pub fn tag_upscale(at: u64, camera: &Camera, list: &ID3D12GraphicsCommandList, d
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     let Some(r) = ready() else { return };
     let frame = (at + 1) as u32;
-    if tagged().contains(frame) {
+    // One set of constants and tags a frame, whatever became of its present: see `Tagged::sent`.
+    if !tagged().first_constants(frame) {
         return;
     }
-    let Ok(token) = r.sl.new_frame_token(frame) else { return };
     EVER_TAGGED.store(true, Ordering::Relaxed);
     // The guide's `reset`: the previous frame has no connection to this one. Besides the title's own
     // cut, that is the first tagged frame after presents that had no upscale (a menu, a video, a
@@ -454,7 +546,6 @@ pub fn tag_upscale(at: u64, camera: &Camera, list: &ID3D12GraphicsCommandList, d
     RENDER.store(u64::from(camera.render[0]) << 32 | u64::from(camera.render[1]), Ordering::Relaxed);
     let constants = constants(camera);
     say_constants(&constants);
-    let set = r.sl.set_constants(&constants, token);
     let mut depth_res = sl::Resource::texture(depth.as_raw(), NON_PIXEL_SHADER_RESOURCE);
     let mut motion_res = sl::Resource::texture(motion.as_raw(), NON_PIXEL_SHADER_RESOURCE);
     let extent = sl::Extent { top: 0, left: 0, width: camera.render[0], height: camera.render[1] };
@@ -462,8 +553,13 @@ pub fn tag_upscale(at: u64, camera: &Camera, list: &ID3D12GraphicsCommandList, d
         sl::ResourceTag::new(&mut depth_res, sl::BUFFER_DEPTH, sl::Lifecycle::OnlyValidNow, extent),
         sl::ResourceTag::new(&mut motion_res, sl::BUFFER_MOTION_VECTORS, sl::Lifecycle::OnlyValidNow, extent),
     ];
+    // The token is made and used here and nowhere else (one at a time, see `fg_sl::TOKENS`), so that no
+    // other thread's token is made between its making and the two calls that read it.
+    let Ok(token) = r.sl.new_frame_token(frame) else { return };
+    let set = r.sl.set_constants(&constants, *token);
     // SAFETY: two live textures, in the state said; `list` is open and is the list that holds them.
-    let tag = unsafe { r.sl.set_tags(token, &tags, list.as_raw()) };
+    let tag = unsafe { r.sl.set_tags(*token, &tags, list.as_raw()) };
+    drop(token);
     if set.is_ok() && tag.is_ok() {
         tagged().insert(frame);
     } else {
@@ -518,7 +614,8 @@ pub(crate) fn tag_planes(frame: u64, list: &ID3D12GraphicsCommandList, size: [u3
         sl::ResourceTag::new(&mut ui_res, sl::BUFFER_UI_COLOR_AND_ALPHA, sl::Lifecycle::OnlyValidNow, extent),
     ];
     // SAFETY: two live textures in the state said, and the open list that reads them.
-    let tag = unsafe { r.sl.set_tags(token, &tags, list.as_raw()) };
+    let tag = unsafe { r.sl.set_tags(*token, &tags, list.as_raw()) };
+    drop(token);
     if !tag.is_ok() {
         static TOLD: AtomicU32 = AtomicU32::new(0);
         if TOLD.fetch_add(1, Ordering::Relaxed) < 5 {
@@ -561,7 +658,9 @@ pub(crate) fn present_start(frame: u64, size: [u32; 2], buffers: u32) {
     c.missed += u64::from(!tagged);
     if c.presents == UNTAGGED_PRESENTS_TOLD_AT && !EVER_TAGGED.load(Ordering::Relaxed) {
         // A menu or a load tags nothing, so this is said only if the world never did either.
-        tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-PRESENTS-UPSCALE", "frame generation: {} presents and no upscale of the title reached it (no depth or motion vectors): generation stays off; DLSS must serve the title's FidelityFX (VICTORY_DLSS=ngx, and DLSS there, see the log's first lines)", c.presents);
+        // Once: every later window of a menu or a load would say the same.
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-PRESENTS-UPSCALE", "frame generation: {} presents and no upscale of the title reached it (no depth or motion vectors): generation stays off; DLSS must serve the title's FidelityFX (VICTORY_DLSS=ngx, and DLSS there, see the log's first lines)", c.presents));
     }
     if c.generated == 0 {
         // The most this card generates for a rendered frame, as DLSS-G says (2 times on Ada).
@@ -596,11 +695,11 @@ pub(crate) fn present_start(frame: u64, size: [u32; 2], buffers: u32) {
     }
     if let Ok(token) = r.sl.new_frame_token(frame) {
         if c.started != Some(frame) {
-            start_markers(&r.sl, token);
+            start_markers(&r.sl, *token);
             c.started = Some(frame);
         }
-        let _ = r.sl.pcl_marker(sl::Marker::RenderSubmitEnd, token);
-        let _ = r.sl.pcl_marker(sl::Marker::PresentStart, token);
+        let _ = r.sl.pcl_marker(sl::Marker::RenderSubmitEnd, *token);
+        let _ = r.sl.pcl_marker(sl::Marker::PresentStart, *token);
     }
 }
 
@@ -619,7 +718,7 @@ pub(crate) fn present_end(frame: u64) {
     let frame = frame as u32;
     let mut c = r.control.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(token) = r.sl.new_frame_token(frame) {
-        let _ = r.sl.pcl_marker(sl::Marker::PresentEnd, token);
+        let _ = r.sl.pcl_marker(sl::Marker::PresentEnd, *token);
     }
     if c.on {
         match r.sl.dlssg_state() {
@@ -642,19 +741,28 @@ pub(crate) fn present_end(frame: u64) {
         SHOWN_X100.store((shown * 100.0) as u32, Ordering::Relaxed);
         tracing::info!(
             target: "victory_gpu::frames",
-            "frame generation: {shown:.1} frames shown a second for {rendered:.1} rendered ({:.2} per rendered frame); generation on for {} of {} presents, {} presents without the frame's upscale tagged; DLSS-G generates {} for each",
+            "frame generation: {shown:.1} frames shown a second for {rendered:.1} rendered ({:.2} per rendered frame); generation on for {} of {} presents, {} presents without the frame's upscale tagged; DLSS-G generates {} for each; camera of the title read in {} upscales: {} with this frame's and the last frame's view told apart, {} with views found and not told apart, {} with no projection found, {} unreadable",
             shown / rendered.max(0.001),
             c.on_presents,
             c.presents,
             c.missed,
-            c.generated
+            c.generated,
+            CAMERA_STATS[0].swap(0, Ordering::Relaxed),
+            CAMERA_STATS[3].swap(0, Ordering::Relaxed),
+            CAMERA_STATS[4].swap(0, Ordering::Relaxed),
+            CAMERA_STATS[2].swap(0, Ordering::Relaxed),
+            CAMERA_STATS[1].swap(0, Ordering::Relaxed)
         );
         (c.presents, c.on_presents, c.shown, c.missed, c.since) = (0, 0, 0, 0, Instant::now());
     }
-    if let Ok(next) = r.sl.new_frame_token(frame.wrapping_add(1)) {
-        let _ = r.sl.reflex_sleep(next);
-        start_markers(&r.sl, next);
-        c.started = Some(frame.wrapping_add(1));
+    let next = frame.wrapping_add(1);
+    // The sleep blocks: its token is let go first, so that the title's threads are not kept from theirs.
+    if let Ok(token) = r.sl.new_frame_token(next) {
+        let _ = r.sl.reflex_sleep(token.let_go());
+    }
+    if let Ok(token) = r.sl.new_frame_token(next) {
+        start_markers(&r.sl, *token);
+        c.started = Some(next);
     }
 }
 
@@ -690,6 +798,7 @@ mod tests {
             depth_infinite: false,
             jittered: true,
             reset: false,
+            view: None,
         }
     }
 
@@ -808,6 +917,16 @@ mod tests {
             t.insert(f);
         }
         assert!(!t.contains(10) && t.contains(29));
+    }
+
+    #[test]
+    fn a_frames_constants_are_sent_once_even_after_its_present() {
+        let mut t = Tagged::default();
+        assert!(t.first_constants(7));
+        t.insert(7);
+        assert!(t.take(7));
+        assert!(!t.first_constants(7), "a second upscale of the frame is eErrorDuplicatedConstants");
+        assert!(t.first_constants(8));
     }
 
     #[test]

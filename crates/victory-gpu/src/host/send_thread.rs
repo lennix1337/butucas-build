@@ -457,6 +457,9 @@ impl Job {
     /// `Host::submit` always did. The signal's result is returned; the
     /// caller fails the run on an error, after the bookkeeping it owes.
     pub(super) fn run(&mut self, host: &Host) -> windows::core::Result<()> {
+        if let Some((_, Some(slot), _)) = self.timeline {
+            crate::flight::note_started(slot);
+        }
         // The recording and the descriptors the lists need, in the order
         // they were queued. A panic here is the job's panic: the fence value
         // is signalled by the caller's rescue, as for any other.

@@ -641,6 +641,7 @@ fn execute_tagged(this: This, count: u32, lists: *const This, token: u64) {
     #[cfg(not(windows))]
     let _ = token;
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+    crate::flight::title_called();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     #[cfg(windows)]
@@ -1375,8 +1376,13 @@ impl Drop for Counted {
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (ranges of
-/// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// one constant page or of unmapped pages). Done at once, on the title's
+/// thread: earlier submissions may still be in the line or on the card (the
+/// console orders this call after them on the queue, we do not). That is safe
+/// for the card because no host object of ours stands on title pages here (the
+/// section's physical pages stay, only the views change); what the call changes
+/// is what the title's CPU and our readers of title memory see, and the title's
+/// own frees are gated by its end-of-frame fence wait, not by this call.
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,

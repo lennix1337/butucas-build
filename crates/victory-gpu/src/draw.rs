@@ -74,6 +74,9 @@ thread_local! {
     /// A constant buffer's slot made and brought up to date in a list at an epoch: nothing to do
     /// again for the same record while the stamp holds ([`State::constant_inplace`]).
     static INPLACE_SEEN: std::cell::RefCell<(ReadyStamp, ReadyMap<()>)> = std::cell::RefCell::new(((0, 0, 0, 0), Default::default()));
+    /// Resolved GPU address for a promoted root-SRV constant `(handle, words)`
+    /// (`VICTORY_ROOT_CBV=1`), valid while `ready_stamp(list)` holds.
+    static ROOT_CBV_SEEN: std::cell::RefCell<(ReadyStamp, ReadyMap<u64>)> = std::cell::RefCell::new(((0, 0, 0, 0), Default::default()));
 }
 
 /// The translation that follows on this thread makes no table in place (see [`INPLACE_VETO`]).
@@ -88,10 +91,27 @@ fn tables_inplace() -> bool {
 }
 
 impl TablePlan {
+    #[cfg(all(test, feature = "diagnostics"))]
     pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView], reads: &[TableRead]) -> Self {
+        Self::new_with_root_cbvs(used, indexed, reads, &[])
+    }
+
+    /// Like [`Self::new`], excluding table CBVs promoted to direct root SRVs
+    /// (`VICTORY_ROOT_CBV=1`) so tables with no remaining CBVs take the direct
+    /// mirrored path without dynamic slot allocation or descriptor copying.
+    pub(crate) fn new_with_root_cbvs(
+        used: &[UsedResource],
+        indexed: &[RootIndexedView],
+        reads: &[TableRead],
+        promoted_cbvs: &[(u8, u32)],
+    ) -> Self {
         let mut slots: Vec<_> = used
             .iter()
-            .filter(|u| u.root == RootType::Table)
+            .filter(|u| {
+                u.root == RootType::Table
+                    && !(u.kind == ResourceType::Cbv
+                        && promoted_cbvs.contains(&(u.slot, u.table_offset_dwords)))
+            })
             .map(|u| u.slot)
             .collect();
         slots.sort_unstable();
@@ -111,7 +131,11 @@ impl TablePlan {
             })
             .collect();
         let mut direct = Vec::new();
-        for &u in used.iter().filter(|u| u.root == RootType::Table) {
+        for &u in used.iter().filter(|u| {
+            u.root == RootType::Table
+                && !(u.kind == ResourceType::Cbv
+                    && promoted_cbvs.contains(&(u.slot, u.table_offset_dwords)))
+        }) {
             let i = slots
                 .binary_search(&u.slot)
                 .expect("table slot collected from these declarations");
@@ -1454,6 +1478,23 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
+/// 64 KiB of zeros in a process-lifetime buffer, bound to any promoted
+/// `table_cbvs` root SRV (`VICTORY_ROOT_CBV=1`) whose slot is unset or null so
+/// a root descriptor is never left unbound on D3D12.
+fn zero_root_cbv_gpu() -> Option<u64> {
+    static ZERO: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ZERO.get_or_init(|| {
+        let host = crate::host::host()?;
+        let (buffer, data) = host.shared_buffer(65536)?;
+        // SAFETY: `shared_buffer` maps 65,536 writable bytes.
+        unsafe { std::ptr::write_bytes(data, 0, 65536) };
+        // SAFETY: a live buffer kept for the process.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        std::mem::forget(buffer);
+        Some(gpu)
+    })
+}
+
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
@@ -1876,7 +1917,7 @@ fn heap_buffer_pass_with(
                     .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
                     .map(|s| s.chars().take(200).collect())
                     .collect();
-                tracing::error!(why, id = "E-GPU-DRAW-HOST-DEVICE-WENT-WHILE", "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
+                tracing::error!(why, id = "E-GPU-DRAW-HOST-DEVICE-WENT-WHILE", "the host device was found removed by the pass that makes buffer views of the heap (a poll after each piece: the removal may be older, so these views are no sign of its cause); the views of that piece: {last:#?}");
                 crate::host::log_removal_context();
             }
             let _ = found[n].set(looked);
@@ -3313,6 +3354,102 @@ impl State {
                     }
                 }
             }
+            for &(slot, offset_dwords, param) in &stage.table_cbvs {
+                let gpu = self
+                    .roots_ref(compute)
+                    .get(usize::from(slot))
+                    .and_then(|r| match r {
+                        &Root::Table(table) => Some(table),
+                        _ => None,
+                    })
+                    .and_then(|table| {
+                        let handle = table + u64::from(offset_dwords) * 4;
+                        // SAFETY: a descriptor slot in title memory.
+                        let words = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
+                        let stamp = ready_stamp(list);
+                        let key = {
+                            let mut h = RecordHash(handle);
+                            h.add(words);
+                            h.0
+                        };
+                        if let Some(gpu) = ROOT_CBV_SEEN.with(|m| {
+                            let m = m.borrow();
+                            (m.0 == stamp).then(|| m.1.get(&key).copied()).flatten()
+                        }) {
+                            crate::list::thin::looked_at(handle, words);
+                            return Some(gpu);
+                        }
+                        // Mark the title slot as table-owned so `victory-heap-sync` does not
+                        // waste CPU mirroring promoted CBV slots into the shader-visible heap.
+                        if let Some(heap) = self.heap_of(handle)
+                            && let (Some(host), Some(index)) = (heap.host(), heap.index(handle))
+                        {
+                            host.slot_tabled(index);
+                        }
+                        let gpu = match crate::descriptor::view(handle) {
+                            Some(View::Constant(address, size)) if size > 0 => {
+                                let len = u64::from(size).next_multiple_of(16);
+                                let shadow = crate::shadow::find(address, len);
+                                let direct = (!INPLACE_VETO.get())
+                                    .then_some(shadow.as_ref())
+                                    .flatten()
+                                    .filter(|s| s.left(address) >= len.max(65536))
+                                    .and_then(|shadow| {
+                                        if !list.note_inplace(address as usize, size as usize) {
+                                            return None;
+                                        }
+                                        list.keep(&shadow.buffer);
+                                        if !shadow.in_place() {
+                                            crate::declare::constants_read(address as usize);
+                                            shadow.refresh(list, address, len);
+                                        }
+                                        Some(shadow.gpu(address))
+                                    });
+                                direct
+                                    .or_else(|| {
+                                        // Snapshot any existing host copy on the GPU (`card_fill`)
+                                        // instead of stalling `victory-submit` waiting for a CPU
+                                        // readback of shader-written memory (`FillTo::None`).
+                                        let shadow = shadow.as_ref()?;
+                                        if !shadow.in_place() {
+                                            crate::declare::constants_read(address as usize);
+                                            shadow.refresh(list, address, len);
+                                        }
+                                        list.card_fill_any(shadow, address, len).map(|(_, gpu)| gpu)
+                                    })
+                                    .or_else(|| list.fill_scratch(address as *const u8, len))
+                            }
+                            _ => None,
+                        }?;
+                        let stamp = ready_stamp(list);
+                        ROOT_CBV_SEEN.with(|m| {
+                            let mut m = m.borrow_mut();
+                            if m.0 != stamp {
+                                m.0 = stamp;
+                                m.1.clear();
+                            }
+                            if m.1.len() < READY_MOST {
+                                m.1.insert(key, gpu);
+                            }
+                        });
+                        Some(gpu)
+                    })
+                    .or_else(zero_root_cbv_gpu);
+                let Some(gpu) = gpu else {
+                    continue;
+                };
+                if self.root_hit(compute, param, dedupe::SRV, gpu) {
+                    continue;
+                }
+                // SAFETY: an open list; the address is in live card/scratch/zero memory held by `list`.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootShaderResourceView(param, gpu);
+                    } else {
+                        l.SetGraphicsRootShaderResourceView(param, gpu);
+                    }
+                }
+            }
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty. (A program with the
@@ -4373,8 +4510,30 @@ impl State {
         // 400 MB past its line while the world loaded: run 193).
         let mut since_asked = 0u64;
         if !room {
-            HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
-            once!(id = "E-DRAW-TEX-NO-CARD-ROOM", "textures picked by index: the card has no room for more; they wait");
+            // Said on the first pass and then at most every 30 s, with the count of passes that found no
+            // room since the start and what the card holds then (`memory`: the budget the layer plans
+            // with, the use of the card's own memory, the PC's memory shared with it, its use): a single
+            // line could not tell a pass from a minute of them.
+            let passes = HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+            static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if said.is_none_or(|at| at.elapsed().as_secs() >= 30) {
+                *said = Some(std::time::Instant::now());
+                let mb = |bytes: u64| bytes >> 20;
+                let [budget, used, shared_budget, shared_used] = memory.unwrap_or_default();
+                tracing::warn!(
+                    id = "E-DRAW-TEX-NO-CARD-ROOM",
+                    passes,
+                    card_in_use_mb = mb(used),
+                    card_budget_mb = mb(budget),
+                    shared_in_use_mb = mb(shared_used),
+                    shared_budget_mb = mb(shared_budget),
+                    "textures picked by index: the card has no room for more; they wait ({passes} passes without room since the start; the card has {} MB in use of a budget of {} MB, {} MB of the PC's shared memory in use)",
+                    mb(used),
+                    mb(budget),
+                    mb(shared_used)
+                );
+            }
         }
         let mut refused = 0;
         let baking = crate::texture::BAKING.get();
@@ -4955,7 +5114,7 @@ impl State {
             {
                 GONE.store(true, Ordering::Relaxed);
                 let text: String = format!("{view:?}").chars().take(300).collect();
-                tracing::error!(why, slot = index, id = "E-GPU-DRAW-HOST-DEVICE-WENT-WHILE-2", "the host device went while textures picked by index were made ready; last: {text}");
+                tracing::error!(why, slot = index, id = "E-GPU-DRAW-HOST-DEVICE-WENT-WHILE-2", "the host device was found removed by the pass that makes textures picked by index ready (a poll after each slot: the removal may be older, so this slot is no sign of its cause); the slot it was at: {text}");
                 crate::host::log_removal_context();
                 return false;
             }
@@ -6089,7 +6248,12 @@ impl State {
             }
             spot = Some(spot_now);
         }
-        if let Some(view) = host.mirror(index, handle, true) {
+        let mirrored = if victory_shader::emit::root_cbv() {
+            host.mirror_listed(self.recording, index, handle)
+        } else {
+            host.mirror(index, handle, true)
+        };
+        if let Some(view) = mirrored {
             let deferred_before = spot.is_some() && crate::residency::take_staging_deferred();
             if spot.is_some() {
                 TESTED_DEPTH.set((tested.0, false));

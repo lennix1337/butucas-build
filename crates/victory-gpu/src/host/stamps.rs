@@ -97,6 +97,7 @@ pub(super) fn take(kind: u8) -> Option<usize> {
     }
     let at = given as usize % MOST;
     KIND[at].store(kind, Ordering::Relaxed);
+    crate::flight::slot_given(at);
     Some(at)
 }
 

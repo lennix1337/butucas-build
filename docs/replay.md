@@ -17,6 +17,7 @@ Off unless `VICTORY_RECORD` is set. Build with
 | file `<folder>\go` | when it appears, the capture starts (always watched) |
 | `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
 | `VICTORY_RECORD_STREAM=1` | off by default. No whole copy of each CPU buffer: a hash per 4 KiB page (8 bytes) tells what changed, and write-combined buffers are read through one reused 256 MB read-back buffer. Same files, same format. Needs a `diagnostics` build and `VICTORY_NO_WATCHDOG=1`: the capture stands the title still longer than the 30 s watchdog allows. Measured once (run rec1202c, 2/12): 72 submissions, 25.7 s standing (card contents 14.5 s, CPU changes 10.9 s), 576 staging trips, 1,150 MB of changes, memory held |
+| `VICTORY_RECORD_ON_DROP=card\|any` | off by default; diagnostics build with `VICTORY_RECORD` set. The first 5 s window the perf-drop line (`E-GPU-PERF-DROP`, `frames.rs`) calls bad, whose cause is the card (a thread in a `waiting for the card` phase; `1` is the same) or any cause (`any`), writes the `go` trigger file, so the replay gets the frame that was bad. The line names the folder (`recorded=`). One capture per process, which stands the title ~25 s |
 | `VICTORY_RECORD_ALWAYS=1` | record lists from the start: needed only if notes say lists were not recorded (a title that submits old lists again) |
 
 At the time given, lists are recorded for a few frames, until a frame's lists
@@ -104,6 +105,7 @@ with the presented one.
 | `--skip-clamps` | no argument clamps and no barriers of their scratch buffers; draws read arguments kept from a first run |
 | `--batch-clamps` / `--batch-clamps 2` | argument clamps in batches, as `VICTORY_INDIRECT_BATCH=2` / `=1` does |
 | `--skip-hash-passes` | no compare/rehash passes over card buffers |
+| `--hazards` | (reads the capture only) how many of the title's waits sit between commands that touch no resource in common, by a reach of `--flow-slots` slots from each place a root constant names: a bound, not a scheme (findings, "claude/barrier-proof") |
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |
 | `--buffers vram` / `sysmem` | all buffers in the card's / the PC's memory |

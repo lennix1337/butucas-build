@@ -165,6 +165,11 @@ pub(crate) struct Replay {
     /// With --flow: draws too.
     #[arg(long)]
     flow_draws: bool,
+    /// Only say how many of the title's unordered-access waits touch nothing the
+    /// commands joined to them wrote (a bound; heap slots read from each place
+    /// as --flow-slots says).
+    #[arg(long)]
+    hazards: bool,
     /// With --flow: heap slots shown from each place named.
     #[arg(long, default_value_t = 40)]
     flow_slots: u32,
@@ -266,6 +271,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.listing {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
         return play::listing(&r.folder, lists, &mut |line| println!("{line}"));
+    }
+    if r.hazards {
+        return play::look::hazards(&r.folder, r.flow_slots, &mut |line| println!("{line}"));
     }
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;

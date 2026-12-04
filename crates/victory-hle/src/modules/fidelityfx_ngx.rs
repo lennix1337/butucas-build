@@ -543,7 +543,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
     };
     let feature = made.feature.clone();
     let res = d.resources.map(|r| (r.resource as usize, r.state));
-    let values = Values {
+    let mut values = Values {
         jitter: d.jitter,
         motion_scale: d.motion_scale,
         render: d.render_size,
@@ -564,9 +564,18 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
             depth_infinite: c.flags & DEPTH_INFINITE != 0,
             jittered: c.flags & MOTION_VECTORS_JITTERED != 0,
             reset: d.reset != 0,
+            view: None,
         }),
         presents: victory_gpu::fg::presents_so_far(),
     };
+    // The camera's matrices live in the title's memory, as this frame's recording left them: read them
+    // here, on the title's thread, not later on the list thread.
+    if let Some(camera) = values.camera.as_mut() {
+        match crate::runtime::main_image() {
+            Some(base) => victory_gpu::fg::sample_view(camera, base),
+            None => once!(warn, "frame generation: the title's image is not known, so its camera's motion is not read and DLSS-G gets an identity clip-to-previous-clip"),
+        }
+    }
     let job: external::Job = Box::new(move |work: &Work| {
         if let Err(why) = upscale(work, &feature, create, &values, res) {
             once!(warn, "FidelityFX upscaling by DLSS not done: {why}");

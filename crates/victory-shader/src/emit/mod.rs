@@ -137,9 +137,9 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::{rect_list_gs, rect_list_gs_with};
 pub use shader::{
     MEMORY_BASE_ARENA, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
-    SLOT_ARENA, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_ADDRESSES,
+    SLOT_ARENA, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, TABLE_CBV_SPACE, USER_DATA_SPACE, VIEW_ADDRESSES,
     VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
-    USER_MARK_ELEMENT, USER_MARK_ORIGIN, USER_MARK_SLOT, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, index_tables, raw_views, set_index_tables, set_raw_views, set_view_heap_limit, view_heap_limit,
+    USER_MARK_ELEMENT, USER_MARK_ORIGIN, USER_MARK_SLOT, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, index_tables, raw_views, root_cbv, set_index_tables, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -869,6 +869,9 @@ pub struct HostShader {
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
+    /// Table CBVs promoted to direct root SRVs `t0..` in [`TABLE_CBV_SPACE`]
+    /// (`VICTORY_ROOT_CBV=1`): `(title_root_slot, table_offset_dwords)`.
+    pub table_cbvs: Vec<(u8, u32)>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// What the code reads of its descriptor tables.
@@ -1874,6 +1877,7 @@ fn emit_program(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
+        table_cbvs: l.table_cbvs,
         root_indexed_views: res.root_indexed_views.clone(),
         table_reads: resource::table_reads(p, &native.layout, res),
     };
@@ -2820,6 +2824,7 @@ mod tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            table_cbvs: Vec::new(),
             root_indexed_views: Vec::new(),
             table_reads: Vec::new(),
         };
@@ -2833,6 +2838,7 @@ mod tests {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                table_cbvs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 table_reads: Vec::new(),
             })
@@ -3448,6 +3454,7 @@ mod tests {
             root_cbvs: l.root_cbvs,
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
+            table_cbvs: l.table_cbvs,
             root_indexed_views: Vec::new(),
             table_reads: Vec::new(),
         };
@@ -3584,6 +3591,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                table_cbvs: l.table_cbvs,
                 root_indexed_views: Vec::new(),
                 table_reads: Vec::new(),
             };
@@ -3732,6 +3740,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                table_cbvs: l.table_cbvs,
                 root_indexed_views: Vec::new(),
                 table_reads: Vec::new(),
             };
@@ -4175,6 +4184,7 @@ mod barycentric_tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            table_cbvs: Vec::new(),
             root_indexed_views: Vec::new(),
             table_reads: Vec::new(),
         };

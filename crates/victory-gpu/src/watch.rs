@@ -2623,11 +2623,11 @@ struct Guards {
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
-    /// Blocks (first, past the last) the kernel writes now
-    /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
-    /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
-    /// left as they are by [`guard`], which reports them written.
-    kernel: Vec<(usize, usize)>,
+    /// Blocks the runtime has unmapped in a change not yet done
+    /// ([`title_memory_unmapping`]). Not in the sets above, and left as they
+    /// are by [`guard`], which reports them written. Active kernel writes
+    /// ([`kernel_writing`]) live in [`KERNEL_WRITES`] so streaming readers do
+    /// not take `GUARDS` exclusively on every request.
     changing: Vec<(usize, usize)>,
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
@@ -2690,9 +2690,23 @@ impl Opened {
     }
 }
 
+/// Blocks `(first, past_last)` currently being written by the kernel
+/// ([`kernel_writing`]). Kept outside `GUARDS` so `kernel_writing` and its
+/// `Drop` do not contend for an exclusive `GUARDS.write()` lock against list
+/// threads, submit, and title write faults.
+static KERNEL_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static KERNEL_WRITES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
-        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
+        if self.changing.iter().any(|&(first, last)| (first..last).contains(&block)) {
+            return true;
+        }
+        if KERNEL_ACTIVE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        let kw = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        kw.iter().any(|&(first, last)| (first..last).contains(&block))
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -2745,7 +2759,6 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     absent: Blocks::new(),
     held: Blocks::new(),
     foreign: BTreeSet::new(),
-    kernel: Vec::new(),
     changing: Vec::new(),
     aliased: Blocks::new(),
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
@@ -3747,8 +3760,16 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if len != 0 {
+        let mut kw = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        kw.push((first, last));
+        KERNEL_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     {
-        let mut g = guards_timed();
+        // Exclusive `GUARDS` lock guarantees any concurrent `open_faulted`
+        // (under `GUARDS.read()`) has finished `VirtualProtect(PAGE_READWRITE)`
+        // before `kernel_writing` returns to the caller.
+        let g = guards_timed();
         open(&g, at, at.saturating_add(len));
         if len != 0 {
             // Nothing known of them stands while they are left alone.
@@ -3759,7 +3780,6 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
                     unpublish(block);
                 }
             }
-            g.kernel.push((first, last));
         }
     }
     carry_told(at, len);
@@ -3776,11 +3796,13 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
+        {
+            let mut kw = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = kw.iter().position(|&r| r == (self.0, self.1)) {
+                kw.swap_remove(i);
+            }
+            KERNEL_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
-        drop(g);
         // The end of the kernel's write: its bytes are all in now.
         crate::dirty::event(self.0, self.1);
         crate::fresh::own(&[(self.0 * BLOCK, self.1.saturating_mul(BLOCK))], 0);

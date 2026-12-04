@@ -5627,6 +5627,85 @@ impl HostHeap {
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
+    /// Fast path for [`draw::State::table_entry`] on direct tables
+    /// (`VICTORY_ROOT_CBV=1`): looks up or builds a non-texture descriptor in
+    /// the thread-local `LIST_VIEWS` staging heap without holding `self.made`,
+    /// then copies the 32-byte descriptor into title slot `index` under a brief
+    /// `MADE_LOCK` instead of calling `CreateShaderResourceView` directly on
+    /// the write-combined shader-visible heap. Textures fall back to [`Self::mirror`]
+    /// to preserve `show_after` and `keep_shown`.
+    pub(crate) fn mirror_listed(&self, recording: u64, index: u32, handle: u64) -> Option<View> {
+        if self.sampler || index >= self.count {
+            return self.mirror(index, handle, true);
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let words = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
+        if words[0] != VIEW_TAG {
+            return self.mirror(index, handle, true);
+        }
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        if self.made_from(index, key)
+            && let Some(view) = view_at(words[1], words[2])
+        {
+            return Some(view);
+        }
+        let copied = LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            if views.is_none() {
+                *views = Some(ListViews::new()?);
+            }
+            let views = views.as_mut()?;
+            let persist = views_persist();
+            if views.recording != recording {
+                views.recording = recording;
+                if persist {
+                    views.sweep(recording);
+                } else {
+                    views.reset();
+                }
+            }
+            let want_twin = !self.twins.is_empty() || !crate::toggled_off!("VICTORY_NO_DEAD_TWINS");
+            if !views.made.contains_key(&words) {
+                let at = views.alloc(recording)?;
+                let Some(made) = views.build(&words, at, recording, (0, 0), false, want_twin) else {
+                    views.release(at);
+                    return None;
+                };
+                views.made.insert(words, made);
+            }
+            let made = &views.made[&words];
+            let src = views.slot(made.at);
+            let twin_src = made.twin.then(|| views.slot(made.at + 1));
+            let stride = made.stride_word;
+            let address = made.listed.place.address;
+            let kept = made.kept.clone();
+            Some((src, twin_src, stride, address, kept))
+        });
+        let Some((src, twin_src, stride, address, kept)) = copied else {
+            return self.mirror(index, handle, true);
+        };
+        let Some(view) = view_at(words[1], words[2]) else {
+            return self.mirror(index, handle, true);
+        };
+        let _held = crate::slowmake::timed(crate::slowmake::MADE_LOCK, || self.made.lock_as(0, index));
+        if self.made.get(index) != Some(key) {
+            self.copy_from(index, src);
+            if let Some(twin_src) = twin_src
+                && self.twins.get(index as usize).is_some()
+            {
+                self.copy_from(self.raw + index, twin_src);
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.clear_twin(index);
+            }
+            self.write_stride(index, stride, address);
+            self.keep_ref(index, kept.as_ref());
+            self.made.set(index, key);
+            self.quick_is(index, key);
+        }
+        Some(view)
+    }
+
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         self.mirror_inner(index, handle, for_draw, true)
@@ -6923,7 +7002,9 @@ fn make_twinned(
                 // sentinels below the lowest page it is a null view, and
                 // [`crate::shadow::exact`] takes dword-aligned starts only.
                 // Only an address that could be a real buffer is warned of.
-                if address % 16 != 0 {
+                // (Nor when the host device is gone: the copy that would have been made failed
+                // with it, as the lines of the removal say.)
+                if address % 16 != 0 || device_removed().is_some() {
                     return None;
                 }
                 once!(

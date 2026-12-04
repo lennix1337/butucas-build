@@ -551,6 +551,10 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Workers currently parked in `scheduler.work.wait`.
+    idle_workers: usize,
+    /// Callers currently parked in `scheduler.finished.wait`.
+    finished_waiters: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -615,6 +619,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    idle_workers: 0,
+                    finished_waiters: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -649,6 +655,29 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wakes at most `count` parked workers (none if none are parked or
+    /// `count` is 0), avoiding a 16-worker thundering herd on small submits.
+    fn wake_workers(&self, lanes: &Lanes, count: usize) {
+        let n = count.min(lanes.idle_workers);
+        if n == 0 {
+            return;
+        }
+        if n >= lanes.idle_workers {
+            self.work.notify_all();
+        } else {
+            for _ in 0..n {
+                self.work.notify_one();
+            }
+        }
+    }
+
+    /// Wakes callers waiting for a queue slot or close, only when someone waits.
+    fn notify_finished(&self, lanes: &Lanes) {
+        if lanes.finished_waiters > 0 {
+            self.finished.notify_all();
+        }
     }
 }
 
@@ -809,14 +838,21 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            lanes.idle_workers += 1;
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.idle_workers -= 1;
             continue;
         };
         drop(lanes);
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
+        let (cycles, time) = (thread_cycles(), thread_time());
         let result = execute(&job.request);
+        charge(3, cycles);
+        if time != 0 {
+            CPU[4].fetch_add(thread_time().wrapping_sub(time), Ordering::Relaxed);
+        }
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -827,9 +863,9 @@ fn work(scheduler: &'static Scheduler) {
         lanes.finish(&job, result);
         let window = lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
+            scheduler.wake_workers(&lanes, lanes.idle_workers);
         }
-        scheduler.finished.notify_all();
+        scheduler.notify_finished(&lanes);
         // Written with the scheduler's lock let go: the title takes it at
         // every enqueue and submit, and a line goes to a pipe the launcher
         // reads one line at a time. Only when it is written at all.
@@ -889,6 +925,11 @@ struct Window {
     /// Worker seconds: busy with requests, inside file reads, on BCPack.
     busy: f64,
     reading: f64,
+    /// Processor time (not wall) of the workers in all, and the shares of it
+    /// that the file read, zlib and BCPack took (the rest is the copy into
+    /// the destination, the notices and the page lookups).
+    cpu: f64,
+    cpu_shares: [f64; 3],
     bcpack: f64,
     bcpack_bytes: u64,
     /// Starts turned away for staging room (one request can be turned away
@@ -907,7 +948,7 @@ impl Window {
             tracing::info!(
                 "dstorage, the last {:.1} s: {} requests, {:.1} MB written to destinations ({:.1} MB/s), {:.1} MB read \
                  from files; worker ms: {:.0} busy ({:.2} workers), {:.0} inside file reads (retries and the copy into the \
-                 destination included), {:.0} on BCPack ({} MB); {} starts turned away for staging room; {} requests still \
+                 destination included), {:.0} on BCPack ({} MB); processor time of the workers {:.0} ms, of it {:.0} % file read, {:.0} % zlib, {:.0} % BCPack, {:.0} % the rest (copy into the destination, notices, page lookups); {} starts turned away for staging room; {} requests still \
                  waiting; the longest from a submit to its status entry {:.1} ms (VICTORY_DSTORAGE_STATS)",
                 self.secs,
                 self.requests,
@@ -919,6 +960,11 @@ impl Window {
                 self.reading * 1e3,
                 self.bcpack * 1e3,
                 self.bcpack_bytes / 1_000_000,
+                self.cpu * 1e3,
+                self.cpu_shares[0] * 100.0,
+                self.cpu_shares[1] * 100.0,
+                self.cpu_shares[2] * 100.0,
+                (1.0 - self.cpu_shares.iter().sum::<f64>()).max(0.0) * 100.0,
                 self.refused,
                 self.waiting,
                 self.longest_status_us as f64 / 1e3
@@ -981,6 +1027,12 @@ impl Lanes {
             file_bytes: FILE_BYTES.swap(0, Ordering::Relaxed),
             busy: busy.as_secs_f64(),
             reading: READING.swap(0, Ordering::Relaxed) as f64 / 1e9,
+            cpu: CPU[4].swap(0, Ordering::Relaxed) as f64 / 1e7,
+            cpu_shares: {
+                let taken: [u64; 4] = std::array::from_fn(|i| CPU[i].swap(0, Ordering::Relaxed));
+                let all = taken[3].max(1) as f64;
+                [taken[0] as f64 / all, taken[1] as f64 / all, taken[2] as f64 / all]
+            },
             bcpack: self.bcpack.1.as_secs_f64(),
             bcpack_bytes: self.bcpack.0,
             refused,
@@ -1162,13 +1214,15 @@ fn close_lane(id: u64) {
     lane.statuses.clear(); // releases their arrays
     lanes.publish_waiting();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    scheduler.notify_finished(&lanes);
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1503,22 +1557,26 @@ fn queue(this: QueueRef, command: Command) {
                 id = "E-HLE-DSTORAGE-DSTORAGE-QUEUE-FULL-COMMANDS",
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
+            let n = lane.unsubmitted.len();
             lanes.submit(id, true);
-            scheduler.work.notify_all();
+            scheduler.wake_workers(&lanes, n);
             continue;
         }
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
+        let n = lane.unsubmitted.len();
         lanes.submit(id, true);
-        scheduler.work.notify_all();
+        scheduler.wake_workers(&lanes, n);
     }
 }
 
@@ -1536,7 +1594,7 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
-    scheduler.work.notify_all();
+    scheduler.wake_workers(&lanes, pending);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1586,17 +1644,28 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let from = thread_cycles();
+        let n = inflate(&source, &mut packed);
+        charge(1, from);
+        let n = n.map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
         source
     };
     into_destination(request, size, false, |out, _| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        Some(tables) => {
+            let from = thread_cycles();
+            let done = bcpack::decode(bc, &source, out, tables);
+            charge(2, from);
+            done.map(|()| out.len()).map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
+        None => {
+            let from = thread_cycles();
+            let done = inflate(&source, out);
+            charge(1, from);
+            done.map_err(|hr| fail(hr, "zlib"))
+        }
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1711,6 +1780,62 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
 
+/// With [`stats`]: what the workers' own processor time went to, by stage,
+/// since the last summary. The summary's "busy" is wall time, and with every
+/// processor taken it counts the time a worker stood ready as well; this is
+/// the part the processors actually ran. Cycles of the thread
+/// (`QueryThreadCycleTime`, so a preempted worker is not charged): the
+/// file read, zlib, BCPack, and all of a request; 100 ns units of
+/// `GetThreadTimes` (user and kernel) for the processor time in all, which
+/// the cycles are scaled to. Written by the workers, taken by the window.
+static CPU: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The calling thread's cycles, 0 unless [`stats`] asks for them.
+fn thread_cycles() -> u64 {
+    if !stats() {
+        return 0;
+    }
+    let mut cycles = 0u64;
+    // SAFETY: this thread's own pseudo handle and a local out value.
+    unsafe {
+        windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            &mut cycles,
+        )
+    };
+    cycles
+}
+
+/// The calling thread's user and kernel time in 100 ns units, 0 unless
+/// [`stats`] asks for it.
+fn thread_time() -> u64 {
+    if !stats() {
+        return 0;
+    }
+    use windows_sys::Win32::Foundation::FILETIME;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let [mut created, mut exited, mut kernel, mut user] = [zero; 4];
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    // SAFETY: this thread's own pseudo handle and local out values.
+    unsafe {
+        windows_sys::Win32::System::Threading::GetThreadTimes(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    ticks(kernel) + ticks(user)
+}
+
+/// Adds the cycles since `from` to stage `stage` of [`CPU`].
+fn charge(stage: usize, from: u64) {
+    if from != 0 {
+        CPU[stage].fetch_add(thread_cycles().wrapping_sub(from), Ordering::Relaxed);
+    }
+}
+
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
 
@@ -1718,9 +1843,11 @@ const READ_RETRIES: u32 = 8;
 /// source (0 for the whole source; a piece of a destination that crosses
 /// a border of physical pages is read from where it belongs).
 fn read_into(request: &Request, out: &mut [u8], at: usize) -> Result<(), HRESULT> {
+    let cycles = thread_cycles();
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `at + out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast::<u8>().add(at), out.len()) });
+        charge(0, cycles);
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
@@ -1766,6 +1893,7 @@ fn read_into(request: &Request, out: &mut [u8], at: usize) -> Result<(), HRESULT
     // the 5 s summary swaps FILE_BYTES to 0, so the overlay's MB/s keeps a
     // counter of its own, which the meter takes once a second
     victory_gpu::loading::DSTORAGE_READ_BYTES.fetch_add(done as u64, Ordering::Relaxed);
+    charge(0, cycles);
     result
 }
 
@@ -2448,6 +2576,8 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            idle_workers: 0,
+            finished_waiters: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],

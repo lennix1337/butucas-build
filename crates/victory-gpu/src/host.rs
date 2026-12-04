@@ -656,6 +656,20 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[0].store(phase, Ordering::Relaxed);
 }
 
+/// When a poll of the host device last found it alive ([`now_us`] plus one;
+/// 0: none yet). Kept by the awake thread (`awake.rs`: it asks the device each
+/// time a send it made has run, some 500 times a second while the title
+/// submits), so that the first failure of a removal can be placed within a few
+/// milliseconds. The passes that poll while they make views or textures
+/// (`draw.rs`) notice a removal after it happened, wherever it was in the
+/// frame: what they were doing is no sign of its cause.
+static LAST_ALIVE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A poll of the host device found it alive.
+pub(crate) fn note_alive() {
+    LAST_ALIVE_US.store(now_us() + 1, Ordering::Relaxed);
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline library's state and the calls running in it,
 /// and the trail.
@@ -663,6 +677,10 @@ pub(crate) fn removal_context() -> String {
     use std::fmt::Write;
     let now = now_us();
     let ms = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
+    let alive = match LAST_ALIVE_US.load(Ordering::Relaxed) {
+        0 => "no poll of the awake thread found the device alive".to_string(),
+        at => format!("the device was last found alive {:.1} ms before this line (the awake thread's poll)", ms(at - 1)),
+    };
     let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
         0 => "between submissions (nothing of ours was running on the card)",
         1 => "preparing a submission (nothing of ours was running on the card)",
@@ -670,7 +688,7 @@ pub(crate) fn removal_context() -> String {
         _ => "copying back what a submission wrote (nothing of ours was running on the card)",
     };
     let mut text = format!(
-        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {alive}; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::library_removal_note(),
@@ -690,14 +708,44 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    // Held to the end: a second thread that finds the device removed waits here until the first has said all,
+    // so its own failure does not end the run with the data half said.
+    static SAID: Mutex<bool> = Mutex::new(false);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if std::mem::replace(&mut *said, true) {
         return;
     }
-    tracing::error!(id = "E-GPU-HOST-WHEN-HOST-DEVICE-WENT", "when the host device went: {}", removal_context());
-    if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!(id = "E-GPU-HOST-DEVICE-REMOVED-DATA", "device-removed data{}", if data.is_empty() { "; none" } else { &data });
+    // The runtime's own data first and in every build: the context below reads the pipeline
+    // library's file (up to 2 s of page-ins on a PC short of memory), and the run ends at the
+    // first failure that reports (the removal of the 4th of December: its context line never
+    // came out).
+    if let Some(host) = host() {
+        // SAFETY: a plain query.
+        let reason = unsafe { host.device.GetDeviceRemovedReason() }.err().map_or(0, |e| e.code().0 as u32);
+        let mut data = host.removal_data(&[]);
+        // A removal the runtime calls "unknown" (no hang, no fault, no page fault) leaves no
+        // faulting address: the card's memory as the system counted it is the one number that
+        // tells a card that was full (the 4th of December removals ran at 9+ of 12 GB with the PC
+        // short of memory) from a fault of ours. It is asked here, after the removal, which the
+        // adapter still answers.
+        if let Some([own, shared]) = host.video_memory_groups() {
+            data.push_str(&format!(
+                "; card memory in use {} of {} MB (PC's shared {} of {} MB)",
+                own[1] >> 20,
+                own[0] >> 20,
+                shared[1] >> 20,
+                shared[0] >> 20
+            ));
+        }
+        tracing::error!(
+            reason = format_args!("{reason:#x}"),
+            id = "E-GPU-HOST-DEVICE-REMOVED-DATA",
+            "device-removed data{}",
+            if data.is_empty() { "; none" } else { &data }
+        );
+    }
+    if trail_on() {
+        tracing::error!(id = "E-GPU-HOST-WHEN-HOST-DEVICE-WENT", "when the host device went: {}", removal_context());
     }
 }
 
@@ -899,6 +947,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
+            text.push_str(&host.removal_data(&[]));
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1023,7 +1072,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // Diagnostics: device-removed data (the command that faulted, the
         // faulting address), read when the device is removed.
-        if dred_any() {
+        if dred_any() || dred_page_faults() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
@@ -1037,8 +1086,10 @@ fn create() -> windows::core::Result<Host> {
                     markers = dred_on(),
                     "crash tracing on (device-removed data)"
                 );
-            } else {
+            } else if dred_any() {
                 tracing::warn!(id = "E-GPU-HOST-CRASH-TRACING-ASKED-THERE", "crash tracing asked for and not there: no device-removed data settings");
+            } else {
+                tracing::info!("device-removed data not there: a removal will name its reason only");
             }
         }
         let mut device: Option<ID3D12Device> = None;
@@ -1890,6 +1941,16 @@ pub(crate) fn dred_light() -> bool {
     })
 }
 
+/// The faulting address of a removed device, asked for in every build: a removal the driver does
+/// not log (no timeout event, no driver line) names itself only through this and the device's
+/// state. Page-fault data keeps the recent allocations' names and ranges, no breadcrumbs, so it
+/// costs next to nothing (`VICTORY_D3D12_DRED=faults` of a diagnostics build was kept on while
+/// the title played). `VICTORY_D3D12_DRED=0` leaves it off.
+pub(crate) fn dred_page_faults() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_none_or(|v| v != "0"))
+}
+
 /// Any of the three.
 pub(crate) fn dred_any() -> bool {
     dred_on() || dred_light() || dred_faults()
@@ -2577,9 +2638,16 @@ fn read_back_line(frames: f64) {
 /// read. Without the buffer pool (`VICTORY_BUFFER_POOL` off) or with no room
 /// for a piece, the committed buffer is made as before.
 ///
+/// The per-list indirect batch buffers (`HostList::batch_place`) and card
+/// scratch chunks (`HostList::card_fill`) are cut the same way: each was
+/// already reused with the last recording's bytes (the list keeps its
+/// batches, `CARD_SPARE` keeps the chunks), every batch place is written by
+/// its clamp pass and every chunk range by its copy before a draw reads it.
+/// (A world entry on an RTX 3060, diagnostics log: 51.6 committed buffers a
+/// frame made before, 0 to 0.23 after; not measured on the reference card.)
+///
 /// The other makers of [`Host::uav_buffer`] keep fresh, zeroed buffers:
-/// the per-list batch and scratch buffers (whether they are written before
-/// read was not checked), the ambient buffers (they accumulate), and the
+/// the ambient buffers (they accumulate), and the
 /// card side of a copy when no piece is to be had (its callers count on the
 /// zeros). The bounce, alias, twin and budget buffers are written whole
 /// before they are read, but are made only while loading.
@@ -8781,6 +8849,18 @@ impl Host {
             return String::new();
         };
         let mut text = String::new();
+        // What the runtime says the removal was (hung, faulted, page fault), when it knows: the
+        // device's own reason is the same HRESULT whichever it was.
+        if let Ok(two) = self.device.cast::<ID3D12DeviceRemovedExtendedData2>() {
+            // SAFETY: a plain query.
+            let state = unsafe { two.GetDeviceState() };
+            text.push_str(&format!("; device state {}", match state.0 {
+                1 => "hung",
+                2 => "fault",
+                3 => "page fault",
+                _ => "unknown",
+            }));
+        }
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
@@ -8819,7 +8899,7 @@ impl Host {
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
-            if dred_faults() {
+            if !(dred_on() || dred_light()) {
                 return text;
             }
             let crumbs = match dred.GetAutoBreadcrumbsOutput() {
@@ -10698,7 +10778,8 @@ impl HostList {
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer_queued(size)?;
+            let h = host()?;
+            let made = if uav_pool() { h.hash_buffer(size)? } else { h.uav_buffer_queued(size)? };
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }
@@ -12195,7 +12276,6 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
-        #[cfg(not(feature = "diagnostics"))]
         crate::frames::presented();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]

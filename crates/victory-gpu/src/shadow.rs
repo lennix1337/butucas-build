@@ -7738,21 +7738,21 @@ fn found_bits() -> u32 {
 /// remembered by the thread, remembered window outside buffers, the buffer
 /// map walked. Summed per thread and put in the shared counts now and then, so
 /// that counting is not a shared write for each ask.
-static FIND_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static FIND_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 thread_local! {
-    static FIND_TALLY: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static FIND_TALLY: std::cell::Cell<[u32; 5]> = const { std::cell::Cell::new([0; 5]) };
 }
 
 fn find_tally(kind: usize) {
     FIND_TALLY.with(|t| {
         let mut n = t.get();
         n[kind] += 1;
-        if n[0] + n[1] + n[2] >= 1024 {
+        if n[0] + n[1] + n[2] + n[3] >= 1024 {
             for (i, c) in n.iter().enumerate() {
                 FIND_STATS[i].fetch_add(u64::from(*c), Ordering::Relaxed);
             }
-            n = [0; 3];
+            n = [0; 5];
         }
         t.set(n);
     });
@@ -7761,16 +7761,19 @@ fn find_tally(kind: usize) {
 /// With the frame line: how the asks for a title buffer's copy were answered,
 /// per frame over `frames` (the table of remembered answers: `VICTORY_FOUND_BIG`).
 pub(crate) fn find_line(frames: f64) {
-    let [remembered, loose, walked] = [0, 1, 2].map(|i| FIND_STATS[i].swap(0, Ordering::Relaxed));
-    if remembered + loose + walked == 0 {
+    let [remembered, loose, walked, skipped, outside] = [0, 1, 2, 3, 4].map(|i| FIND_STATS[i].swap(0, Ordering::Relaxed));
+    if remembered + loose + walked + skipped == 0 {
         return;
     }
     tracing::info!(
-        "asks for a buffer's host copy per frame (VICTORY_FOUND_BIG={}): {:.0} answered from the thread's table, {:.0} from its table of windows, {:.0} by walking the buffer map",
+        "asks for a buffer's host copy per frame (VICTORY_FOUND_BIG={}): {:.0} answered from the thread's table, {:.0} from its table of windows, {:.0} by walking the buffer map ({:.0} of those found no buffer), {:.0} left the walk out (VICTORY_LOOSE_SKIP_WALK={})",
         u8::from(found_bits() == 13),
         remembered as f64 / frames,
         loose as f64 / frames,
-        walked as f64 / frames
+        walked as f64 / frames,
+        outside as f64 / frames,
+        skipped as f64 / frames,
+        u8::from(loose_skip_walk())
     );
 }
 
@@ -8065,6 +8068,20 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// `VICTORY_LOOSE_SKIP_WALK=1` (off by default; live with `VICTORY_AB`; needs
+/// `VICTORY_FOUND_KEEP`, the only path that counts registered buffers in
+/// [`REGISTERED`]): an ask whose 1 MiB cells never held a registered buffer
+/// ([`loose_mark`], its `unreg`) is answered by [`loose`] without the walk of
+/// the buffer map, which could only find nothing: a buffer holding the ask
+/// overlaps its first cell and so would have counted there. The walk looked at
+/// up to 64 nodes (cold memory) under the map's read lock; model: lines
+/// 8085-8098 of the 3/12 profile, 3.6 % of the list threads' samples for the
+/// 17,000 to 23,000 walks a frame (find line, cpu1/ch1), a part of them asks
+/// outside every buffer. Counted in the "asks for a buffer's host copy" line.
+fn loose_skip_walk() -> bool {
+    crate::toggled_off!("VICTORY_LOOSE_SKIP_WALK")
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -8082,6 +8099,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         find_tally(1);
         return Some(shadow);
     }
+    if let Some((_, true)) = mark
+        && loose_skip_walk()
+        && found_keep()
+    {
+        find_tally(3);
+        return loose(address, end, len <= 1, any, mark);
+    }
     find_tally(2);
     {
         let map = crate::slowmake::timed(crate::slowmake::LOCK_ALL, buffers_read);
@@ -8097,6 +8121,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
+                find_tally(4);
                 return loose(address, end, len <= 1, any, mark);
             }
         }

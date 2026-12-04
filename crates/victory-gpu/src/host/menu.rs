@@ -108,7 +108,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     // The controls: kept in the controls file (`keybinds::SETTINGS`) the moment they change, never in the settings file.
-    Item { var: "VICTORY_PROMPTS", label: "BUTTON ICONS", values: &[("auto", "AUTO (LAST DEVICE USED)"), ("xbox", "XBOX"), ("ps", "PLAYSTATION"), ("keys", "KEYBOARD")], live: true },
+    Item { var: "VICTORY_PROMPTS", label: "BUTTON ICONS", values: &[("auto", "AUTO (PLAYSTATION AT START)"), ("xbox", "XBOX"), ("ps", "PLAYSTATION"), ("keys", "KEYBOARD")], live: false },
     Item { var: "VICTORY_MOUSE", label: "MOUSE LOOK AND CAPTURE", values: &[("1", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_MOUSE_SENS", label: "MOUSE SENSITIVITY", values: &[("1", "1 SLOW"), ("2", "2"), ("3", "3 (DEFAULT)"), ("4", "4"), ("5", "5 FAST")], live: true },
     Item { var: "VICTORY_MOUSE_INVERT_Y", label: "MOUSE INVERT Y", values: &[("", "NO"), ("1", "YES")], live: true },

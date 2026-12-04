@@ -53,6 +53,16 @@ pub struct BindReport {
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    map(prepared, dir, true)
+}
+
+/// Maps one of the title's DLLs: as [`load`], without the hooks and the checks of the title's facts, which name places in
+/// the title's exe only (a DLL never matched them, and each one warned that the hooks were off).
+fn load_dll(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    map(prepared, dir, false)
+}
+
+fn map(prepared: &PreparedImage, dir: &Path, hooks: bool) -> Result<LoadedImage> {
     victory_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(prepared.file_name());
@@ -84,6 +94,21 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    if hooks {
+        title_hooks(&loaded, prepared);
+    }
+    tracing::info!(
+        base = format_args!("{:#x}", loaded.base()),
+        preferred = format_args!("{:#x}", loaded.info.image_base),
+        path = %loaded.path.display(),
+        "image mapped"
+    );
+    crate::threads::mapped(&loaded);
+    Ok(loaded)
+}
+
+/// The title exe's hooks and the warnings for missing facts, on an image just mapped, before any title code runs.
+fn title_hooks(loaded: &LoadedImage, prepared: &PreparedImage) {
     for gap in victory_core::facts::gaps() {
         tracing::warn!(
             id = "E-TITLE-FACTS-MISSING",
@@ -128,14 +153,6 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             crate::hooks::OWN_UPSCALER_ENV
         );
     }
-    tracing::info!(
-        base = format_args!("{:#x}", loaded.base()),
-        preferred = format_args!("{:#x}", loaded.info.image_base),
-        path = %loaded.path.display(),
-        "image mapped"
-    );
-    crate::threads::mapped(&loaded);
-    Ok(loaded)
 }
 
 /// A hook that was asked for, whose facts are all there, and that still applied nowhere: the image is another build, or
@@ -209,7 +226,7 @@ fn map_dll(
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
-    let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    let image = load_dll(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
     // Crash reports name it as the title ships it, not as our copy.
     crate::crash::name_image(image.base(), &name);
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
@@ -248,6 +265,47 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
 impl LoadedImage {
     pub fn base(&self) -> usize {
         self.module as usize
+    }
+
+    /// Whether an RVA and length lie wholly within one mapped section, and
+    /// whether that section contains executable code.
+    fn executable_section(&self, rva: u32, len: u32) -> Option<bool> {
+        let end = rva.checked_add(len)?;
+        if end > self.info.size_of_image { return None; }
+        self.info.sections.iter().find(|s| {
+            s.rva <= rva && s.rva.checked_add(s.virtual_size).is_some_and(|last| end <= last)
+        }).map(|s| s.characteristics & 0x2000_0000 != 0)
+    }
+
+    /// Validated address of code from the current image, for a title-specific hook.
+    pub fn code_address(&self, rva: u32) -> Result<usize> {
+        anyhow::ensure!(self.executable_section(rva, 1) == Some(true), "not title code at {rva:#x}");
+        Ok(self.base() + rva as usize)
+    }
+
+    fn pointer_address(&self, rva: u32) -> Result<*mut usize> {
+        anyhow::ensure!(rva.is_multiple_of(8) && self.executable_section(rva, 8) == Some(false),
+            "not an aligned title data pointer at {rva:#x}");
+        Ok((self.base() + rva as usize) as *mut usize)
+    }
+
+    /// Read a title-owned function pointer before any title thread starts.
+    ///
+    /// # Safety
+    /// The mapped section is readable and no title thread can change it yet.
+    pub unsafe fn read_pointer(&self, rva: u32) -> Result<usize> {
+        let slot = self.pointer_address(rva)?;
+        // SAFETY: validated aligned mapped slot; title threads are stopped by the caller.
+        Ok(unsafe { slot.read_volatile() })
+    }
+
+    /// Install a title function pointer before any title thread starts.
+    ///
+    /// # Safety
+    /// The slot belongs to this image and no title thread can read it mid-write.
+    pub unsafe fn write_pointer(&self, rva: u32, pointer: usize) -> Result<()> {
+        self.pointer_address(rva)?;
+        self.write_slots(&[(rva, pointer)])
     }
 
     /// Parsed from the original image (imports, entry point, TLS callbacks).
