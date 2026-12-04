@@ -9266,13 +9266,22 @@ mod window_tests {
     #[test]
     fn mapped_windows_leave_a_fifth_of_the_budget_free() {
         const MIB: u64 = 1 << 20;
-        let budget = 10_000 * MIB;
+        let budget = 12_000 * MIB;
         assert!(mapped_room(None, 64 * MIB), "unknown: the explicit most decides");
-        assert!(mapped_room(Some((budget, 7_000 * MIB)), 64 * MIB));
-        assert!(mapped_room(Some((budget, 7_936 * MIB)), 64 * MIB), "up to the line");
-        assert!(!mapped_room(Some((budget, 7_937 * MIB)), 64 * MIB), "a byte over");
-        assert!(!mapped_room(Some((budget, 10_500 * MIB)), MIB), "already past the budget");
+        assert!(mapped_room(Some((budget, 9_000 * MIB)), 64 * MIB));
+        assert!(mapped_room(Some((budget, 9_536 * MIB)), 64 * MIB), "up to the line");
+        assert!(!mapped_room(Some((budget, 9_537 * MIB)), 64 * MIB), "a byte over");
+        assert!(!mapped_room(Some((budget, 12_500 * MIB)), MIB), "already past the budget");
         assert!(!mapped_room(Some((budget, u64::MAX)), MIB), "no overflow");
+    }
+
+    /// On a card of 8 to 10 GB a quarter of the budget stays free.
+    #[test]
+    fn mapped_windows_leave_a_quarter_free_on_small_cards() {
+        const MIB: u64 = 1 << 20;
+        let budget = 10_000 * MIB;
+        assert!(mapped_room(Some((budget, 7_436 * MIB)), 64 * MIB), "up to the line");
+        assert!(!mapped_room(Some((budget, 7_437 * MIB)), 64 * MIB), "a byte over");
     }
 
     #[test]
