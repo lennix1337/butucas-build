@@ -43,7 +43,10 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// Posts a sweep to the sweep thread. `false`: not taken, run it on this one.
 pub(super) fn post() -> bool {
     static TX: OnceLock<Option<Mutex<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
-    if crate::pool::relocate_line() != 0 || crate::descriptor::host::sweep_free_slots() {
+    // `relocate_line` moves textures between pool blocks and needs the
+    // submitting thread; `let_go_free_slots` locks its own stripe and retires
+    // old resources safely from the sweep thread.
+    if crate::pool::relocate_line() != 0 {
         return false;
     }
     let Some(tx) = TX.get_or_init(start) else {

@@ -24,6 +24,37 @@ const SPARE: usize = 2;
 const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory.
 const STAGING_KEPT: usize = SPARE;
+/// Empty staging blocks kept when [`pool_spares_lean`] is on (32 MiB per
+/// staging pool at 8 MiB/block, instead of `SPARE_KEPT` = 512 MiB each).
+const STAGING_LEAN: usize = 4;
+
+/// `VICTORY_POOL_SPARES_LEAN=1` (off by default, read once): cap empty blocks
+/// kept in the PC-RAM pools (`STAGING`, `STAGING_LASTING`, `MAPPED`) instead
+/// of reusing `SPARE_KEPT` (64, sized for 64 MiB VRAM texture blocks).
+/// Keeps up to `STAGING_LEAN` (4 × 8 MiB = 32 MiB) empty blocks in each
+/// staging pool and `SPARE * scale_of(copy_block())` (128 MiB, matching `BAR`
+/// and `VICTORY_BLOCKS_AHEAD=2`) in `MAPPED`. Leaves `TEXTURES` untouched.
+fn pool_spares_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SPARES_LEAN").is_some_and(|v| v == "1"))
+}
+
+fn staging_spares_for(pressure: bool, critical: bool, texture_limit: usize) -> usize {
+    if critical {
+        0
+    } else if pressure {
+        1
+    } else if pool_spares_lean() {
+        STAGING_LEAN.min(texture_limit)
+    } else {
+        texture_limit
+    }
+}
+
+fn buffer_spares_for(kind: BufferKind) -> usize {
+    let base = if pool_spares_lean() { SPARE } else { SPARES.load(Ordering::Relaxed) };
+    base * scale_of(kind.block_size())
+}
 
 /// Bytes of a block of staging buffers: 8 MiB unless `VICTORY_STAGING_BLOCK_MB`
 /// names another power of two from 1 to 64.
@@ -61,20 +92,26 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, buried, limit, true);
     }
-    let staging_limit = if crate::residency::critical_commit() {
-        0
-    } else if pressure {
-        1
-    } else {
-        limit
-    };
+    let critical = crate::residency::critical_commit();
+    let staging_limit = staging_spares_for(pressure, critical, limit);
     for staging in [&*STAGING, &*STAGING_LASTING] {
         if let Ok(mut pool) = staging.try_lock() {
             pool.reclaim(tick, buried, staging_limit, true);
         }
     }
+    let mapped_limit = if pool_spares_lean() {
+        if critical {
+            0
+        } else if pressure {
+            scale_of(copy_block())
+        } else {
+            SPARE * scale_of(copy_block())
+        }
+    } else {
+        staging_limit * scale_of(copy_block())
+    };
     if let Ok(mut pool) = MAPPED.try_lock() {
-        pool.reclaim(tick, buried, staging_limit * scale_of(copy_block()), true);
+        pool.reclaim(tick, buried, mapped_limit, true);
     }
     if let Ok(mut pool) = CARD.try_lock() {
         pool.reclaim(tick, buried, SPARE, true);
@@ -396,7 +433,12 @@ pub(crate) fn staging(
     let from = staging_pool(lasting);
     let mut pool = lock(from);
     let block = pool.size();
-    let taken = pool.take(bytes, 512, now(), crate::host::buried(), SPARES.load(Ordering::Relaxed), || {
+    let staging_spare = staging_spares_for(
+        crate::residency::pressured(),
+        crate::residency::critical_commit(),
+        SPARES.load(Ordering::Relaxed),
+    );
+    let taken = pool.take(bytes, 512, now(), crate::host::buried(), staging_spare, || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -1000,7 +1042,7 @@ fn placed_buffer(device: &ID3D12Device, size: u64, kind: BufferKind) -> Option<(
     let properties = kind.heap_properties();
     let len = size.max(1).next_multiple_of(ALIGN);
     let mut held = crate::slowmake::timed(crate::slowmake::POOL_LOCK, || lock(pool));
-    let taken = held.take(len, ALIGN, now(), crate::host::buried(), SPARES.load(Ordering::Relaxed) * scale_of(kind.block_size()), || {
+    let taken = held.take(len, ALIGN, now(), crate::host::buried(), buffer_spares_for(kind), || {
         crate::slowmake::timed(crate::slowmake::BLOCK_MADE, || buffer_block(device, properties, kind.block_size()))
     });
     let empty = if blocks_ahead() > 0 { held.empty_blocks() } else { usize::MAX };

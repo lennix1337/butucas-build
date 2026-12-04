@@ -391,3 +391,7 @@ VICTORY_KERNEL_WRITE_SHARED=1
 VICTORY_TARGETS_READY_CACHE=1
 # Skip redundant shadow::find_any, shadow.refresh, and IASetVertexBuffers/IASetIndexBuffer in draw::State::prepare_inner when vertex/index bindings, p.slots, list.epoch(), and copies_mark() are unchanged (inputab-1204-1255, 34 spinning pairs: mean -0.27, p50 -0.25, p95 -0.70, p99 -1.15 ms, 0 crashes, 0 freezes).
 VICTORY_INPUT_READY_CACHE=1
+# Cap empty blocks in PC-RAM pools (STAGING/STAGING_LASTING/MAPPED), release buffer refs from free dynamic descriptor slots, and drop D3D12 upload buffers of clean already-uploaded static textures after 2 s (memcut3-1204-1531 vs memcut-1204-1500: upload pool 1,843 -> 966 MB commit / 1,377 -> 539 MB RAM, PC pool 1,343 -> 512 MB, private WS 10.6 -> 9.0 GB, commit 21.2 -> 19.8 GB, 56.5 fps / 17.7 ms p50, 0 crashes, 0 freezes).
+VICTORY_POOL_SPARES_LEAN=1
+VICTORY_SWEEP_SLOT_BUFFERS=1
+VICTORY_STAGING_DROP_UPLOAD=1

@@ -2741,9 +2741,20 @@ fn sweep_free_slots_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_SLOT_SHOWN").is_some_and(|v| v == "1"))
 }
 
-/// Whether the sweep lets go of free dynamic slots (see [`sweep_free_slots_on`]).
+/// `VICTORY_SWEEP_SLOT_BUFFERS=1` (off by default, read once): extend
+/// [`HostHeap::let_go_free_slots`] to also release buffer COM references
+/// (BAR windows and shadow copies) held by free dynamic slots, so
+/// [`crate::shadow::let_go_idle`] can evict idle copies once no title slot
+/// or list holds them.
+fn sweep_free_slot_buffers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_SLOT_BUFFERS").is_some_and(|v| v == "1"))
+}
+
+/// Whether the sweep lets go of free dynamic slots (see [`sweep_free_slots_on`]
+/// and [`sweep_free_slot_buffers_on`]).
 pub(crate) fn sweep_free_slots() -> bool {
-    sweep_free_slots_on()
+    sweep_free_slots_on() || sweep_free_slot_buffers_on()
 }
 
 /// Since the start, for the memory line: looks of
@@ -4660,13 +4671,16 @@ impl HostHeap {
                     continue;
                 };
                 let ptr = shown.as_raw() as usize;
-                // Only textures: a known one is not asked again.
-                // SAFETY: a plain query on a resource the slot holds.
-                let texture = look.seen.get(&k) == Some(&ptr)
-                    || unsafe { shown.GetDesc().Dimension } != D3D12_RESOURCE_DIMENSION_BUFFER;
-                if !texture {
-                    look.seen.remove(&k);
-                    continue;
+                // Unless `VICTORY_SWEEP_SLOT_BUFFERS=1`, only textures are
+                // released here; a known one is not asked again.
+                if !sweep_free_slot_buffers_on() {
+                    // SAFETY: a plain query on a resource the slot holds.
+                    let texture = look.seen.get(&k) == Some(&ptr)
+                        || unsafe { shown.GetDesc().Dimension } != D3D12_RESOURCE_DIMENSION_BUFFER;
+                    if !texture {
+                        look.seen.remove(&k);
+                        continue;
+                    }
                 }
                 free_seen += 1;
                 if seen_twice(&mut look.seen, k, ptr) {
