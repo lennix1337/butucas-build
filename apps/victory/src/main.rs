@@ -384,8 +384,14 @@ fn main() -> Result<()> {
             play::explain_preload();
             println!("Step 1 of 3: translating the title's shaders.");
             translate::precompile(paths, None)?;
+            // By default preload only compiles pipelines earlier runs actually
+            // drew (`used = true`, ~1-3 min instead of compiling 90k-150k unused
+            // known pipelines for 80+ min); new areas compile lazily in the
+            // game's background workers. `VICTORY_PRELOAD_ALL=1` restores full
+            // warming of every known pipeline.
+            let preload_all = std::env::var_os("VICTORY_PRELOAD_ALL").is_some_and(|v| v == "1");
             println!("Step 2 of 3: making the pipelines earlier runs used.");
-            warm::run(None, None, false, false, false, false)?;
+            warm::run(None, None, false, !preload_all, false, false)?;
             println!("Step 3 of 3: storing the loading pipelines where the game starts from.");
             warm::into_library(None)?;
             warm::mark_preloaded()

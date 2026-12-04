@@ -73,6 +73,43 @@ fn fingerprint() -> String {
     hashed(&[b"store2", known::fingerprint().as_bytes()])
 }
 
+/// What a pipeline stored in the host pipeline library (`host-pipelines*.bin`)
+/// depends on besides its content hash (`Name`): only the driver version, not
+/// this executable's path. Entries whose translated DXIL, root signature, and
+/// state did not change keep the same `Name` and are reused across updates and
+/// release folders (layer-style cache).
+fn library_under() -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"lib1");
+    h.update(&known::driver().to_le_bytes());
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Reads the 16-byte content hashes already stored in `host-pipelines*.bin` for
+/// the current driver (migrating any legacy per-exe `stored-<made_under>.bin`
+/// entries on first read).
+fn stored_names(dir: &Path) -> (PathBuf, HashSet<Name>) {
+    let stored_file = dir.join(format!("stored-{}.bin", library_under()));
+    if !dir.join("host-pipelines.bin").exists() {
+        let _ = std::fs::remove_file(&stored_file);
+        return (stored_file, HashSet::new());
+    }
+    let mut stored: HashSet<Name> = std::fs::read(&stored_file)
+        .unwrap_or_default()
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .copied()
+        .collect();
+    let legacy = dir.join(format!("stored-{}.bin", made_under()));
+    if legacy != stored_file
+        && let Ok(bytes) = std::fs::read(&legacy)
+    {
+        stored.extend(bytes.as_chunks::<16>().0.iter().copied());
+    }
+    (stored_file, stored)
+}
+
 /// What a pipeline made under its name ([`known::Kept::name`]) depends on
 /// besides: the driver, and this program's path.
 fn made_under() -> String {
@@ -194,7 +231,12 @@ pub fn run(
     // Refusals are kept under the fingerprint too: a failure of an older
     // driver (or of an unversioned log) is tried again.
     let bad: HashSet<Name> = recorded_keys(&bad, &fingerprint).into_iter().filter_map(name_bytes).collect();
-    let made: HashSet<Name> = std::fs::read(&made_file).unwrap_or_default().as_chunks::<16>().0.iter().copied().collect();
+    let mut made: HashSet<Name> = std::fs::read(&made_file).unwrap_or_default().as_chunks::<16>().0.iter().copied().collect();
+    // Reuse pipelines whose content hash (`Name`) is already stored in
+    // `host-pipelines*.bin` for this driver, even across translator updates or
+    // new release folders.
+    let (_, in_library) = stored_names(&dir);
+    made.extend(in_library);
     let names = names(&book);
     // (The workers have their own.)
     known::forget();
@@ -413,14 +455,9 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     wanted.sort_unstable();
     let threads = jobs.unwrap_or_else(cores).max(1);
     // Those an earlier preload stored are not loaded out of the library to find that they are in it
-    // (12,124 of them took 44 s, and nothing was written); the list goes with the library's file.
-    let stored_file = dir.join(format!("stored-{}.bin", made_under()));
-    let stored: HashSet<Name> = if dir.join("host-pipelines.bin").exists() {
-        std::fs::read(&stored_file).unwrap_or_default().as_chunks::<16>().0.iter().copied().collect()
-    } else {
-        let _ = std::fs::remove_file(&stored_file);
-        HashSet::new()
-    };
+    // (12,124 of them took 44 s, and nothing was written); keyed by driver only so
+    // unchanged pipelines are reused across updates and release folders.
+    let (stored_file, stored) = stored_names(&dir);
     let fresh = Mutex::new(Vec::<Name>::new());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", wanted.len());
     let (next, count, made) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
