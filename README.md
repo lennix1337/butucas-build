@@ -70,7 +70,7 @@ Ryzen 7 9800X3D, 32 GB, RTX 4070 SUPER 12 GB, Windows 11. DLSS Performance, no f
 
 Earlier the same day on Series S, `lm0-1203-1203-1151` gave 18.02 ms median / 25.77 ms p95 (`wd2`, `wd3`, `wd4`: 17.5 to 18.3 ms median, 24.3 to 25.3 ms p95). The README of 1 December said 24.2 ms at the median and 34.9 at 95 %.
 
-On 4 December, spinning the camera continuously for 60 s on Series S (`pgo-rcbv-1204-1138` / `pgo-stack-1204-1343`, ~2,700–2,800 frames, 0 crashes, 0 freezes) measures **20.6–21.4 ms median (46.7–48.5 fps)**, **34.9–36.2 ms p95**, **42.8–43.3 ms p99**, and **58.4–64.9 ms max** (down from 22.5 ms median, 39.2 ms p95, and 123.3 ms max on the same 60 s spin). New defaults added on 4 December:
+On 4 December, spinning the camera continuously for 60 s on Series S (`pgo-fresh-1204-1404`, fresh PGO, 2,877 frames, 0 crashes, 0 freezes) measures **20.3 ms median (49.3 fps)**, **34.0 ms p95**, **40.6 ms p99**, and **60.4 ms max** (down from 22.5 ms median, 39.2 ms p95, 48.6 ms p99, and 123.3 ms max on the same 60 s spin). New defaults added on 4 December:
 - Direct root-SRV constant buffers (`VICTORY_ROOT_CBV=1`, budgeted per stage for 0 refused pipelines) + direct mirrored tables.
 - Multi-texture enhanced barrier walking and UAV-drain elision (`VICTORY_ENHANCED_TEX_CLEAN=1`).
 - Shared `GUARDS.read()` fast path in `watch::kernel_writing` (`VICTORY_KERNEL_WRITE_SHARED=1`, cutting guard lock wait -45% and streaming request time -42%) and reduced `dstorage` wakeups.

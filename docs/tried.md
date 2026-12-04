@@ -480,3 +480,10 @@ Data: `spinpf2-1204-0110` `cpu.json.gz` (samples of the six list threads, symbol
 
 - **What:** cache `(list_ptr, list.epoch(), copies_mark(), p.slots)` for vertex buffers and `(list_ptr, list.epoch(), copies_mark())` for the index buffer in `draw::State`, invalidated on `set_vertex_buffers`, `clear_vertex_buffers`, `set_index_buffer`, `replay`, and prompt redraws, so consecutive draws sharing vertex/index buffers skip `shadow::find_any`, `shadow.refresh`, and `IASetVertexBuffers`/`IASetIndexBuffer`.
 - **Spinning A/B (`inputab-1204-1255`, `quick + ab`, 34 pairs, 4,032 frames, 0 crashes, 0 freezes):** mean **-0.27 ms**, p50 **-0.25 ms**, p90 +0.00 ms, p95 **-0.70 ms**, p99 **-1.15 ms** (18/34 pairs better). Enabled in `apps/victory/play-defaults.txt`.
+
+## BCPack decode fast path + fresh PGO (`pgo-fresh-1204-1404`, 4/12)
+
+- **What (`victory-formats/src/bcpack.rs`):** 16-byte `#[repr(C)] Entry`, 1 MiB-capped `thread_local!` `records` scratch buffer, and steady-state `fast_rounds` loop in `lanes`.
+- **Offline microbench (`bcpack_throughput --release`, 14/14 unit tests ok):** BC1 `136.2 -> 152.5 MB/s` (**+12.0%**), BC4 `138.6 -> 146.0 MB/s` (**+5.3%**), BC7 `81.3 -> 89.2 MB/s` (**+9.7%**).
+- **Fresh PGO release (`pgo-fresh-1204-1404`, trained on the 4/12 stack, 60 s spinning, 2,877 frames, 0 crashes, 0 freezes):** frame p50 **20.3 ms (49.3 fps)**, p95 **34.0 ms**, p99 **40.6 ms**, max **60.4 ms**, jitter p50 **7.7 ms** / p95 **23.9 ms**, GPU **81.4% SM / 97.6 W**, RAM **19.3 GB** (10.0 GB private), VRAM **8.6 GB**, `waiting for the guards' lock` gone from top 3.
+- **Rejected (`VICTORY_STATE_INLINE_MEMOS`, reverted, `memoab-1204-1410`, 31 spinning pairs):** moving `ROOT_CBV_SEEN` and `ENTRY_ONCE` from `thread_local!` into `draw::State` gave mean -0.09, p50 -0.10, p90 -0.20, p95 +0.30, p99 -1.40 ms (within noise, p95 regressed, extra per-list map memory) — reverted.
