@@ -46,7 +46,7 @@ Um passo é só seu: a **pasta do título** (`VICTORY_TITLE_DIR`), uma pasta de 
 `bcpack-tables.bin`). Ela é feita a partir da sua própria cópia, não está neste repositório, não é distribuída, e este repositório
 não tem ferramenta que a gere. Sem ela o jogo não entra no mundo e o launcher para com um aviso.
 
-## Where it stands (3 December 2026)
+## Where it stands (4 December 2026)
 
 | Stage | State |
 |---|---|
@@ -69,6 +69,13 @@ Ryzen 7 9800X3D, 32 GB, RTX 4070 SUPER 12 GB, Windows 11. DLSS Performance, no f
 | Card busy, mean (or SM util) | 14.33 ms (90.7 % SM) | 95.5 % SM (25.3 ms timed commands + 3.2 ms DLSS 4K) |
 
 Earlier the same day on Series S, `lm0-1203-1203-1151` gave 18.02 ms median / 25.77 ms p95 (`wd2`, `wd3`, `wd4`: 17.5 to 18.3 ms median, 24.3 to 25.3 ms p95). The README of 1 December said 24.2 ms at the median and 34.9 at 95 %.
+
+On 4 December, spinning the camera continuously for 60 s on Series S (`pgo-rcbv-1204-1138` / `pgo-stack-1204-1343`, ~2,700–2,800 frames, 0 crashes, 0 freezes) measures **20.6–21.4 ms median (46.7–48.5 fps)**, **34.9–36.2 ms p95**, **42.8–43.3 ms p99**, and **58.4–64.9 ms max** (down from 22.5 ms median, 39.2 ms p95, and 123.3 ms max on the same 60 s spin). New defaults added on 4 December:
+- Direct root-SRV constant buffers (`VICTORY_ROOT_CBV=1`, budgeted per stage for 0 refused pipelines) + direct mirrored tables.
+- Multi-texture enhanced barrier walking and UAV-drain elision (`VICTORY_ENHANCED_TEX_CLEAN=1`).
+- Shared `GUARDS.read()` fast path in `watch::kernel_writing` (`VICTORY_KERNEL_WRITE_SHARED=1`, cutting guard lock wait -45% and streaming request time -42%) and reduced `dstorage` wakeups.
+- Per-pass render-target/depth state cache (`VICTORY_TARGETS_READY_CACHE=1`) and vertex/index input resolution cache (`VICTORY_INPUT_READY_CACHE=1`).
+- Faster BCPack texture decompression (+5–12% throughput in `victory-formats`).
 
 ### Where the time goes
 
