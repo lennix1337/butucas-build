@@ -466,7 +466,7 @@ $xs = @'
         <Grid RenderTransformOrigin="0.5,0.5"><Grid.RenderTransform><TranslateTransform x:Name="lift"/></Grid.RenderTransform>
           <Border x:Name="b" Background="#171030" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="10"/>
           <Border x:Name="hov" Background="#1FFF3D8B" CornerRadius="10" Opacity="0"/>
-          <ContentPresenter Margin="14,9" HorizontalAlignment="Left"/>
+          <ContentPresenter Margin="14,10" HorizontalAlignment="Stretch"/>
         </Grid>
         <ControlTemplate.Triggers>
           <Trigger Property="IsMouseOver" Value="True"><Trigger.EnterActions><BeginStoryboard><Storyboard>
@@ -561,10 +561,12 @@ $xs = @'
           <TextBlock x:Name="Status" TextWrapping="Wrap" Foreground="#A89FC0" FontSize="12" Margin="0,12,0,0"/>
           <TextBlock x:Name="Keys" TextWrapping="Wrap" Foreground="#8F86AB" FontSize="11" Margin="0,6,0,0"/>
         </StackPanel>
-        <StackPanel Margin="22,10,22,0">
-          <TextBlock x:Name="PresetsTitle" Foreground="#A89FC0" Margin="0,0,0,8" FontSize="13"/>
-          <StackPanel x:Name="Presets"/>
-        </StackPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="22,10,14,8">
+          <StackPanel Margin="0,0,8,0">
+            <TextBlock x:Name="PresetsTitle" Foreground="#A89FC0" Margin="0,0,0,8" FontSize="13"/>
+            <StackPanel x:Name="Presets"/>
+          </StackPanel>
+        </ScrollViewer>
       </DockPanel>
     </Border>
     <Grid Grid.Column="1">
@@ -998,7 +1000,70 @@ $AskNewer = { param($r)
 $script:ask = if (-not $Shot -and (Test-Path "$root\.git") -and (Get-Command git -ErrorAction SilentlyContinue)) { Start-Job -ScriptBlock $AskNewer -ArgumentList $root }
 $script:newer = $null
 $script:updating = $null
-$ui.Upd.Content = T 'Nova versão disponível: atualizar e compilar' 'A newer version is out: update and build'
+function Set-UpdateCard($title, $badge, $sub, $tip) {
+    $root = New-Object Windows.Controls.StackPanel
+    $top = New-Object Windows.Controls.DockPanel
+    $top.LastChildFill = $true
+    $arrow = New-Object Windows.Controls.TextBlock
+    $arrow.Text = [char]0x2192
+    $arrow.Foreground = [Windows.Media.BrushConverter]::new().ConvertFromString('#FF7AA8')
+    $arrow.FontSize = 14
+    $arrow.FontWeight = 'Bold'
+    $arrow.VerticalAlignment = 'Center'
+    $arrow.Margin = '8,0,0,0'
+    [Windows.Controls.DockPanel]::SetDock($arrow, 'Right')
+    [void]$top.Children.Add($arrow)
+
+    $left = New-Object Windows.Controls.WrapPanel
+    $left.Orientation = 'Horizontal'
+    $dot = New-Object Windows.Shapes.Ellipse
+    $dot.Width = 7; $dot.Height = 7
+    $dot.Fill = [Windows.Media.BrushConverter]::new().ConvertFromString('#2DE2C8')
+    $dot.VerticalAlignment = 'Center'
+    $dot.Margin = '0,0,7,0'
+    [void]$left.Children.Add($dot)
+
+    $t = New-Object Windows.Controls.TextBlock
+    $t.Text = $title
+    $t.FontSize = 13
+    $t.FontWeight = 'SemiBold'
+    $t.Foreground = [Windows.Media.BrushConverter]::new().ConvertFromString('#F6F1FA')
+    $t.VerticalAlignment = 'Center'
+    [void]$left.Children.Add($t)
+
+    if ($badge) {
+        $pill = New-Object Windows.Controls.Border
+        $pill.Background = [Windows.Media.BrushConverter]::new().ConvertFromString('#2A1238')
+        $pill.BorderBrush = [Windows.Media.BrushConverter]::new().ConvertFromString('#6B2858')
+        $pill.BorderThickness = 1
+        $pill.CornerRadius = 6
+        $pill.Padding = '6,1,6,2'
+        $pill.Margin = '7,0,0,0'
+        $pill.VerticalAlignment = 'Center'
+        $bt = New-Object Windows.Controls.TextBlock
+        $bt.Text = $badge
+        $bt.FontSize = 11
+        $bt.FontWeight = 'SemiBold'
+        $bt.Foreground = [Windows.Media.BrushConverter]::new().ConvertFromString('#FF8BB8')
+        $pill.Child = $bt
+        [void]$left.Children.Add($pill)
+    }
+    [void]$top.Children.Add($left)
+    [void]$root.Children.Add($top)
+
+    if ($sub) {
+        $st = New-Object Windows.Controls.TextBlock
+        $st.Text = $sub
+        $st.TextWrapping = 'Wrap'
+        $st.FontSize = 11.5
+        $st.Foreground = [Windows.Media.BrushConverter]::new().ConvertFromString('#A89FC0')
+        $st.Margin = '14,4,0,0'
+        [void]$root.Children.Add($st)
+    }
+    $ui.Upd.Content = $root
+    $ui.Upd.ToolTip = if ($tip) { $tip } else { $null }
+}
+Set-UpdateCard (T 'Atualização disponível' 'Update available') $null (T 'Clique para baixar e compilar' 'Click to pull and build') $null
 
 # --- a release package (target\release\PREBUILT, no .git): the latest GitHub release is asked once, in a job beside the window.
 # Silent when offline, rate limited or anything else goes wrong. Newer = another tag, published after this package's files.
@@ -1053,10 +1118,10 @@ function State {
         $script:askRel = $null
     }
     if ($script:rel) {
-        $tb = New-Object Windows.Controls.TextBlock
-        $tb.TextWrapping = 'Wrap'
-        $tb.Text = (T "Nova versão $($script:rel.tag) disponível: atualizar" "Version $($script:rel.tag) is out: update") + $(if ($script:rel.note) { [Environment]::NewLine + $script:rel.note } else { '' })
-        $ui.Upd.Content = $tb
+        $cleanNote = if ($script:rel.note) { ($script:rel.note -replace '^(Changes|What''s new|Novidades):\s*', '').Trim() } else { '' }
+        $shortNote = if ($cleanNote.Length -gt 120) { $cleanNote.Substring(0, 117).TrimEnd() + '...' } else { $cleanNote }
+        $sub = if ($shortNote) { $shortNote } else { T 'Clique para atualizar automaticamente' 'Click to update automatically' }
+        Set-UpdateCard (T 'Nova versão' 'New version') $script:rel.tag $sub $cleanNote
     }
     $updating = $script:updating -and -not $script:updating.HasExited
     $run = Running
