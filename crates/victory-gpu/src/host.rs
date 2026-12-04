@@ -690,10 +690,12 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    static LOGGING: Mutex<bool> = Mutex::new(false);
+    let mut said = LOGGING.lock().unwrap_or_else(|e| e.into_inner());
+    if !(trail_on() || dred_any()) || *said {
         return;
     }
+    *said = true;
     tracing::error!(id = "E-GPU-HOST-WHEN-HOST-DEVICE-WENT", "when the host device went: {}", removal_context());
     if dred_any() {
         let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
@@ -1120,6 +1122,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        crate::gpus::note_adapter(adapter.as_ref());
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -10698,7 +10701,8 @@ impl HostList {
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer_queued(size)?;
+            let h = host()?;
+            let made = if uav_pool() { h.hash_buffer(size)? } else { h.uav_buffer_queued(size)? };
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }

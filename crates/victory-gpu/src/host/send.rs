@@ -307,7 +307,7 @@ fn first_send_lean() -> Option<u64> {
         let v = std::env::var("VICTORY_FIRST_SEND_LEAN").ok()?;
         match v.trim() {
             "" | "0" => None,
-            "1" => Some(24),
+            "1" => Some(crate::gpus::first_send_lean_gb()),
             n => n.parse::<u64>().ok(),
         }
     })

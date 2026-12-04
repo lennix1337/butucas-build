@@ -373,7 +373,11 @@ impl HostList {
             let buffer = match spare {
                 Some(b) => b,
                 None => {
-                    let b = host.uav_buffer(cap)?;
+                    let b = if super::uav_pool() {
+                        host.hash_buffer(cap)?
+                    } else {
+                        host.uav_buffer(cap)?
+                    };
                     name(&b, || "list card scratch".into());
                     b
                 }

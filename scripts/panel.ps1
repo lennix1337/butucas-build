@@ -351,6 +351,7 @@ function Vars {
     } elseif ($prebuilt -and $now.dlss -ne 'off') {
         $e.VICTORY_DLSS = '1'; $e.VICTORY_DLSS_MODE = $now.dlss
         if ($sdk) { $e.VICTORY_STREAMLINE_DIR = $sdk }
+        if ($now.fg -eq '0') { $e.VICTORY_STREAMLINE_PRESENT = '1' }
     } elseif ($now.dlss -ne 'off') {
         $e.VICTORY_DLSS = 'ngx'; $e.VICTORY_DLSS_MODE = $now.dlss
         if ($now.fg -ne '0') { $e.VICTORY_FRAME_GEN = '1'; $e.VICTORY_FRAME_GEN_FRAMES = "$([int]$now.fg - 1)"; $e.VICTORY_FRAME_GEN_UI = $now.fgui }
