@@ -760,7 +760,7 @@ pub(crate) unsafe fn texture(
 /// Whether copies of title memory are cut from blocks ([`copy_buffer`],
 /// [`card_buffer`]): `VICTORY_BUFFER_POOL=1`; off by default, on in unit tests.
 fn buffers_on() -> bool {
-    cfg!(test) || crate::toggled_off!("VICTORY_BUFFER_POOL")
+    cfg!(test) || (crate::toggled_off!("VICTORY_BUFFER_POOL") && !crate::residency::small_host_ram())
 }
 
 /// Pool kind of blocks made ahead by the worker of [`blocks_ahead`]: the two

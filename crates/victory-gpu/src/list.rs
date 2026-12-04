@@ -486,7 +486,7 @@ fn current_idle_budget() -> (usize, u64) {
     // buffers, and those were 180,000 of its 214,000 waits for new memory
     // (MakeResident and the mapping, 60.5 s in all, the longest 636 ms). A
     // list let go gives the driver's memory nothing back (see above).
-    if !critical && crate::asked_for!("VICTORY_IDLE_LISTS_WIDE") {
+    if !critical && crate::asked_for!("VICTORY_IDLE_LISTS_WIDE") && !crate::residency::small_host_ram() {
         return (lists.max(512), bytes);
     }
     (lists, bytes)

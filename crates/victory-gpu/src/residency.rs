@@ -115,6 +115,19 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+/// Whether the PC has 16 GB of physical RAM or less (`<= 17 GiB`), where
+/// large optional pools (`VICTORY_BUFFER_POOL`, `VICTORY_SPARE_CHUNKS_WIDE`,
+/// `VICTORY_IDLE_LISTS_WIDE`) are scaled down automatically to prevent paging.
+/// `VICTORY_SMALL_RAM=1` forces it on; `VICTORY_SMALL_RAM=0` forces it off.
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| match std::env::var_os("VICTORY_SMALL_RAM") {
+        Some(v) if v == "1" => true,
+        Some(v) if v == "0" => false,
+        _ => memory_status().is_some_and(|s| s.ullTotalPhys <= 17 * GIB),
+    })
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB
