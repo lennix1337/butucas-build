@@ -291,11 +291,19 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
+        let (mut min_bytes, mut max_bytes) = resolve_card_limits(
             vram_budget,
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
             env_mb("VICTORY_CARD_BUFFERS_MB"),
         );
+        // On 8-10 GB cards (`small_card`), cap card buffers to 1/12 of the
+        // local VRAM budget (~600 MiB on 8 GB) so `play-defaults.txt`'s 12 GB
+        // defaults do not starve textures and force WDDM spill/paging.
+        if let Some(budget) = vram_budget
+            && crate::residency::small_card(budget)
+        {
+            max_bytes = max_bytes.min(budget / 12);
+        }
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
@@ -744,7 +752,30 @@ fn window_card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let asked = std::env::var("VICTORY_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            << 20;
+        let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        if let Some(budget) = vram_budget
+            && crate::residency::small_card(budget)
+        {
+            // On 8-10 GB cards, cap BAR-mapped windows to 1/8 of the VRAM
+            // budget (~900 MiB on 8 GB) so `play-defaults.txt`'s 4096 MiB
+            // does not fill the card and starve textures.
+            let capped = asked.min(budget / 8);
+            if capped < asked {
+                tracing::info!(
+                    vram_budget_mb = budget >> 20,
+                    asked_mb = asked >> 20,
+                    capped_mb = capped >> 20,
+                    "small card: capping VICTORY_WINDOWS_BAR_MB to leave VRAM for textures"
+                );
+            }
+            return capped;
+        }
+        asked
     })
 }
 
@@ -753,16 +784,13 @@ static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the card's memory has room for a mapped window of `size` bytes,
 /// given its budget and what is in use (`None`: not known): a fifth of the
-/// budget stays free. This is the second limit of the budget of memory the
-/// CPU maps; the first is [`window_mapped_most`]. The card sat at 10.5 GB of
-/// a 10.7 GB budget in a 3 fps session, and past the budget Windows pages
-/// the card's memory and the title drops to 2 fps: so the bytes put here
-/// are taken from the textures' room, and are given only while the room is
-/// there. The default of [`window_mapped_most`] is none for that reason: a
-/// capture saved 3 of 29 ms of the card's time with windows here, which is
-/// not worth a texture when the card is full (`Play-VIctory.cmd`).
+/// budget stays free (a quarter on 8-10 GB cards). This is the second limit of
+/// the budget of memory the CPU maps; the first is [`window_mapped_most`].
 fn mapped_room(video_memory: Option<(u64, u64)>, size: u64) -> bool {
-    video_memory.is_none_or(|(budget, used)| used.saturating_add(size) <= budget / 10 * 8)
+    video_memory.is_none_or(|(budget, used)| {
+        let share = if crate::residency::small_card(budget) { 75 } else { 80 };
+        used.saturating_add(size) <= budget / 100 * share
+    })
 }
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is

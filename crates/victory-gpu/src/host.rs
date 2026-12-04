@@ -2294,14 +2294,35 @@ impl Drop for ScratchOnCard {
 /// The CPU only writes it, as it does upload memory.
 fn scratch_on_card(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, ScratchOnCard)> {
     static MOST: OnceLock<u64> = OnceLock::new();
-    let most = *MOST.get_or_init(|| crate::switch::parsed::<u64>("VICTORY_SCRATCH_BAR_MB").unwrap_or(0) << 20);
+    let vmem = host.video_memory();
+    let most = *MOST.get_or_init(|| {
+        let asked = crate::switch::parsed::<u64>("VICTORY_SCRATCH_BAR_MB").unwrap_or(0) << 20;
+        if let Some([budget, ..]) = vmem
+            && crate::residency::small_card(budget)
+        {
+            // On 8-10 GB cards, cap BAR scratch to 1/16 of the VRAM budget
+            // (~450 MiB on 8 GB) to leave room for textures and targets.
+            let capped = asked.min(budget / 16);
+            if capped < asked {
+                tracing::info!(
+                    vram_budget_mb = budget >> 20,
+                    asked_mb = asked >> 20,
+                    capped_mb = capped >> 20,
+                    "small card: capping VICTORY_SCRATCH_BAR_MB to leave VRAM for textures"
+                );
+            }
+            return capped;
+        }
+        asked
+    });
     if most == 0 {
         return None;
     }
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
-        return None;
+    if let Some([budget, used, ..]) = vmem {
+        let share = if crate::residency::small_card(budget) { 75 } else { 80 };
+        if used + size > budget / 100 * share {
+            return None;
+        }
     }
     let counted = ScratchOnCard(size);
     if SCRATCH_ON_CARD.fetch_add(size, Ordering::Relaxed) + size > most {
