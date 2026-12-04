@@ -128,17 +128,19 @@ struct Model {
 /// owns slots 1 .. f[0] - 1 (slot 0 is never used): its entry has a zero
 /// reciprocal (the quotient is always 0), its frequency is f[0] - 1 and `adj` 1.
 /// Bucket b > 0 holds 2^(b-1) symbols of frequency f[b] from `start` on.
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Entry {
-    start: u32,
-    freq: u32,
-    /// The first symbol of the bucket.
-    base: u32,
-    adj: u32,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket
     /// (offset and frequency are below 2^16).
     recip: u64,
+    freq: u32,
+    start: u16,
+    /// The first symbol of the bucket.
+    base: u8,
+    adj: u8,
 }
+const _: () = assert!(size_of::<Entry>() == 16);
 
 struct Reader<'a>(&'a [u8]);
 
@@ -300,19 +302,19 @@ impl Tables {
                 for b in 0..m / 16 + 2 {
                     model.bucket[b] = if b == 0 {
                         Entry {
-                            start: 0,
+                            recip: 0,
                             freq: freq[m][0] - 1,
+                            start: 0,
                             base: 0,
                             adj: 1,
-                            recip: 0,
                         }
                     } else {
                         Entry {
-                            start: start[m][b],
-                            freq: freq[m][b],
-                            base: 1 << (b - 1),
-                            adj: 0,
                             recip: recip[m][b],
+                            freq: freq[m][b],
+                            start: start[m][b] as u16,
+                            base: 1u8 << (b - 1),
+                            adj: 0,
                         }
                     };
                 }
@@ -363,21 +365,49 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
-    let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
-    let t = tables;
-    match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        2 => bc2(records, out, t),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
+    let total = blocks * stride;
+    // Reuse a per-thread scratch buffer (capped at 1 MiB) so repeated streaming
+    // decodes do not allocate and zero-page on every texture request.
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    RECORDS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.len() < total {
+            guard.resize(total, 0);
+        }
+        let records = &mut guard[..total];
+        let mut cursor = 0usize;
+        lanes(
+            tables,
+            widths,
+            per,
+            blocks,
+            |_| {
+                let b = src.get(cursor).copied();
+                cursor += usize::from(b.is_some());
+                b
+            },
+            records,
+        )?;
+        let records = records.chunks_exact(stride);
+        let out = dst.chunks_exact_mut(block);
+        let t = tables;
+        let res = match bc {
+            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+            2 => bc2(records, out, t),
+            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+            5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            6 => bc6(records, out, &t.bc6),
+            _ => bc7(records, out, t),
+        };
+        if guard.capacity() > 1 << 20 {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+        res
+    })
 }
 
 // Lanes.
@@ -465,11 +495,11 @@ impl<'t> Lane<'t> {
             // The bucket: the last whose start is at or below the slot; later
             // buckets that start inside the window are stepped over.
             let e = &m.bucket[bucket_of(m, slot) & 15];
-            let offset = slot - e.start;
+            let offset = slot - u32::from(e.start);
             let q = ((u64::from(offset) * e.recip) >> 32) as u32;
-            let rem = offset.wrapping_sub(e.adj).wrapping_sub(q.wrapping_mul(e.freq));
+            let rem = offset.wrapping_sub(u32::from(e.adj)).wrapping_sub(q.wrapping_mul(e.freq));
             self.x = (x >> 16).wrapping_mul(e.freq).wrapping_add(rem);
-            self.out = Some((e.base + q) as u8);
+            self.out = Some(e.base.wrapping_add(q as u8));
         } else if self.left != 0 {
             // At exactly 2^24 the lane neither reads nor decodes again; only a
             // lane that has delivered its symbols may end up there.
@@ -527,7 +557,89 @@ fn lanes(
     let (mut pos, mut done, mut idle) = (0, 0u32, 0);
     // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
     let mut at = 0;
-    while pos < blocks * per {
+    let total_pos = blocks * per;
+    assert!(records.len() >= blocks * stride);
+    while pos < total_pos {
+        // Steady-state fast path: all lanes in payload phase, unstalled,
+        // no pending outputs (`done == 0`), and every lane has `left > 1` so
+        // no fragment ends during `fast_rounds`.
+        if done == 0 && lanes.iter().all(|l| l.phase == 3 && !l.stalled && l.left > 1 && l.out.is_none()) {
+            let mut fast_rounds = lanes.iter().map(|l| l.left - 1).min().unwrap_or(0).min((total_pos - pos) as u32);
+            while fast_rounds > 0 {
+                fast_rounds -= 1;
+                let mut taken = 0usize;
+                let mut all_delivered = true;
+                for (j, lane) in lanes.iter_mut().enumerate() {
+                    let mut x = lane.x;
+                    if x < LOW
+                        && let Some(b) = lane.latch.take()
+                    {
+                        lane.left -= 1;
+                        x = x << 8 | u32::from(b);
+                    }
+                    let need = lane.latch.is_none();
+                    lane.need = need;
+                    let before = taken;
+                    let delivered = if x > LOW {
+                        let m = lane.model;
+                        let slot = x & 0xffff;
+                        let e = &m.bucket[bucket_of(m, slot) & 15];
+                        let offset = slot - u32::from(e.start);
+                        let q = ((u64::from(offset) * e.recip) >> 32) as u32;
+                        let rem = offset.wrapping_sub(u32::from(e.adj)).wrapping_sub(q.wrapping_mul(e.freq));
+                        lane.x = (x >> 16).wrapping_mul(e.freq).wrapping_add(rem);
+                        Some(e.base.wrapping_add(q as u8))
+                    } else {
+                        lane.x = x;
+                        None
+                    };
+                    if need && taken < ROUND_BYTES
+                        && let Some(b) = fetch(j)
+                    {
+                        lane.latch = Some(b);
+                        taken += 1;
+                    }
+                    let stalled = need && before >= ROUND_BYTES;
+                    lane.stalled = stalled;
+                    if !stalled && let Some(sym) = delivered {
+                        // SAFETY: `pos < blocks * per` and `records.len() >= blocks * stride`.
+                        unsafe { *records.get_unchecked_mut(at + j * per) = sym };
+                        done |= 1 << j;
+                    } else {
+                        lane.out = delivered;
+                        all_delivered = false;
+                    }
+                }
+                if all_delivered {
+                    pos += 1;
+                    at += if pos.is_multiple_of(per) {
+                        stride - per + 1
+                    } else {
+                        1
+                    };
+                    done = 0;
+                    idle = 0;
+                    continue;
+                }
+                if done == full {
+                    pos += 1;
+                    at += if pos.is_multiple_of(per) {
+                        stride - per + 1
+                    } else {
+                        1
+                    };
+                    done = 0;
+                    idle = 0;
+                } else {
+                    idle = if taken > 0 || done != 0 { 0 } else { idle + 1 };
+                    if idle > 3 {
+                        return Err(Error("the stream ends early or is corrupt"));
+                    }
+                }
+                break;
+            }
+            continue;
+        }
         let (mut taken, mut moved) = (0, false);
         for (j, lane) in lanes.iter_mut().enumerate() {
             let bit = 1 << j;
