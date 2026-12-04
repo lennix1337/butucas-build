@@ -640,6 +640,18 @@ pub(crate) struct State {
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    /// Last `(list_ptr, list_epoch, targets[..n], n, depth, depth_state)` for
+    /// which `prepare_inner` already ensured host states and depth twin use
+    /// (`VICTORY_TARGETS_READY_CACHE=1`).
+    targets_ready: Option<(usize, u64, [usize; 8], u8, usize, u32)>,
+    /// Last `(list_ptr, list_epoch, copies_mark, pipeline_slots)` for which
+    /// `prepare_inner` already resolved, refreshed and bound `self.vertex`
+    /// (`VICTORY_INPUT_READY_CACHE=1`).
+    vertex_ready: Option<(usize, u64, u64, u32)>,
+    /// Last `(list_ptr, list_epoch, copies_mark)` for which `prepare_inner`
+    /// already resolved, refreshed and bound `self.index`
+    /// (`VICTORY_INPUT_READY_CACHE=1`).
+    index_ready: Option<(usize, u64, u64)>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -2280,6 +2292,9 @@ impl State {
                 *slot = *v;
             }
         }
+        if changed {
+            self.vertex_ready = None;
+        }
         self.rebound(OTHERS, changed);
     }
 
@@ -2289,11 +2304,17 @@ impl State {
             changed |= *slot != VertexView::default();
             *slot = VertexView::default();
         }
+        if changed {
+            self.vertex_ready = None;
+        }
         self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let index = view.copied().unwrap_or_default();
+        if self.index != index {
+            self.index_ready = None;
+        }
         self.rebound(OTHERS, self.index != index);
         self.index = index;
     }
@@ -2452,6 +2473,8 @@ impl State {
         if let Some(d) = self.dedupe.as_mut() {
             d.input.clear();
         }
+        self.vertex_ready = None;
+        self.index_ready = None;
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.sampler_tail = None;
@@ -2898,79 +2921,81 @@ impl State {
             return false;
         }
         let l = &list.list;
-        // Vertex buffers the input layout reads.
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        let mut count = 0;
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
+        let input_cache = input_ready_cache() && self.dedupe_on();
+        let list_ptr = std::ptr::from_ref(list) as usize;
+        let copies_mark = if input_cache { crate::shadow::copies_mark() } else { 0 };
+        let vertex_key = (list_ptr, list.epoch(), copies_mark, p.slots);
+        if !input_cache || self.vertex_ready != Some(vertex_key) {
+            // Vertex buffers the input layout reads.
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let mut count = 0;
+            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+                if p.slots & 1 << slot == 0 {
+                    continue;
+                }
+                count = slot + 1;
+                if v.address == 0 || v.size == 0 {
+                    continue;
+                }
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    continue;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                *view = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    StrideInBytes: v.stride,
+                };
             }
-            count = slot + 1;
-            if v.address == 0 || v.size == 0 {
-                continue;
+            // the views as the host list has them once recorded: the same ones
+            // again are left out (`VICTORY_ROOT_DEDUPE=1`)
+            let same = count > 0 && self.dedupe_on() && {
+                let keys: [dedupe::VertexKey; 32] =
+                    std::array::from_fn(|i| (views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes));
+                let d = self.dedupe.get_or_insert_with(Default::default);
+                let hit = d.input.vertex_hit(&keys[..count]);
+                d.count(1, hit)
+            };
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe {
+                if count > 0 && !same {
+                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                }
             }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                continue;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                StrideInBytes: v.stride,
-            };
-        }
-        // the views as the host list has them once recorded: the same ones
-        // again are left out (`VICTORY_ROOT_DEDUPE=1`)
-        let same = count > 0 && self.dedupe_on() && {
-            let keys: [dedupe::VertexKey; 32] =
-                std::array::from_fn(|i| (views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes));
-            let d = self.dedupe.get_or_insert_with(Default::default);
-            let hit = d.input.vertex_hit(&keys[..count]);
-            d.count(1, hit)
-        };
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 && !same {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
+            if input_cache {
+                self.vertex_ready = Some((list_ptr, list.epoch(), copies_mark, p.slots));
             }
         }
         if indexed {
-            let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                Format: DXGI_FORMAT(v.format as i32),
-            };
-            let same = self.dedupe_on() && {
-                let d = self.dedupe.get_or_insert_with(Default::default);
-                let hit = d.input.index_hit((view.BufferLocation, view.SizeInBytes, view.Format.0));
-                d.count(1, hit)
-            };
-            if !same {
-                // SAFETY: an open list; the view names a live host buffer.
-                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            let index_key = (list_ptr, list.epoch(), copies_mark);
+            if !input_cache || self.index_ready != Some(index_key) {
+                let v = self.index;
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    return false;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                let view = D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    Format: DXGI_FORMAT(v.format as i32),
+                };
+                let same = self.dedupe_on() && {
+                    let d = self.dedupe.get_or_insert_with(Default::default);
+                    let hit = d.input.index_hit((view.BufferLocation, view.SizeInBytes, view.Format.0));
+                    d.count(1, hit)
+                };
+                if !same {
+                    // SAFETY: an open list; the view names a live host buffer.
+                    unsafe { l.IASetIndexBuffer(Some(&view)) };
+                }
+                if input_cache {
+                    self.index_ready = Some((list_ptr, list.epoch(), copies_mark));
+                }
             }
         }
         const RENDER_TARGET: u32 = 0x4;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
-        }
-        if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            // With `VICTORY_COPY_SKIP` a view read-only in every plane is
-            // not a write: the twin is then not behind afterwards, and its
-            // next use copies nothing.
-            list.twin_use(self.depth as This, false, crate::copyskip::depth_use_writes(self.depth_state == DEPTH_READ));
-            // A view that writes neither plane keeps the texture readable:
-            // the depth read state, together with the shader read states
-            // if this draw's shaders read the same texture (the write state
-            // put it out of the state those views need, and a move to it
-            // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
+        let depth_state = if self.depth != 0 {
+            if self.depth_state == DEPTH_READ {
                 let (tested, read) = TESTED_DEPTH.get();
                 if read && tested == self.depth {
                     DEPTH_READ | SHADER_RESOURCE
@@ -2979,8 +3004,42 @@ impl State {
                 }
             } else {
                 DEPTH_WRITE
-            };
-            crate::list::ensure_state(list, self.depth as This, state);
+            }
+        } else {
+            0
+        };
+        let cache_key = (targets_ready_cache() && self.targets.len() <= 8).then(|| {
+            let mut rts = [0usize; 8];
+            for (dst, &src) in rts.iter_mut().zip(&self.targets) {
+                *dst = src;
+            }
+            (
+                std::ptr::from_ref(list) as usize,
+                list.epoch(),
+                rts,
+                self.targets.len() as u8,
+                self.depth,
+                depth_state,
+            )
+        });
+        if cache_key.is_none() || self.targets_ready != cache_key {
+            for &t in &self.targets {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
+            if self.depth != 0 {
+                // A depth texture shaders also write: what they wrote, first.
+                // With `VICTORY_COPY_SKIP` a view read-only in every plane is
+                // not a write: the twin is then not behind afterwards, and its
+                // next use copies nothing.
+                list.twin_use(self.depth as This, false, crate::copyskip::depth_use_writes(self.depth_state == DEPTH_READ));
+                // A view that writes neither plane keeps the texture readable:
+                // the depth read state, together with the shader read states
+                // if this draw's shaders read the same texture (the write state
+                // put it out of the state those views need, and a move to it
+                // and back for every such draw).
+                crate::list::ensure_state(list, self.depth as This, depth_state);
+            }
+            self.targets_ready = cache_key.map(|(ptr, _, rts, n, depth, ds)| (ptr, list.epoch(), rts, n, depth, ds));
         }
         true
     }
@@ -7476,6 +7535,7 @@ impl State {
             if let Some(d) = self.dedupe.as_mut() {
                 d.input.forget_vertex(slot);
             }
+            self.vertex_ready = None;
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
         }
@@ -7520,6 +7580,10 @@ impl State {
                 // it set the first vertex buffer and the index buffer of its own
                 d.input.forget_vertex(0);
                 d.input.forget_index();
+            }
+            if remade {
+                self.vertex_ready = None;
+                self.index_ready = None;
             }
             if !remade {
                 // SAFETY: an open list with everything set.
@@ -8524,6 +8588,21 @@ fn ready_stamp(list: &HostList) -> ReadyStamp {
 const READY_MOST: usize = 2048;
 
 type ReadyMap<T> = std::collections::HashMap<u64, T, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+/// Whether `prepare_inner` skips redundant `shadow::find_any`, `shadow.refresh`,
+/// and `IASetVertexBuffers`/`IASetIndexBuffer` calls for consecutive draws with
+/// unchanged vertex/index bindings, `p.slots`, `list.epoch()`, and `copies_mark()`
+/// (`VICTORY_INPUT_READY_CACHE=1`, off by default; live with `VICTORY_AB`).
+fn input_ready_cache() -> bool {
+    crate::toggled_off!("VICTORY_INPUT_READY_CACHE")
+}
+
+/// Whether `prepare_inner` skips redundant `ensure_state` and `twin_use` calls
+/// for consecutive draws with unchanged targets, depth state, and list epoch
+/// (`VICTORY_TARGETS_READY_CACHE=1`, off by default; live with `VICTORY_AB`).
+fn targets_ready_cache() -> bool {
+    crate::toggled_off!("VICTORY_TARGETS_READY_CACHE")
+}
 
 /// [`readable`]'s answers for shader views (`VICTORY_READY_VIEWS`): a view
 /// (by a hash of its words) that was brought up to date in this list at

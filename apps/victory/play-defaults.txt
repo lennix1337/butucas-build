@@ -387,3 +387,7 @@ VICTORY_ENHANCED_TEX_CLEAN=1
 VICTORY_ROOT_CBV=1
 # Take shared GUARDS.read() in watch::kernel_writing when no block in [first, last) is guarded, with SeqCst Dekker against protect_here/protect_alias (kwsab-1204-1227, 25 spinning pairs: mean -0.36, p50 -0.20, p90 -0.60, p95 -0.50 ms, waiting for guards' lock dropped out of top 3, E-GPU-PERF-DROP 3 -> 1, 0 crashes, 0 freezes).
 VICTORY_KERNEL_WRITE_SHARED=1
+# Skip redundant ensure_state and depth twin_use calls in draw::State::prepare_inner when targets, depth state, and list.epoch() are unchanged (listab-1204-1246, 32 spinning pairs: mean -0.19, p50 -0.20, p90 -0.35, p95 -0.60, p99 -0.60 ms, 0 crashes, 0 freezes).
+VICTORY_TARGETS_READY_CACHE=1
+# Skip redundant shadow::find_any, shadow.refresh, and IASetVertexBuffers/IASetIndexBuffer in draw::State::prepare_inner when vertex/index bindings, p.slots, list.epoch(), and copies_mark() are unchanged (inputab-1204-1255, 34 spinning pairs: mean -0.27, p50 -0.25, p95 -0.70, p99 -1.15 ms, 0 crashes, 0 freezes).
+VICTORY_INPUT_READY_CACHE=1
