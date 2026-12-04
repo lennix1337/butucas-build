@@ -383,3 +383,7 @@ VICTORY_UNDER_PARTS=1
 VICTORY_SEND_THREAD=1
 # Walk multi-texture enhanced barrier groups at 64-byte stride and elide global UAV drains on non-UAV texture transitions (f23ab3-1204-1010, 54 spinning pairs: mean -0.33, p50 -0.15, p90 -0.40, p95 -0.70, p99 -2.20 ms, 0 crashes, 0 freezes).
 VICTORY_ENHANCED_TEX_CLEAN=1
+# Promote static table CBVs to direct 2-dword root SRVs (budgeted per stage so multi-stage root signatures stay <= 64 dwords) and serve remaining tables directly from the mirrored heap (pgo-rcbv5-1204-1200, 60 s spinning, 2,767 frames: p50 21.1 ms / 47.4 fps, p95 35.0 ms, p99 43.5 ms, max 66.6 ms, 0 refused root signatures, 0 crashes, 0 freezes; rootcbv11 vs f23ab3: p95 -3.4, p99 -5.3, max -64.0 ms).
+VICTORY_ROOT_CBV=1
+# Take shared GUARDS.read() in watch::kernel_writing when no block in [first, last) is guarded, with SeqCst Dekker against protect_here/protect_alias (kwsab-1204-1227, 25 spinning pairs: mean -0.36, p50 -0.20, p90 -0.60, p95 -0.50 ms, waiting for guards' lock dropped out of top 3, E-GPU-PERF-DROP 3 -> 1, 0 crashes, 0 freezes).
+VICTORY_KERNEL_WRITE_SHARED=1

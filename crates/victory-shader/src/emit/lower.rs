@@ -7202,9 +7202,24 @@ impl<'a> Lower<'a> {
                         && u.table_offset_dwords == key.1
                         && u.kind == ResourceType::Cbv
                 });
-                // Cap per stage at 12 root descriptors (24 dwords) so multi-stage
-                // pipelines stay safely inside the 64-dword root signature budget.
-                if is_cbv && (self.s.table_cbvs.iter().any(|r| r.0 == key) || self.s.table_cbvs.len() < 12) {
+                let max_user = self.user_reads.values().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4) as usize;
+                let base_dwords = max_user
+                    + 2 * self.s.root_cbvs.len()
+                    + 2 * self.s.root_srvs.len()
+                    + 2 * self.s.root_uavs.len()
+                    + usize::from(!self.samplers.is_empty());
+                // Keep multi-stage graphics pipelines safely under D3D12's 64-dword
+                // root signature limit (28 dwords per stage -> <= 56 total).
+                let (dword_cap, count_cap) = if self.x.native.stage == crate::HwStage::Cs {
+                    (60usize, 12usize)
+                } else {
+                    (28usize, 8usize)
+                };
+                if is_cbv
+                    && (self.s.table_cbvs.iter().any(|r| r.0 == key)
+                        || (self.s.table_cbvs.len() < count_cap
+                            && base_dwords + 2 * (self.s.table_cbvs.len() + 1) <= dword_cap))
+                {
                     return Ok(Some((self.s.table_cbv_handle(key.0, key.1), true)));
                 }
             }

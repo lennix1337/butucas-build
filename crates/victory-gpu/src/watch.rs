@@ -3398,6 +3398,13 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     }
     // Ahead of the protection.
     PROTECTED.set(block);
+    // Dekker with `kernel_writing` (`VICTORY_KERNEL_WRITE_SHARED=1`): if a
+    // kernel reader registered `[first, last)` in `KERNEL_WRITES` + `KERNEL_ACTIVE`
+    // (SeqCst) before observing `PROTECTED`, abort before `VirtualProtect`.
+    if KERNEL_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) != 0 && g.left_alone(block) {
+        PROTECTED.clear(block);
+        return false;
+    }
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -3497,6 +3504,36 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
+    // Dekker with `kernel_writing` (`VICTORY_KERNEL_WRITE_SHARED=1`): if a
+    // kernel reader registered `[first, last)` in `KERNEL_WRITES` + `KERNEL_ACTIVE`
+    // (SeqCst) before observing `PROTECTED`, do not flip those blocks to
+    // `PAGE_READONLY` underneath the kernel write.
+    if KERNEL_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        let mut any_left = false;
+        for block in from..to {
+            if g.left_alone(block) {
+                PROTECTED.clear(block);
+                any_left = true;
+            }
+        }
+        if any_left {
+            let mut sub_from = None;
+            for block in from..to {
+                if !g.left_alone(block) {
+                    sub_from.get_or_insert(block);
+                } else {
+                    PROTECTED.clear(block);
+                    if let Some(s) = sub_from.take() {
+                        protect_here(g, s, block);
+                    }
+                }
+            }
+            if let Some(s) = sub_from {
+                protect_here(g, s, to);
+            }
+            return;
+        }
+    }
     // Views in the runtime's books alone ([`use_soft_views`]) are guarded
     // there: the host has a placeholder at their addresses, would refuse,
     // and the block would count as not there. Nothing writes through one
@@ -3752,6 +3789,21 @@ fn writing_as(who: writers::Writer, at: usize, len: usize) {
 /// is dropped ([`kernel_writing`]).
 pub struct KernelWrite(usize, usize);
 
+/// Whether `kernel_writing` uses a shared `GUARDS.read()` lock when no block
+/// in `[first, last)` is currently guarded (`VICTORY_KERNEL_WRITE_SHARED=1`,
+/// off by default; live with `VICTORY_AB`).
+///
+/// Why: `dstorage`'s 16 streaming workers call `kernel_writing` on every read;
+/// taking exclusive `GUARDS.write()` unconditionally serialized them behind
+/// `guard_shared`'s `VirtualProtect` calls and accumulated 5.5 s/60 s in
+/// "waiting for the guards' lock" (`pgo-rcbv5-1204-1200`). Dekker with
+/// `KERNEL_ACTIVE` (SeqCst) and `PROTECTED` (SeqCst) keeps `protect_here` /
+/// `protect_alias` from arming `PAGE_READONLY` under an active kernel write,
+/// and `unguard` only clears `PROTECTED` after `VirtualProtect(PAGE_READWRITE)`.
+fn kernel_write_shared() -> bool {
+    crate::toggled_off!("VICTORY_KERNEL_WRITE_SHARED")
+}
+
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
 /// [`writing`], and no refresh guards them again before what this returns is
@@ -3761,11 +3813,29 @@ pub struct KernelWrite(usize, usize);
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if len != 0 {
-        let mut kw = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
-        kw.push((first, last));
-        KERNEL_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Release);
+        {
+            let mut kw = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            kw.push((first, last));
+        }
+        KERNEL_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    {
+    let fast_done = kernel_write_shared()
+        && port_guard()
+        && !PROTECTED.any(first, last)
+        && {
+            let g = guards_timed_shared();
+            if len != 0 {
+                let absent: Vec<usize> = g.absent.range(first..last).collect();
+                for block in absent {
+                    g.absent.remove(block);
+                    if g.held.remove(block) {
+                        unpublish(block);
+                    }
+                }
+            }
+            !PROTECTED.any(first, last)
+        };
+    if !fast_done {
         // Exclusive `GUARDS` lock guarantees any concurrent `open_faulted`
         // (under `GUARDS.read()`) has finished `VirtualProtect(PAGE_READWRITE)`
         // before `kernel_writing` returns to the caller.

@@ -155,7 +155,7 @@ fn build() -> [u8; 32] {
         // 2-dword root SRVs (`TABLE_CBV_SPACE`). Only when on, so existing
         // caches keep their key.
         if victory_shader::emit::root_cbv() {
-            bytes.extend_from_slice(b"VICTORY_ROOT_CBV=3");
+            bytes.extend_from_slice(b"VICTORY_ROOT_CBV=5");
         }
         // `VICTORY_FIRSTLANE_FUSE=1`: one round of group barriers for a first-lane read's two
         // exchanges. Only when on, so the translations cached without it keep their key.
