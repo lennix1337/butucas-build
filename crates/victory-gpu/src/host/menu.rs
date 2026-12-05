@@ -123,7 +123,7 @@ const ITEMS: &[Item] = &[
     // the wide picture's runner defaults this to 16x9, and an empty saved value means unset, so the launcher drops the
     // key and the runner's default stands (16x9 is what the runner exports, so it shows the same); 0 is read by compose::ui_aspect as no letterbox.
     Item { var: "VICTORY_UI_LETTERBOX", label: "INTERFACE ON A WIDE PICTURE", values: &[("", "16:9 IN THE MIDDLE"), ("0", "STRETCHED"), ("16x9", "16:9 IN THE MIDDLE")], live: false },
-    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("e", "E (CNN FAST)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     // Picture quality (sampler.rs, read once when the first sampler is made, so a change shows at the next start; off by default, unproven):
     // texture sharpness for DLSS by the mode's scale, and a forced anisotropy for the material samplers.
     Item { var: "VICTORY_UPSCALE_MIP_BIAS", label: "TEXTURE SHARPNESS (UNPROVEN)", values: &[("", "TITLE DEFAULT"), ("auto", "BY DLSS MODE")], live: false },

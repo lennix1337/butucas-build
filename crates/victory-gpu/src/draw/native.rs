@@ -25,10 +25,11 @@ const BLOCKS: u32 = 4096;
 /// Dynamic slots a list takes at once.
 const SLOTS: u32 = 32;
 
-/// `VICTORY_NATIVE_DRAW=1`.
+/// `VICTORY_NATIVE_DRAW=1`, or `VICTORY_TITLE_TABLES=1` (the same tables, made of what the title
+/// describes).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_DRAW").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_DRAW").as_deref() == Ok("1") || victory_core::table_fill::described_on())
 }
 
 /// The slot of every host view heap that shows the index buffer: the one before the null slot.
@@ -462,18 +463,42 @@ impl State {
                 made.push((slot, 0));
                 continue;
             }
-            let wanted = match group.named {
+            let mut wanted = match group.named {
                 Some(bits) if n <= 64 => selected.iter().fold(bits, |bits, &k| bits | 1 << k),
                 _ => u64::MAX,
             };
+            // `VICTORY_TITLE_TABLES`: a slot the title's description does not name was not written
+            // for this table (it holds earlier bytes): it is not read and its entry is null.
+            let described = victory_core::table_fill::described_on().then(|| victory_core::table_fill::described(table));
+            if let Some(d) = &described {
+                crate::title_tables::count(d.map(|(_, persistent)| persistent));
+            }
+            let described = described.flatten().map(|(slots, _)| slots);
+            let named_slot = |k: u32| {
+                described.as_ref().is_none_or(|d| d.get(k as usize / 64).is_some_and(|w| w >> (k % 64) & 1 != 0))
+                    || selected.binary_search(&k).is_ok()
+            };
+            if described.is_some() {
+                if n <= 64 {
+                    let named = (0..n).filter(|&k| named_slot(k)).fold(0u64, |bits, k| bits | 1 << k);
+                    crate::title_tables::left_out(u64::from((wanted & (u64::MAX >> (64 - n)) & !named).count_ones()));
+                    wanted &= named;
+                } else {
+                    crate::title_tables::left_out((0..n).filter(|&k| !named_slot(k)).count() as u64);
+                }
+            }
+            let read = |k: u32| if n <= 64 { wanted >> k & 1 != 0 } else { named_slot(k) };
             let key = {
                 let mut h = RecordHash::default();
                 if wanted != u64::MAX {
                     h.add([wanted as u32, (wanted >> 32) as u32, 0]);
                 }
-                for k in (0..n).filter(|&k| k >= 64 || wanted >> k & 1 != 0) {
+                for k in (0..n).filter(|&k| read(k)) {
                     // SAFETY: a descriptor slot in title memory.
                     let w = unsafe { (crate::native_r2::seen(table + u64::from(k) * 32) as *const [u32; 4]).read_unaligned() };
+                    if described.is_some() {
+                        crate::list::thin::looked_at(table + u64::from(k) * 32, [w[0], w[1], w[2]]);
+                    }
                     // (Of constants, which window: [`constant_made`].)
                     let window = if crate::descriptor::is_constant(w[2]) { w[3].wrapping_mul(0x9e37_79b1) } else { 0 };
                     h.add([w[0], w[1], w[2] ^ window]);
@@ -569,7 +594,7 @@ impl State {
             let mut scratch_cache: Option<(ID3D12Resource, u64)> = None;
             let mut out_of_slots = false;
             for k in 0..n {
-                let index = if k < 64 && wanted >> k & 1 == 0 {
+                let index = if !read(k) {
                     Err(false)
                 } else {
                     let handle = table + u64::from(k) * 32;

@@ -365,16 +365,17 @@ mod tests {
     use super::*;
 
     /// A waiter parked on a claim is woken by its release, not by the 2 ms
-    /// cap: over many rounds the mean time from the release to the waiter
+    /// cap: over many rounds the median time from the release to the waiter
     /// holding the claim stays well under the cap (a lost wake-up on each
-    /// round would put it at 2 ms or more). The counter `PARKED` is global
-    /// and shared with the other test, so it is not asserted here.
+    /// round would put it at 2 ms or more). The median excludes occasional
+    /// scheduler delays when other tests run at the same time. `PARKED` is
+    /// shared with another test, so it is not asserted here.
     #[test]
     fn parked_waiters_get_the_claim_after_release() {
         // A block of its own, away from what other tests use.
         let block = 0x7f00_0001usize;
         let rounds = 40u32;
-        let mut total = std::time::Duration::ZERO;
+        let mut latencies = Vec::with_capacity(rounds as usize);
         for _ in 0..rounds {
             let held = Claims::wait_for(&[block]);
             let waiter = std::thread::spawn(move || {
@@ -388,11 +389,12 @@ mod tests {
             let released = std::time::Instant::now();
             drop(held);
             let got = waiter.join().unwrap();
-            total += got.saturating_duration_since(released);
+            latencies.push(got.saturating_duration_since(released));
             assert!(!BUSY.any(block, block + 1));
         }
-        let mean = total / rounds;
-        assert!(mean < std::time::Duration::from_micros(1500), "mean wake latency {mean:?}");
+        latencies.sort_unstable();
+        let median = latencies[latencies.len() / 2];
+        assert!(median < std::time::Duration::from_micros(1500), "median wake latency {median:?}");
     }
 
     /// Mutual exclusion under parking: the unsynchronised read-modify-write

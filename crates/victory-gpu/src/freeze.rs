@@ -645,6 +645,16 @@ fn slow(what: &'static str, us: u64, bytes: u64) {
 }
 
 /// The slow calls, the newest first, as the log says them.
+fn format_slow_entry(tid: u32, what: &'static str, us: u64, bytes: u64, ended: u64, now: u64) -> String {
+    let size = if bytes == 0 { String::new() } else { format!(" for {} MB", bytes >> 20) };
+    format!(
+        "{what}{size} {:.1} ms on {} ended {:.1} s ago",
+        us as f64 / 1e3,
+        who(tid, &thread_name(tid)),
+        now.saturating_sub(ended) as f64 / 1e6
+    )
+}
+
 fn slow_text(now: u64) -> String {
     let mut kept: Vec<(u32, &'static str, u64, u64, u64)> = {
         let ring = SLOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -656,17 +666,33 @@ fn slow_text(now: u64) -> String {
     kept.sort_by_key(|c| std::cmp::Reverse(c.4));
     let said: Vec<String> = kept
         .iter()
-        .map(|&(tid, what, us, bytes, ended)| {
-            let size = if bytes == 0 { String::new() } else { format!(" for {} MB", bytes >> 20) };
-            format!(
-                "{what}{size} {:.1} ms on {} ended {:.1} s ago",
-                us as f64 / 1e3,
-                who(tid, &thread_name(tid)),
-                now.saturating_sub(ended) as f64 / 1e6
-            )
-        })
+        .map(|&(tid, what, us, bytes, ended)| format_slow_entry(tid, what, us, bytes, ended, now))
         .collect();
     format!("driver calls of 5 ms or more, newest first: {}", said.join("; "))
+}
+
+/// Slowest driver calls (>= 5 ms) that ended within `within_us`, ordered slowest first.
+pub(crate) fn slow_in_window(within_us: u64, limit: usize) -> Option<String> {
+    let now = now_us();
+    let cutoff = now.saturating_sub(within_us);
+    let mut kept: Vec<(u32, &'static str, u64, u64, u64)> = {
+        let ring = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+        ring.0
+            .iter()
+            .filter(|c| c.ended >= cutoff)
+            .map(|c| (c.tid, c.what, c.us, c.bytes, c.ended))
+            .collect()
+    };
+    if kept.is_empty() {
+        return None;
+    }
+    kept.sort_by_key(|c| std::cmp::Reverse(c.2));
+    kept.truncate(limit);
+    let said: Vec<String> = kept
+        .iter()
+        .map(|&(tid, what, us, bytes, ended)| format_slow_entry(tid, what, us, bytes, ended, now))
+        .collect();
+    Some(said.join("; "))
 }
 
 // --- the card and its queues ------------------------------------------------------
@@ -872,14 +898,14 @@ pub(crate) fn presented() {
 /// Thread time spent in each phase since the last [`take_phases`], summed over
 /// the threads, sampled by the watchdog at every tick (the sampling it does for
 /// a freeze, kept for every window): the perf-drop line's stage.
-static WINDOW: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static WINDOW: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 
 /// The phases the threads were seen in since the last call, the longest first:
-/// (name, thread milliseconds). Which thread: any (the present line's).
-pub(crate) fn take_phases() -> Vec<(&'static str, u64)> {
+/// (name, total thread milliseconds, max single stall milliseconds). Which thread: any (the present line's).
+pub(crate) fn take_phases() -> Vec<(&'static str, u64, u64)> {
     let mut all = std::mem::take(&mut *WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
     all.sort_by_key(|p| std::cmp::Reverse(p.1));
-    all.into_iter().map(|(what, us)| (unpack(what), us / 1000)).collect()
+    all.into_iter().map(|(what, us, max_us)| (unpack(what), us / 1000, max_us / 1000)).collect()
 }
 
 /// The pipelines the draws waited for between `since` ([`crate::host::now_us`]) and
@@ -910,9 +936,13 @@ fn watch(threshold: u64) {
         if !inside.is_empty() {
             let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
             for r in &inside {
+                let run_us = now.saturating_sub(r.since);
                 match window.iter_mut().find(|p| p.0 == r.what) {
-                    Some(p) => p.1 += spell,
-                    None => window.push((r.what, spell)),
+                    Some(p) => {
+                        p.1 += spell;
+                        p.2 = p.2.max(run_us);
+                    }
+                    None => window.push((r.what, spell, run_us)),
                 }
             }
         }
@@ -976,12 +1006,14 @@ fn watch(threshold: u64) {
                 // The pipelines the draws waited for in the freeze.
                 let pipes = pipeline_waits(crate::host::now_us().saturating_sub(total))
                     .map_or_else(String::new, |(ms, drops, text)| format!("; pipelines waited {ms} ms, {drops} draws dropped: {text}"));
+                let slow = slow_in_window(total.saturating_add(100_000), 4)
+                    .map_or_else(String::new, |s| format!("; slow calls: {s}"));
                 macro_rules! say {
                     ($level:ident) => {
                         tracing::$level!(
                             target: "victory_gpu::freeze",
                             id = "E-GPU-FREEZE-FREEZE-OVER-FRAME-TOOK",
-                            "freeze: the frame took {:.0} ms; threads' time by phase: {}{pipes}{paging}",
+                            "freeze: the frame took {:.0} ms; threads' time by phase: {}{pipes}{paging}{slow}",
                             total as f64 / 1e3,
                             Watch::top_phases(&watch.finished, 4),
                         )

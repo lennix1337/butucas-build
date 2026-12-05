@@ -119,6 +119,11 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
         .name("victory-card-awake".into())
         .spawn(move || {
             if let Err(e) = run(&device, &wanted, &ended) {
+                // Often the first thread to find the device gone: say what is known of it now.
+                // SAFETY: a plain query.
+                if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+                    super::log_removal_context();
+                }
                 tracing::warn!(error = %e, id = "E-GPU-HOST-AWAKE-CARD-KEPT-AWAKE", "the card is not kept awake");
             }
         })

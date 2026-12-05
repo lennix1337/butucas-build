@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[cfg(all(windows, feature = "diagnostics"))]
+mod announce;
 #[cfg(windows)]
 mod ambient;
 #[cfg(feature = "ab")]
@@ -26,6 +28,20 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+// Ported from the fork CNF-Larp: the card memory budget of the mip handles (`VICTORY_STREAM_PAGER`).
+#[cfg(windows)]
+#[allow(dead_code)]
+mod cardmem;
+// Ported from the fork CNF-Larp: the mip handles' host textures cut from the pool (`VICTORY_STREAM_PAGER`).
+#[cfg(windows)]
+#[allow(dead_code)]
+mod texheap;
+// The card-only mip levels under handles (with `VICTORY_STREAM_PAGER`), ported from the
+// fork CNF-Larp, and the registry of their host textures.
+#[cfg(windows)]
+pub mod mips;
+#[cfg(windows)]
+mod texevents;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -49,7 +65,7 @@ mod faultbook;
 mod cores;
 pub mod cpus;
 #[cfg(windows)]
-pub use cores::{read_title_bytes, register_off_chain_thread, split_cpu_sets, split_mask};
+pub use cores::{on_frame_thread, read_title_bytes, register_off_chain_thread, split_cpu_sets, split_mask};
 #[cfg(windows)]
 mod recorders;
 mod title_split;
@@ -144,6 +160,12 @@ pub mod root;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
+mod rt;
+#[cfg(windows)]
+pub mod bvh;
+#[cfg(windows)]
+mod rt_deps;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
@@ -151,15 +173,39 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+// Ported from the fork CNF-Larp; reserved buffers (the pieces' and ray tracing's) and their heaps.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod heaps;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod hostmem;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod sparse;
+#[cfg(windows)]
+pub mod pieces;
 mod sharded;
 #[cfg(windows)]
 mod slowmake;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+pub mod title_races;
+#[cfg(windows)]
+pub mod capacities;
+#[cfg(windows)]
+pub mod copyback;
+#[cfg(windows)]
+pub mod video_planes;
+#[cfg(windows)]
+pub mod title_tables;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
+#[cfg(windows)]
+mod table_fill;
 #[cfg(all(windows, feature = "ab"))]
 mod ab;
 #[cfg(windows)]
@@ -179,6 +225,7 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod dirty;
+mod finals;
 mod fresh;
 #[cfg(windows)]
 mod texback;
@@ -221,6 +268,7 @@ pub use inplace::{
 };
 #[cfg(windows)]
 pub use memory::{structure_copied, structure_extent, structure_extent_from};
+#[cfg(windows)]
 #[cfg(windows)]
 pub use declare::title_memory_protection;
 #[cfg(windows)]

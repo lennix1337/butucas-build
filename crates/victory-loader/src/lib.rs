@@ -26,6 +26,7 @@ mod console_insn;
 mod crash;
 #[cfg(windows)]
 mod fence_park;
+mod pool_check;
 #[cfg(windows)]
 mod hooks;
 #[cfg(windows)]
@@ -48,10 +49,33 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+pub mod title_detour;
+// Patches and detours for more recording threads (`VICTORY_SUBRENDER_WORKERS`), ported from the fork
+// CNF-Larp (NOTICE.md).
+#[cfg(windows)]
+mod after;
+#[cfg(windows)]
+mod detour;
+#[cfg(windows)]
+mod relocate;
+#[cfg(windows)]
+mod replay;
+#[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use after::call_after;
+#[cfg(windows)]
+pub use detour::{DetourError, call_site, call_stub, detour, patch};
+#[cfg(windows)]
+pub use relocate::{MoveError, Moved, function_ends, move_data};
+#[cfg(windows)]
+pub use replay::{MAX_ADDED, detour_found, detourable, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
+#[cfg(windows)]
+pub use hooks::{on_placed, place_hooked};
+pub use tls::title_tls_index;
 #[cfg(windows)]
 pub use crash::{
     also_on_crash, locate, log_crash, log_crashes_to, name_image, note_title_output, report_crashes,

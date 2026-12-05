@@ -1,7 +1,7 @@
 """One report of a capture.sh run: fps, where the frame's time goes on the
 layer's threads, the card's time per command, the PC's counters and the CPU
 profile, in report.md beside the files."""
-import csv, datetime, glob, os, re, statistics, subprocess, sys
+import csv, datetime, glob, json, os, re, statistics, subprocess, sys
 
 D = sys.argv[1]
 NORMAL = (140, 182)   # seconds after the start: plain play (old runs)
@@ -32,6 +32,14 @@ def last(w, needle):
 out = []
 p = out.append
 p('# Capture %s\n' % os.path.basename(D))
+hash_file = os.path.join(D, 'binary-sha256.txt')
+if os.path.isfile(hash_file):
+    digest = open(hash_file, encoding='utf-8', errors='replace').read().split()
+    if digest and re.fullmatch(r'[0-9a-fA-F]{64}', digest[0]):
+        p('Build SHA-256: `%s` (from this capture copy)\n' % digest[0])
+keys_file = os.path.join(D, 'scripted-keys.txt')
+if os.path.isfile(keys_file):
+    p('Scripted input: `%s`\n' % open(keys_file, encoding='utf-8', errors='replace').read().strip()[:600])
 crash = [l[3] for l in lines if re.search(r'unhandled exception|DEVICE_REMOVED|device removed|panicked', l[3])]
 p('**Crash/device loss:** %s\n' % (crash[0][:200] if crash else 'none'))
 fps = [float(x) for l in window(NORMAL) for x in re.findall(r'([\d.]+) fps, [\d.]+ ms/frame', l[3])]
@@ -41,6 +49,40 @@ if fps:
 else:
     p('## Frame rate\nno samples in the window (not in the world?)\n')
 intervals = [float(x) for l in window(NORMAL) if l[3].startswith('frame times, ms: ') for x in l[3][17:].split()]
+interval_source = 'legacy batch emission log window; frames in boundary batches are uncertain'
+analysed = None
+# FRAME_DIAGNOSE=1 creates these BEFORE report.py runs. A verified, fresh frame
+# export selects individual QPC->UTC estimates [window start,end), including
+# frames from a batch emitted after the window; do not regress to 1600 on the
+# standard report when the diagnostic CSV correctly contains 1740.
+try:
+    meta_path = os.path.join(D, 'frame_diagnose', 'summary.json')
+    frame_path = os.path.join(D, 'frame_diagnose', 'frames.csv')
+    log_path = os.path.join(D, 'game.log')
+    win_path = os.path.join(D, 'window')
+    if os.path.getmtime(meta_path) < max(os.path.getmtime(log_path), os.path.getmtime(win_path)):
+        raise ValueError('outdated per-frame summary')
+    if os.path.getmtime(frame_path) < max(os.path.getmtime(log_path), os.path.getmtime(win_path)):
+        raise ValueError('outdated per-frame CSV')
+    with open(meta_path, encoding='utf-8') as f:
+        analysed = json.load(f)
+    with open(win_path, encoding='utf-8') as f:
+        expected_window = [int(v) for v in f.read().split()]
+    if (analysed.get('schema_version') != 1
+            or analysed.get('capture') != os.path.basename(os.path.normpath(D))
+            or analysed.get('inputs', {}).get('window_epoch') != expected_window):
+        raise ValueError('capture or window mismatch')
+    with open(frame_path, newline='', encoding='utf-8') as f:
+        exact = [float(row['frame_ms']) for row in csv.DictReader(f)]
+    if len(exact) != analysed['frame_statistics']['count'] or not exact:
+        raise ValueError('CSV count mismatch')
+    intervals = exact
+    estimated = analysed.get('frame_selection', {}).get('qpc_utc_estimate', 0)
+    fallback = analysed.get('frame_selection', {}).get('batch_emission_fallback', 0)
+    interval_source = ('QPC UTC estimate for %d frames, batch fallback for %d; '
+                       'wall clock uncertainty not bounded' % (estimated, fallback))
+except (OSError, KeyError, ValueError, TypeError, csv.Error):
+    analysed = None  # Older captures and runs without FRAME_DIAGNOSE retain original output.
 ft = sorted(intervals)
 def pct(samples, q):
     return samples[min(len(samples) - 1, int(q * len(samples)))]
@@ -48,13 +90,59 @@ summary = 'no frame times'
 if ft:
     summary = 'frame p50 %.1f ms (%.1f fps), p95 %.1f ms, p99 %.1f ms, max %.1f ms over %d frames' % (
         pct(ft, .5), 1000 / pct(ft, .5), pct(ft, .95), pct(ft, .99), ft[-1], len(ft))
-    p('frame times (%d-%d s): %s\n' % (NORMAL[0], NORMAL[1], summary))
+    p('frame times (%d-%d s): %s\nsource: %s\n' % (
+        NORMAL[0], NORMAL[1], summary, interval_source))
+    p('frames above 40 ms: %d of %d (%.1f%%)\n' % (
+        sum(frame > 40.0 for frame in ft), len(ft),
+        100 * sum(frame > 40.0 for frame in ft) / len(ft)))
+# The panel file is the requested configuration; the process says what it
+# inherited after the launcher applied defaults and overrides. Report both
+# instead of assuming a capture used the user's saved preset.
+settings_line = next((l[3] for l in lines if l[3].startswith('switches in this process: ')), '')
+applied = dict(re.findall(r'\b(VICTORY_[A-Z0-9_]+)=([^\s]+)', settings_line))
+panel_path = os.path.join(D, 'panel-settings.txt')
+panel = {}
+if os.path.isfile(panel_path):
+    for row in open(panel_path, encoding='utf-8', errors='replace'):
+        row = row.strip()
+        if row.startswith('VICTORY_') and '=' in row:
+            key, value = row.split('=', 1)
+            panel[key] = value
+if panel or applied:
+    p('## Effective frame settings')
+    keys = ('VICTORY_CONSOLE', 'VICTORY_NATIVE_1440P', 'VICTORY_DLSS',
+            'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_REFLEX',
+            'VICTORY_LOD_SCALE', 'VICTORY_FRAME_INTERVAL_MS',
+            'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_FRAME_GEN')
+    p('| Setting | Saved panel | Process log |')
+    p('|---|---|---|')
+    for key in keys:
+        p('| %s | %s | %s |' % (key, panel.get(key, 'not set by panel'), applied.get(key, 'unavailable')))
+    mismatches = [key for key in keys if key in panel and applied.get(key) != panel[key]]
+    if mismatches:
+        p('**Different from saved panel:** ' + ', '.join(mismatches) + '; this is not a matching quality baseline.')
+    if panel and not applied:
+        p('**Runtime settings not logged:** panel-settings.txt alone cannot certify applied values.')
+    p('')
+# FG's reported output and the base presents are different counts. Neither
+# is a DXGI displayed-scanout trace; never multiply the native FPS by FG_X.
+fg_totals = []
+fg_re = re.compile(r'FG-on base presents since start: (\d+); SDK-reported frames presented with FG since start: (\d+)')
+for l in window(NORMAL):
+    match = fg_re.search(l[3])
+    if match:
+        fg_totals.append((int(match.group(1)), int(match.group(2))))
+if len(fg_totals) >= 2:
+    base = fg_totals[-1][0] - fg_totals[0][0]
+    shown = fg_totals[-1][1] - fg_totals[0][1]
+    p('SDK FG sample between first and last frame batches in window: %d base presents; %d SDK-reported presented frames; %.2f shown per base (not DXGI scanout). Native frame-time statistics above count only base intervals.\n' % (
+        base, shown, shown / base if base > 0 else 0.0))
 if len(intervals) > 1:
     changes = sorted(abs(after - before) for before, after in zip(intervals, intervals[1:]))
     p('change between consecutive frame intervals: p50 %.1f ms, p95 %.1f ms over %d pairs\n' % (
         pct(changes, .5), pct(changes, .95), len(changes)))
-# Freezes: only the "freeze over" lines count (the watchdog also writes a
-# "frozen" line per freeze, so counting both doubles it). Phase by the freeze's
+# Freezes: only completed frames count (the watchdog also writes "frozen"
+# and "still frozen" lines, so counting those repeats it). Phase by the freeze's
 # start: boot before 10 s, load until the first fps line with 1000 or more
 # draws a frame, world after that.
 world_at = None
@@ -65,7 +153,7 @@ for l in lines:
         break
 frz = []
 for l in lines:
-    m = re.match(r'freeze over: the frame took (\d+) ms; seen every \d+ ms in: (.*)', l[3])
+    m = re.match(r"freeze(?: over)?: the frame took (\d+) ms; (?:seen every \d+ ms in|threads' time by phase): (.*)", l[3])
     if not m:
         continue
     dur = int(m.group(1))
@@ -73,11 +161,11 @@ for l in lines:
     ph = 'boot' if t0 < 10 else 'load' if world_at is None or t0 < world_at else 'world'
     body = re.split(r'; \d+ hard page faults|; thread \d+(?: \([^)]*\))? [\d]+ ms of CPU', m.group(2))[0]
     named = {}
-    for n, ms in re.findall(r"(?:(?<=: )|(?<=, ))'((?:[^']|'(?=\w))+)' (\d+) ms", body):
+    for n, ms in re.findall(r"(?:^|(?<=: )|(?<=, ))'(.+?)' (\d+) ms", body):
         named[n] = max(named.get(n, 0), int(ms))
     frz.append((t0, dur, ph, sorted(named.items(), key=lambda x: -x[1])[:3]))
 counts = dict((k, sum(1 for f in frz if f[2] == k)) for k in ('boot', 'load', 'world'))
-p('## Freezes (%d "freeze over" lines: boot %d, load %d, world %d)' % (len(frz), counts['boot'], counts['load'], counts['world']))
+p('## Freezes (%d completed frames: boot %d, load %d, world %d)' % (len(frz), counts['boot'], counts['load'], counts['world']))
 p('world starts at %s s (first fps line with 1000 or more draws/frame)\n' % ('%.0f' % world_at if world_at is not None else 'never'))
 for t0, dur, ph, top in frz:
     p('- %s at %.0f s, %d ms: %s' % (ph, t0, dur, '; '.join("'%s' %d ms" % x for x in top) or '(no named phase)'))
@@ -134,13 +222,23 @@ p('\n## Timeline (3 frames): %s' % (os.path.basename(tl[0]) if tl else 'none wri
 if tl:
     p('```'); p(''.join(open(tl[0], encoding='utf-8', errors='replace').readlines()[:120])); p('```')
 p('\n## GPU (nvidia-smi dmon)')
-try:
-    rows = [r.split() for r in open(os.path.join(D, 'gpu.txt')) if r.strip() and not r.startswith('#')]
-    hdr = [h for h in open(os.path.join(D, 'gpu.txt')).readline().lstrip('#').split()]
-    cols = list(zip(*rows))
-    p(' | '.join('%s %s' % (h, round(statistics.mean(float(x) for x in c if x not in '-'), 1)) for h, c in zip(hdr, cols) if all(x != '-' for x in c) and h != 'gpu'))
-except Exception as e:
-    p('(no data: %s)' % e)
+gpu_verified = analysed.get('gpu_dmon') if analysed else None
+if gpu_verified:
+    measurements = []
+    for key in ('sm', 'mem', 'rxpci', 'txpci'):
+        value = gpu_verified.get(key + '_avg')
+        measurements.append('%s %s' % (
+            key, 'unavailable (incomplete coverage)' if value is None else '%.1f' % value))
+    p('%s | samples %d (full-run dmon; not per-frame GPU busy)' % (
+        ' | '.join(measurements), gpu_verified['samples']))
+else:
+    try:
+        rows = [r.split() for r in open(os.path.join(D, 'gpu.txt')) if r.strip() and not r.startswith('#')]
+        hdr = [h for h in open(os.path.join(D, 'gpu.txt')).readline().lstrip('#').split()]
+        cols = list(zip(*rows))
+        p(' | '.join('%s %s' % (h, round(statistics.mean(float(x) for x in c if x not in '-'), 1)) for h, c in zip(hdr, cols) if all(x != '-' for x in c) and h != 'gpu'))
+    except Exception as e:
+        p('(no data: %s)' % e)
 p('\n## PC (typeperf, averages)')
 try:
     rows = [r for r in csv.reader(open(os.path.join(D, 'paging.csv'), encoding='utf-8', errors='replace')) if len(r) > 3]
@@ -152,9 +250,10 @@ try:
             p('- %s %s: %s' % (obj, name, ('%.0f MB' % val) if 'MBytes' in name else ('%.0f MB' % (val / 2**20)) if 'Bytes' in name or 'Working' in name else '%.1f' % val))
 except Exception as e:
     p('(no data: %s)' % e)
-p('\n## CPU profile (15 s)')
+p('\n## CPU profile / hard faults')
 etl = os.path.join(D, 'cpu.etl')
 if os.path.exists(etl):
+    p('Legacy 15 s CPU sample and wait stacks (cpu.etl):')
     samply = os.path.expanduser(r'~\.cache\samply\bin\samply.exe')
     js = os.path.join(D, 'cpu.json.gz')
     subprocess.run([samply, 'import', etl, '-s', '--unstable-presymbolicate', '-o', js], capture_output=True)
@@ -162,6 +261,15 @@ if os.path.exists(etl):
                         os.path.join(D, 'victory.exe')],
                        capture_output=True, text=True)
     p('```'); p('\n'.join(r.stdout.splitlines()[:60])); p('```')
+elif os.path.exists(os.path.join(D, 'cpu-hardfault.etl')):
+    p('ETW CPU, hard-fault stacks and DXGI presents: cpu-hardfault.etl (inspect by PID in WPA).')
+    p('Check etw-hardfault-status.txt, start/stop logs and lost events; no causal frame attribution is calculated here.')
+elif os.path.exists(os.path.join(D, 'etw-hardfault-status.txt')):
+    try:
+        status = open(os.path.join(D, 'etw-hardfault-status.txt'), encoding='utf-8', errors='replace').read()
+        p('ETW requested but no cpu-hardfault.etl: ' + status.replace('\n', '; ')[:500])
+    except OSError as e:
+        p('ETW status unavailable: %s' % e)
 else:
     p('no trace (the admin prompt was not accepted?)')
 text = '\n'.join(out)

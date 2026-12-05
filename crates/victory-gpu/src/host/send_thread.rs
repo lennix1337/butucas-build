@@ -388,6 +388,8 @@ pub(super) struct Job {
     cuts: Vec<usize>,
     /// The value signalled behind the lists.
     fence: u64,
+    /// The pieces' copy fence value the lists have to be behind (`VICTORY_PIECES`; 0: none).
+    pieces: u64,
     /// Work to do first, in order ([`Later`]); empty without
     /// `VICTORY_RECORD_BEHIND`.
     before: Vec<Work>,
@@ -419,6 +421,7 @@ impl Job {
             lists,
             cuts,
             fence,
+            pieces: 0,
             before: Vec::new(),
             tail: None,
             sent_as,
@@ -432,6 +435,12 @@ impl Job {
     /// Work that comes before the lists go to the queue.
     pub(super) fn with_before(mut self, before: Vec<Work>) -> Job {
         self.before = before;
+        self
+    }
+
+    /// [`Job::pieces`].
+    pub(super) fn with_pieces(mut self, value: u64) -> Job {
+        self.pieces = value;
         self
     }
 
@@ -490,6 +499,12 @@ impl Job {
                 self.lists.insert(at, Some(check));
             }
             TAIL_STATS[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        super::pieces_queue::behind(&host.queue, self.pieces);
+        if !self.ops.is_empty()
+            && let Some(queue) = async_compute::compute_queue()
+        {
+            super::pieces_queue::behind(&queue, self.pieces);
         }
         let signal = if self.ops.is_empty() {
             // New buffers of the lists, enqueued to be made resident

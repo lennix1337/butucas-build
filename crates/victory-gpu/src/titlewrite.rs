@@ -68,6 +68,12 @@ static REAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 type Copy = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize) -> *mut u8;
 type Set = unsafe extern "system-unwind" fn(*mut u8, i32, usize) -> *mut u8;
 
+/// The bytes the store at `code` writes (0: not one [`decode`] knows).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn store_size(code: &[u8], context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> usize {
+    decode::store(code, context).map_or(0, |s| s.size)
+}
+
 /// What the title's import of `name`, which the host has at `address`, is
 /// bound to.
 pub fn import(name: &str, address: usize) -> usize {

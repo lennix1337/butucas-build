@@ -62,7 +62,8 @@ $options = @(
         @('ultra', 'Ultra Perf', (T 'Um terço da resolução: o mais leve e o mais borrado.' 'A third of the size: the lightest and softest.')),
         @('off', (T 'Desligado' 'Off'), (T '$O FSR do próprio jogo: cerca de 7 ms por quadro mais lento.' '$The title''s own FSR: some 7 ms a frame slower.'))) }
     @{ id = 'model'; tab = 0; label = (T 'Modelo do DLSS' 'DLSS model'); values = @(
-        @('', (T 'Padrão' 'Default'), (T 'O que a NVIDIA escolhe para o modo.' 'What NVIDIA picks for the mode.')),
+        @('', (T 'Padrão' 'Default'), (T 'O do launcher: M, o Transformer de segunda geração.' 'The launcher''s: M, the second generation transformer.')),
+        @('e', 'E (CNN fast)', (T '!CNN, mais leve na placa em 4K. Sem comparação de imagem aqui.' '!CNN, lighter on the card at 4K. No picture comparison here yet.')),
         @('k', 'K', (T '!Transformer. Ainda sem comparação de imagem aqui.' '!Transformer. No picture comparison here yet.')),
         @('j', 'J', (T '!Transformer, mais estável e mais suave. Sem comparação aqui.' '!Transformer, steadier and softer. No comparison here.')),
         @('m', 'M', (T '!Segunda geração do Transformer. Sem comparação aqui.' '!Second generation transformer. No comparison here.')),
@@ -78,6 +79,9 @@ $options = @(
     @{ id = 'light'; tab = 0; label = (T 'Luz indireta estimada' 'Light estimate'); values = @(
         @('1.5', (T 'Forte' 'Strong'), (T 'Perto do console em interiores.' 'Near the console indoors.')),
         @('1', (T 'Média' 'Medium'), (T 'Mais contraste.' 'More contrast.')), @('0.8', (T 'Fraca' 'Weak'), (T 'Interiores bem escuros.' 'Very dark indoors.'))) }
+    @{ id = 'water'; tab = 0; label = (T 'Água' 'Water'); values = @(
+        @('0', (T 'Desempenho' 'Performance'), (T 'Sem o passe de luz da água do jogo: mais FPS, água sem acabamento.' 'Without the title''s water light pass: more FPS, unfinished water.')),
+        @('1', (T 'Completa' 'Full'), (T '!Liga a luz da água. Cerca de 15 ms a mais por quadro com água na tela. Visual ainda não confirmado; a primeira abertura recompila os shaders.' '!Turns the water light on. Some 15 ms more a frame with water on screen. Look not confirmed yet; the first start compiles the shaders again.'))) }
     @{ id = 'hdr'; tab = 0; label = 'HDR10'; values = @(
         @('', (T 'Desligado' 'Off'), 'SDR.'), @('1', (T 'Ligado' 'On'), (T '!O HDR do Windows precisa estar ligado.' '!Windows HDR has to be on.'))) }
     @{ id = 'screen'; tab = 0; label = (T 'Janela' 'Window'); values = @(
@@ -97,9 +101,10 @@ $options = @(
         @('1', (T 'Tamanho da tela' 'Screen size'), (T 'A interface é redesenhada no tamanho da tela: sem aviso de tamanho.' 'The interface is drawn again at screen size: no size warning.')),
         @('0', (T 'Do jogo' 'The title''s'), (T '!A interface fica no tamanho do jogo; o DLSS pode reclamar.' '!The interface keeps the title''s size; DLSS may complain.'))) }
     @{ id = 'lod'; tab = 1; label = (T 'Detalhe ao longe' 'Far detail'); values = @(
-        @('0.3', (T 'Curto' 'Short'), (T 'O padrão medido: cerca de 1,6 ms a menos no p95 que Metade.' 'The measured default: some 1.6 ms less at p95 than Half.')),
+        @('1', (T 'Cheio' 'Full'), (T '$A distância do próprio jogo: mais geometria ao longe, mais placa.' '$The title''s own distance: more far geometry, more of the card.')),
+        @('0.3', (T 'Curto' 'Short'), (T 'Cerca de 1,6 ms a menos no p95 que Metade.' 'Some 1.6 ms less at p95 than Half.')),
         @('0.5', (T 'Metade' 'Half'), (T 'Cerca de 3 ms a menos por quadro que o jogo cheio.' 'Some 3 ms a frame less than the full title.')),
-        @('0.75', '75%', (T 'Entre os dois.' 'In between.')), @('1', (T 'Cheio' 'Full'), (T '$A distância do próprio jogo: mais geometria ao longe, mais placa.' '$The title''s own distance: more far geometry, more of the card.'))) }
+        @('0.75', '75%', (T 'Entre os dois.' 'In between.'))) }
     @{ id = 'card'; tab = 1; label = (T 'Placa de vídeo' 'Graphics card'); values = @(
         , @('', (T 'Automática' 'Automatic'), (T 'A primeira que o Windows lista.' 'The first one Windows lists.'))) + @($cards | ForEach-Object {
             , @($_, ($_ -replace 'NVIDIA GeForce |\(TM\)|AMD Radeon RX ', ''), $_) }) }
@@ -168,7 +173,7 @@ $tips = @{
 }
 function Def($o) { if ($o.first) { $o.first } else { $o.values[0][0] } }
 # A preset is the default of every picture and speed choice, then its own changes. The card, window, HDR and controls stay as they are.
-$presetIds = 'console', 'res', 'dlss', 'model', 'mip', 'aniso', 'light', 'cap', 'fg', 'fgui', 'lod', 'rt', 'reflex', 'tudo'
+$presetIds = 'console', 'res', 'dlss', 'model', 'water', 'mip', 'aniso', 'light', 'cap', 'fg', 'fgui', 'lod', 'rt', 'reflex', 'tudo'
 function PresetSet([hashtable]$over) {
     $h = @{}
     foreach ($o in $options) { if ($o.id -in $presetIds) { $h[$o.id] = Def $o } }
@@ -176,10 +181,10 @@ function PresetSet([hashtable]$over) {
     $h
 }
 $presets = @(
-    @{ id = 'padrao'; name = (T 'Padrão' 'Default'); note = (T 'O perfil medido: 60 FPS, Series S, DLSS Performance' 'The measured profile: 60 FPS, Series S, DLSS Performance'); set = (PresetSet @{}) }
-    @{ id = 'qualidade'; name = (T 'Qualidade' 'Quality'); note = (T '!DLSS Quality, detalhe cheio ao longe, texturas mais nítidas (sem prova ainda): mais pesado' '!DLSS Quality, full far detail, sharper textures (unproven): heavier'); set = (PresetSet @{ dlss = 'quality'; lod = '1'; mip = 'auto'; aniso = '16' }) }
+    @{ id = 'padrao'; name = (T 'Padrão' 'Default'); note = (T 'Series S, DLSS Performance, detalhe cheio ao longe' 'Series S, DLSS Performance, full far detail'); set = (PresetSet @{}) }
+    @{ id = 'qualidade'; name = (T 'Qualidade' 'Quality'); note = (T '!DLSS Quality, detalhe cheio ao longe, texturas mais nítidas (sem prova ainda): mais pesado' '!DLSS Quality, full far detail, sharper textures (unproven): heavier'); set = (PresetSet @{ dlss = 'quality'; water = '1'; lod = '1'; mip = 'auto'; aniso = '16' }) }
     @{ id = 'desempenho'; name = (T 'Desempenho' 'Performance'); note = (T 'O padrão com geração de quadros 2× (RTX 40 ou mais nova)' 'The default with 2× frame generation (RTX 40 or newer)'); set = (PresetSet @{ fg = '2' }) }
-    @{ id = 'ultrawide'; name = 'Ultrawide'; note = (T 'Series X em 21:9 de verdade: cerca de 21 fps' 'Series X at a true 21:9: some 21 fps'); set = (PresetSet @{ console = 'series-x'; res = '3440x1440'; lod = '0.5' }) }
+    @{ id = 'ultrawide'; name = 'Ultrawide'; note = (T 'Series X em 21:9 de verdade: cerca de 21 fps' 'Series X at a true 21:9: some 21 fps'); set = (PresetSet @{ console = 'series-x'; res = '3440x1440' }) }
 )
 
 $now = @{}
@@ -329,6 +334,7 @@ function Vars {
     }
     if ($now.card) { $e.VICTORY_ADAPTER = $now.card }
     if ($now.hdr) { $e.VICTORY_HDR = '1' }
+    if ($now.water -eq '1') { $e.VICTORY_WATER_LIGHT = '1'; $e.VICTORY_SHADER_PATCH = '1' }
     # texture quality (claude/quality-free, sampler.rs): auto takes the bias from VICTORY_DLSS_MODE; the anisotropy is a sample count
     if ($now.mip) { $e.VICTORY_UPSCALE_MIP_BIAS = $now.mip }
     if ($now.aniso) { $e.VICTORY_FORCE_ANISO = $now.aniso }

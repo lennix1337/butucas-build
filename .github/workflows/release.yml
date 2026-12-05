@@ -14,6 +14,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   build:
     runs-on: windows-latest
     timeout-minutes: 90
@@ -61,7 +64,7 @@ jobs:
 
   publish:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, checks]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -70,6 +73,16 @@ jobs:
         with:
           name: release-zip
           path: dist
+      # With the RELEASE_SIGNING_KEY secret (an RSA private key, PEM) the zip is signed; installs that carry
+      # scripts/release-key.pub.xml take no unsigned package.
+      - name: Sign
+        env:
+          KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          [ -n "$KEY" ] || exit 0
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem"
+          for f in dist/*.zip; do openssl dgst -sha256 -sign "$RUNNER_TEMP/key.pem" -out "$f.sig" "$f"; done
+          rm "$RUNNER_TEMP/key.pem"
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}

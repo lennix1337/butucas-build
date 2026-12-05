@@ -21,6 +21,10 @@
 //! description is the console's own and its layout is not public, so it is
 //! read off a run before anything here relies on it.
 //!
+//! `VICTORY_RT_HOST=1` (docs/rt-host-plan.md) binds the build, copy, prebuild
+//! and rehydrate imports to the host ray tracing (`victory_gpu::bvh`) instead:
+//! the title's DLL is not called for them.
+//!
 //! This is the place where the title says what it wants in terms the host
 //! understands. A dispatch of the builder names its memory in a spilled table
 //! of addresses and constants (`victory_shader::spill`); a call here names a
@@ -173,7 +177,7 @@ const TRACED: u64 = 12;
 const PEEK: usize = 256;
 
 /// Binds the title's imports of [`BUILDER_DLL`] to the functions here when
-/// `VICTORY_RT_NATIVE=1`, keeping what `inner` binds them to (the title's own
+/// `VICTORY_RT_NATIVE=1` or `VICTORY_RT_HOST=probe`, keeping what `inner` binds them to (the title's own
 /// DLL) for them to call; otherwise binds as `inner` does.
 pub struct Interpose<'a> {
     pub inner: &'a dyn ImportResolver,
@@ -182,20 +186,68 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(BUILDER_DLL) || !on() {
+        let host = HOST.load(Relaxed) != 0;
+        if !dll.eq_ignore_ascii_case(BUILDER_DLL) || !(on() || host) {
             return found;
         }
         // Only what the title's DLL itself provides is wrapped: a stub for a
         // missing function has nothing behind it to call.
         match (&found, symbol) {
             (&Resolution::Found { address, provenance: Provenance::Title }, ImportSymbol::Name { name, .. }) => {
-                match interpose(name, address) {
+                match if host { host_import(name, address) } else { interpose(name, address) } {
                     Some(ours) => Resolution::Found { address: ours, provenance: Provenance::Hle },
                     None => found,
                 }
             }
             _ => found,
         }
+    }
+}
+
+/// Set before the title's imports are bound: its structure memory's functions are detoured,
+/// so the four calls that make structures go to the host ray tracing.
+static HOST: AtomicUsize = AtomicUsize::new(0);
+
+/// The DLL's prebuild, as the title's import would have been bound.
+static HOST_PREBUILD: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether `inner` binds all four calls host ray tracing replaces to the title's own DLL: all
+/// four or none are replaced.
+pub fn host_imports_there(inner: &dyn ImportResolver) -> bool {
+    [BUILD, COPY, PREBUILD, REHYDRATE].iter().all(|&i| {
+        let symbol = ImportSymbol::Name { hint: 0, name: NAMES[i].into() };
+        matches!(
+            inner.resolve(BUILDER_DLL, &symbol),
+            Resolution::Found { address, provenance: Provenance::Title } if address != 0
+        )
+    })
+}
+
+/// The four are to be replaced as the imports are bound (call after [`host_imports_there`] and
+/// the detours).
+pub fn host_replace() {
+    HOST.store(1, Relaxed);
+}
+
+/// The imports are bound: from here the detoured memory functions make host buffers.
+pub fn host_bound() {
+    if HOST.load(Relaxed) != 0 {
+        victory_gpu::bvh::now_hooked(HOST_PREBUILD.load(Relaxed));
+        println!("host ray tracing (VICTORY_RT_HOST): installed 7 hooks (4 builder imports, 2 structure memory functions, the pager release)");
+    }
+}
+
+fn host_import(name: &str, original: usize) -> Option<usize> {
+    let i = NAMES.iter().position(|n| *n == name)?;
+    match i {
+        BUILD => Some(victory_gpu::bvh::build as *const () as usize),
+        COPY => Some(victory_gpu::bvh::copy as *const () as usize),
+        REHYDRATE => Some(victory_gpu::bvh::rehydrate as *const () as usize),
+        PREBUILD => {
+            HOST_PREBUILD.store(original, Relaxed);
+            Some(victory_gpu::bvh::prebuild as *const () as usize)
+        }
+        _ => None,
     }
 }
 
@@ -218,7 +270,7 @@ fn interpose(name: &str, original: usize) -> Option<usize> {
     tracing::info!(
         kind = KINDS[i],
         original = format_args!("{original:#x}"),
-        "ray tracing: the title's call of its structure builder goes through ours (VICTORY_RT_NATIVE)"
+        "ray tracing: the title's call of its structure builder goes through ours"
     );
     Some(ours)
 }
@@ -297,7 +349,7 @@ fn report() {
     let calls: u64 = [BUILD, REHYDRATE, PREBUILD].iter().map(|&i| take(&COUNTS.calls[i])).sum();
     let nanos: u64 = COUNTS.nanos.iter().map(take).sum();
     tracing::info!(
-        "ray tracing (VICTORY_RT_NATIVE): structures built {built:.1}/s, unpacked {unpacked:.1}/s, copied {copies:.1}/s; \
+        "ray tracing (the title's builder calls): structures built {built:.1}/s, unpacked {unpacked:.1}/s, copied {copies:.1}/s; \
          {:.1} calls/s of the builder, {:.3} ms/s on the title's threads",
         calls as f64 / seconds,
         nanos as f64 / 1e6 / seconds,
@@ -408,7 +460,9 @@ extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u3
             );
         }
     }
-    extents(this, descs.cast(), count);
+    if on() {
+        extents(this, descs.cast(), count);
+    }
     let started = Instant::now();
     // SAFETY: the title's own function, with the title's arguments.
     unsafe { std::mem::transmute::<*const (), Build>(f)(this, list, count, descs) };
@@ -487,7 +541,8 @@ extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, dest: u6
     // The copy's length is the compacted size the title read back from the
     // slot its build named (`SIZE_SLOTS`); the GPU side reads it there.
     let slot = SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&source).copied().unwrap_or(0);
-    let sized = victory_gpu::structure_copied(dest, source, slot);
+    // (Only the builder's programs are sized by it.)
+    let sized = if on() { victory_gpu::structure_copied(dest, source, slot) } else { None };
     if traced() && COUNTS.ever[COPY].load(Relaxed) <= 64 {
         tracing::info!(
             dest = format_args!("{dest:#x}"),

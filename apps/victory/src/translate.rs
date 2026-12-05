@@ -1064,14 +1064,13 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
         };
         // Heaps hold dynamic resources, which no used entry lists; code
         // tables are no root parameter.
-        if let Some(a) = a
-            && a.param != resource::CODE
-            && !matches!(
-                p.layout[a.param].root,
-                RootType::ResourceHeap | RootType::SamplerHeap
-            )
+        // CODE and MEMORY are sentinel parameter indexes, not entries of
+        // the root layout. A raw address has no used root to count; indexing
+        // it here panicked the offline translator's resource census.
+        if let Some(layout) = a.and_then(|a| p.layout.get(a.param))
+            && !matches!(layout.root, RootType::ResourceHeap | RootType::SamplerHeap)
         {
-            traced.insert(p.layout[a.param].user_data);
+            traced.insert(layout.user_data);
         }
     }
     // Root constants are listed as a CBV, read straight from the SGPRs.

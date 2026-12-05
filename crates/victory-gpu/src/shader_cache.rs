@@ -124,6 +124,18 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // These policies change the translated bytes. With either unset,
+        // keep the cache key used by ordinary translations.
+        if let Some(keep) = std::env::var_os("VICTORY_LEGACY_MUL_KEEP").filter(|v| !v.is_empty()) {
+            bytes.extend_from_slice(b"VICTORY_LEGACY_MUL_KEEP=");
+            bytes.extend_from_slice(keep.as_encoded_bytes());
+            bytes.push(0);
+        }
+        if let Some(mode) = std::env::var_os("VICTORY_LEGACY_MUL_WATCH").filter(|v| v == "1" || v == "2") {
+            bytes.extend_from_slice(b"VICTORY_LEGACY_MUL_WATCH=");
+            bytes.extend_from_slice(mode.as_encoded_bytes());
+            bytes.push(0);
+        }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
         // translations cached without it are still served without it.
@@ -220,6 +232,20 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// [`build`] for the translation of `container`: with what its host ray-query sites add
+/// (`victory_shader::emit::sites::key`, nothing for a program not listed or with
+/// `VICTORY_RT_HOST` off), so that an edit of that table retranslates the programs it changes.
+fn build_for(container: &[u8]) -> [u8; 32] {
+    let key = victory_shader::emit::sites::key(container);
+    if key.is_empty() {
+        return build();
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build());
+    hash.update(&key);
+    *hash.finalize().as_bytes()
+}
+
 /// What names a container that did not translate, for the list of them that
 /// pipelines from pieces keep between runs (`pipeline::pieces`): the
 /// container's BLAKE3 under the translator's identity ([`build`]), so that a
@@ -227,7 +253,7 @@ pub(crate) fn translation() -> [u8; 32] {
 /// Hashes only: nothing of the title's bytes goes into the list.
 pub(crate) fn untranslated_key(container: &[u8]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&build());
+    hash.update(&build_for(container));
     hash.update(blake3::hash(container).as_bytes());
     *hash.finalize().as_bytes()
 }
@@ -240,7 +266,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     if let Some(cache) = CACHE.get() {
         let kept = Translate { translate: |_: &[u8]| Err(String::new()), ran: AtomicBool::new(false) };
-        if cache.holds(&kept, &[&build()[..], container].concat()) {
+        if cache.holds(&kept, &[&build_for(container)[..], container].concat()) {
             return Ok(true);
         }
     }
@@ -277,7 +303,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
     };
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &build_for(container), container, translate),
         None => translate(container),
     }
 }

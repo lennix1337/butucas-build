@@ -18,6 +18,14 @@ pub use victory_gpu::frame_phase;
 #[cfg(windows)]
 pub use victory_gpu::memcensus;
 pub use victory_gpu::frames_begun;
+/// Hooks of title orderings (`VICTORY_SLOT_DEFER` and friends), for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::title_races;
+#[cfg(windows)]
+pub use modules::xmem::alias_pool_pages;
+#[cfg(windows)]
+pub use victory_gpu::{capacities, copyback, video_planes};
+pub use victory_gpu::title_tables;
 /// The cell the title's frame rate getter reads with `VICTORY_FRAME_DT_FIX=1`.
 pub use victory_gpu::frame::measured_fps_address;
 #[cfg(windows)]

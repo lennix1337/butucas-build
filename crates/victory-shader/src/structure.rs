@@ -87,6 +87,26 @@ const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
 const MAX_MEETS: usize = 1 << 18;
 
+thread_local! {
+    /// See [`with_free_memo`].
+    static FREE_MEMO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the conditions already found impossible costing nothing of a search's budget
+/// when met again (on this thread). The answers stay exact, and a search gets further before it
+/// gives up. For the checks of `emit::sites`, whose sites were read with such a search: the
+/// translation itself is not changed by it.
+pub(crate) fn with_free_memo<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FREE_MEMO.set(self.0);
+        }
+    }
+    let _restore = Restore(FREE_MEMO.replace(true));
+    f()
+}
+
 /// What [`Bools::meet`] found out about one [`Bools`], for its later calls:
 /// the conditions no lane satisfies, and the case splits it took to find
 /// that out of each.
@@ -250,19 +270,19 @@ impl Bools {
         r
     }
 
-    fn and(&mut self, a: Bool, b: Bool) -> Bool {
+    pub(crate) fn and(&mut self, a: Bool, b: Bool) -> Bool {
         self.ite(a, b, Bool::FALSE)
     }
 
-    fn or(&mut self, a: Bool, b: Bool) -> Bool {
+    pub(crate) fn or(&mut self, a: Bool, b: Bool) -> Bool {
         self.ite(a, Bool::TRUE, b)
     }
 
-    fn not(&mut self, a: Bool) -> Bool {
+    pub(crate) fn not(&mut self, a: Bool) -> Bool {
         self.ite(a, Bool::FALSE, Bool::TRUE)
     }
 
-    fn xor(&mut self, a: Bool, b: Bool) -> Bool {
+    pub(crate) fn xor(&mut self, a: Bool, b: Bool) -> Bool {
         let nb = self.not(b);
         self.ite(a, nb, b)
     }
@@ -339,6 +359,7 @@ impl Bools {
         }
         work.truncate(end);
         if let Some(&splits) = seen.none.get(&work[at..]) {
+            let splits = if FREE_MEMO.get() { 0 } else { splits };
             let within = splits <= *budget;
             *budget = budget.saturating_sub(splits);
             work.truncate(at);
@@ -366,7 +387,7 @@ impl Bools {
         found
     }
 
-    fn implies(&mut self, a: Bool, b: Bool) -> bool {
+    pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
         let nb = self.not(b);
         self.and(a, nb) == Bool::FALSE
     }
@@ -408,6 +429,48 @@ impl Bools {
         let r = self.mk(bv, l, h);
         memo.insert(b, r);
         r
+    }
+
+    /// Whether more nodes were asked for than the table holds: every result since is wrong.
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
+    /// The variable of `atom` as a boolean, if any function so far depends on it.
+    pub(crate) fn var(&mut self, atom: Atom) -> Option<Bool> {
+        let v = *self.ids.get(&atom)?;
+        Some(self.mk(v, Bool::FALSE, Bool::TRUE))
+    }
+
+    /// `b` with the variable `var` (a [`Self::var`]) replaced by the function `f`.
+    pub(crate) fn compose(&mut self, b: Bool, var: Bool, f: Bool) -> Bool {
+        let v = self.nodes[var.0 as usize].0;
+        if v == TERMINAL {
+            return b;
+        }
+        let hi = self.restrict(b, v, true, &mut Map::default());
+        let lo = self.restrict(b, v, false, &mut Map::default());
+        self.ite(f, hi, lo)
+    }
+
+    /// `b` with every atom born at a reverse-postorder index for which `gone` holds
+    /// existentially quantified: what still holds for some value of those atoms.
+    pub(crate) fn forget_where(&mut self, b: Bool, gone: &dyn Fn(usize) -> bool) -> Bool {
+        fn go(s: &mut Bools, b: Bool, gone: &dyn Fn(usize) -> bool, memo: &mut Map<Bool, Bool>) -> Bool {
+            let (v, lo, hi) = s.nodes[b.0 as usize];
+            if v == TERMINAL {
+                return b;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let lo = go(s, lo, gone, memo);
+            let hi = go(s, hi, gone, memo);
+            let r = if gone(s.born[v as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
+            memo.insert(b, r);
+            r
+        }
+        go(self, b, gone, &mut Map::default())
     }
 
     /// `b` with each atom that `known` decides replaced by its value.

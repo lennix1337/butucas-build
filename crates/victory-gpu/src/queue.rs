@@ -803,6 +803,8 @@ extern "system" fn signal2_x(
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::event(crate::announce::Category::Fences, "queue signals a fence", fence as usize, 0);
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -836,6 +838,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
 /// fence there.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::event(crate::announce::Category::Fences, "queue waits for a fence", fence as usize, 0);
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -910,6 +914,9 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The qword at this address of a mapped host buffer the list keeps, as the list's work left
+    /// it (a host structure's compacted size).
+    Mapped(usize),
 }
 
 impl Written {
@@ -926,6 +933,8 @@ impl Written {
                 as_loaded(now, at as usize, gpu_load())
             }
             Written::SystemTimestamp => system_timestamp(),
+            // SAFETY: a mapped buffer the list keeps until its reset.
+            Written::Mapped(from) => unsafe { std::ptr::read_volatile(from as *const u64) },
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);

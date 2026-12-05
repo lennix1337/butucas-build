@@ -179,6 +179,7 @@ fn sites() -> [usize; 3] {
 /// entry point (the title's call site is read from the stack).
 #[inline(never)]
 pub fn region(kind: usize, at: usize, len: usize) {
+    crate::announce::region(kind, at, len);
     if !on() || at == 0 || len == 0 {
         return;
     }
@@ -199,6 +200,7 @@ pub fn region(kind: usize, at: usize, len: usize) {
 
 /// The title gave back `[at, at + len)`.
 pub fn freed(at: usize, len: usize) {
+    crate::announce::gone(at, len);
     if !on() {
         return;
     }
@@ -465,6 +467,7 @@ pub(crate) fn fault_site(at: usize, rip: usize, rsp: usize) {
 pub fn image(base: usize) {
     IMAGE.store(base, std::sync::atomic::Ordering::Release);
     crate::native_r2::image(base);
+    crate::announce::start(base);
 }
 /// `[start, end)` of the title's chunk area (R2's bump chunks), set from its globals at each line.
 static CHUNKS: (std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize) =

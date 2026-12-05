@@ -53,7 +53,9 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
-    !kinds.is_empty()
+    // With `VICTORY_COPYBACK` the title reads these from buffers of ours: nothing goes back to title memory.
+    !crate::copyback::armed()
+        && !kinds.is_empty()
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
 }
 

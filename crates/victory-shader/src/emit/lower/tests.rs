@@ -852,3 +852,106 @@ fn fixed_position_needs_the_switch_and_ancillary_never_translates() {
         }
     }
 }
+
+/// POS_FIXED_PT with packed 16-bit second rows (`TEXCOORD 32+` after `FP16_ROW_GAP`) or
+/// `SV_IsFrontFace` (`params + 1`) declares `SV_Position` at `params`, matching the vertex
+/// `OSG1` register instead of placing it after those later rows.
+#[test]
+fn fixed_position_row_precedes_fp16_second_row_and_front_face() {
+    use super::super::container::SigElement;
+    use crate::native::PsInput;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::super::PACK16_FOR_TESTS.with(|c| c.set(None));
+        }
+    }
+    let _reset = Reset;
+    super::super::PACK16_FOR_TESTS.with(|c| c.set(Some(true)));
+
+    // exp mrt0 v0, v0, v0, v0 done vm; s_endpgm
+    let words = [0xF800_180F, 0x0000_0000, S_ENDPGM];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: Vec::<PsInput>::new(),
+            input_addr: 1 << 15,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let elem = |name: &str, index, kind, row| SigElement {
+        name: name.into(),
+        index,
+        kind,
+        comp: 9,
+        interp: 2,
+        row: Some(row),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+        norm: 0,
+    };
+    let p = ir::build(&native.code, false, 4).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let target = elem("SV_Target", 0, 16, 0);
+
+    let sv_pos_row = |dxil: &[u8]| {
+        let c = crate::Container::parse(dxil).unwrap();
+        let isg1 = c.part(crate::FourCC::ISG1).unwrap();
+        super::super::signature(isg1.data)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == 3)
+            .and_then(|e| e.row)
+    };
+
+    // Case 1: TEXCOORD 0..2 + second row TEXCOORD 34 at row 7 -> SV_Position must sit at 3.
+    let fp16_inputs = vec![
+        elem("TEXCOORD", 0, 0, 0),
+        elem("TEXCOORD", 1, 0, 1),
+        elem("TEXCOORD", 2, 0, 2),
+        elem("TEXCOORD", 34, 0, 7),
+    ];
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: fp16_inputs,
+        outputs: vec![target.clone()],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .unwrap();
+    assert_eq!(sv_pos_row(&lowered.dxil), Some(3));
+
+    // Case 2: SV_IsFrontFace at row 4 even when param 2 is unread -> SV_Position sits at 3.
+    let ff_inputs = vec![
+        elem("TEXCOORD", 0, 0, 0),
+        elem("TEXCOORD", 1, 0, 1),
+        elem("SV_IsFrontFace", 0, 13, 4),
+    ];
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: ff_inputs,
+        outputs: vec![target],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .unwrap();
+    assert_eq!(sv_pos_row(&lowered.dxil), Some(3));
+}

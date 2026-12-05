@@ -9,10 +9,15 @@
 # list, two stamps a list, VICTORY_GPU_TIMING_LISTS), TIMING=lite (per command,
 # short names, VICTORY_GPU_TIMING_LITE), TIMING=1 (the card timed per command,
 # the whole run), PROFILE=1 (a CPU profile, wpr), TIMELINE=1 (3 frames at
-# 85 s). MIN_FPS (5): a run whose world stays under it is stopped.
+# 85 s). FRAME_DIAGNOSE=1: QPC boundaries per release frame, analyzed offline.
+# ETW_HARDFAULT=1|CpuGpu: short, opt-in, elevated hard-fault/CPU/DXGI trace in the
+# end of the measured window; ETW_SECONDS=20 bounds duration and memory pressure.
+# MIN_FPS (5): a run whose world stays under it is stopped.
 # RELEASE=1: the release build players run, with only its frame lines
 # (`VICTORY_FRAME_TIMES`), not the diagnostics build.
-# Usage: [RELEASE=1] [QUICK=1] [TIMING=1|lite|lists] [PROFILE=1] [TIMELINE=1] [MEASURE=20] capture.sh <name> [VAR=value ...]
+# Usage: [RELEASE=1] [QUICK=1] [PANEL=1] [TIMING=1|lite|lists] [PROFILE=1] [TIMELINE=1] [MEASURE=20] capture.sh <name> [VAR=value ...]
+# PANEL=1: measure the player's saved launcher choices (panel.ps1 -Print).
+# Explicit VAR=value arguments still win; without PANEL, old captures are unchanged.
 # The whole script is read before it runs (the braces): a checkout
 # edited or rebuilt while a run waits does not change that run.
 {
@@ -22,14 +27,55 @@ name=${1:-run}; shift || true
 D=/d/VIctory-data/profile/$name-$(date +%m%d-%H%M); mkdir -p "$D"
 W=$(cygpath -w "$D")
 L=/d/VIctory-data/data/last-diag.log
+# Capture the panel's actual saved choices. The shell's default launch path does
+# not read panel.json: without this, a Series X capture may silently use a
+# different LOD, upscaler, frame-generation mode and window than the player.
+if [ "${PANEL:-0}" = 1 ]; then
+    panel_text=$(powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HERE/../panel.ps1")" -Print 2>"$D/panel-errors.txt") || {
+        echo "$name: NOT RUN, cannot read the saved panel settings (see panel-errors.txt)"
+        exit 2
+    }
+    panel_vars=()
+    while IFS= read -r line; do
+        line=${line%$'\r'}
+        line=${line%%'    # launcher default:'*}
+        case "$line" in VICTORY_*=*) panel_vars+=("$line");; esac
+    done <<< "$panel_text"
+    if [ "${#panel_vars[@]}" -lt 5 ]; then
+        echo "$name: NOT RUN, saved panel returned too few settings"
+        exit 2
+    fi
+    printf '%s\n' "${panel_vars[@]}" > "$D/panel-settings.txt"
+    set -- "${panel_vars[@]}" "$@"
+fi
 MEASURE=${MEASURE:-20}
+if [ "${ETW_HARDFAULT:-0}" != 0 ] && [ "${PROFILE:-0}" = 1 ]; then
+    echo "$name: NOT RUN, use either PROFILE=1 or ETW_HARDFAULT, not both (one global WPR session)"
+    exit 2
+fi
+case "${ETW_HARDFAULT:-0}" in
+    0|1|Cpu|CpuGpu) ;;
+    *) echo "$name: NOT RUN, ETW_HARDFAULT must be 0, 1, Cpu or CpuGpu"; exit 2 ;;
+esac
+if [ "${ETW_HARDFAULT:-0}" != 0 ] && ! [[ "${ETW_SECONDS:-20}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "$name: NOT RUN, ETW_SECONDS must be a positive whole number"
+    exit 2
+fi
 BUILD=diag; [ "${RELEASE:-0}" = 1 ] && BUILD=release
 # QUICK=1: the quick builds (Cargo.toml [profile.quick]), no cross-crate link step.
 if [ "${QUICK:-0}" = 1 ]; then BUILD=quick-diag; [ "${RELEASE:-0}" = 1 ] && BUILD=quick; fi
 # The diag launcher writes its log under VICTORY_DATA_DIR: a run that sets it was read from
 # the last run's log and stopped at "0 fps" (g1-1129-1458).
 for a in "$@"; do case $a in VICTORY_DATA_DIR=*) [ $BUILD = diag ] || [ $BUILD = quick-diag ] && L=$(cygpath -u "${a#*=}")/last-diag.log;; esac; done
+# Flight traces are written beside VICTORY_LOG_FILE; keep each opt-in frame
+# capture's log and flight snapshots together, not in the shared log folder.
+if [ "${FRAME_DIAGNOSE:-0}" = 1 ]; then
+    case "$BUILD" in release|quick) L="$D/game.log" ;; esac
+fi
 KEYS="${KEYS:-$(for t in $(seq 5 5 ${KEYS_UNTIL:-120}); do printf "%d-%d:Enter," $t $((t+3)); done | sed 's/,$//')}"
+# Preserve the exact scripted camera/input path beside the measured window:
+# a screenshot alone cannot prove that the same camera motion was requested.
+printf '%s\n' "$KEYS" > "$D/scripted-keys.txt"
 # One game at a time on this PC: wait for another run (another
 # session's or worktree's) to end rather than closing it. The lock keeps
 # two waiting runs from starting together.
@@ -45,6 +91,9 @@ if [ -n "$newer" ]; then
 fi
 cp "$T/$BUILD/victory.exe" "$D/" || { echo "$name: NOT RUN, no $T/$BUILD/victory.exe"; exit 2; }
 cp "$T/$BUILD/victory.pdb" "$D/" 2>/dev/null
+sha256sum "$D/victory.exe" > "$D/binary-sha256.txt"
+printf 'profile=%s\npanel=%s\nmeasure_seconds=%s\nstart_after_seconds=%s\n' \
+    "$BUILD" "${PANEL:-0}" "$MEASURE" "${AT:-0}" > "$D/capture-mode.txt"
 LOCK=/d/VIctory-data/capture.lock
 # The holder's shell id is kept beside the lock: a lock whose holder is
 # gone was left by a run that was killed. A long run's lock is not taken.
@@ -53,6 +102,19 @@ LOCK=/d/VIctory-data/capture.lock
 Q=/d/VIctory-data/capture.queue; mkdir -p "$Q"
 me="$(date +%s%N)-$$"; : > "$Q/$me"
 LOCKED=0
+ETW_STARTED=0
+ETW_STATUS="$D/etw-hardfault-status.txt"
+etw_stop() {
+    [ "$ETW_STARTED" = 1 ] || return 0
+    echo "stop_requested_unix=$(date +%s)" >> "$ETW_STATUS"
+    if wpr -stop "$W\\cpu-hardfault.etl" > "$D/etw-stop.log" 2>&1; then
+        ETW_STARTED=0
+        echo "result=stopped; etl=cpu-hardfault.etl" >> "$ETW_STATUS"
+    else
+        echo 'result=STOP_FAILED; check etw-stop.log and wpr -status (do not cancel another trace)' >> "$ETW_STATUS"
+        return 1
+    fi
+}
 # Over ssh this shell is in Windows session 0, which has no desktop: a game
 # started from it gets no swap chain and another adapter (run rt1-timing: NGX
 # refused the hardware, the title fell at 60 s and the pipeline library was
@@ -69,6 +131,9 @@ desk() {
     st /create /f /tn "$tn" /sc once /st 00:00 /it /tr "cmd /c $(cygpath -w "$2")" && st /run /tn "$tn"
 }
 cleanup() {
+    # A successful WPR start belongs to this capture and must be stopped even
+    # on a crash or Ctrl+C. Never cancel a WPR session we did not start.
+    if [ "$ETW_STARTED" = 1 ]; then etw_stop || true; fi
     # (A task taken away does not end what it started.) Ended first, so it
     # cannot start the game again once the run has closed it.
     for tn in "${TASKS[@]}"; do st /end /tn "$tn"; st /delete /f /tn "$tn"; done
@@ -131,10 +196,42 @@ extra=(VICTORY_RUNNER="$RW\victory.exe" VICTORY_LOG_WINDOW="$log_window")
 # of its own) is neither stopped nor measured.
 mine="Get-Process victory -ErrorAction SilentlyContinue | Where-Object Path -eq '$RW\victory.exe'"
 kill_mine() { powershell -NoProfile -Command "$mine | Stop-Process -Force" >/dev/null 2>&1; }
-alive() { [ -n "$(powershell -NoProfile -Command "$mine | Select-Object -First 1 -ExpandProperty Id" 2>/dev/null)" ]; }
+# The runner's process PATH is the identity check. Record its PID at first
+# observation; never infer a flight dump's owner from the newest file alone.
+game_pid=""
+alive() {
+    local found
+    found=$(powershell -NoProfile -Command "$mine | Select-Object -First 1 -ExpandProperty Id" 2>/dev/null | tr -d '\r\n')
+    [[ "$found" =~ ^[0-9]+$ ]] || return 1
+    if [ -z "$game_pid" ]; then
+        game_pid="$found"
+        printf '%s\n' "$game_pid" > "$D/game.pid"
+    fi
+    [ "$found" = "$game_pid" ]
+}
+copy_flights() {
+    # Flight writes beside the title's effective log. The launcher can choose
+    # its own log under runner even when VICTORY_LOG_FILE was set to $D.
+    # Copy only files with the verified PID, created during THIS run, after
+    # termination. The Python helper checks JSON completeness and never
+    # overwrites an archived capture or touches other PID's files.
+    if [ -z "$game_pid" ]; then
+        printf '%s\n' '{"result":"SKIPPED_NO_VERIFIED_GAME_PID; no files copied"}' > "$D/flight-copy-status.json"
+    elif [ "$RW" = "$W" ]; then
+        printf '%s\n' '{"result":"DIRECT_TO_CAPTURE; no runner copy needed"}' > "$D/flight-copy-status.json"
+    elif ! python -I "$HERE/frame_diagnose.py" "$(cygpath -w "$D")" \
+            --copy-flight-only --runner-dir "$(cygpath -w "$R")" \
+            --game-pid "$game_pid" --run-start-unix "$t0" \
+            > "$D/flight-copy-status.json" 2> "$D/flight-copy-errors.txt"; then
+        echo "$name: flight copy failed (inspect flight-copy-errors.txt); no other PID was copied"
+    fi
+}
 [ "${TIMING:-0}" = 1 ] && extra+=(VICTORY_GPU_TIMING=1)
 [ "${TIMING:-0}" = lite ] && extra+=(VICTORY_GPU_TIMING_LITE=1)
 [ "${TIMING:-0}" = lists ] && extra+=(VICTORY_GPU_TIMING_LISTS=1)
+if [ "${FRAME_DIAGNOSE:-0}" = 1 ]; then
+    case "$BUILD" in release|quick) extra+=(VICTORY_FRAME_QPC=1) ;; esac
+fi
 [ "${TIMELINE:-0}" = 1 ] && extra+=(VICTORY_TIMELINE="85,3,$W\timeline.json")
 # The flight recorder's rings are written in the middle of the measure window (the game is ended without a
 # normal exit, which would write them): seconds of the run, FLIGHT_DUMP_AT=<s>[,<s>] to change, 0 for none.
@@ -218,8 +315,9 @@ samples() { [ "$L" -nt "$L.start" ] && sed 's/\x1b\[[0-9;]*m//g' "$L" | grep -oE
 worlds() { [ "$L" -nt "$L.start" ] && sed 's/\x1b\[[0-9;]*m//g' "$L" | grep -E '[0-9.]+ fps, [0-9.]+ ms/frame \(' |
     awk '{ f = ""; d = -1; for (i = 2; i <= NF; i++) { if ($i == "fps," && f == "") f = $(i-1); if ($i == "draws/frame" || $i == "draws/frame,") d = $(i-1) + 0 } if (f != "") print f, d }'; }
 stop() {
-    cp "$L" "$D/game.log" 2>/dev/null
+    [ "$L" = "$D/game.log" ] || cp "$L" "$D/game.log" 2>/dev/null
     kill_mine
+    copy_flights
     echo "$name: STOPPED at $(( $(date +%s) - t0 )) s: $1"
     exit 1
 }
@@ -264,6 +362,54 @@ fps=$(samples | tail -3 | sort -n | sed -n 2p)
 awk -v f="${fps:-0}" -v m="${MIN_FPS:-5}" 'BEGIN {exit !(f < m)}' && stop "median ${fps:-0} fps (under ${MIN_FPS:-5})"
 from=$(date +%s)
 echo "$from $((from + MEASURE))" > "$D/window"
+# ETW_HARDFAULT is a short trace of sampled CPU, wait stacks, per-process hard
+# faults and DXGI presents; CpuGpu additionally records GPU scheduler events.
+# It must not cancel WPR sessions belonging to someone else, and an unprivileged
+# shell records the explicit reason for skipping it instead of a silent failure.
+# The final ETW_SECONDS of the window are sampled to bound trace size. Starting
+# a trace inside the window itself can disturb frames, so log its actual times.
+etw_requested=0
+etw_after=0
+if [ "${ETW_HARDFAULT:-0}" != 0 ]; then
+    etw_requested=1
+    etw_mode=Cpu
+    [ "${ETW_HARDFAULT}" = CpuGpu ] && etw_mode=CpuGpu
+    etw_seconds=${ETW_SECONDS:-20}
+    etw_after=$((MEASURE > etw_seconds ? MEASURE - etw_seconds : 0))
+    printf 'requested=%s\nwindow_start_unix=%s\nwindow_end_unix=%s\nplanned_offset_s=%s\n' "$etw_mode" "$from" "$((from + MEASURE))" "$etw_after" > "$ETW_STATUS"
+fi
+etw_start() {
+    [ "$etw_requested" = 1 ] || return 0
+    etw_requested=0
+    local elevated profile
+    elevated=$(powershell -NoProfile -Command '([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)' 2>/dev/null | tr -d '\r')
+    if [ "$elevated" != True ]; then
+        echo 'result=SKIPPED_NOT_ELEVATED; WPR requires Administrator (0xc5585011)' >> "$ETW_STATUS"
+        return 0
+    fi
+    if [ -z "$game_pid" ]; then
+        echo 'result=SKIPPED_NO_GAME_PID; cannot associate ETW with this capture' >> "$ETW_STATUS"
+        return 0
+    fi
+    # Windows Performance Recorder owns a machine-wide session. Refuse to
+    # start (or later stop) a trace if it cannot be proved that none is active.
+    # Never assume a successful -start implies the existing session was ours.
+    local before
+    before=$(wpr -status 2>&1)
+    printf '%s\n' "$before" > "$D/etw-before-status.log"
+    if [[ "$before" != *'WPR is not recording'* ]]; then
+        echo 'result=SKIPPED_WPR_BUSY_OR_UNKNOWN; see etw-before-status.log; no existing trace touched' >> "$ETW_STATUS"
+        return 0
+    fi
+    echo "start_requested_unix=$(date +%s)" >> "$ETW_STATUS"
+    profile="$(cygpath -w "$HERE/cpu-hardfault.wprp")!$etw_mode"
+    if wpr -start "$profile" -filemode > "$D/etw-start.log" 2>&1; then
+        ETW_STARTED=1
+        echo "result=started; start_finished_unix=$(date +%s)" >> "$ETW_STATUS"
+    else
+        echo 'result=START_FAILED; see etw-start.log; do not stop/cancel another WPR session' >> "$ETW_STATUS"
+    fi
+}
 n=$(( MEASURE > 5 ? MEASURE - 3 : MEASURE ))
 nvidia-smi dmon -s putc -c $n > "$D/gpu.txt" 2>&1 &
 typeperf "\Memory\Pages Input/sec" "\Memory\Available MBytes" "\Memory\Committed Bytes" -si 1 -sc $n > "$D/paging.csv" 2>&1 &
@@ -284,9 +430,11 @@ fi
 # game: the run is marked, not hidden.
 built=""
 while [ $(date +%s) -lt $((from + MEASURE + 1)) ]; do
+    [ "$etw_requested" = 1 ] && [ "$(date +%s)" -ge "$((from + etw_after))" ] && etw_start
     [ -z "$built" ] && tasklist | grep -qiE "^(rustc|link)\.exe" && built=" (a build ran during the measure)"
     sleep 2
 done
+if [ "$ETW_STARTED" = 1 ]; then etw_stop || true; fi
 # The picture of the game's window and the memory counters come after the measure: a copy
 # taken inside the window stalls the present for a second or more and spoils the frame times.
 # The window alone is copied (PrintWindow, full content), never the screen: the desktop may hold
@@ -303,9 +451,10 @@ fi
 # What the game holds: RAM (working set, commit) and the card's memory
 # (dedicated: VRAM; shared: PC memory the card maps).
 powershell -NoProfile -Command "\$p=$mine | Select-Object -First 1; if (\$p) { \$g=(Get-Counter \"\GPU Process Memory(pid_\$(\$p.Id)_*)\Dedicated Usage\",\"\GPU Process Memory(pid_\$(\$p.Id)_*)\Shared Usage\" -ErrorAction SilentlyContinue).CounterSamples; \$d=(\$g | Where-Object Path -like '*dedicated*' | Measure-Object CookedValue -Sum).Sum; \$s=(\$g | Where-Object Path -like '*shared*' | Measure-Object CookedValue -Sum).Sum; \$w=(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter \"IDProcess=\$(\$p.Id)\").WorkingSetPrivate; 'ws {0} commit {1} vram {2} shared {3} private {4}' -f \$p.WorkingSet64,\$p.PrivateMemorySize64,\$d,\$s,\$w }" > "$D/mem.txt" 2>/dev/null
-cp "$L" "$D/game.log"
+[ "$L" = "$D/game.log" ] || cp "$L" "$D/game.log"
 kill_mine
 wait
+copy_flights
 # The elevated wpr is not ours to wait for: its trace lands some seconds on.
 if [ "${PROFILE:-0}" = 1 ]; then
     for _ in $(seq 60); do [ -f "$D/cpu.etl" ] && break; sleep 1; done
@@ -318,6 +467,14 @@ fi
 tasklist | grep -qi "^ProcessGovernor" && note="$note (Process Lasso was running: check its log for victory.exe)"
 note="$note$built"
 [ -n "$note" ] && echo "$name: measured$note"
+if [ "${FRAME_DIAGNOSE:-0}" = 1 ]; then
+    # Offline outputs are under $D/frame_diagnose, never in the source tree;
+    # Generate before report.py so both summaries use identical frame membership.
+    # No per-frame file I/O enters the game.
+    if ! python -I "$HERE/frame_diagnose.py" "$D"; then
+        echo "$name: FRAME_DIAGNOSE failed (inspect game.log; the capture was preserved)"
+    fi
+fi
 python -I "$HERE/report.py" "$D"
 # The error ledger (outside the repo): <run>/errors.json and an "Erros"
 # section at the end of report.md. VICTORY_ERROS_TOOL names another copy;

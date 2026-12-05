@@ -1,5 +1,7 @@
 # Ray tracing in this fork: what the title does and what has been built
 
+Host ray tracing (DXR) is planned in [rt-host-plan.md](rt-host-plan.md).
+
 Status, 2026-11-27: **with `VICTORY_BVH_BUILDER=1`, `VICTORY_BVH_ONE_ARENA=1`,
 `VICTORY_BVH_FAST_MEM=1`, `VICTORY_BVH_SIZES_SYNC=1`, and `VICTORY_BVH_FAULTS_ALL=16384`,
 RT GPU cost on an RTX 4070 SUPER drops from ~48-50 ms/frame to ~4.2 ms/frame** (total

@@ -3,7 +3,7 @@
 //! Independent of D3D12, COM, and global state so every allocation, alignment,
 //! fragmentation, ripening, and retirement policy can be tested deterministically.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Bytes of a standard block; pieces of more than half of one are not pooled
 /// (with blocks made ahead: of more than one).
@@ -16,6 +16,16 @@ pub(crate) const REST: u64 = 2500;
 
 /// `after` value for a piece that only waits for [`REST`].
 pub(crate) const ONLY_REST: u64 = u64::MAX;
+
+/// `VICTORY_POOL_FENCE_STRICT=1` (off by default, read once): a returned
+/// placed resource's region waits for its submission boundary even after
+/// [`REST`]. Staging and failed creations (`ONLY_REST`) still wait only for
+/// time. The strict mode can retain more memory if submissions stop before
+/// the boundary is buried, so it needs an in-game pressure check before use.
+fn fence_strict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FENCE_STRICT").is_some_and(|v| v == "1"))
+}
 
 /// Submissions begun and finished, and how many blocks to make ahead
 /// (`0`: every block is ripe at once).
@@ -40,22 +50,39 @@ impl Ripe {
     }
 }
 
-/// The free ranges of a block: start and length, never two that touch.
-pub(super) struct Ranges(pub(super) BTreeMap<u64, u64>);
+/// The free ranges of a block: start and length, never two that touch; and
+/// the same ranges by (length, start), so that the best fit is found from
+/// the smallest range that can hold the piece up, not by a pass over every
+/// range (the fork CNF-Larp's allocator, D3D12 Memory Allocator, keeps its
+/// free ranges by size for the same reason). Both always hold the same ranges.
+pub(super) struct Ranges(pub(super) BTreeMap<u64, u64>, BTreeSet<(u64, u64)>);
 
 impl Ranges {
     pub(super) fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges(BTreeMap::from([(0, size)]), BTreeSet::from([(size, 0)]))
+    }
+
+    fn insert(&mut self, start: u64, size: u64) {
+        self.0.insert(start, size);
+        self.1.insert((size, start));
+    }
+
+    fn remove(&mut self, start: u64) -> Option<u64> {
+        let size = self.0.remove(&start)?;
+        self.1.remove(&(size, start));
+        Some(size)
     }
 
     /// The free range `len` bytes at a multiple of `align` fit in best:
-    /// the smallest, the lowest of those. Its start and size.
+    /// the smallest, the lowest of those. Its start and size. The first
+    /// range in (length, start) order from `len` on that fits aligned is
+    /// that one: every range before it is shorter, or as long and lower and
+    /// does not fit.
     pub(super) fn best(&self, len: u64, align: u64) -> Option<(u64, u64)> {
-        self.0
-            .iter()
-            .filter(|&(&start, &size)| start.next_multiple_of(align) + len <= start + size)
-            .min_by_key(|&(&start, &size)| (size, start))
-            .map(|(&start, &size)| (start, size))
+        self.1
+            .range((len, 0)..)
+            .find(|&&(size, start)| start.next_multiple_of(align) + len <= start + size)
+            .map(|&(size, start)| (start, size))
     }
 
     /// A place for `len` bytes at a multiple of `align`, in the smallest
@@ -63,12 +90,12 @@ impl Ranges {
     pub(super) fn take(&mut self, len: u64, align: u64) -> Option<u64> {
         let (start, size) = self.best(len, align)?;
         let at = start.next_multiple_of(align);
-        self.0.remove(&start);
+        self.remove(start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.insert(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.insert(at + len, start + size - at - len);
         }
         Some(at)
     }
@@ -77,13 +104,13 @@ impl Ranges {
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.remove(before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.remove(start + len) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.insert(start, len);
     }
 
     pub(super) fn whole(&self, size: u64) -> bool {
@@ -120,6 +147,8 @@ pub(super) struct Pool<B> {
     /// Pieces given back: when each may be used again, or once
     /// submissions up to `after` are done with it.
     pub(super) resting: VecDeque<(u64, u64, Piece)>,
+    /// The bytes of the pieces in `resting`.
+    resting_bytes: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -153,7 +182,7 @@ impl<B: Clone> Pool<B> {
     }
 
     pub(super) const fn sized(most: usize, size: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, size, avoid_below: 0, ahead_apart: false }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, retry_growth_at: 0, size, avoid_below: 0, ahead_apart: false }
     }
 
 
@@ -278,12 +307,12 @@ impl<B: Clone> Pool<B> {
             block.held = block.held.saturating_sub(piece.len);
         }
         self.resting.push_back((now + REST, after, piece));
+        self.resting_bytes += piece.len;
     }
 
     /// Bytes of the pieces given back and not free yet.
-    #[cfg(feature = "diagnostics")]
     pub(super) fn resting_bytes(&self) -> u64 {
-        self.resting.iter().map(|r| r.2.len).sum()
+        self.resting_bytes
     }
 
     /// Bytes held in block `i`; 0 for one let go.
@@ -298,11 +327,16 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough (or whose submissions are
     /// buried) free, and lets go of empty blocks past `limit`.
     pub(super) fn reclaim(&mut self, now: u64, buried: u64, limit: usize, sweep: bool) {
+        self.reclaim_with_mode(now, buried, limit, sweep, fence_strict());
+    }
+
+    fn reclaim_with_mode(&mut self, now: u64, buried: u64, limit: usize, sweep: bool, strict: bool) {
         let mut any = false;
         while let Some(&(ready, after, piece)) = self.resting.front()
-            && (ready <= now || after <= buried)
+            && (after <= buried || (ready <= now && (!strict || after == ONLY_REST)))
         {
             self.resting.pop_front();
+            self.resting_bytes -= piece.len;
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(self.size);
@@ -455,6 +489,42 @@ mod tests {
         assert_eq!((c.block, c.start), (a.block, a.start));
         let d = pool.take(BLOCK / 2, 65536, 1, 0, SPARE, || Some(4)).unwrap().piece;
         assert_ne!(d.block, b.block);
+    }
+
+    #[test]
+    fn a_piece_with_an_unburied_submission_must_not_be_freed_by_time_alone() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let piece = pool.take(BLOCK / 2, 65536, 0, 0, SPARE, || Some(1)).unwrap().piece;
+        pool.give(piece, 0, 100);
+        pool.reclaim_with_mode(REST, 99, SPARE, false, true);
+        assert_eq!(pool.resting.len(), 1, "the piece's submission boundary is not yet buried");
+        pool.reclaim_with_mode(REST + 1, 100, SPARE, false, true);
+        assert!(pool.resting.is_empty(), "burial releases the piece");
+    }
+
+    #[test]
+    fn default_pool_rest_policy_is_unchanged() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let piece = pool.take(BLOCK / 2, 65536, 0, 0, SPARE, || Some(1)).unwrap().piece;
+        pool.give(piece, 0, 100);
+        pool.reclaim_with_mode(REST, 99, SPARE, false, false);
+        assert!(pool.resting.is_empty(), "the default retains the original timed fallback");
+    }
+
+    #[test]
+    fn strictly_fenced_pool_still_reuses_only_rest_and_buried_pieces() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let piece = pool.take(BLOCK / 2, 65536, 0, 0, SPARE, || Some(1)).unwrap().piece;
+        pool.give(piece, 0, ONLY_REST);
+        pool.reclaim_with_mode(REST - 1, 0, SPARE, false, true);
+        assert_eq!(pool.resting.len(), 1);
+        pool.reclaim_with_mode(REST, 0, SPARE, false, true);
+        assert!(pool.resting.is_empty(), "time releases unfenced pieces");
+
+        let piece = pool.take(BLOCK / 2, 65536, REST, 0, SPARE, || None).unwrap().piece;
+        pool.give(piece, REST, 100);
+        pool.reclaim_with_mode(REST + 1, 100, SPARE, false, true);
+        assert!(pool.resting.is_empty(), "burial does not wait for the rest timer");
     }
 
     #[test]

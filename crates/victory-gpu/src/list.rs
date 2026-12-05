@@ -290,6 +290,12 @@ fn held_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Count and up to `limit` pipeline names currently recorded into `this`'s host list.
+#[cfg(windows)]
+pub(crate) fn host_pipelines_summary(this: This, limit: usize) -> Option<(usize, Vec<String>)> {
+    held_host(this).map(|h| h.pipelines_summary(limit))
+}
+
 /// The queue the host list behind title list `this` runs on, or would
 /// ([`crate::host::async_compute`]).
 #[cfg(windows)]
@@ -1235,6 +1241,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
+            if crate::indirect::straight::proved() {
+                with_state(this, |list, state| {
+                    for b in barriers {
+                        if b.kind != 1
+                            && !b.first.is_null()
+                            && let Some((data, size)) = crate::resource::buffer_bytes(b.first)
+                        {
+                            state.proved_barrier(list, data as u64, (data as u64).saturating_add(size), None);
+                        }
+                    }
+                });
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             if shader_wait_due(list) {
@@ -1327,7 +1345,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
-    if list.place_copy(to as usize, from as usize, len) {
+    if list.pieces_copy(to as usize, from as usize, len) || list.place_copy(to as usize, from as usize, len) {
         with_state(this, |_, state| state.copied_into(to as u64, len as u64));
     } else {
         list.defer_copy(to, from, len);
@@ -1347,6 +1365,8 @@ extern "system" fn copy_buffer_region(
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
+        // a compacted size a host structure's build left, copied on by the title.
+        && !crate::rt::size_copied(list, to as usize, from as usize, len)
     {
         buffer_copy(this, list, to, from, len as usize);
     }
@@ -1993,7 +2013,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
-        if list.place_copy(dst as usize, src as usize, len) {
+        if list.pieces_copy(dst as usize, src as usize, len) || list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied_into(dst, len as u64));
             return;
         }
@@ -2657,6 +2677,8 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::value_waited(address as usize, if wide { 8 } else { 4 });
     let wait = ValueWait {
         address,
         comparison,
@@ -2738,6 +2760,9 @@ pub(crate) fn gone_words(count: u32, groups: *const u8) -> Option<Vec<u64>> {
     if !crate::indirect::straight::gone() {
         return None;
     }
+    if crate::indirect::straight::proved() {
+        return proved_words(count, groups);
+    }
     // SAFETY: the title passes `count` groups with their barriers.
     let (naming, global) = unsafe { (enhanced::naming(count, groups), enhanced::naming_global(count, groups)) };
     if naming.is_empty() && !global {
@@ -2748,6 +2773,26 @@ pub(crate) fn gone_words(count: u32, groups: *const u8) -> Option<Vec<u64>> {
     }
     let mut words = vec![u64::from(count), 3, u64::from(global)];
     words.extend(naming.iter().flat_map(|s| s.to_words()));
+    Some(words)
+}
+
+/// With `VICTORY_CLAMP_PROVED`: the words of a call that has any buffer barrier, or a global one that publishes
+/// to the front end; else none (the call is as it was without the switch). `[count, 6, legacy word, flags, three
+/// words for each buffer barrier]`: the legacy word is what the call kept without the switch (the wait and
+/// [`PAST`]), the flags are 1 for a global group that publishes and 2 for a call whose buffer barriers could not all
+/// be read (every note is forgotten). Every buffer barrier goes, not only those that publish: leaving a state is how
+/// the title opens a write ([`crate::draw::State::proved_barrier`]).
+pub(crate) fn proved_words(count: u32, groups: *const u8) -> Option<Vec<u64>> {
+    // SAFETY: the title passes `count` groups with their barriers.
+    let (all, global) = unsafe { (enhanced::all_buffers(count, groups), enhanced::naming_global(count, groups)) };
+    if !global && all.as_ref().is_some_and(Vec::is_empty) {
+        return None;
+    }
+    let wait = groups_wait(count, groups);
+    let legacy = u64::from(wait) | if groups_past(count, groups, wait) { PAST } else { 0 };
+    let unreadable = if all.is_none() { 2 } else { 0 };
+    let mut words = vec![u64::from(count), 6, legacy, u64::from(global) | unreadable];
+    words.extend(all.iter().flatten().flat_map(|s| s.to_words()));
     Some(words)
 }
 
@@ -2795,6 +2840,13 @@ pub(crate) fn groups_words(count: u32, groups: *const u8) -> Vec<u64> {
 pub(crate) fn barrier_groups_replayed(this: This, words: &[u64]) {
     let count = words.first().map_or(0, |&n| n as u32);
     match words.get(1) {
+        Some(6) => {
+            let legacy = words.get(2).copied().unwrap_or(0);
+            barrier_groups_waited(this, count, legacy & 1 != 0, legacy & PAST != 0);
+            let flags = words.get(3).copied().unwrap_or(2);
+            let scoped = words.get(4..).and_then(|w| w.chunks(3).map(enhanced::Scoped::from_words).collect::<Option<Vec<_>>>());
+            proved_notes(this, flags, scoped.as_deref());
+        }
         Some(3) => {
             barrier_groups_waited(this, count, true, false);
             let global = words.get(2).is_some_and(|&g| g != 0);
@@ -2914,6 +2966,80 @@ pub(crate) fn barrier_groups_scoped(this: This, count: u32, scoped: &[enhanced::
     #[cfg(not(windows))]
     let _ = (this, count, scoped);
 }
+
+/// `VICTORY_CLAMP_PROVED`: what the buffer barriers of a call do to the notes of this list ([`proved_words`]).
+/// A barrier that publishes ([`enhanced::Scoped::publishes`]) is made a buffer barrier on the host copy with the title's
+/// own scopes, or, where no single host copy covers the buffer, one global barrier for the front end, and notes the
+/// buffer's address range as readable (and, if the state it leaves is also writable, as readable until a shader
+/// writes). Any barrier ends the notes it overlaps. A buffer whose bytes are not known may be anywhere, so it ends
+/// them all, as does a call that could not be read (`scoped` none).
+#[cfg(windows)]
+fn proved_notes(this: This, flags: u64, scoped: Option<&[enhanced::Scoped]>) {
+    let Some(list) = host_list(this) else { return };
+    let mut forget_all = flags & 2 != 0 || scoped.is_none();
+    let mut global = flags & 1 != 0;
+    let mut publish = Vec::new();
+    let mut notes = Vec::new();
+    for s in scoped.unwrap_or_default() {
+        // Some(false): readable only; Some(true): readable and writable; None: no publication.
+        let how = s.publishes().then(|| s.writable());
+        let resource = s.resource as usize as This;
+        let Some((data, size)) = crate::resource::buffer_bytes(resource) else {
+            // Anywhere: it may open a write over any note, and a publication cannot be told where.
+            forget_all |= how != Some(false);
+            if how.is_some() {
+                crate::indirect::straight::unresolved(0);
+                global = true;
+            }
+            continue;
+        };
+        let (from, to) = (data as u64, (data as u64).saturating_add(size));
+        match crate::shadow::title_cover(s.resource as usize, data as u64, size) {
+            crate::shadow::Cover::Copy(shadow) => {
+                if how.is_some() {
+                    publish.push((shadow, s));
+                }
+            }
+            crate::shadow::Cover::Untouched => {
+                if how.is_some() {
+                    crate::indirect::straight::unresolved(2);
+                }
+            }
+            crate::shadow::Cover::Unknown => {
+                if how.is_some() {
+                    crate::indirect::straight::unresolved(1);
+                    global = true;
+                }
+            }
+        }
+        notes.push((from, to, how));
+    }
+    if !publish.is_empty() {
+        let barriers: Vec<_> = publish
+            .iter()
+            .map(|(shadow, s)| (&shadow.buffer, [s.sync_before, s.sync_after, s.access_before, s.access_after]))
+            .collect();
+        for (shadow, _) in &publish {
+            list.keep(&shadow.buffer);
+        }
+        // SAFETY: an open list; the copies are alive (held above).
+        unsafe { list.list.buffer_barriers(&barriers) };
+        crate::indirect::straight::named_group();
+    }
+    if global {
+        global_indirect(this);
+    }
+    with_state(this, |list, state| {
+        if forget_all {
+            state.proved_forget_all(list);
+        }
+        for (from, to, how) in notes {
+            state.proved_barrier(list, from, to, how);
+        }
+    });
+}
+#[cfg(not(windows))]
+fn proved_notes(_: This, _: u64, _: Option<&[enhanced::Scoped]>) {}
 
 /// `VICTORY_CLAMP_GONE`, a call that also waits for textures or globals (the
 /// global wait was recorded): the buffer barriers `named` make their buffers
@@ -3133,6 +3259,8 @@ fn value_written(this: This, address: u64, value: u64) {
         if address == 0 || this.is_null() {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::announce::value_stored(address as usize, 8);
         #[cfg(not(feature = "diagnostics"))]
         let _ = value;
         #[cfg(feature = "diagnostics")]

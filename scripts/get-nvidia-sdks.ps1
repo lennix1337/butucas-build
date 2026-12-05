@@ -97,7 +97,9 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
         $rel = ($name -replace '^.*?(?=(bin/x64/|license\.txt$))', '') -replace '/', '\'
         $to = Join-Path $Into $rel
         New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
-        [IO.File]::WriteAllBytes($to, $out.ToArray())
+        # Under another name first: a write cut short leaves no half file under the real one.
+        [IO.File]::WriteAllBytes("$to.part", $out.ToArray())
+        Move-Item -LiteralPath "$to.part" -Destination $to -Force
         Write-Host ("  {0}  {1:N1} MB" -f $rel, ($size / 1MB))
         $got++
     }
@@ -105,12 +107,20 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
 }
 
 Write-Host "NVIDIA Streamline $StreamlineTag with DLSS and frame generation, from github.com/NVIDIA-RTX/Streamline (about 70 MB):"
-$missing = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
+# Streamline's own advice before loading a DLL: each one must be signed by NVIDIA. One that is not (cut short,
+# damaged) counts as missing and is fetched again.
+function Test-Nvidia([string]$file) {
+    if (-not (Test-Path -LiteralPath $file)) { return $false }
+    $s = Get-AuthenticodeSignature -LiteralPath $file
+    $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'NVIDIA'
+}
+$missing = @($dlls | Where-Object { -not (Test-Nvidia (Join-Path $bin $_)) })
 if (-not $missing) {
     Write-Host "  all there already: $bin"
 } else {
     $url = "https://github.com/NVIDIA-RTX/Streamline/releases/download/$StreamlineTag/streamline-sdk-$StreamlineTag.zip"
     # Only what is not there yet: a file a running game has loaded cannot be written over.
+    $missing | ForEach-Object { Remove-Item -LiteralPath (Join-Path $bin $_) -Force -ErrorAction SilentlyContinue }
     $names = ($missing | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $want = "(^|/)bin/x64/($names|[^/]*license[^/]*\.txt)$|^([^/]+/)?license\.txt$"
     try { [void](Get-FromZip $url $want $sl) }
@@ -129,7 +139,7 @@ if (-not $missing) {
         $top = Split-Path (Split-Path (Split-Path $found.FullName))
         New-Item -ItemType Directory -Force $bin | Out-Null
         Get-ChildItem (Join-Path $top 'bin\x64') -File |
-            Where-Object { $dlls -contains $_.Name -or $_.Name -match 'license.*\.txt$' } |
+            Where-Object { $missing -contains $_.Name -or $_.Name -match 'license.*\.txt$' } |
             Copy-Item -Destination $bin -Force
         Copy-Item (Join-Path $top 'license.txt') $sl -Force -ErrorAction SilentlyContinue
         Remove-Item $into -Recurse -Force -ErrorAction SilentlyContinue
@@ -138,11 +148,7 @@ if (-not $missing) {
 }
 $still = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
 if ($still) { throw "Not there after all: $($still -join ', ')" }
-# Streamline's own advice before loading a DLL: each one must be signed by NVIDIA.
-$bad = @($dlls | Where-Object {
-    $s = Get-AuthenticodeSignature (Join-Path $bin $_)
-    $s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'NVIDIA'
-})
+$bad = @($dlls | Where-Object { -not (Test-Nvidia (Join-Path $bin $_)) })
 if ($bad) { throw "Not signed by NVIDIA: $($bad -join ', ')" }
 Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and the *.license.txt files in $bin (DLSS, Reflex)"
 Write-Host ''

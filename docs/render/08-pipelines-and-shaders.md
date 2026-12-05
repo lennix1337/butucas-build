@@ -225,6 +225,7 @@ One title pipeline, from creation to a draw.
    (`Queue::pop`): `screen` (passes over the screen), `compute` (requested compute programs, `VICTORY_PIPELINE_COMPUTE_FIRST`),
    `requested` (material draws), then the early lists (`slow` entries as their time comes, limited to
    workers minus `VICTORY_PIPELINE_SLOW_RESERVE` at a time, and to 2 while free memory is under 4 GiB).
+   Extra workers taking unrequested slow pipelines also yield to all three request lists, including compute.
 7. A worker takes it (`next` -> `make_noted` -> `Pending::make` -> `make_with`): `HostPipeline::new`.
 8. `HostPipeline::new`:
    a. kind checks (above); mesh needs host support;
@@ -242,7 +243,11 @@ One title pipeline, from creation to a draw.
 9. Meanwhile the draw's thread, still in `ready`, runs `make::wait` if the pipeline is not made: it takes the budget that applies
    (compute with `COMPUTE_WAIT`: `wait_for_worker`, up to 10 s, outside any budget; screen passes: `screen_budget` 10 s; with
    `VICTORY_COMPUTE_WAIT_MS` its own; else `wait_budget` 500 ms a frame shared by all threads, or `cold_budget` for a pipeline
-   not known to be cheap) and waits on `DONE`. It gives up without waiting when: the backlog limit is exceeded
+   not known to be cheap) and waits on `DONE`. Shared graphics waits normally use one deadline from the frame's
+   first wait: a waiting thread cannot reserve the time away from another, and time between waits counts too.
+   A delayed call from an earlier frame cannot restart the deadline. The original reservation is available with
+   `VICTORY_PIPELINE_WAIT_DEADLINE=0`; `VICTORY_PIPELINE_WAIT_SHARED=0` retains the unreserved accounting.
+   It gives up without waiting when: the backlog limit is exceeded
    (`VICTORY_PIPELINE_WAIT_BACKLOG`), the pipeline was first asked for longer ago than the budget, or the oldest requested one
    has stood longer than the budget (`skip_wait`, with `VICTORY_PIPELINE_WAIT_ONCE`). A wait of 100 ms or more, or an
    empty budget, calls `note_starved` (boost for 3 s).
@@ -298,6 +303,15 @@ level, not in the translator (`make.rs::left_out`): the water's tiled light (`VI
 wave-wide heavy programs (`VICTORY_WIDE_HEAVY=1`), whatever `VICTORY_LEAVE_OUT` names, and two ray-tracing passes without the builder
 (see `VICTORY_REFLECT_FIX`). Left-out pipelines are never made and are counted in the frame line ("left out on purpose").
 
+`VICTORY_SHADER_PATCH=1` (off; hosts of 32-lane waves) replaces stretches of a program's GFX10 code before it is
+decoded, by rules of the title's facts (`shader.patch`, `victory_shader::patch`). The decal heap's defragmentation
+(both builds) walks its heap with one thread in place of a wave of 64, so it translates a lane at a time, with no
+meetings of host waves, and runs (`shader.patch_runs` takes it off the lists above). The water's tiled light and
+volumetrics get their shared min and max words written by every lane (thread 0 alone writes them in the title's
+code, and a tile whose thread 0 is dry reads unwritten memory: the likely cause of the dark tiles); they stay wave-wide
+and stay behind `VICTORY_WATER_LIGHT` / `VICTORY_WIDE_HEAVY`. Translations only: not run in the game, card time
+not measured (a capture records no dispatch of a left-out pipeline, so no replay can show it).
+
 ### Samplers and exports, in short
 
 - Immediate samplers: four console words -> `emit/sampler.rs::StaticSampler::from_words` -> static sampler `s<n>` in
@@ -324,13 +338,14 @@ Pipeline making and waiting (`pipeline/make.rs`, `pipeline.rs`):
 | Switch | Cmd default | What it changes | Read |
 |---|---|---|---|
 | `VICTORY_PIPELINE_WORKERS` | unset (2/3 of processors, 2 to 16) | number of workers | once |
+| `VICTORY_PHASE_WAIT` | unset (off) | the title is held at its render phase builder until no host pipeline is queued, 120 s at most (`title_races.rs`; needs the title facts `races.*`) | once |
 | `VICTORY_PIPELINE_WAIT_MS` | unset (500) | per-frame budget a draw may wait for a pipeline; 0 = never wait | once |
 | `VICTORY_SCREEN_WAIT_MS` | unset (10000) | same for passes over the screen; 0 = like the others, and no screen workers | once |
 | `VICTORY_COMPUTE_WAIT_MS` | unset (0, off) | own budget for compute pipelines, capped 10 s | once |
 | `VICTORY_PIPELINE_COMPUTE_WAIT` | 1 (also in play.rs) | a dispatch waits for its compute pipeline up to 10 s whatever the budget | asked_for! |
 | `VICTORY_PIPELINE_WAIT_COLD_MS` | unset | budget of a pipeline no earlier run drew with | once |
 | `VICTORY_PIPELINE_WAIT_SHARED` | unset (on; 0 = per-thread budget) | one budget for all threads | once |
-| `VICTORY_PIPELINE_WAIT_DEADLINE` | unset (off) | budget is a deadline from the frame's first wait, all threads wait side by side | asked_for! |
+| `VICTORY_PIPELINE_WAIT_DEADLINE` | unset (on with shared budget) | graphics waits share a deadline from the frame's first wait; 0 restores reservation | toggled! |
 | `VICTORY_PIPELINE_WAIT_BACKLOG` | 64 | past this many queued, draws are dropped without waiting | once |
 | `VICTORY_PIPELINE_WAIT_ONCE` | 1 | do not begin a wait that cannot end in budget; `=count` only counts; also turns on the "waits for host pipelines" line | asked_for! (wait) and once (line) |
 | `VICTORY_PIPELINE_WAIT_SELF` | unset (off) | a draw makes a known-cheap library load itself | asked_for! |
@@ -401,6 +416,7 @@ Translation (victory-shader; all baked into the cache key; none live):
 | `VICTORY_FIRSTLANE_FUSE` | unset | one round of barriers for a first-lane read |
 | `VICTORY_WAVE_WIDE` / `_WIDE_LAST` / `_DEEP_SKIPS` / `_LOCAL` / `_OWN_BITS` / `_RECOVER` / `_BARRIER_CUT` | unset except RECOVER=1, WIDE_LAST=0 | form choice, section 5 |
 | `VICTORY_SCC_WAVE` / `VICTORY_LANE_SPLIT` / `VICTORY_PAIRED_LANES` | 1 / unset / 0 | wave-wide SCC branches with per-lane retry; split refusal; paired form |
+| `VICTORY_SHADER_PATCH` | unset | code rules of the title's facts applied before decoding; runs the defragmentation | once |
 | `VICTORY_WATERFALL_FORMS` | 1 | a proven waterfall loop stays proven in the program's other forms |
 | `VICTORY_GROUP_SYNC` | unset | which group barriers wait |
 | `VICTORY_SHADER_PACK16`, `_ADDR2`, `_RAW_GRAPHICS`, `_BFM64`, `_MASK_SELECT`, `_PS_MIXED_INTERP`, `_FETCH_FORMATS` | 1 each | translation gaps closed; some only retry a refused program |
@@ -409,6 +425,8 @@ Translation (victory-shader; all baked into the cache key; none live):
 | `VICTORY_PORT_CBV`, `VICTORY_NATIVE_DRAW`, `VICTORY_BVH_FAST_MEM`, `VICTORY_BVH_FENCES`, `VICTORY_BVH_BOUNDS` | unset (FAST_MEM=1 only with the builder) | constants as raw bytes, index tables, builder memory forms |
 | `VICTORY_SHADER_LOOP_LIMIT` | unset | diagnostics only: lower the translated loop limit (2^20 default) |
 | `VICTORY_LOOP_LANE_EXIT` | unset | `1`: a compute loop closed by an unconditional jump leaves, through the hang guard's exit, when no lane of the host wave has its EXEC bit at the back edge (c4183d3c spun 4,096 passes: 0.46 ms); `2` without the proof about the loop's ways out; replay only so far (findings 3/12) |
+| `VICTORY_COUNTED_LOOPS` | unset | `1`: a loop that counts to a literal (`emit/counted.rs`) has no hang guard; three BRDF-integration pixel programs count 256 and 512 passes and were left after 128; stats counter `translator.counted_loops`; not run in the game |
+| `VICTORY_SELF_MUL` | unset | `1`: no zero guard on a legacy multiply of a source by itself (exact for every input); counter `translator.self_muls`; replay of two captures: same picture, -0.11 ms, under the noise |
 | `VICTORY_HOST_WAVE`, `VICTORY_VIEW_LIMIT`, `VICTORY_INDEX_TABLES` | unset | for `victory translate`: translate as for another host |
 | `VICTORY_DXIL`, `VICTORY_PC_DXC` | unset | path to `dxil.dll` for the validator; dxc for tests |
 

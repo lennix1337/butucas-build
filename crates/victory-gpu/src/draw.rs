@@ -677,6 +677,12 @@ pub(crate) struct State {
     named_ranges: Vec<(u64, u64)>,
     /// Whether a title barrier of this list named indirect reads on all of memory (a global group); counted only.
     global_named: bool,
+    /// `VICTORY_CLAMP_PROVED`: the title address ranges `[from, to)` a barrier of the title's made readable as
+    /// indirect arguments in this list, and whether the state it left them in also lets a shader write them
+    /// ("volatile": the note ends at the next shader that may write).
+    proved: Vec<(u64, u64, bool)>,
+    /// The volatile notes a shader write ended, to tell why an execution was clamped (at most 64).
+    proved_ended: Vec<(u64, u64)>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -843,6 +849,69 @@ fn mesh_kept(pipeline: usize) -> bool {
 
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+// VICTORY_DROP_REASONS=1 (off by default): a release-frame census of calls
+// the host did not execute, separated by the point at which they stopped.
+// Without this split, disabled builder stages were counted together with
+// missing pipelines, so the 109 dropped/frame reported by the frame meter
+// could not establish a rendering fault. Extra relaxed counters are taken only
+// on this diagnostic opt-in; the existing DROPPED total is unchanged.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+const DROP_LABELS: [&str; 7] = [
+    "diagnostics intentionally skipped pipeline",
+    "disabled structure builder stage",
+    "dispatch missing host pipeline",
+    "dispatch could not bind",
+    "mesh dispatch did not run",
+    "draw did not run",
+    "indexed draw did not run",
+];
+static DROP_REASONS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+#[derive(Clone, Copy)]
+enum DropReason {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    DiagnosticsSkip,
+    BuilderDisabled,
+    PipelineMissing,
+    DispatchBind,
+    Mesh,
+    Draw,
+    Indexed,
+}
+
+fn drop_reasons_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DROP_REASONS").is_some_and(|v| v == "1"))
+}
+
+#[inline]
+fn dropped_for(reason: DropReason) {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    if drop_reasons_on() {
+        DROP_REASONS[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Only printed in a release when the frame meter is on and the diagnostic
+/// switch is requested. Per-frame values are rates over the frame meter's
+/// current window, not a count of missing pixels or a PSO compilation time.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn drop_reasons_line(frames: f64) {
+    if !drop_reasons_on() {
+        return;
+    }
+    let values = DROP_REASONS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    let names: Vec<_> = DROP_LABELS
+        .iter()
+        .zip(values)
+        .filter(|(_, count)| *count != 0)
+        .map(|(name, count)| format!("{name} {:.1}/frame", count as f64 / frames.max(1.0)))
+        .collect();
+    tracing::info!(target: "victory_gpu::frames",
+        "VICTORY_DROP_REASONS per frame: {}",
+        if names.is_empty() { "none".to_owned() } else { names.join(", ") });
+}
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
@@ -2116,6 +2185,59 @@ fn heap_buffer_pass_with(
     found
 }
 
+/// `VICTORY_TEXTURE_FRAME_MS=<n>` (off by default, read once): cap the total
+/// non-bake wall time (`early_textures` plus all lists' `heap_textures` passes,
+/// including `before(...)` queue walks) in a single frame to `<n>` ms. Without
+/// it, `heap_buffers` uses `VICTORY_TEXTURE_STAGE_MS` (250 ms, tripled on
+/// catchup) per list and can stall a `victory-list-*` thread for 30-40 ms while
+/// `victory-submit` waits for it. Synchronous decoration bake draws (`required`)
+/// ignore this cap.
+fn texture_frame_cap_ns() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| parse_texture_frame_cap_ns(std::env::var("VICTORY_TEXTURE_FRAME_MS").ok().as_deref()))
+}
+
+fn parse_texture_frame_cap_ns(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(|ms| ms.saturating_mul(1_000_000))
+}
+
+struct FrameTextureBudget {
+    frame: u64,
+    spent_ns: u64,
+    active: u32,
+}
+
+impl FrameTextureBudget {
+    const fn new() -> Self {
+        Self { frame: u64::MAX, spent_ns: 0, active: 0 }
+    }
+
+    fn try_enter(&mut self, frame: u64, cap_ns: u64) -> Option<u64> {
+        if self.frame != frame {
+            self.frame = frame;
+            self.spent_ns = 0;
+            self.active = 0;
+        }
+        if self.active > 0 || self.spent_ns >= cap_ns {
+            return None;
+        }
+        self.active += 1;
+        Some(cap_ns - self.spent_ns)
+    }
+
+    fn exit(&mut self, frame: u64, elapsed_ns: u64) {
+        if self.frame == frame {
+            self.active = self.active.saturating_sub(1);
+            self.spent_ns = self.spent_ns.saturating_add(elapsed_ns);
+        }
+    }
+}
+
+static FRAME_TEXTURE_BUDGET: std::sync::Mutex<FrameTextureBudget> =
+    std::sync::Mutex::new(FrameTextureBudget::new());
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
@@ -2475,6 +2597,8 @@ impl State {
         }
         self.vertex_ready = None;
         self.index_ready = None;
+        self.proved.clear();
+        self.proved_ended.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.sampler_tail = None;
@@ -2595,11 +2719,21 @@ impl State {
                 _ => 0,
             };
         }
+        if kind.wrapping_sub(victory_shader::emit::sites::USER_RTAS) < u32::from(victory_shader::emit::sites::RTAS_VIEWS) {
+            // The host structure view a ray query traces (`bind` binds it); the shader does
+            // not read the dword.
+            return 0;
+        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, id = "E-GPU-DRAW-SHADER-READS-HOST-VALUE", "a shader reads a host value this build does not know");
             return 0;
         }
-        let address = self.view_address(compute, slot, dword);
+        let mut address = self.view_address(compute, slot, dword);
+        if address == 0 {
+            // A ray-tracing structure view: the passes that walk structures take its address
+            // dwords as numbers.
+            address = self.structure_view_address(compute, slot, dword).unwrap_or(0);
+        }
         if address == 0 {
             // The first few say what lies there instead.
             static SAID: AtomicU64 = AtomicU64::new(0);
@@ -2619,6 +2753,15 @@ impl State {
         } else {
             (address >> 32) as u32
         }
+    }
+
+    /// The title address of the ray-tracing structure the view at dword `dword` of the
+    /// descriptor table of root parameter `slot` names (`crate::bvh::structure_view`).
+    fn structure_view_address(&self, compute: bool, slot: u8, dword: u32) -> Option<u64> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        crate::descriptor::view(table + u64::from(dword) * 4).as_ref().and_then(crate::bvh::structure_view)
     }
 
     /// Whether the marks' view is in the bound view heap, for a marked program's draw.
@@ -3166,6 +3309,24 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
+            // Host ray tracing (all false with it off).
+            #[cfg(feature = "diagnostics")]
+            if compute && crate::bvh::on() && t.host.root_srvs.iter().any(|&s| {
+                s == victory_shader::emit::SLOT_MEMORY || victory_shader::emit::sites::is_rtas_slot(s)
+            }) {
+                crate::bvh::walker_bound(&stage.shader.hash);
+            }
+            if stage.walks_listed {
+                crate::rt::walks_bound(&stage.shader.hash);
+            }
+            // Structures it picks from the view heap: kept for the list, or the dispatch is
+            // dropped before the host side is ready.
+            if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+                return false;
+            }
+            if stage.walks_unbuilt {
+                crate::rt::walks_unbuilt(&stage.shader.hash);
+            }
             STORES.set(t.stores);
             // With the store marks: what this draw declares is declared by a marked program,
             // and the program has its marks' words (`host_word`).
@@ -3290,6 +3451,8 @@ impl State {
                     }
                 }
             }
+            // The instance arrays of the top levels bound to the structure views (`crate::rt`).
+            let mut arrays = [None; victory_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -3323,6 +3486,35 @@ impl State {
                                     } else {
                                         l.SetGraphicsRootShaderResourceView(param, gpu);
                                     }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if srv && victory_shader::emit::sites::is_rtas_slot(slot) {
+                        // Ours: the host top level of the structure view the shader's query
+                        // traces (`crate::rt`).
+                        let k = u32::from(slot - victory_shader::emit::sites::SLOT_RTAS);
+                        let title = t
+                            .host
+                            .user_data
+                            .iter()
+                            .find(|u| u.root == RootType::Other(victory_shader::emit::sites::USER_RTAS + k))
+                            .and_then(|u| self.structure_view_address(compute, u.slot, u.dword));
+                        // (without host ray tracing the dispatch is dropped: a query of no
+                        // structure is undefined)
+                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
+                            return false;
+                        };
+                        // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
+                        arrays[k as usize] = Some(array);
+                        if !self.root_hit(compute, param, dedupe::SRV, gpu) {
+                            // SAFETY: an open list; the structure lives while the list holds it.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             }
                         }
@@ -3510,6 +3702,33 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                // Ours: the positions' pool, the instance array of the top level bound to
+                // structure view k, and the sites' counters (`crate::rt`).
+                if crate::rt::is_positions_slot(slot) || slot == victory_shader::emit::sites::SLOT_RT_COUNTS {
+                    let gpu = if slot == victory_shader::emit::sites::SLOT_RT_COUNTS {
+                        crate::rt::counters()
+                    } else if let Some(k) = crate::rt::instances_view(slot) {
+                        arrays[k]
+                    } else {
+                        crate::rt::pool()
+                    };
+                    let Some(gpu) = gpu else {
+                        once!(slot, id = "E-GPU-DRAW-RAY-TRACING-SLOT", "a shader reads a ray tracing buffer the host side does not have: the draw is dropped");
+                        return false;
+                    };
+                    if !self.root_hit(compute, param, dedupe::UAV, gpu) {
+                        // SAFETY: an open list; the pool and counters live as long as the
+                        // process, the array while the list holds it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty. (A program with the
                     // slot and no title memory is one the watch of `VICTORY_LEGACY_MUL_WATCH`
@@ -4430,7 +4649,7 @@ impl State {
         room: bool,
     ) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ACCOUNTING").is_none_or(|v| v != "0")) {
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ACCOUNTING").is_some_and(|v| v == "1")) {
             return;
         }
         // When the next line is due (0: none yet, the card has had room).
@@ -4525,6 +4744,45 @@ impl State {
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
         let entered = std::time::Instant::now();
+        let frame = crate::frame::current();
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        struct FrameBudgetRecord {
+            frame: u64,
+            entered: std::time::Instant,
+            active: bool,
+        }
+        impl Drop for FrameBudgetRecord {
+            fn drop(&mut self) {
+                if self.active {
+                    let ns = self.entered.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    FRAME_TEXTURE_BUDGET
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .exit(self.frame, ns);
+                }
+            }
+        }
+        let frame_cap_ns = if !required {
+            texture_frame_cap_ns().map(|cap_ns| {
+                FRAME_TEXTURE_BUDGET
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .try_enter(frame, cap_ns)
+            })
+        } else {
+            None
+        };
+        let frame_cap_ns = match frame_cap_ns {
+            Some(None) => {
+                if sync.is_none() {
+                    BAKE_SERVED.store(0, Ordering::Relaxed);
+                }
+                return false;
+            }
+            Some(Some(rem)) => Some(rem),
+            None => None,
+        };
+        let _frame_budget_record = FrameBudgetRecord { frame, entered, active: frame_cap_ns.is_some() };
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -4545,7 +4803,6 @@ impl State {
         };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
-        let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
         }
@@ -4556,19 +4813,23 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
+        let baking = crate::texture::BAKING.get();
+        let must_serve = required || baking;
         let mut room = crate::resource::room(memory);
         // New blocks of textures only while the card has room for a block
         // beyond what it holds ([`crate::resource::blocks_room`]): else a
         // texture is cut from a free range or waits (as with no room).
+        // One-shot bake passes (`must_serve`) bypass both gates so a ped
+        // decoration draw does not sample a null descriptor and bake black.
         let _holes = crate::pool::OnlyHoles;
         let mut blocks_ok = crate::resource::blocks_room(memory);
-        crate::pool::only_holes(!blocks_ok);
+        crate::pool::only_holes(!blocks_ok && !must_serve);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
         // 400 MB past its line while the world loaded: run 193).
         let mut since_asked = 0u64;
-        if !room {
+        if !room && !must_serve {
             // Said on the first pass and then at most every 30 s, with the count of passes that found no
             // room since the start and what the card holds then (`memory`: the budget the layer plans
             // with, the use of the card's own memory, the PC's memory shared with it, its use): a single
@@ -4580,6 +4841,21 @@ impl State {
                 *said = Some(std::time::Instant::now());
                 let mb = |bytes: u64| bytes >> 20;
                 let [budget, used, shared_budget, shared_used] = memory.unwrap_or_default();
+                let filled_tex_mb = mb(crate::resource::KINDS[1].load(Ordering::Relaxed));
+                // HOST_TEXTURES holds the title-filled copies too; they are filled_tex, not targets.
+                let targets_mb = mb(crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed).saturating_sub(crate::resource::KINDS[1].load(Ordering::Relaxed)));
+                let queued_slots = HEAP_TEXTURES_QUEUE[0].load(Ordering::Relaxed);
+                let due_slots = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
+                let waiting_slots = HEAP_TEXTURES_QUEUE[5].load(Ordering::Relaxed);
+                let room_terms_mb = crate::resource::room_terms(memory);
+                crate::host::trail(|| {
+                    format!(
+                        "no-card-room: passes={passes} used={}M/{}M shared={}M filled_tex={filled_tex_mb}M targets={targets_mb}M queue=[slots={queued_slots} due={due_slots} wait={waiting_slots}] room_terms={room_terms_mb:?}",
+                        mb(used),
+                        mb(budget),
+                        mb(shared_used),
+                    )
+                });
                 tracing::warn!(
                     id = "E-DRAW-TEX-NO-CARD-ROOM",
                     passes,
@@ -4587,7 +4863,15 @@ impl State {
                     card_budget_mb = mb(budget),
                     shared_in_use_mb = mb(shared_used),
                     shared_budget_mb = mb(shared_budget),
-                    "textures picked by index: the card has no room for more; they wait ({passes} passes without room since the start; the card has {} MB in use of a budget of {} MB, {} MB of the PC's shared memory in use)",
+                    filled_tex_mb,
+                    targets_mb,
+                    queued_slots,
+                    due_slots,
+                    waiting_slots,
+                    // [budget, used, pool holes, held for buffers, held for targets, admission line], in MiB.
+                    // This is an inexpensive snapshot, not the full texture/accounting walk.
+                    room_terms_mb = ?room_terms_mb,
+                    "textures picked by index: the card has no room for more; they wait ({passes} passes without room since the start; the card has {} MB in use of a budget of {} MB, {} MB of the PC's shared memory in use, filled_tex={filled_tex_mb} MB, targets={targets_mb} MB, queued={queued_slots}, due={due_slots})",
                     mb(used),
                     mb(budget),
                     mb(shared_used)
@@ -4595,7 +4879,6 @@ impl State {
             }
         }
         let mut refused = 0;
-        let baking = crate::texture::BAKING.get();
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
@@ -4623,14 +4906,14 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // (And what the queue knew of each, `known`: see `Tells`.)
-        // `VICTORY_TEXTURE_FIRST_UPLOAD=1`: the slots never uploaded are
-        // served before the looks again at those uploaded whole (a pass that
-        // stops at its time then cuts the looks); a bake pass is left as it
-        // is. Read here, before any title pointer is touched; off: the order
-        // as before. Not measured yet.
-        let first_uploads = !required && !baking && crate::asked_for!("VICTORY_TEXTURE_FIRST_UPLOAD");
+        // `VICTORY_TEXTURE_FIRST_UPLOAD=1`: prefer new textures while the card
+        // has room. Without room those first uploads need new card memory and
+        // are held back; looking at them first can exhaust the pass before
+        // reaching reuploads of copies already on the card. Those reuploads
+        // use the same GPU bytes and keep materials current. A bake keeps its
+        // own ordering. Not measured yet.
+        let first_uploads = room && !required && !baking && crate::asked_for!("VICTORY_TEXTURE_FIRST_UPLOAD");
         let (mut due, mut known, census) = before(2, || {
             host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }, first_uploads)
         });
@@ -4743,7 +5026,8 @@ impl State {
         }
         let mut items = due.into_iter().zip(known);
         while let Some(((index, write), knew)) = items.next() {
-            let at_time = began.elapsed() > span;
+            let at_time = began.elapsed() > span
+                || frame_cap_ns.is_some_and(|rem| (entered.elapsed().as_nanos() as u64) >= rem);
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 if first_uploads {
@@ -4919,7 +5203,7 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            if !room && !must_serve {
                 let has_its_texture = reupload_when_full()
                     && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 if !has_its_texture {
@@ -5230,7 +5514,7 @@ impl State {
                 let memory = rest(6, || crate::host::host().and_then(|h| h.video_memory()));
                 room = crate::resource::room(memory);
                 blocks_ok = crate::resource::blocks_room(memory);
-                crate::pool::only_holes(!blocks_ok);
+                crate::pool::only_holes(!blocks_ok && !must_serve);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
@@ -5293,7 +5577,7 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped_for(DropReason::DiagnosticsSkip);
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
@@ -5303,7 +5587,7 @@ impl State {
         let timed = crate::pipeline::is_builder(self.pipeline as This).then(std::time::Instant::now);
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped_for(DropReason::BuilderDisabled);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -5326,7 +5610,7 @@ impl State {
                     "a dispatch without a host pipeline dropped"
                 );
             }
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped_for(DropReason::PipelineMissing);
             self.note_unbuilt("dispatch", [x, y, z]);
             #[cfg(feature = "diagnostics")]
             {
@@ -5342,7 +5626,7 @@ impl State {
         let timed = timed.map(|began| crate::memory::builder_time(0, began));
         self.march(list, p);
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped_for(DropReason::DispatchBind);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -6018,6 +6302,7 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        self.proved_written();
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -6058,7 +6343,7 @@ impl State {
                 Err(_) => false,
             };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped_for(DropReason::Mesh);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6490,6 +6775,13 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            // `VICTORY_TABLE_FILL=1`: what the title's fill said of this table against what
+            // this pass reads of it (`crate::table_fill`).
+            if victory_core::table_fill::on() {
+                let named = entries.iter().map(|u| (u.table_offset_dwords / 8, Some(u.kind)));
+                let picked = selected.iter().map(|&k| (k, None));
+                crate::table_fill::census(table, named.chain(picked), self.fresh_tables.contains_key(&key));
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = if reuse_words && selected.is_empty() && !group.has_uav {
                 (wanted as usize, 0, false, TESTED_DEPTH.get().0)
@@ -6816,6 +7108,25 @@ impl State {
                 };
                 match resolved {
                     Some(View::Constant(address, size)) => {
+                        // A constant view of a piece (`crate::pieces`): the card reads its buffer. Off 256 bytes
+                        // of it, bytes no program was declared to write are read from the system copy below,
+                        // and written ones are moved on the card.
+                        if crate::pieces::holds(address, u64::from(size))
+                            && let Some(shadow) = crate::shadow::find(address, u64::from(size))
+                        {
+                            let gpu = shadow.gpu(address);
+                            if gpu.is_multiple_of(256) && shadow.left(address) >= u64::from(size).next_multiple_of(256) {
+                                shadow.refresh(list, address, u64::from(size));
+                                host.constant_at(index, &shadow.buffer, gpu, size);
+                                continue;
+                            }
+                            if crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants).is_none()
+                                && let Some((buffer, gpu)) = list.card_fill_any(&shadow, address, u64::from(size))
+                            {
+                                host.constant_at(index, &buffer, gpu, size);
+                                continue;
+                            }
+                        }
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -7136,7 +7447,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped_for(DropReason::Draw);
             self.note_unbuilt("draw", [vertices, instances, 1]);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -7506,6 +7817,14 @@ impl State {
             let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
                 return false;
             };
+            // A piece's address is not memory: its system copy is read, and with no live piece nothing is drawn.
+            let address = from;
+            let from = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects);
+            if crate::pieces::holds(from, 1) {
+                once!(slot, id = "E-GPU-DRAW-RECTANGLE-VERTICES-OUTSIDE-THEIR", "rectangle vertices at a piece's address with no piece");
+                return false;
+            }
+            let system_copy = from != address;
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
             let n = rects as usize;
             list.defer_host_read(from, n * 3 * stride, move || {
@@ -7515,7 +7834,13 @@ impl State {
                 // the world streams a change is under way most of the time,
                 // and this is the thread that submits.
                 let mut read = vec![0u8; n * 3 * stride];
-                let held = (!crate::host::read_into(from as *const u8, &mut read)).then(crate::watch::title_memory_reading);
+                // A system copy may be given back by now: zeros then (triangles of no area), never a read in place.
+                let whole = crate::host::read_into(from as *const u8, &mut read);
+                if system_copy && !whole {
+                    read.fill(0);
+                    crate::pieces::rects_gone();
+                }
+                let held = (!whole && !system_copy).then(crate::watch::title_memory_reading);
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded) and the scratch memory is the list's.
                 let (src, dst) = unsafe {
@@ -7605,7 +7930,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped_for(DropReason::Indexed);
             self.note_unbuilt("indexed", [indices, instances, 1]);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -7618,6 +7943,7 @@ impl State {
     /// from here on.
     fn buffers_written(&mut self) {
         self.straight = None;
+        self.proved_written();
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -7631,6 +7957,7 @@ impl State {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
             self.straight = None;
+            self.proved_written();
         }
     }
 
@@ -7644,6 +7971,7 @@ impl State {
         self.straight = None;
         // A note by range ends where something is copied into it.
         let end = address.saturating_add(len.max(1));
+        self.proved.retain(|&(from, to, _)| to <= address || end <= from);
         self.named_ranges.retain(|&(from, to)| to <= address || end <= from);
         if self.named.is_empty() {
             return;
@@ -7703,6 +8031,9 @@ impl State {
     /// If not, why (`indirect::straight::NEVER` and the others).
     fn indirect_named(&mut self, list: &HostList, id: u64, at: u64, len: u64) -> Option<usize> {
         use crate::indirect::straight::{CLEARED, NEVER, OTHER_LIST};
+        if crate::indirect::straight::proved() {
+            return self.proved_named(list, at, len);
+        }
         if list.first_use(usize::MAX - 0x7a) {
             self.named.clear();
             self.cleared.clear();
@@ -7745,6 +8076,64 @@ impl State {
             }
             Some(NEVER)
         }
+    }
+
+    /// Called at every use of the notes of `VICTORY_CLAMP_PROVED`: a host list that is new (or reset) starts with none.
+    fn proved_sync(&mut self, list: &HostList) {
+        if list.first_use(usize::MAX - 0x7c) {
+            self.proved.clear();
+            self.proved_ended.clear();
+        }
+    }
+
+    /// A barrier of the title's on the title buffer `[from, to)` (whole: the title's barriers have offset 0 and the
+    /// size of all) was recorded. `how` is `Some(false)` if it publishes to the front end and leaves the buffer
+    /// readable only, `Some(true)` if it publishes and leaves it writable too, `None` if it does not publish.
+    /// Every barrier ends the notes it overlaps: leaving a state is how the title opens a write, and an overlap is
+    /// how another buffer writes the same bytes. Then it makes its own.
+    pub(crate) fn proved_barrier(&mut self, list: &HostList, from: u64, to: u64, how: Option<bool>) {
+        self.proved_sync(list);
+        self.proved.retain(|&(f, t, _)| t <= from || to <= f);
+        self.proved_ended.retain(|&(f, t)| t <= from || to <= f);
+        if let Some(volatile) = how {
+            self.proved.push((from, to, volatile));
+        }
+    }
+
+    /// Every note of this list ends (a barrier of the title's whose buffer is not known, or a call not read).
+    pub(crate) fn proved_forget_all(&mut self, list: &HostList) {
+        self.proved_sync(list);
+        self.proved.clear();
+        self.proved_ended.clear();
+    }
+
+    /// A shader may write buffers from here (a dispatch, a draw that stores, an indirect execution): the notes of
+    /// buffers the title left writable end.
+    fn proved_written(&mut self) {
+        if self.proved.iter().any(|r| r.2) {
+            for &(from, to, volatile) in &self.proved {
+                if volatile && self.proved_ended.len() < 64 {
+                    self.proved_ended.push((from, to));
+                }
+            }
+            self.proved.retain(|r| !r.2);
+        }
+    }
+
+    /// [`State::indirect_named`] with `VICTORY_CLAMP_PROVED`: the record `[at, at + len)` is read where it lies if a
+    /// note of this list covers it.
+    fn proved_named(&mut self, list: &HostList, at: u64, len: u64) -> Option<usize> {
+        use crate::indirect::straight::{CLEARED, NEVER};
+        self.proved_sync(list);
+        let to = at.saturating_add(len.max(1));
+        if let Some(&(_, _, volatile)) = self.proved.iter().find(|&&(f, t, _)| f <= at && to <= t) {
+            crate::indirect::straight::proved_read(volatile);
+            return None;
+        }
+        if self.proved_ended.iter().any(|&(f, t)| f <= at && to <= t) {
+            return Some(CLEARED);
+        }
+        Some(NEVER)
     }
 
     /// A global group of the title's names indirect reads in this list (counted: [`crate::indirect::straight::after_global`]).
@@ -9038,6 +9427,25 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn dropped_reason_census_keeps_all_seven_distinct_paths() {
+        use super::{DROP_LABELS, DropReason};
+        let reasons = [
+            DropReason::DiagnosticsSkip,
+            DropReason::BuilderDisabled,
+            DropReason::PipelineMissing,
+            DropReason::DispatchBind,
+            DropReason::Mesh,
+            DropReason::Draw,
+            DropReason::Indexed,
+        ];
+        for (index, reason) in reasons.into_iter().enumerate() {
+            assert_eq!(reason as usize, index);
+            assert!(!DROP_LABELS[index].is_empty());
+        }
+        assert_eq!(reasons.len(), DROP_LABELS.len());
+    }
+
+    #[test]
     fn unbuilt_dispatch_warns_once_per_pipeline() {
         assert!(super::first_unbuilt_dispatch(0x7e57_0001));
         assert!(!super::first_unbuilt_dispatch(0x7e57_0001));
@@ -9097,6 +9505,35 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+
+    #[test]
+    fn texture_frame_cap_parses_positive_milliseconds_only() {
+        use super::parse_texture_frame_cap_ns;
+        assert_eq!(parse_texture_frame_cap_ns(None), None);
+        assert_eq!(parse_texture_frame_cap_ns(Some("")), None);
+        assert_eq!(parse_texture_frame_cap_ns(Some("0")), None);
+        assert_eq!(parse_texture_frame_cap_ns(Some("abc")), None);
+        assert_eq!(parse_texture_frame_cap_ns(Some(" 4 ")), Some(4_000_000));
+    }
+
+    #[test]
+    fn frame_texture_budget_bounds_and_resets_per_frame() {
+        use super::FrameTextureBudget;
+        let mut budget = FrameTextureBudget::new();
+        assert_eq!(budget.try_enter(10, 4_000_000), Some(4_000_000));
+        // A concurrent pass on the same frame is skipped cleanly.
+        assert_eq!(budget.try_enter(10, 4_000_000), None);
+        budget.exit(10, 2_500_000);
+        assert_eq!(budget.try_enter(10, 4_000_000), Some(1_500_000));
+        budget.exit(10, 2_000_000);
+        assert_eq!(budget.try_enter(10, 4_000_000), None);
+        // A new frame resets both spent time and active state even if the old
+        // frame exits late.
+        assert_eq!(budget.try_enter(11, 4_000_000), Some(4_000_000));
+        budget.exit(10, 1_000_000);
+        budget.exit(11, 500_000);
+        assert_eq!(budget.try_enter(11, 4_000_000), Some(3_500_000));
     }
 }
 

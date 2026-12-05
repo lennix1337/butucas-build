@@ -543,6 +543,9 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             out.extend(programs(&unpack(blob)?)?);
         }
     }
+    for p in &mut out {
+        crate::patch::apply(&mut p.code);
+    }
     Ok(out)
 }
 

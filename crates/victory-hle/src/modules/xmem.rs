@@ -154,6 +154,8 @@ fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, p
         },
     };
     let asked = protect;
+    let asked_kind = kind;
+    let asked_protect = protect;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
@@ -176,6 +178,11 @@ fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, p
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    // The write-combined heap is committed as the title allocates from it (`victory_gpu::capacities`).
+    let on_demand = base.is_null() && victory_gpu::capacities::on_demand(asked_kind, flags, asked_protect);
+    if on_demand {
+        kind &= !MEM_COMMIT;
+    }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -249,6 +256,9 @@ fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, p
         )
         }
     };
+    if on_demand && !at.is_null() {
+        victory_gpu::capacities::reserved(at as usize, size, protect);
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -509,9 +519,98 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+// `VICTORY_CAPACITIES`, ported from the fork "CNF-Larp" by recklessfish.
+/// The count of pages the title asks for its alias pool, 0 when not known
+/// ([`alias_pool_pages`]).
+static ALIAS_POOL_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Pages of the alias pool committed for an access of title memory there.
+static ALIAS_POOL_TOUCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The title's alias pool is the allocation of `count` physical pages (the
+/// count the build's hooks gave the title in place of the console's). The
+/// pool's targets and buffers live on the card only and neither the title
+/// nor the layer reads or writes their bytes in title memory
+/// (`VICTORY_CAPACITIES`), so its pages are a reserved section whose
+/// views stay uncommitted: addresses for the title to place resources at,
+/// and no memory. An access there all the same commits its page, with a
+/// warning that counts them. Call before the title runs.
+pub fn alias_pool_pages(count: usize) {
+    ALIAS_POOL_PAGES.store(count, std::sync::atomic::Ordering::Relaxed);
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    };
+    unsafe extern "system" fn touched(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes the exception being dispatched.
+        let r = unsafe { &*(*info).ExceptionRecord };
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 || r.ExceptionInformation[0] > 1 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let at = r.ExceptionInformation[1];
+        // Whether the page is the pool's is read from the host's own record
+        // of it, with no lock: the mapping table is held across a whole
+        // change of mapping, a wait for readers included, and a fault passed
+        // on while it is held is one no later handler serves: the process
+        // dies. A reserved page of a mapped view, outside a change of
+        // mapping, is a page of the pool:
+        // - only this module of the layer makes sections
+        //   (`XMemAllocatePhysicalPages`), so a mapped view of ours is a
+        //   view of physical pages (a reserved page of a mapped view made
+        //   by another library in the process is committed as well, and
+        //   warned of below as the pool's: the address it names tells);
+        // - a section committed whole has no reserved page;
+        // - a section made reserved because it could not be committed whole
+        //   has every page of a view committed (`commit`) before the change
+        //   that maps it ends, or the view is taken away again;
+        // - during a change, a fault inside it is waited out by
+        //   `victory_gpu::title_memory_remapping`'s handler, which is registered
+        //   after this one (at the first change; this one before the title
+        //   runs) and so is called first.
+        // The state test also keeps a committed page, whatever protection
+        // another part of the layer set on it, from being committed again
+        // read-write: its fault is not this handler's.
+        use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualQuery};
+        let page = at & !0xFFF;
+        // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries the process's own address space into `info`.
+        let known = unsafe { VirtualQuery(page as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+        if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // SAFETY: a reserved page of a view of the pool's reserved section.
+        // The pool's pages are never marked in `Section`'s committed bits
+        // (`commit` returns at once for the pool), so none is left unset here
+        // for a later `commit` to trust.
+        if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::warn!(
+                id = "E-HLE-XMEM-ALIAS-POOL-TOUCHED",
+                n,
+                at = format_args!("{at:#x}"),
+                code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                write = r.ExceptionInformation[0] == 1,
+                "alias pool: the title accessed its memory, the page committed"
+            );
+        }
+        EXCEPTION_CONTINUE_EXECUTION
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: a handler that reads the record it is given and commits
+    // memory of a view of ours.
+    ONCE.call_once(|| unsafe {
+        AddVectoredExceptionHandler(1, Some(touched));
+    });
+}
+
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// Of the alias pool ([`alias_pool_pages`]).
+    pool: bool,
     /// Where the section's whole view goes when it is made, if a placeholder
     /// was made for it beside those of the allocation's other sections
     /// ([`contiguous`]); 0: the host picks the address. Set before the
@@ -585,6 +684,10 @@ impl Section {
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
+        // The alias pool's views stay reserved ([`alias_pool_pages`]).
+        if self.pool && !on_wine() {
+            return true;
+        }
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
         let done = || {
@@ -908,8 +1011,9 @@ fn allocate_pages(flags: u64, count: *mut usize, pages: *mut usize, per: usize) 
         return 0;
     }
     let mut sections = Vec::new();
+    let pool = n == ALIAS_POOL_PAGES.load(Ordering::Relaxed);
     for pages_in in split_plan(n, per) {
-        match make_section(pages_in) {
+        match make_section(pages_in, pool) {
             Some(section) => sections.push(section),
             None => {
                 // SAFETY: checked non-null.
@@ -1040,7 +1144,7 @@ fn reserve_slots(sections: &mut [Arc<Section>]) {
 
 /// A pagefile-backed section of `pages` pages, told to the GPU side's
 /// census; `None` (and a warning) if the host refuses.
-fn make_section(pages: usize) -> Option<Arc<Section>> {
+fn make_section(pages: usize, pool: bool) -> Option<Arc<Section>> {
     let size = pages * PAGE;
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
@@ -1069,11 +1173,14 @@ fn make_section(pages: usize) -> Option<Arc<Section>> {
     ledger::start();
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    if !pool {
+        victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    }
     SECTIONS_MADE.fetch_add(1, Ordering::Relaxed);
     Some(Arc::new(Section {
         handle,
         pages,
+        pool,
         slot: 0,
         window: std::sync::OnceLock::new(),
         committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -3536,7 +3643,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
-extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+pub(crate) extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.

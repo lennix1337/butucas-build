@@ -195,6 +195,8 @@ pub fn run(
         cfg.cache_subdir("images")?
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // DirectStorage's decoded results, beside the translations (`VICTORY_DSTORAGE_CACHE=1`, off).
+    victory_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // `VICTORY_NATIVE_R2`: the card's heap now, not in the title's first allocation.
     victory_hle::modules::xmem::prepare_card_memory();
     let image = victory_loader::load(&prepared, &images)?;
@@ -205,11 +207,20 @@ pub fn run(
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: run 65's memory map).
     let image_name = prepared.file_name();
+    // Kept for the hooks below.
+    #[cfg(windows)]
+    let original_hash = prepared.original_hash;
     drop(prepared);
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::title_at(image.base(), image.info().size_of_image as usize);
     victory_hle::runtime::set_image_path(image.base(), exe);
+    // `VICTORY_SUBRENDER_WORKERS` (off): more recording threads. Before every other patch of the
+    // image: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    #[cfg(windows)]
+    {
+        crate::subrender::recording_threads(&original_hash.to_hex(), image.base());
+    }
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
@@ -314,9 +325,27 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     // The title's calls of its ray-tracing structure builder go through ours
-    // with `VICTORY_RT_NATIVE=1` (bound as before otherwise).
+    // with `VICTORY_RT_NATIVE=1` (bound as before otherwise), and go to the
+    // host ray tracing with `VICTORY_RT_HOST=1`, when everything is there.
+    #[cfg(windows)]
+    if execute && victory_gpu::bvh::on() {
+        let size = image.info().size_of_image as usize;
+        if !victory_gpu::bvh::supported() {
+            println!("host ray tracing (VICTORY_RT_HOST): installed 0 hooks, the device has no ray tracing of tier 1.1");
+        } else if !victory_hle::modules::bvh_builder::host_imports_there(&interposed) {
+            println!("host ray tracing (VICTORY_RT_HOST): installed 0 hooks, the title's DLL lacks one of the four calls");
+        // SAFETY: the image is mapped, nothing of it has run, and each hook has the signature of
+        // what it stands for.
+        } else if unsafe { rt_host_memory(image.base(), size, &original_hash) } {
+            victory_hle::modules::bvh_builder::host_replace();
+            victory_gpu::bvh::substitute();
+        } else {
+            println!("host ray tracing (VICTORY_RT_HOST): installed 0 hooks, no facts of this build under rt_host.*");
+        }
+    }
     let interposed = victory_hle::modules::bvh_builder::Interpose { inner: &interposed };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    victory_hle::modules::bvh_builder::host_bound();
     if execute {
         // The complete PlayStation prompt set is drawn into the title's own
         // Scaleform icon movie. Its two hook addresses are per-build facts
@@ -360,10 +389,23 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // `VICTORY_SLOT_DEFER`, `VICTORY_RAIN_RANGE`, `VICTORY_PHASE_WAIT` (each off unless 1, read here once):
+    // hooks of title orderings (`victory_gpu::title_races`).
+    #[cfg(windows)]
+    if execute {
+        title_race_hooks(&image, &original_hash);
+        let pager = stream_hooks(&image, &original_hash)?;
+        crate::pieces::install(&image, &original_hash, pager)?;
+        // `VICTORY_COPYBACK`, `VICTORY_VIDEO_PLANES`, `VICTORY_CAPACITIES` (each off unless 1).
+        crate::port_hooks::install(&image, &original_hash, pager);
+        // `VICTORY_TITLE_TABLES`, `VICTORY_TABLE_FILL`, `VICTORY_GLOBAL_TABLES` (each off unless 1):
+        // hooks of the title's descriptor tables (`victory_gpu::title_tables`).
+        title_table_hooks(&image, &original_hash);
+    }
     // `VICTORY_CB_ALIGN256=1` (off by default, read here once): the title's constant blocks start on
     // 256 bytes (its allocator asked for 16), so a constant buffer view can read one where it lies
     // (`VICTORY_TABLES_INPLACE`). Costs the padding in the title's chunks (see `victory_loader::cb_align`).
-    // `=1`: its seven callers that name 16; `=2`: its allocator, for every request of 16.
+    // `=1`: the callers that name 16; `=2`: the allocator, for every request of 16.
     #[cfg(windows)]
     #[cfg(windows)]
     if execute && let Ok(mode) = std::env::var("VICTORY_CB_ALIGN256") {
@@ -395,7 +437,7 @@ pub fn run(
         let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), sites()) };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", sites().len());
-        victory_hle::port_descriptors::hooked(image.base(), size, patched);
+        victory_hle::port_descriptors::hooked(image.base(), size, patched, sites().len());
     }
 
     // The title's graphics settings (VICTORY_TITLE_SETTINGS, off without
@@ -454,6 +496,9 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Which processors title threads run on, before anything starts one (`VICTORY_PLACEMENT`).
+    #[cfg(windows)]
+    victory_hle::modules::placement::start();
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
@@ -471,12 +516,243 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    // `VICTORY_PLACEMENT` (off): the title's main thread is placed first thing.
+    #[cfg(windows)]
+    let first: fn() = victory_hle::modules::placement::title_thread;
+    #[cfg(not(windows))]
+    let first: fn() = || {};
+    let main = unsafe { Arc::new(image).spawn_main(dlls, first)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// The hooks of `victory_gpu::title_tables` that are asked for, at the places of the title's facts
+/// (`table_fill.*`, `tables.*`), each set all or none.
+#[cfg(windows)]
+fn title_table_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
+    use victory_core::{table_fill, title};
+    use victory_hle::title_tables as tables;
+    use victory_loader::title_detour::{entry, present};
+    let (base, size) = (image.base(), image.info().size_of_image as usize);
+    let rva = |key: &str, len: usize| {
+        title::number(key).and_then(|n| usize::try_from(n).ok()).filter(|&at| at.saturating_add(len) <= size)
+    };
+    let said = |what: &str, placed: Option<usize>| match placed {
+        Some(hooks) => println!("title tables:  {what}: installed {hooks} hooks"),
+        None => println!("title tables:  {what} asked for and not hooked (facts missing or bytes differ)"),
+    };
+    // Detours both functions of a pair, or neither.
+    let pair = |keys: [&str; 2], hooks: [usize; 2], originals: &[std::sync::atomic::AtomicUsize; 2]| {
+        // SAFETY: the image stays mapped, nothing of it has run yet, and each hook has the signature
+        // of what it stands for.
+        unsafe {
+            keys.iter().all(|key| present(base, size, hash, key))
+                && keys.iter().zip(hooks).zip(originals).all(|((key, hook), original)| entry(base, size, hash, key, hook, original))
+        }
+    };
+    if table_fill::on() || table_fill::described_on() {
+        let places = (|| {
+            Some((
+                rva("tables.objects", 8)?,
+                usize::try_from(title::number("tables.count")?).ok().filter(|&n| n <= 4096)?,
+                rva("tables.made", 1)?,
+                usize::try_from(title::number("tables.layout_at")?).ok()?,
+                usize::try_from(title::number("tables.table_at")?).ok()?,
+            ))
+        })();
+        let placed = places.filter(|&(objects, count, ..)| objects + 8 * count <= size).filter(|_| {
+            let fills = [tables::filled_gfx as *const () as usize, tables::filled_compute as *const () as usize];
+            pair(["table_fill.0", "table_fill.1"], fills, &tables::FILLS)
+        });
+        if let Some((objects, count, made, layout_at, table_at)) = placed {
+            table_fill::persistent_tables(base + objects, count, base + made, layout_at, table_at);
+        }
+        said("table fills", placed.map(|_| 2));
+    }
+    if tables::global_tables_on() {
+        let places = (|| {
+            let blocks = usize::try_from(title::number("tables.global_blocks")?).ok().filter(|&n| n <= 4096)?;
+            Some((rva("tables.global_written", blocks)?, blocks))
+        })();
+        let placed = places.filter(|&(written, blocks)| {
+            tables::global_tables_at(base + written, blocks);
+            let binds = [tables::bound_gfx as *const () as usize, tables::bound_compute as *const () as usize];
+            pair(["tables.global_bind.0", "tables.global_bind.1"], binds, &tables::BINDS)
+        });
+        said("global table binds", placed.map(|_| 2));
+    }
+}
+
+/// The hooks of `victory_gpu::title_races` that are asked for, at the places of the title's facts
+/// (`races.*`). A hook asked for and not placed is said.
+#[cfg(windows)]
+fn title_race_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
+    use victory_hle::title_races as races;
+    use victory_loader::title_detour::{call, entry};
+    let (base, size) = (image.base(), image.info().size_of_image as usize);
+    let said = |what: &str, placed: bool| {
+        if placed {
+            println!("title races:   {what} hooked");
+        } else {
+            println!("title races:   {what} asked for and not hooked (facts missing or bytes differ)");
+        }
+    };
+    // In every block below: the image stays mapped, nothing of it has run yet, and each hook has the
+    // signature of what it stands for.
+    if races::slot_defer_on() {
+        let hook = races::slot_freed as *const () as usize;
+        // SAFETY: as above.
+        said("freed view slots", unsafe { entry(base, size, hash, "races.slot_free", hook, &races::SLOT_FREE) });
+    }
+    if races::rain_range_on() {
+        let at = victory_core::title::number("races.rain_range_at").and_then(|n| usize::try_from(n).ok());
+        let placed = at.is_some_and(|at| {
+            races::rain_range_at(at);
+            let prepare = races::rain_prepared as *const () as usize;
+            let read = races::rain_range_read as *const () as usize;
+            // The prepare first: a read moved without it would see a copy never taken.
+            // SAFETY: as above.
+            unsafe {
+                entry(base, size, hash, "races.rain_prepare", prepare, &races::RAIN_PREPARE)
+                    && call(base, size, hash, "races.rain_read0", read)
+                    && call(base, size, hash, "races.rain_read1", read)
+            }
+        });
+        said("rain height range", placed);
+    }
+    // `VICTORY_TITLE_SETTINGS_LIVE` (`victory_gpu::quality`).
+    if victory_gpu::quality::live_wanted() {
+        use victory_gpu::quality::{NEEDS_UPDATE_ORIGINAL, live_hooked, live_ready, needs_update};
+        // SAFETY: as above.
+        if live_ready() && unsafe { entry(base, size, hash, "settings.live.needs_update", needs_update as *const () as usize, &NEEDS_UPDATE_ORIGINAL) } {
+            live_hooked();
+        } else {
+            println!("title settings live: asked for and not hooked (facts missing or bytes differ)");
+        }
+    }
+    // `VICTORY_REFLEX_TICK` (`victory_gpu::streamline`).
+    if victory_gpu::streamline::tick_wanted() {
+        use victory_gpu::streamline::{TICK_ORIGINAL, tick_hooked, ticking};
+        // SAFETY: as above.
+        if unsafe { entry(base, size, hash, "reflex.tick", ticking as *const () as usize, &TICK_ORIGINAL) } {
+            tick_hooked();
+        } else {
+            println!("reflex tick: asked for and not hooked (facts missing or bytes differ); the pad reading opens the simulation");
+        }
+    }
+    if races::phase_wait_on() {
+        let heartbeat = victory_core::title::number("races.heartbeat").and_then(|n| usize::try_from(n).ok());
+        let placed = heartbeat.filter(|rva| rva.saturating_add(8) <= size).is_some_and(|rva| {
+            races::heartbeat_at(base + rva);
+            let hook = races::phases_created as *const () as usize;
+            // SAFETY: as above.
+            unsafe { entry(base, size, hash, "races.phases", hook, &races::PHASES_CREATE) }
+        });
+        said("render phase wait", placed);
+    }
+}
+
+/// `VICTORY_STREAM_PAGER=1` (the title's streaming pager replaced by `victory_hle::modules::pager`, and with it the
+/// title's mip functions, `crate::mips`) and `VICTORY_TEXTURE_DROP=1|2` (`victory_hle::modules::stream_band`), each
+/// off without it, read once here. Places are title facts (`pager.*`, `mips.*`, `stream_band.*`). The pager's and
+/// the mip functions' hooks go in as one unit, all or none: every place of both is compared before the first is
+/// written, and a failure after that stops the run (hand-outs would go to two allocators).
+#[cfg(windows)]
+fn stream_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) -> anyhow::Result<bool> {
+    use victory_hle::modules::{pager, stream_band};
+    use victory_loader::title_detour::{entry, present};
+    let (base, size) = (image.base(), image.info().size_of_image as usize);
+    // A replaced function is never run as it was.
+    static UNUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // SAFETY: the image stays mapped, nothing of it has run yet, and each hook has the signature of what it
+    // stands for.
+    let place = |key: &str, hook: usize| unsafe { entry(base, size, hash, key, hook, &UNUSED) };
+    if stream_band::asked() > 0 {
+        let placed = place("stream_band", stream_band::stream_band as *const () as usize);
+        println!("texture drop:  {}", if placed { "installed 1 hook" } else { "asked for and not hooked (facts missing or bytes differ)" });
+    }
+    if !std::env::var("VICTORY_STREAM_PAGER").is_ok_and(|v| v.trim() == "1") {
+        return Ok(false);
+    }
+    let hooks = [
+        ("pager.init", pager::pager_init as *const () as usize),
+        ("pager.alloc_map", pager::pager_alloc_map as *const () as usize),
+        ("pager.free_map", pager::pager_free_map as *const () as usize),
+        ("pager.span_encode", pager::pager_span_encode as *const () as usize),
+        ("pager.readback_dest", pager::readback_dest as *const () as usize),
+    ];
+    let at = |key: &str| {
+        let rva = victory_core::title::number(&format!("pager.{key}")).and_then(|n| usize::try_from(n).ok());
+        rva.filter(|rva| *rva < size)
+    };
+    let globals: Option<Vec<usize>> = [
+        "lock", "lock_fn", "unlock_fn", "used", "budget", "starved", "peak", "categories", "window_a", "window_size",
+        "window_b", "prereserved", "prereserved_size", "substitute", "blocks", "bits", "getter", "set_getter",
+        "copy_wanted", "new16", "plain_size",
+    ]
+    .iter()
+    .map(|key| at(key))
+    .collect();
+    // SAFETY: the image stays mapped and nothing of it has run yet.
+    let all_there = |taken: &str| hooks.iter().all(|(key, _)| *key == taken || unsafe { present(base, size, hash, key) });
+    // `VICTORY_RT_HOST` hooks the title's release of a resource map first (`rt_host.pager_free`, the same place as
+    // `pager.free_map`): the two are composed, the ray tracing's hook running the pager's release as its original.
+    let rva = |key: &str| victory_core::title::number(key);
+    // SAFETY: as above.
+    let shared = PAGER_FREE.load(std::sync::atomic::Ordering::Acquire) != 0
+        && rva("pager.free_map.rva") == rva("rt_host.pager_free.rva")
+        && !unsafe { present(base, size, hash, "pager.free_map") };
+    let taken = if shared { "pager.free_map" } else { "" };
+    let Some(g) = globals.filter(|_| all_there(taken)) else {
+        println!("stream pager:  asked for and not hooked (facts missing or bytes differ); the title's pager stays");
+        return Ok(false);
+    };
+    // The replaced init builds neither the node table nor the page pool of the title's block allocator, and mip
+    // streaming takes and gives back blocks of it past the replaced map functions (a null read at the first mip load
+    // without its replacement). Every other user of that state was traced in the title's code: it is reached only
+    // through these replacements, or behind a test that stays false with them (no pool view, no span of pool pages).
+    let mips = match crate::mips::ready(image, hash) {
+        Ok(mips) => mips,
+        Err(why) => {
+            victory_gpu::mips::refused(&why);
+            println!("stream pager:  asked for and refused: the mip functions cannot be replaced with it ({why}); the title's pager stays");
+            return Ok(false);
+        }
+    };
+    pager::configure(pager::Title {
+        lock: base + g[0],
+        lock_fn: base + g[1],
+        unlock_fn: base + g[2],
+        used: base + g[3],
+        budget: base + g[4],
+        starved: base + g[5],
+        peak: base + g[6],
+        categories: base + g[7],
+    });
+    let calls = pager::ReadbackCalls {
+        substitute: g[13],
+        blocks: g[14],
+        bits: g[15],
+        getter: g[16],
+        set_getter: g[17],
+        copy_wanted: g[18],
+        new16: g[19],
+        plain_size: g[20],
+    };
+    pager::configure_calls(base, calls, [base + g[8], base + g[9], base + g[10], base + g[11], base + g[12]]);
+    for (key, hook) in hooks {
+        if key == taken {
+            PAGER_FREE.store(pager_replaced as *const () as usize, std::sync::atomic::Ordering::Release);
+            continue;
+        }
+        anyhow::ensure!(place(key, hook), "stream pager: {key} not hooked after its bytes were compared; the pager would be half replaced");
+    }
+    println!("stream pager:  installed {} hooks", hooks.len());
+    crate::mips::install(mips, image, hash);
+    Ok(true)
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -877,4 +1153,89 @@ mod prompt_choice_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// The title's two functions every block of its structure memory comes from and goes back
+/// through, as they were.
+#[cfg(windows)]
+static BVH_ALLOC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static BVH_FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// In place of the title's allocation of structure memory (`size` bytes): a host buffer's card
+/// address, or what the function as it was makes.
+#[cfg(windows)]
+extern "system" fn bvh_alloc(size: u64) -> u64 {
+    victory_gpu::bvh::structure_block(size, |size| {
+        // SAFETY: the function as it was, which takes the size and returns the address.
+        let original: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(BVH_ALLOC.load(std::sync::atomic::Ordering::Acquire)) };
+        original(size)
+    })
+}
+
+/// In place of the title's free of structure memory: the layer ends what it holds there, then
+/// the function as it was gives the memory back unless it was a buffer of the layer's. The
+/// title reads nothing back from it.
+#[cfg(windows)]
+extern "system" fn bvh_freed(memory: u64) -> u64 {
+    if !victory_gpu::bvh::structure_freed(memory) {
+        return 0;
+    }
+    // SAFETY: the function as it was, which takes the address; its `rax` is passed back.
+    let original: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute(BVH_FREE.load(std::sync::atomic::Ordering::Acquire)) };
+    original(memory)
+}
+
+/// The title's release of a streamed resource map, as it was.
+#[cfg(windows)]
+static PAGER_FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The stream pager's release of a resource map, as [`pager_freed`] calls it when both are on.
+#[cfg(windows)]
+extern "system" fn pager_replaced(cmds: usize, map: *const u8) -> u64 {
+    // SAFETY: the title's map, as it passes it.
+    unsafe { victory_hle::modules::pager::pager_free_map(cmds, map.cast_mut()) };
+    0
+}
+
+/// In place of the title's release of a streamed resource map: the layer ends the structures in
+/// the chunks given back, then the function as it was.
+#[cfg(windows)]
+extern "system" fn pager_freed(cmds: usize, map: *const u8) -> u64 {
+    // SAFETY: the title's map, as it passes it.
+    unsafe { victory_gpu::bvh::streamed_released(map) };
+    // SAFETY: the function as it was, with the title's arguments; its `rax` is passed back.
+    let original: extern "system" fn(usize, *const u8) -> u64 =
+        unsafe { std::mem::transmute(PAGER_FREE.load(std::sync::atomic::Ordering::Acquire)) };
+    original(cmds, map)
+}
+
+/// Detours the three (title folder facts `rt_host.*`), and tells `victory_gpu::bvh` where the
+/// title's structure arena and its count of failed allocations are. True when both are in
+/// place; one placed alone runs the function as it was, as nothing is hooked then.
+///
+/// # Safety
+/// `base` is the mapped image of `size` bytes whose original BLAKE3 is `hash`, and no title
+/// code is running yet.
+#[cfg(windows)]
+unsafe fn rt_host_memory(base: usize, size: usize, hash: &blake3::Hash) -> bool {
+    use victory_loader::title_detour::entry;
+    let rva = |key: &str| {
+        victory_core::title::number(key).and_then(|n| usize::try_from(n).ok()).filter(|&n| n < size)
+    };
+    let Some(arena) = rva("rt_host.arena") else { return false };
+    let Some(window) = rva("rt_host.window").filter(|&n| n + 16 <= size) else { return false };
+    // SAFETY: the caller's.
+    let placed = unsafe {
+        entry(base, size, hash, "rt_host.alloc", bvh_alloc as *const () as usize, &BVH_ALLOC)
+            && entry(base, size, hash, "rt_host.free", bvh_freed as *const () as usize, &BVH_FREE)
+            && entry(base, size, hash, "rt_host.pager_free", pager_freed as *const () as usize, &PAGER_FREE)
+    };
+    if placed {
+        victory_gpu::bvh::arena_at(base + arena, rva("rt_host.alloc_fail").map(|n| base + n));
+        victory_gpu::bvh::window_at(base + window);
+    }
+    placed
 }

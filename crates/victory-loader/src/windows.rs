@@ -130,6 +130,30 @@ fn title_hooks(loaded: &LoadedImage, prepared: &PreparedImage) {
         tracing::info!(applied, "title fence wait hook ({})", crate::fence_park::ENV);
         unapplied("fence_park", applied);
     }
+    if crate::pool_check::asked() {
+        // SAFETY: just mapped, and no title code has run.
+        let applied = unsafe { crate::pool_check::install(loaded.base(), &prepared.original_hash) };
+        if applied > 0 {
+            tracing::warn!(applied, id = "E-LOADER-POOL-CHECK-ON", "title allocator calls checked ({}): some CPU cost", crate::pool_check::ENV);
+        } else {
+            tracing::warn!(id = "E-LOADER-POOL-CHECK-OFF", "{} is on but nothing is checked: facts missing or bytes differ", crate::pool_check::ENV);
+        }
+    }
+    // SAFETY: just mapped, and no title code has run.
+    let streamed = unsafe { crate::hooks::streamed_final(loaded.base(), &prepared.original_hash) };
+    let final_asked = std::env::var_os(crate::hooks::STREAMED_FINAL_ENV).is_some_and(|v| v != "0");
+    if final_asked && (1..3).contains(&streamed) {
+        tracing::warn!(
+            applied = streamed,
+            id = "E-LOADER-HOOK-NOT-APPLIED",
+            feature = "streamed_final",
+            "only the streamed release hooks were installed; the placement hook is off and no ranges are final"
+        );
+    } else if streamed > 0 {
+        tracing::info!(applied = streamed, "title pager hooks ({} or VICTORY_STREAM_PAGER)", crate::hooks::STREAMED_FINAL_ENV);
+    } else if final_asked {
+        unapplied("streamed_final", 0);
+    }
     // SAFETY: just mapped, and no title code has run.
     let ring = unsafe { crate::hooks::native_ring(loaded.base(), &prepared.original_hash) };
     if ring > 0 {
@@ -502,6 +526,7 @@ impl LoadedImage {
     pub unsafe fn spawn_main(
         self: Arc<Self>,
         dlls: Vec<(String, LoadedImage)>,
+        first: fn(),
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
         if self.info.entry_rva == 0 {
             bail!("image has no entry point");
@@ -513,6 +538,7 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                first();
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;

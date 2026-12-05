@@ -1,12 +1,13 @@
 //! `VICTORY_CB_ALIGN256=1` or `=2` (off without it, read once by the launcher that
 //! calls [`apply`] or [`apply_allocator`]): the title's constant blocks start on 256
-//! bytes, not 16. `1` changes the seven callers that name 16; `2` changes the
-//! allocator itself, so that every request for 16 (the callers of `1`, those that
-//! reach it through a method table, the second queue's) gets 256.
+//! bytes, not 16. `1` changes the callers that name 16 (those the title's facts
+//! list, on both of the contexts' chunks); `2` changes the bump function they all
+//! end in, so that every request for 16 (the callers of `1`, those that reach it
+//! through a method table, the second queue's) gets 256.
 //!
 //! The title copies each draw's constants into a bump allocator that hands out
 //! memory from the top of a chunk downwards, rounding the start down to the
-//! alignment the caller asks for. Seven callers ask for 16, with an immediate
+//! alignment the caller asks for. Its callers ask for 16, with an immediate
 //! (`mov r8d, imm32` before the call). A constant buffer view of the host needs
 //! 256, so a constant block that is the title's own bytes could not be read
 //! where it lies (`VICTORY_TABLES_INPLACE`); with 256 asked, it can.

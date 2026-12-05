@@ -41,14 +41,38 @@ impl Lower<'_> {
     /// declares the position only when its packet enables the position VGPRs (input address
     /// bits 8-11), and one that enables POS_FIXED_PT alone (`SPI_PS_INPUT_ADDR` 0x8002 in the
     /// logs) would find no row to read: the console's rasteriser hands the integer position
-    /// over without a row, and the host needs the system value declared. The row follows the
-    /// others, as the vertex and instance ids' do; the mode is the one `emit` gives a position
-    /// (centroid, with a conservative depth output, as there).
+    /// over without a row, and the host needs the system value declared. In pieces signatures,
+    /// `SV_Position` sits right after regular parameter rows (`0..params`), before
+    /// `SV_IsFrontFace` (`params + 1`) and 16-bit packed second rows (`TEXCOORD 32+p`, placed
+    /// at `params + FP16_ROW_GAP + rank`); placing it after those later rows caused a register
+    /// mismatch against the vertex stage's `OSG1`. The mode is the one `emit` gives a
+    /// position (centroid, with a conservative depth output, as there).
     fn declare_position(&mut self) {
         if self.s.inputs.iter().any(|e| e.kind == 3) {
             return;
         }
-        let row = self.s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+        // `SV_IsFrontFace` (`kind == 13`) sits at `params + 1` in pieces containers;
+        // otherwise take the slot after all pre-position inputs (excluding `TEXCOORD 32+`,
+        // which are 16-bit second rows placed after `FP16_ROW_GAP`).
+        let front_face_prev = self
+            .s
+            .inputs
+            .iter()
+            .find(|e| e.kind == 13)
+            .and_then(|e| e.row)
+            .and_then(|r| r.checked_sub(1));
+        let row = front_face_prev.unwrap_or_else(|| {
+            self.s
+                .inputs
+                .iter()
+                .filter(|e| {
+                    e.kind != 13 && !(e.kind == 0 && e.name == "TEXCOORD" && e.index >= 32)
+                })
+                .filter_map(|e| e.row)
+                .map(|r| r + 1)
+                .max()
+                .unwrap_or(0)
+        });
         let conservative = self.s.outputs.iter().any(|e| matches!(e.kind, 18 | 19));
         self.s.inputs.push(SigElement {
             name: "SV_Position".into(),

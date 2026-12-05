@@ -91,6 +91,7 @@
 
 mod bitcode;
 mod container;
+mod counted;
 #[cfg(all(test, windows))]
 mod compute_lod_tests;
 #[cfg(all(test, windows))]
@@ -109,9 +110,13 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+// (No translated program uses it yet: its caller is its test.)
+#[cfg_attr(not(test), allow(dead_code))]
 mod rect;
 mod sampler;
 mod shader;
+/// Host ray queries in place of listed structure walks (`VICTORY_RT_HOST=1`).
+pub mod sites;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -950,6 +955,13 @@ pub fn lane_exit() -> (u8, u64) {
     (lower::loop_lane_exit_mode(), lower::LANE_EXIT_APPLIED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Loops left without the hang guard (`VICTORY_COUNTED_LOOPS`) and legacy multiplies left without the zero guard
+/// (`VICTORY_SELF_MUL`) by the programs translated in this process so far.
+pub fn guards_left_off() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (lower::COUNTED_APPLIED.load(Relaxed), lower::SELF_MUL_APPLIED.load(Relaxed))
+}
+
 /// `VICTORY_STORE_MARKS_TYPED=1` (with the switch above): stores through typed buffer views
 /// (`buffer_store_format_*`) are marked too, by the element size the host gives
 /// ([`USER_MARK_ELEMENT`]); without it a program with one is left unmarked, as before. Off by
@@ -1060,13 +1072,26 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     };
     let native = programs.swap_remove(at);
     let p = crate::spill::build(&native)?;
+    // Host ray queries in place of listed structure walks ([`sites`], `VICTORY_RT_HOST=1`);
+    // with its walks if that form does not translate.
+    if let Some(q) = sites::substituted(container, &native, &p) {
+        match translate_built(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => sites::note(sites::hash(container), &format!("translated with its walks: {e}")),
+        }
+    }
+    translate_built(&c, &native, &p)
+}
+
+/// The stages of [`translate`] on the program built.
+fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let st = structure::structure(p);
+    let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, p, &st, &io, &res)
 }
 
 /// Runs `f` as on a host whose widest wave has `lanes` lanes, on this
@@ -1623,9 +1648,12 @@ fn wide_kernels() -> &'static [([u8; 16], u32)] {
 }
 
 /// What the translation takes from the title's facts, for the key of cached translations: the
-/// `emit.wide_kernels` list joined, empty without it.
+/// `emit.wide_kernels` list joined, empty without it, and with `VICTORY_SHADER_PATCH=1` the code
+/// rules ([`crate::patch`]).
 pub fn title_key() -> String {
-    victory_core::title::list("emit.wide_kernels").join(",")
+    let mut key = victory_core::title::list("emit.wide_kernels").join(",");
+    key.push_str(&crate::patch::key());
+    key
 }
 
 /// Whether `c` is one of [`wide_kernels`], in a thread group of the size listed there.

@@ -6,7 +6,7 @@
 //! is over the target by more than a tenth ([`target_us`] and [`OVER`]: a
 //! sixtieth of a second, or the cap's interval when it is longer) is a bad one.
 //! A run of bad windows with the same cause is one line, said when it ends:
-//! when it began, how long, the worst p50/p95/max, and what held the frame
+//! when it began, how long, the worst p50/p95/p99/max, and what held the frame
 //! (pipelines the draws waited for, by name; paging; the phases the threads
 //! were seen in, from the freeze watchdog's sampling). Nothing is said of a
 //! window that meets the target, and none of a loading screen or a menu (fewer
@@ -50,6 +50,8 @@ const TIMES_EVERY_US: u64 = 5_000_000;
 /// last present, window and lines were.
 struct Count {
     times: Vec<u64>,
+    /// QPC samples at the end of each interval, only for the opt-in trace.
+    qpc_ticks: Vec<u64>,
     frames: u64,
     last_present: u64,
     since: u64,
@@ -65,6 +67,22 @@ fn switches_once() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         let names = [
+            // Capture the settings inherited from the player's saved panel.
+            // These are requests; the DLSS/FG initialization lines report
+            // separately whether the GPU actually accepted them.
+            "VICTORY_CONSOLE",
+            "VICTORY_NATIVE_1440P",
+            "VICTORY_DISPLAY_WIDE",
+            "VICTORY_DLSS",
+            "VICTORY_DLSS_MODE",
+            "VICTORY_DLSS_PRESET",
+            "VICTORY_REFLEX",
+            "VICTORY_LOD_SCALE",
+            "VICTORY_FRAME_INTERVAL_MS",
+            "VICTORY_FRAMEGEN",
+            "VICTORY_FRAMEGEN_X",
+            "VICTORY_FRAME_GEN",
+            "VICTORY_FRAME_GEN_FRAMES",
             "VICTORY_NATIVE_R2",
             "VICTORY_NATIVE_RING",
             "VICTORY_ASYNC_COMPUTE",
@@ -96,18 +114,23 @@ struct Lines {
     rate: Option<(f64, f64)>,
     /// Each frame's time since the last line, in microseconds.
     times: Option<Vec<u64>>,
+    /// The matching presentation boundary for each frame time (QPC ticks).
+    qpc_ticks: Option<Vec<u64>>,
 }
 
 impl Count {
     const fn new() -> Self {
-        Count { times: Vec::new(), frames: 0, last_present: 0, since: 0, last_rate: 0, last_times: 0 }
+        Count { times: Vec::new(), qpc_ticks: Vec::new(), frames: 0, last_present: 0, since: 0, last_rate: 0, last_times: 0 }
     }
 
     /// A frame presented at `now` (microseconds).
-    fn presented(&mut self, now: u64) -> Lines {
+    fn presented(&mut self, now: u64, qpc: Option<u64>) -> Lines {
         let mut lines = Lines::default();
         if self.last_present > 0 {
             self.times.push(now.saturating_sub(self.last_present));
+            if let Some(qpc) = qpc {
+                self.qpc_ticks.push(qpc);
+            }
             self.frames += 1;
         }
         self.last_present = now;
@@ -125,6 +148,9 @@ impl Count {
         }
         if now >= self.last_times + TIMES_EVERY_US {
             lines.times = Some(std::mem::take(&mut self.times));
+            if !self.qpc_ticks.is_empty() {
+                lines.qpc_ticks = Some(std::mem::take(&mut self.qpc_ticks));
+            }
             self.last_times = now;
         }
         lines
@@ -155,6 +181,38 @@ fn on() -> bool {
     crate::toggled_off!("VICTORY_FRAME_TIMES")
 }
 
+/// `VICTORY_FRAME_QPC=1` (off by default, release only): record the actual QPC tick of
+/// every call to `presented`, then write one batch beside its five-second frame-times
+/// line. The tick marks the CPU's presentation boundary, not display scanout or GPU
+/// completion. QPC permits alignment with DXGI ETW without interpolating a frame's time.
+/// No file write or extra lock happens at each present. The additional Vec
+/// stores eight bytes per interval and can occasionally grow under Count's
+/// existing lock; that overhead must be measured before comparing release p99.
+#[cfg(not(feature = "diagnostics"))]
+fn frame_qpc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FRAME_QPC").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn qpc_now() -> u64 {
+    let mut ticks = 0i64;
+    // SAFETY: QueryPerformanceCounter receives a valid writable pointer.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut ticks) };
+    ticks as u64
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn qpc_hz() -> u64 {
+    static HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HZ.get_or_init(|| {
+        let mut hz = 0i64;
+        // SAFETY: QueryPerformanceFrequency receives a valid writable pointer.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut hz) };
+        hz.max(1) as u64
+    })
+}
+
 /// `VICTORY_PRESENT_LOG=<file>` (`ab` builds): the performance counter at each present, eight
 /// bytes each, for a sampler of stacks outside to tell long frames' samples from the others'.
 #[cfg(all(feature = "ab", not(feature = "diagnostics")))]
@@ -182,6 +240,10 @@ pub(crate) fn presented() {
     let verbose = on();
     let now = crate::host::now_us();
     #[cfg(not(feature = "diagnostics"))]
+    let qpc = (verbose && frame_qpc()).then(qpc_now);
+    #[cfg(feature = "diagnostics")]
+    let qpc = None;
+    #[cfg(not(feature = "diagnostics"))]
     let mut presents = 0;
     #[cfg(not(feature = "diagnostics"))]
     if verbose {
@@ -189,7 +251,7 @@ pub(crate) fn presented() {
         present_log();
         presents = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     }
-    let lines = COUNT.lock().unwrap_or_else(|e| e.into_inner()).presented(now);
+    let lines = COUNT.lock().unwrap_or_else(|e| e.into_inner()).presented(now, qpc);
     #[cfg(not(feature = "diagnostics"))]
     if verbose && let Some((fps, ms)) = lines.rate {
         let drawn = crate::draw::drawn();
@@ -207,6 +269,7 @@ pub(crate) fn presented() {
             target: "victory_gpu::frames",
             "{fps:.1} fps, {ms:.1} ms/frame (release), {draws:.0} draws/frame, {dropped:.1} dropped, {making} pipelines being made"
         );
+        crate::draw::drop_reasons_line(window);
         crate::frame::pace_report();
         switches_once();
         // The stats lines of the switches, which the diagnostics build writes from `host::Meter` and a release
@@ -236,6 +299,40 @@ pub(crate) fn presented() {
         if verbose {
             let ms: Vec<String> = times.iter().map(|&us| format!("{:.1}", us as f64 / 1e3)).collect();
             tracing::info!(target: "victory_gpu::frames", "frame times, ms: {}", ms.join(" "));
+            // Counts of real submitted presents and the SDK's reported FG
+            // presentation output are different clocks. These cumulative
+            // counts let offline reports subtract successive batches without
+            // treating generated frames as rendered frames or scanout events.
+            let (fg_on, fg_shown) = crate::streamline::presentation_totals();
+            tracing::info!(
+                target: "victory_gpu::frames",
+                "rendered present intervals in batch: {}; FG-on base presents since start: {fg_on}; SDK-reported frames presented with FG since start: {fg_shown} (not measured display scanouts)",
+                times.len()
+            );
+            if let Some(ticks) = lines.qpc_ticks {
+                // A dynamic on/off of FRAME_TIMES while QPC is enabled can
+                // leave a partial batch: do not export an incorrectly aligned
+                // tick sequence or panic in a measurement build.
+                if times.len() == ticks.len() {
+                    let ticks = ticks.iter().map(u64::to_string).collect::<Vec<_>>();
+                    tracing::info!(target: "victory_gpu::frames", "frame ends, qpc hz={}: {}", qpc_hz(), ticks.join(" "));
+                    // One wall-clock/QPC bracket per batch gives a bounded UTC
+                    // projection for paging.csv. The actual presentation timestamps
+                    // above are still QPC ticks; UTC is only an estimate because the
+                    // system clock is read somewhere between these two QPC reads.
+                    // This is never done per frame, or while Count's lock is held.
+                    let lo = qpc_now();
+                    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                    let hi = qpc_now();
+                    if let Ok(epoch) = epoch {
+                        tracing::info!(
+                            target: "victory_gpu::frames",
+                            "frame qpc utc anchor: unix_ns={} qpc_lo={lo} qpc_hi={hi} hz={}",
+                            epoch.as_nanos(), qpc_hz()
+                        );
+                    }
+                }
+            }
         }
         window(times, now);
     }
@@ -243,13 +340,13 @@ pub(crate) fn presented() {
 
 // --- the perf-drop line -----------------------------------------------------
 
-/// p50, p95 and max of frame times (microseconds), in milliseconds; none for no frames.
-fn percentiles(times: &[u64]) -> Option<[f64; 3]> {
+/// p50, p95, p99 and max of frame times (microseconds), in milliseconds; none for no frames.
+fn percentiles(times: &[u64]) -> Option<[f64; 4]> {
     let mut sorted = times.to_vec();
     sorted.sort_unstable();
     let last = sorted.len().checked_sub(1)?;
     let at = |p: usize| sorted[(last * p / 100).min(last)] as f64 / 1e3;
-    Some([at(50), at(95), sorted[last] as f64 / 1e3])
+    Some([at(50), at(95), at(99), sorted[last] as f64 / 1e3])
 }
 
 /// One window, judged.
@@ -257,8 +354,8 @@ struct Judged {
     /// Seconds since the start at the window's start, and its length in microseconds.
     at_s: u64,
     len_us: u64,
-    /// p50, p95 and max, in milliseconds.
-    ms: [f64; 3],
+    /// p50, p95, p99 and max, in milliseconds.
+    ms: [f64; 4],
     /// What held the frame: a short key to fold runs by, and the details.
     cause: String,
     detail: String,
@@ -269,7 +366,7 @@ struct Run {
     at_s: u64,
     windows: u32,
     len_us: u64,
-    worst: [f64; 3],
+    worst: [f64; 4],
     cause: String,
     /// The details of the worst window.
     detail: String,
@@ -311,13 +408,14 @@ static PERF: Mutex<Perf> = Mutex::new(Perf { prev: None, run: None, windows: 0, 
 impl Run {
     fn text(&self, target_ms: f64) -> String {
         format!(
-            "perf drop: at={}s for={:.0}s windows={} target={target_ms:.1}ms p50={:.1}ms p95={:.1}ms max={:.1}ms cause={} {}",
+            "perf drop: at={}s for={:.0}s windows={} target={target_ms:.1}ms p50={:.1}ms p95={:.1}ms p99={:.1}ms max={:.1}ms cause={} {}",
             self.at_s,
             self.len_us as f64 / 1e6,
             self.windows,
             self.worst[0],
             self.worst[1],
             self.worst[2],
+            self.worst[3],
             self.cause,
             self.detail,
         )
@@ -366,6 +464,7 @@ fn window(times: Vec<u64>, now: u64) {
     let prev = perf.prev.replace((now, draws, crate::freeze::paging_mark()));
     // What the freeze watchdog saw is emptied every window, bad or not.
     let phases = crate::freeze::take_phases();
+    let slow_list = crate::list::thin::take_slowest();
     let Some((at, drawn_before, mark)) = prev else { return };
     let Some(ms) = percentiles(&times) else { return };
     let per_frame = draws.saturating_sub(drawn_before) as f64 / times.len() as f64;
@@ -384,18 +483,34 @@ fn window(times: Vec<u64>, now: u64) {
                 "pipeline".to_string()
             } else if paging.as_ref().is_some_and(|p| p.1) {
                 "paging".to_string()
-            } else if let Some((name, _)) = phases.first() {
+            } else if let Some((name, _, _)) = phases.first() {
                 format!("phase:{name}")
             } else {
                 "unattributed".to_string()
             };
-            let top: Vec<String> = phases.iter().take(3).map(|(n, ms)| format!("'{n}' {ms} ms")).collect();
+            let top: Vec<String> = phases
+                .iter()
+                .take(3)
+                .map(|(n, ms, max_ms)| {
+                    if *max_ms > 0 {
+                        format!("'{n}' {ms} ms (max {max_ms} ms)")
+                    } else {
+                        format!("'{n}' {ms} ms")
+                    }
+                })
+                .collect();
+            let slow_calls = crate::freeze::slow_in_window(now.saturating_sub(at), 3)
+                .map_or_else(String::new, |s| format!(" slow_calls=[{s}]"));
+            let slow_list_text = slow_list
+                .map_or_else(String::new, |s| format!(" slow_list=[{s}]"));
             #[cfg_attr(not(all(windows, feature = "diagnostics")), allow(unused_mut))]
             let mut detail = format!(
-                "pipelines=[{}] phases=[{}]{}",
+                "pipelines=[{}] phases=[{}]{}{}{}",
                 pipes.map_or_else(|| "none waited for".to_string(), |(ms, drops, text)| format!("waited {ms} ms, {drops} draws dropped: {text}")),
                 if top.is_empty() { "no thread was inside a named phase: the title's own CPU or the card".to_string() } else { top.join(", ") },
                 paging.map_or_else(String::new, |p| format!(" {}", p.0)),
+                slow_calls,
+                slow_list_text,
             );
             #[cfg(all(windows, feature = "diagnostics"))]
             if perf.recorded.is_none()
@@ -461,13 +576,13 @@ mod tests {
     use super::{Count, Judged, Perf, percentiles};
 
     fn bad(at_s: u64, p95: f64, cause: &str) -> Judged {
-        Judged { at_s, len_us: 5_000_000, ms: [p95 - 5.0, p95, p95 * 2.0], cause: cause.into(), detail: format!("d{at_s}") }
+        Judged { at_s, len_us: 5_000_000, ms: [p95 - 5.0, p95, p95 * 1.5, p95 * 2.0], cause: cause.into(), detail: format!("d{at_s}") }
     }
 
     #[test]
     fn percentiles_of_frame_times() {
         let times: Vec<u64> = (1..=100).map(|i| i * 1000).collect();
-        assert_eq!(percentiles(&times), Some([50.0, 95.0, 100.0]));
+        assert_eq!(percentiles(&times), Some([50.0, 95.0, 99.0, 100.0]));
         assert_eq!(percentiles(&[]), None);
     }
 
@@ -480,6 +595,7 @@ mod tests {
         let run = p.good().expect("the run ends with a good window");
         assert_eq!((run.at_s, run.windows, run.worst[1], run.detail.as_str()), (10, 3, 31.0, "d15"));
         assert!(run.text(16.7).contains("for=15s windows=3 target=16.7ms"), "{}", run.text(16.7));
+        assert!(run.text(16.7).contains("p95=31.0ms p99=46.5ms max=62.0ms"));
         assert!(p.good().is_none(), "a good window after a good one says nothing");
         assert_eq!(p.worst, Some((31.0, 15)));
     }
@@ -500,7 +616,7 @@ mod tests {
         (0..seconds * 30)
             .filter_map(|i| {
                 let now = 1_000_000 + i * frame;
-                c.presented(now).rate.map(|(fps, _)| (now, fps))
+                c.presented(now, None).rate.map(|(fps, _)| (now, fps))
             })
             .collect()
     }
@@ -524,12 +640,12 @@ mod tests {
         // whose second was all at 10 fps, says 10.
         for _ in 0..150 {
             now += 33_333;
-            c.presented(now);
+            c.presented(now, None);
         }
         let mut rate = None;
         for _ in 0..70 {
             now += 100_000;
-            rate = c.presented(now).rate.or(rate);
+            rate = c.presented(now, None).rate.or(rate);
         }
         let (fps, _) = rate.expect("a frame-rate line");
         assert!((fps - 10.0).abs() < 1.5, "{fps}");
@@ -540,11 +656,46 @@ mod tests {
         let mut c = Count::new();
         let (mut all, mut lines, mut last) = (0, 0, 0);
         for i in 0..400u64 {
-            if let Some(times) = c.presented(1_000_000 + i * 33_333).times {
+            if let Some(times) = c.presented(1_000_000 + i * 33_333, None).times {
                 (all, lines, last) = (all + times.len(), lines + 1, i);
             }
         }
         // Frame `i` ends the `i`th frame time: none lost, none twice.
         assert_eq!((lines, all), (2, last as usize));
+    }
+
+    #[test]
+    fn opt_in_qpc_has_one_real_boundary_per_interval() {
+        let mut c = Count::new();
+        // The first present has no preceding interval, so its QPC is not exported.
+        let first = c.presented(1_000_000, Some(100));
+        assert!(first.times.is_none());
+        assert!(first.qpc_ticks.is_none());
+        let mut reported = None;
+        for i in 1..=205u64 {
+            let lines = c.presented(1_000_000 + 25_000 * i, Some(100 + 250 * i));
+            if lines.times.is_some() {
+                reported = Some(lines);
+                break;
+            }
+        }
+        let reported = reported.expect("five-second block");
+        let times = reported.times.expect("intervals");
+        let qpc = reported.qpc_ticks.expect("matching QPC samples");
+        assert_eq!(times.len(), 200);
+        assert!(times.iter().all(|&v| v == 25_000));
+        assert_eq!(qpc.len(), times.len());
+        assert_eq!(qpc.first(), Some(&350));
+        assert_eq!(qpc.last(), Some(&50_100));
+        assert!(qpc.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    #[test]
+    fn qpc_trace_off_keeps_only_original_interval_series() {
+        let mut c = Count::new();
+        c.presented(1_000_000, None);
+        let lines = c.presented(6_000_000, None);
+        assert_eq!(lines.times, Some(vec![5_000_000]));
+        assert_eq!(lines.qpc_ticks, None);
     }
 }

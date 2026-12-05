@@ -10,8 +10,8 @@
 //!    decommit on a view fails with error 87 and `MEM_RESET` on it leaves
 //!    the pages and the working set as they were, measured on this PC);
 //! 3. the address space by class, committed against resident (one 4 KiB page
-//!    in four asked of `QueryWorkingSetEx`), and the title's private
-//!    allocations that hold the most committed memory that is not resident.
+//!    in four asked of `QueryWorkingSetEx`), and private allocations below
+//!    1 TiB that hold the most committed memory that is not resident.
 //!
 //! Runs on a thread of its own, the first one a minute after the title's
 //! first physical pages. The tables are read under their own locks for the
@@ -199,8 +199,8 @@ fn address_space() {
     use windows_sys::Win32::System::ProcessStatus::{K32GetMappedFileNameW, K32QueryWorkingSetEx};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const NAMES: [&str; 8] = [
-        "title private (console addresses)",
-        "title views (mapped, console addresses)",
+        "private allocations below 1 TiB (owner not identified)",
+        "mapped views below 1 TiB (owner not identified)",
         "host private write-combined",
         "host private, allocations of 1 MiB and more",
         "host private, smaller",
@@ -208,7 +208,7 @@ fn address_space() {
         "host mapped, files",
         "programs and libraries",
     ];
-    /// Console addresses lie below this.
+    /// Address threshold for grouping; host allocations can also lie below it.
     const HOST: usize = 1 << 40;
     /// One page asked of the working set stands for this much.
     const STEP: usize = 16 << 10;
@@ -238,7 +238,7 @@ fn address_space() {
     let mut file_backed: HashMap<usize, bool> = HashMap::new();
     let mut committed = [0u64; 8];
     let mut resident = [0u64; 8];
-    // The title's private allocations: committed and resident bytes.
+    // Private allocations below the threshold: committed and resident bytes.
     let mut title: HashMap<usize, (u64, u64)> = HashMap::new();
     let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
     let mut stands: Vec<(usize, usize, u64)> = Vec::with_capacity(4096);
@@ -312,7 +312,7 @@ fn address_space() {
     let top: Vec<String> =
         by_gap.iter().take(6).map(|&(base, (c, r))| format!("{base:#x} {} MB committed, {} MB resident", c / MB, r / MB)).collect();
     tracing::info!(
-        "ram ledger, the title's private allocations: {} MB committed and not resident (commit charge, not memory; a page the system sent to the pagefile counts here too); the six largest gaps: {}",
+        "ram ledger, private allocations below 1 TiB (owner not identified): {} MB committed and not resident (commit charge, not memory; a page the system sent to the pagefile counts here too); the six largest gaps: {}",
         gap / MB,
         top.join("; ")
     );

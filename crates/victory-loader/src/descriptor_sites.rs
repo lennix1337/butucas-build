@@ -28,10 +28,9 @@
 use std::sync::OnceLock;
 use victory_core::title;
 
-/// The cells the stubs read, `#[repr(C)]` in `victory-gpu`: the heap's first
-/// byte, its length in bytes (0: none, nothing is marked), the map of slots
-/// (a byte each), the map of chunks (a byte for 128 slots).
-pub const MARKS_LEN: usize = 32;
+/// One pointer cell to an immutable heap snapshot, whose 32-byte layout
+/// holds start, length, slots and chunks. Old snapshots stay allocated.
+pub const MARKS_LEN: usize = 8;
 
 /// A store of the title's to hook: the window's offset in the image, the
 /// store's offset in the window and its length, and the window's bytes.
@@ -98,6 +97,10 @@ fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
     out.extend([0x52, 0x51]); // push rdx ; push rcx
     out.extend([0x48, 0xba]); // mov rdx, marks
     out.extend((marks as u64).to_le_bytes());
+    out.extend([0x48, 0x8b, 0x12]); // mov rdx, [rdx]: one immutable generation
+    out.extend([0x48, 0x85, 0xd2]); // test rdx, rdx
+    let inactive = out.len();
+    out.extend([0x74, 0]); // je past the marks (no adopted heap)
     out.extend([0x48, 0x2b, 0x02]); // sub rax, [rdx]
     out.extend([0x48, 0x3b, 0x42, 0x08]); // cmp rax, [rdx+8]
     out.extend([0x73, 0x18]); // jae past the marks
@@ -107,6 +110,7 @@ fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
     out.extend([0x48, 0xc1, 0xe8, 0x07]); // shr rax, 7: the chunk
     out.extend([0x48, 0x8b, 0x4a, 0x18]); // mov rcx, [rdx+24]
     out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
+    out[inactive + 1] = u8::try_from(out.len() - (inactive + 2)).ok()?;
     out.extend([0x59, 0x5a, 0x58]); // pop rcx ; pop rdx ; pop rax
     let back = crate::console_insn::jump(to + out.len(), at + store.len())?;
     out.extend(back);
@@ -274,8 +278,9 @@ mod tests {
                 let scratch = [0u8; 64];
                 let (mut slots, mut chunks) = (vec![0u8; 0x8000 / 32], vec![0u8; 0x8000 / 32 / 128]);
                 let marks = Box::new(Marks { start: heap as u64 + 0x2000, len: 0x8000, slots: slots.as_mut_ptr(), chunks: chunks.as_mut_ptr() });
+                let published = std::sync::atomic::AtomicPtr::new(std::ptr::from_ref(&*marks).cast_mut());
                 let mine = [Site { window: 0x1100, ..*site }];
-                assert_eq!(apply(place, 0x10000, &raw const *marks as usize, &mine), [Hooked::Done]);
+                assert_eq!(apply(place, 0x10000, std::ptr::from_ref(&published) as usize, &mine), [Hooked::Done]);
                 assert_eq!(*((place + 0x1100 + site.store) as *const u8), 0xe9);
                 let (plain, hooked): (F, F) = (std::mem::transmute::<usize, F>(plain), std::mem::transmute::<usize, F>(hooked));
                 let record: [u8; 32] = std::array::from_fn(|k| k as u8 ^ 0x5a);
@@ -290,6 +295,34 @@ mod tests {
                 assert_eq!(slots[slot], 1);
                 assert_eq!(slots.iter().filter(|&&b| b != 0).count(), 1);
                 assert_eq!(chunks[slot / 128], 1);
+                published.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+                slots.fill(0);
+                chunks.fill(0);
+                hooked(0x20, table, record.as_ptr(), scratch.as_ptr().cast_mut());
+                assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
+                published.store(std::ptr::from_ref(&*marks).cast_mut(), std::sync::atomic::Ordering::Release);
+                // Re-adopt a smaller heap while the same native stub runs.
+                // The old generation's bound must never combine with the new
+                // generation's one-byte slot map.
+                let mut small_slots = [0u8; 1];
+                let mut small_chunks = [0u8; 1];
+                let smaller = Marks { start: marks.start, len: 32, slots: small_slots.as_mut_ptr(), chunks: small_chunks.as_mut_ptr() };
+                let old_ptr = std::ptr::from_ref(&*marks).cast_mut() as usize;
+                let new_ptr = std::ptr::from_ref(&smaller).cast_mut() as usize;
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        for i in 0..4000 {
+                            let next = if i % 2 == 0 { new_ptr } else { old_ptr };
+                            published.store(next as *mut Marks, std::sync::atomic::Ordering::Release);
+                        }
+                    });
+                    for _ in 0..4000 {
+                        hooked(0x60, table, record.as_ptr(), scratch.as_ptr().cast_mut());
+                    }
+                });
+                assert_eq!(small_slots[0], 0);
+                assert_eq!(small_chunks[0], 0);
+                published.store(old_ptr as *mut Marks, std::sync::atomic::Ordering::Release);
                 // Before the heap: stored, not marked.
                 slots.fill(0);
                 chunks.fill(0);

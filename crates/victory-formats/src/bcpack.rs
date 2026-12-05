@@ -25,6 +25,10 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// This decoder's source: with its tables, what decides its output. The storage module's store of
+/// decoded results is valid only for the decoder that filled it.
+pub const SOURCE: &[u8] = include_bytes!("bcpack.rs");
+
 const MODELS: usize = 128;
 const BUCKETS: usize = 9;
 const HISTORY: usize = 256;

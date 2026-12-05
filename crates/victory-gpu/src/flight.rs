@@ -172,19 +172,19 @@ unsafe impl Send for Ring {}
 unsafe impl Sync for Ring {}
 
 impl Ring {
-    fn make(tid: u32, name: String) -> &'static Ring {
+    fn make(tid: u32, name: String) -> Box<Ring> {
         let layout = std::alloc::Layout::array::<Ev>(RING_LEN).expect("a small array");
         // SAFETY: not of no size; zeroed events are valid ones (t0 0: empty).
         let buf = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Ev>();
         assert!(!buf.is_null(), "no memory for a flight ring");
-        Box::leak(Box::new(Ring {
+        Box::new(Ring {
             buf,
             head: AtomicU64::new(0),
             tid: AtomicU32::new(tid),
             short: AtomicU64::new(0),
             live: AtomicBool::new(true),
             name: Mutex::new(name),
-        }))
+        })
     }
 
     #[inline(always)]
@@ -241,6 +241,15 @@ impl Ring {
     }
 }
 
+impl Drop for Ring {
+    fn drop(&mut self) {
+        let layout = std::alloc::Layout::array::<Ev>(RING_LEN).expect("a small array");
+        // SAFETY: make allocated this buffer with the same layout. Published
+        // rings stay alive for their thread and dump readers; only unshared rings drop.
+        unsafe { std::alloc::dealloc(self.buf.cast(), layout) };
+    }
+}
+
 static RINGS: [AtomicPtr<Ring>; MAX_RINGS] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_RINGS];
 
@@ -274,20 +283,17 @@ fn register(mine: &Mine) -> *const Ring {
     for slot in &RINGS {
         let p = slot.load(Acquire);
         if p.is_null() {
-            let ring = Ring::make(tid, name.clone());
+            let ring = Box::into_raw(Ring::make(tid, name.clone()));
             if slot
-                .compare_exchange(
-                    std::ptr::null_mut(),
-                    std::ptr::from_ref(ring).cast_mut(),
-                    Release,
-                    Acquire,
-                )
+                .compare_exchange(std::ptr::null_mut(), ring, Release, Acquire)
                 .is_ok()
             {
                 mine.ring.set(ring);
                 return ring;
             }
-            // Another thread took the slot; the ring made is let be (rare, 1 MiB of address space).
+            // SAFETY: the failed CAS did not publish this Box::into_raw pointer;
+            // no recorder or dump can read it. Drop frees its 1 MiB PC buffer too.
+            unsafe { drop(Box::from_raw(ring)) };
             continue;
         }
         // SAFETY: rings are never freed.
@@ -467,10 +473,10 @@ const CARD_NAME: [&str; 2] = [
 
 fn card_ring(compute: bool) -> &'static Ring {
     CARD_MADE[usize::from(compute)].get_or_init(|| {
-        Ring::make(
+        Box::leak(Ring::make(
             CARD_TID[usize::from(compute)],
             CARD_NAME[usize::from(compute)].to_owned(),
-        )
+        ))
     })
 }
 
@@ -546,19 +552,24 @@ pub(crate) fn card(kind: u8, from: Option<u64>, to: u64, slot: u64) {
         return;
     }
     let compute = kind == K_COMPUTE;
+    // With `VICTORY_ASYNC_COMPUTE` off, title compute lists still execute on
+    // the direct queue; keeping `CARD_LAST_END` updated prevents the next
+    // direct submission (`our sends`) from absorbing the compute submission's
+    // GPU duration.
+    let on_compute_queue = compute && crate::host::async_compute::tracking();
     let t1 = from_qpc(to);
     // The start: the stamp ahead if there is one, else the moment the lists were sent or the end of the
     // submission before, whichever is later (the card runs a queue's work in order).
     let sent = SENT[slot as usize % SENT.len()].load(Relaxed);
     let last = CARD_LAST_END.load(Relaxed);
     let t0 = from
-        .map_or_else(|| if compute { sent } else { sent.max(last) }, from_qpc)
+        .map_or_else(|| if on_compute_queue { sent } else { sent.max(last) }, from_qpc)
         .min(t1);
     let dt = t1.saturating_sub(t0);
     CARD_TICKS[usize::from(kind).min(KINDS - 1)].fetch_add(dt, Relaxed);
     CARD_SUBS.fetch_add(1, Relaxed);
     CARD_LONGEST.fetch_max(dt, Relaxed);
-    if !compute {
+    if !on_compute_queue {
         CARD_LAST_END.store(t1, Relaxed);
         // (A gap over 25 ms is the frames between two stamped ones, not idle time.)
         if last != 0 && t0 > last && (t0 - last) as f64 / hz_cached() < 0.025 {
@@ -736,6 +747,8 @@ struct State {
     last_events: u64,
     last_submitted: u64,
     last_lane: u64,
+    last_counted: u64,
+    last_squares: u64,
     frames: u64,
     history: VecDeque<Sec>,
     presents: u64,
@@ -750,6 +763,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     last_events: 0,
     last_submitted: 0,
     last_lane: 0,
+    last_counted: 0,
+    last_squares: 0,
     frames: 0,
     history: VecDeque::new(),
     presents: 0,
@@ -925,6 +940,17 @@ pub(crate) fn presented() {
     if lane != st.last_lane {
         moved.push(("loop_lane_exit.loops", lane - st.last_lane, 0));
         st.last_lane = lane;
+    }
+    let (counted, squares) = victory_shader::emit::guards_left_off();
+    let seen = &mut *st;
+    for (name, now, last) in [
+        ("translator.counted_loops", counted, &mut seen.last_counted),
+        ("translator.self_muls", squares, &mut seen.last_squares),
+    ] {
+        if now != *last {
+            moved.push((name, now - *last, 0));
+            *last = now;
+        }
     }
     let card = if subs > 0.0 {
         format!(

@@ -242,6 +242,12 @@ pub(crate) struct Replay {
     /// (`VICTORY_NATIVE_DRAW`; 0: tables are slots).
     #[arg(long, default_value_t = 0)]
     index_tables: u32,
+    /// Show every shader-visible view heap an index buffer whose word k is k at this slot:
+    /// shaders made with `--retranslate --index-tables <slot>` (give them as `--shaders-b`)
+    /// then read the same views, so the picture must be the same and the time is the cost
+    /// of reading the index.
+    #[arg(long, default_value_t = 0)]
+    index_identity: u32,
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
@@ -325,6 +331,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             None => None,
         },
         one_submit: r.one_submit,
+        index_identity: r.index_identity,
         merge: !r.no_merge,
         wait_all: r.wait_all,
         wait_lists: r.wait_lists,

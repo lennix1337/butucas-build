@@ -120,7 +120,17 @@ For a constant buffer in a table (the common case, `VICTORY_PORT_CBV` off):
    e. Mirror the "make" list in parallel (`HostHeap::mirror(index, handle, false)`).
 3. Counters go to `SYNCED` and `SYNC_SPLIT` and are printed by `sync_line`.
 
+Renderer port 2 replaces the page scan only if all six known title store sites were patched. Missing facts or a partial
+installation leave the ordinary write-watch scan in charge. Its native stores load one immutable `(start, len, slots,
+chunks)` snapshot, even if the placed heap is released and replaced during a store. The imported `memcpy`/`memmove`
+wrappers mark every descriptor slot touched by their destination range, including partial writes and overwrites with
+non-view records; a periodic page check still catches writers not named by the hooks. If that check finds an actual
+unmarked view, subsequent frames ask the write watch every frame and inspect every pending changed page, even with
+`VICTORY_PORT_DESCRIPTORS_CHECK=0`. This is a correctness fallback and can cost more than the marked-slot path.
+
 ### 5.3 A draw's tables (list thread)
+
+With `VICTORY_TABLE_FILL=1` (off) the loader hooks the title's two table fillers, which note each table's layout record (`victory_core::table_fill`), and each table made afresh is compared with it (`table_fill.rs`, stats line `table fill census`). A census only: no table or picture changes.
 
 For each root table group of the draw's plan (`State::tables`):
 0. With `VICTORY_TABLES_INPLACE` a table with a CBV whose every constant can be read where it lies is not made afresh (`State::constants_inplace`, `constant_inplace`): the title's slot is made from its record (`HostHeap::mirror`, as a CBV of the host copy at the constant's address, or as the raw twin where the host has twins), the list refreshes the range (`shadow.refresh`) and notes it (`HostList::note_inplace`, `host/inplace_notes.rs`); the table goes through step 1's "other tables" path. Not in place (made afresh as before): a shader that picks slots by a computed number, a constant not on 256 bytes of its copy (no twins), not in title memory in place or a card copy, written over by the list before the draw. Counts: the `tables kept in place` line.
@@ -163,7 +173,7 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 | VICTORY_HEAP_WATCH_ASK | not set (off), needs HEAP_WATCH | `sync_heaps` asks the watch only to the page that holds the last slot with a host counterpart | toggled_off |
 | VICTORY_SYNC_FINE | not set (off) | 2 pages / 64 records a job, not 8 / 256 | once, ab-pickable |
 | VICTORY_HEAPS_ON_CARD | 1 | the card waits for the round on a fence; the submitting thread goes on | toggled_off |
-| VICTORY_PORT_DESCRIPTORS (+_CHECK, _EVERY) | not set (off) | renderer port 2: marked slots instead of changed pages; fallback looks at 16 pages every 8 frames | once |
+| VICTORY_PORT_DESCRIPTORS (+_CHECK, _EVERY) | not set (off) | renderer port 2: marked slots if all six stores are patched, else normal page scan; fallback checks 16 pages every 8 frames | once |
 | VICTORY_PORT_JOURNAL | 1 | renderer port 7: the round a submission needs is known (`round_after_now`) | toggled |
 | VICTORY_VIEW_INLINE | not set (on) | constant and placed views named whole in the record | once |
 | VICTORY_OWNERLESS_VIEWS | not set (2^20) | cap of entries without a resource; 0 keeps all | once |
@@ -202,7 +212,7 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 | VICTORY_SCRATCH_BAR_MB | 1024 | MB of scratch in card memory the CPU maps; 0 none | once |
 | VICTORY_SPARE_CHUNKS_WIDE | 1 | keep 512 MiB of spare chunks, not 128 | asked_for |
 | VICTORY_TABLES_INPLACE (+_CENSUS) | not set (off) | a table with constant buffers is the title's own, like one without: each constant buffer's view is made in the title's slot (the card reads the host copy where the bytes lie), the draw brings the range up to date; only where every constant lies in title memory in place or in a copy in the card's memory and, on a host without raw twins (this PC: views capped at 1,000,000), on 256 bytes. A write of the list over a noted constant after its draw has the recording translated anew without the switch (`list/thin.rs`, needs `THIN_VERIFY`). `_CENSUS=1`: the stats line without the switch, with the title's constant views by alignment | toggled_off; asked_for |
-| VICTORY_CB_ALIGN256 | not set (off; read once by the launcher program, `apps/victory/src/run.rs`) | the loader changes the title's seven constant block allocations to ask 256 bytes of alignment, not 16 (`victory_loader::cb_align`; sites are facts in the title folder), so a constant lies on 256 in its host copy and `VICTORY_TABLES_INPLACE` can keep its table; the padding (about 640 KB a frame) comes from the title's chunks | the stats line of `VICTORY_TABLES_INPLACE` (`on 256 bytes`, `not on 256 bytes`) |
+| VICTORY_CB_ALIGN256 | not set (off; read once by the launcher program, `apps/victory/src/run.rs`) | the loader changes the title's constant block allocations that name 16 (ten with `=1`, three of them on the contexts' second chunk, same bump function) to ask 256 bytes of alignment, not 16 (`victory_loader::cb_align`; sites are facts in the title folder), so a constant lies on 256 in its host copy and `VICTORY_TABLES_INPLACE` can keep its table; the padding (about 640 KB a frame) comes from the title's chunks | the stats line of `VICTORY_TABLES_INPLACE` (`on 256 bytes`, `not on 256 bytes`) |
 | VICTORY_PORT_CBV (+_PLACE, _CARD) | not set (off) | renderer port 5: shaders read constants as raw bytes; table CBVs of title memory read in place / in the card copy | once; PLACE and CARD toggled |
 | VICTORY_PORT_CONSTANTS | 0 | renderer port 1: the title's constants heap in place | once |
 | VICTORY_CARD_STEPS | 2 | 1: constant fills on the card; 2: and buffer copies | once |
@@ -229,6 +239,7 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 - A record read at translation is not final until the title has submitted the list. `VICTORY_THIN_VERIFY` reads the records again at the submission and translates anew if one changed; a recording is done only after that (02, 05).
 - The records round of a submission must be complete before the lists that read its slots run. The submitting thread waits, or the queue waits on `ROUNDS_FENCE`. If signalling that fence fails the process aborts (`round_over`).
 - A record the title writes for a submission after it has submitted it is left to the next round (doc of `heap_sync_first`).
+- The title gives a view slot back with no fence and its pool hands the last freed out first, so a slot can be written anew while lists in the air name it. `VICTORY_SLOT_DEFER=1` (off, `title_races.rs`) holds the push back 3 frames and the submissions begun by then.
 - A table's constant bytes must be those the title had at the table's place among the list's writes, not those at the end of recording. `CBV_SNAPSHOTS` and `Deferred::written` enforce it; without it, bytes lay in scratch memory of the part before a cut that another list may own once that part has run (docs/findings.md, "The flicker and the frame, 30/11": six GPU cases failed before, pass now, `draw/cbv_tests.rs`).
 - The constant bytes are read when the fill runs at submission. The title's ring must not be overwritten before then. Port 5 states the same assumption for reading in place ("The title writes its constants into a ring it waits on its fences for").
 - Scratch chunks are pooled. A chunk given back must not be freed while a slot still shows it; that was a page fault in session n02 (doc of `constant_at`), and why `VICTORY_SLOT_HOLDS` exists.

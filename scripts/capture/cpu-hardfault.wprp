@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Short, elevated WPR capture of CPU stalls and physical disk-backed page faults.
+     Start with: wpr -start path\to\cpu-hardfault.wprp!Cpu -filemode
+     Stop with:  wpr -stop path\outside\the\repo\cpu-hardfault.etl
+     Use !CpuGpu only when GPU queue scheduling is needed: DxgKrnl is noisier,
+     and its events are not hardware shader timing stamps. Keep traces short.
+     Inherited from cpu.wprp: 256 kernel + 32 event buffers of 1 MiB each.
+     Traces can exceed 1 GiB and must never be written inside the source tree. -->
+<WindowsPerformanceRecorder Version="1.0" Author="victory">
+  <Profiles>
+    <SystemCollector Id="Victory_HardFault_Kernel" Name="NT Kernel Logger">
+      <BufferSize Value="1024"/>
+      <Buffers Value="256"/>
+    </SystemCollector>
+    <EventCollector Id="Victory_HardFault_Events" Name="Victory HardFault Events">
+      <BufferSize Value="1024"/>
+      <Buffers Value="32"/>
+    </EventCollector>
+    <SystemProvider Id="Victory_HardFault_Cpu">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="Loader"/>
+        <Keyword Value="SampledProfile"/>
+        <Keyword Value="CSwitch"/>
+        <Keyword Value="ReadyThread"/>
+        <Keyword Value="HardFaults"/>
+      </Keywords>
+      <Stacks>
+        <Stack Value="SampledProfile"/>
+        <Stack Value="CSwitch"/>
+        <Stack Value="ReadyThread"/>
+        <Stack Value="HardFault"/>
+      </Stacks>
+    </SystemProvider>
+    <EventProvider Id="Victory_HardFault_Dxgi" Name="CA11C036-0102-4A2D-A6AD-F03CFED5D3C9" Level="5"/>
+    <!-- DxgKrnl keywords present on Windows 11: Base (1), GPUScheduler
+         (0x8000), DxgKrnl (0x10000), HardwareSchedulingLog (0x4000000),
+         Present (0x8000000). Capture queue/present events without GPUVA,
+         resource, memory or driver debug verbosity. Optional, not a GPU timer. -->
+    <EventProvider Id="Victory_HardFault_DxgKrnl" Name="Microsoft-Windows-DxgKrnl" Level="5" NonPagedMemory="true">
+      <Keywords>
+        <Keyword Value="0x0C018001"/>
+      </Keywords>
+    </EventProvider>
+    <Profile Id="Cpu.Verbose.File" Name="Cpu" Description="CPU samples, waits, page-in faults and DXGI presents" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="Victory_HardFault_Kernel">
+          <SystemProviderId Value="Victory_HardFault_Cpu"/>
+        </SystemCollectorId>
+        <EventCollectorId Value="Victory_HardFault_Events">
+          <EventProviders>
+            <EventProviderId Value="Victory_HardFault_Dxgi"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+    <Profile Id="CpuGpu.Verbose.File" Name="CpuGpu" Description="CPU, hard faults, DXGI presents and DxgKrnl queue events" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="Victory_HardFault_Kernel">
+          <SystemProviderId Value="Victory_HardFault_Cpu"/>
+        </SystemCollectorId>
+        <EventCollectorId Value="Victory_HardFault_Events">
+          <EventProviders>
+            <EventProviderId Value="Victory_HardFault_Dxgi"/>
+            <EventProviderId Value="Victory_HardFault_DxgKrnl"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

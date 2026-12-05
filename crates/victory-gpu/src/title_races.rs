@@ -1,0 +1,231 @@
+//! Title-side orderings the console's timing hides and ours does not, closed by hooks on title
+//! functions. All are off unless their switch is exactly `1` (read once, at load), and all need places
+//! from the title folder (`victory_loader::title_detour`, installed by the launcher binary).
+//!
+//! `VICTORY_SLOT_DEFER=1`: the title gives a view slot back to its pool with a lock-free push, no fence
+//! and no frame count, and the pool is last in, first out. A slot freed while lists recorded before can
+//! still name it by index is handed out and written again at once; we write the host slot then, under
+//! those lists. The push waits until [`FRAMES`] frames have begun since the free and every submission
+//! started by then has finished. Nothing is written into the record meanwhile, so the host slot keeps
+//! showing what it showed. No bytes move.
+//!
+//! `VICTORY_RAIN_RANGE=1`: the rain collision depth map's view is copied for the render thread when the
+//! phase is prepared, but the height range that goes with it is read later by the height map's build,
+//! when the next tick may have written the next frame's. The range (8 bytes) is copied at the prepare
+//! and the build's two reads are pointed at the copy.
+//!
+//! `VICTORY_PHASE_WAIT=1`: the title builds its render phases once, creating its second batch of
+//! pipelines, and waits for them; our creations return at once, so the world starts with the host
+//! pipelines still being made and drops draws on a cold start (docs/bug-journal.md, "Indoor light").
+//! The title's thread is held there until none is queued, [`PHASE_CAP`] at most, with the title's
+//! watchdog fed.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+/// Frames that must have begun since a free before its submissions are counted: the title is at most
+/// two frames ahead of its submit thread, plus one.
+const FRAMES: u64 = 3;
+/// Slots held at most; past it the oldest go back early (counted).
+const LIMIT: usize = 65_536;
+/// Longest hold at the render phases.
+const PHASE_CAP: Duration = Duration::from_secs(120);
+
+pub fn slot_defer_on() -> bool {
+    std::env::var_os("VICTORY_SLOT_DEFER").is_some_and(|v| v == "1")
+}
+
+pub fn rain_range_on() -> bool {
+    std::env::var_os("VICTORY_RAIN_RANGE").is_some_and(|v| v == "1")
+}
+
+pub fn phase_wait_on() -> bool {
+    std::env::var_os("VICTORY_PHASE_WAIT").is_some_and(|v| v == "1")
+}
+
+struct Waiting {
+    slot: u64,
+    frame: u64,
+    /// Submissions started when [`FRAMES`] frames had begun since the free; none until then.
+    stamp: Option<u64>,
+}
+
+static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+/// The title's push as it was; 0 until the hook is placed.
+pub static SLOT_FREE: AtomicUsize = AtomicUsize::new(0);
+/// Since the last line: frees held, given back, given back early.
+static SLOTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Takes from `queue` the slots whose wait is over; the flag counts those taken early for `limit`.
+fn ripe(queue: &mut VecDeque<Waiting>, frame: u64, (started, finished): (u64, u64), limit: usize) -> (Vec<u64>, u64) {
+    // Oldest first, so frames and stamps rise along the queue.
+    for w in queue.iter_mut() {
+        if w.stamp.is_some() {
+            continue;
+        }
+        if frame < w.frame + FRAMES {
+            break;
+        }
+        w.stamp = Some(started);
+    }
+    let (mut ready, mut early) = (Vec::new(), 0);
+    while let Some(w) = queue.front() {
+        let done = w.stamp.is_some_and(|s| finished >= s);
+        if !done && queue.len() <= limit {
+            break;
+        }
+        early += u64::from(!done);
+        ready.push(w.slot);
+        queue.pop_front();
+    }
+    (ready, early)
+}
+
+/// Gives back the slots whose wait is over, on the calling thread.
+fn give_back() {
+    let push = SLOT_FREE.load(Relaxed);
+    if push == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    let (ready, early) = {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.is_empty() {
+            return;
+        }
+        ripe(&mut queue, frame, crate::host::submissions(), LIMIT)
+    };
+    SLOTS[1].fetch_add(ready.len() as u64, Relaxed);
+    SLOTS[2].fetch_add(early, Relaxed);
+    // SAFETY: the title's push as it was (one integer argument, a compare-and-exchange loop on the
+    // pool's list, any thread), for slots it freed and nothing has taken since.
+    let push: extern "system" fn(u64) = unsafe { std::mem::transmute(push) };
+    for slot in ready {
+        push(slot);
+    }
+}
+
+/// In place of the title's push of a freed view slot (its record's address). The title's thread.
+pub extern "system" fn slot_freed(slot: u64) {
+    SLOTS[0].fetch_add(1, Relaxed);
+    let frame = crate::frame::current();
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(Waiting { slot, frame, stamp: None });
+    give_back();
+}
+
+/// The rain phase's prepare as it was.
+pub static RAIN_PREPARE: AtomicUsize = AtomicUsize::new(0);
+/// Where in the phase object the top of the range lies (the bottom follows).
+static RANGE_AT: AtomicUsize = AtomicUsize::new(0);
+/// The range at the last prepare, the two floats' bits as the phase lays them out.
+static RANGE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static PHASE: AtomicUsize = AtomicUsize::new(0);
+/// Since the last line: reads by the build, and those at which the phase's own range had moved on.
+static RAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Before the rain hooks are placed.
+pub fn rain_range_at(offset: usize) {
+    RANGE_AT.store(offset, Relaxed);
+}
+
+/// The phase's two floats.
+///
+/// # Safety
+/// `phase` is the live rain phase object and [`RANGE_AT`] its range.
+unsafe fn live_range(phase: usize) -> [u32; 2] {
+    // SAFETY: the caller's; the tick may be writing them, and either value is a range it had.
+    unsafe { ((phase + RANGE_AT.load(Relaxed)) as *const [u32; 2]).read_unaligned() }
+}
+
+/// In place of the rain phase's prepare: the function, then the range that goes with the view it copied.
+pub extern "system" fn rain_prepared(phase: usize) -> u64 {
+    // SAFETY: the function as it was, one pointer argument; set before the hook was placed.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(RAIN_PREPARE.load(Relaxed)) };
+    let result = original(phase);
+    // SAFETY: the phase whose prepare just ran.
+    let pair = unsafe { live_range(phase) };
+    RANGE[0].store(pair[0], Relaxed);
+    RANGE[1].store(pair[1], Relaxed);
+    PHASE.store(phase, Relaxed);
+    result
+}
+
+/// In place of the build's two calls of the phase's getter: an address whose range is the copy. Only the
+/// two loads the title makes through it, top and bottom, may follow (the render thread).
+pub extern "system" fn rain_range_read() -> usize {
+    RAIN[0].fetch_add(1, Relaxed);
+    let phase = PHASE.load(Relaxed);
+    if phase != 0 {
+        // SAFETY: the phase object lives as long as the title's render phases.
+        let live = unsafe { live_range(phase) };
+        let moved = live != [RANGE[0].load(Relaxed), RANGE[1].load(Relaxed)];
+        RAIN[1].fetch_add(u64::from(moved), Relaxed);
+    }
+    (RANGE.as_ptr() as usize).wrapping_sub(RANGE_AT.load(Relaxed))
+}
+
+/// The render phase builder as it was.
+pub static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
+/// The title's watchdog heartbeat (an 8-byte value it compares for change); 0: not known.
+static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
+
+/// Before the render phase hook is placed.
+pub fn heartbeat_at(address: usize) {
+    HEARTBEAT.store(address, Relaxed);
+}
+
+/// In place of the title's builder of its render phases: the function, then the wait for the host
+/// pipelines. The title's thread.
+pub extern "system" fn phases_created() -> u64 {
+    // SAFETY: the function as it was, no argument; set before the hook was placed.
+    let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Relaxed)) };
+    let result = original();
+    let began = Instant::now();
+    let queued = crate::pipeline::queued();
+    let heartbeat = HEARTBEAT.load(Relaxed);
+    while crate::pipeline::queued() > 0 && began.elapsed() < PHASE_CAP {
+        crate::pipeline::hurry();
+        if heartbeat != 0 {
+            // SAFETY: the title's heartbeat, aligned, in its mapped data (checked at install); the
+            // title only stores times there and compares them.
+            unsafe { (*(heartbeat as *const AtomicU64)).fetch_add(1, Relaxed) };
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    tracing::info!(
+        queued,
+        left = crate::pipeline::queued(),
+        ms = began.elapsed().as_millis() as u64,
+        "title races: the render phases waited for the host pipelines (VICTORY_PHASE_WAIT)"
+    );
+    result
+}
+
+/// Once a frame (the frame wait's thread): the slots that can go back do, and every 600 frames a line.
+pub(crate) fn frame(frame: u64) {
+    give_back();
+    if !frame.is_multiple_of(600) {
+        return;
+    }
+    let slots: [u64; 3] = std::array::from_fn(|i| SLOTS[i].swap(0, Relaxed));
+    let rain: [u64; 2] = std::array::from_fn(|i| RAIN[i].swap(0, Relaxed));
+    if slots != [0; 3] {
+        tracing::info!(
+            held = slots[0],
+            given_back = slots[1],
+            early = slots[2],
+            waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            "title races: freed view slots in the last 600 frames (VICTORY_SLOT_DEFER; early expected 0)"
+        );
+    }
+    if rain[0] > 0 {
+        tracing::info!(
+            reads = rain[0],
+            moved = rain[1],
+            "title races: rain height range reads in the last 600 frames, and those the title's own range had moved on (VICTORY_RAIN_RANGE)"
+        );
+    }
+}
+

@@ -1357,8 +1357,8 @@ pub(crate) enum MissNote {
     Water,
     NotReady,
     /// A variant with the rays' image but no depth of the picture in its
-    /// tables: nothing to estimate from, the title's sky light stays (or is
-    /// bounded, [`MissNote::Bound`]).
+    /// tables: nothing to estimate from, the title's sky light stays.
+    /// A bounded dispatch is counted as [`MissNote::Bound`] instead.
     NoDepth,
     /// A dispatch whose reflected light was held to a multiple of the room's
     /// mean ([`Role::MissBound`]), of the layer (the miss program's first
@@ -1396,10 +1396,8 @@ pub(crate) fn note_miss(note: MissNote) {
             s.bounded.fetch_add(1, Relaxed);
         }
     }
-    // Each kind of note, the first time, once and at warn: a release build
-    // logs warn and above (`VICTORY_LOG`), which hides the periodic line
-    // below, and without this a log does not say whether the stand-in for
-    // reflections ran at all. Status, not a fault.
+    // startup and periodic outcomes are status at info. missing resources
+    // and pipeline failures have their own warnings at the failing call.
     static FIRST: AtomicU64 = AtomicU64::new(0);
     let bit = match note {
         MissNote::Ran(_) => 1,
@@ -1410,7 +1408,7 @@ pub(crate) fn note_miss(note: MissNote) {
     };
     if FIRST.fetch_or(bit, Relaxed) & bit == 0 {
         let Specular { share, sky } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0 });
-        tracing::warn!(
+        tracing::info!(
             ?note,
             share,
             sky,
@@ -1444,8 +1442,9 @@ pub(crate) fn note_miss(note: MissNote) {
         "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
          {} frames, {} dispatches of the miss program followed (surfaces: {}), each by an estimate along \
          the reflected direction put in right after it (before the screen-space resolve); {} of water or the alpha layer \
-         and {} before a frame's light was kept left as the title had them; {} of variants with no depth \
-         of the picture in their tables (of these, {} held to the room's mean light)",
+         and {} before a frame's light was kept or with another image left as the title had them; \
+         {} variants without the picture's depth left as the title wrote them; \
+         {} held to the room's mean light without reading depth",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
@@ -1503,11 +1502,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     if role == Role::Probes {
-        // At warn, once: a release log (`VICTORY_LOG=warn`) hides the info
-        // line above, and this says that the volume was found and followed.
+        // the volume was found and followed; this is status like the
+        // reflection outcomes, not a failure of the pass.
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| {
-            tracing::warn!(multiple = probes(), size = ?views.size, slices = views.slices, "stand-in status (not an error): the in-scatter volume of the gather-and-shade program for alpha is held to the light around (VICTORY_AMBIENT_PROBES)");
+            tracing::info!(multiple = probes(), size = ?views.size, slices = views.slices, "stand-in status (not an error): the in-scatter volume of the gather-and-shade program for alpha is held to the light around (VICTORY_AMBIENT_PROBES)");
         });
     }
     list.keep(&pass.cells);

@@ -176,7 +176,9 @@ VICTORY_WINDOW_TAILS=1
 VICTORY_INPLACE=0
 VICTORY_WINDOWS_BAR_MB=4096
 VICTORY_CARD_BUFFERS_MIN_KB=64
-VICTORY_CARD_BUFFERS_MB=1024
+# Series X buffers >= 64 KiB reach ~1,214 MiB: 1024 turned down 190 MiB (90 MiB shader-written -> 4.4 ms CPU snapshots in sxdiag);
+# 1536 covers them with ~320 MiB headroom without reserving extra texture space (card_room_kept caps at 1024 MiB; small_card caps at budget/12).
+VICTORY_CARD_BUFFERS_MB=1536
 # VICTORY_CARD_BUDGET_MB is not set here. Held to 6800 MB (d68a2bd) the card still had 9.1 GB in use, so every copy of a title buffer
 # was refused a place on the card (shadow::card_room_for: 704 turned down, 200 MB) and the passes that read them went over the bus:
 # the card's frame 28.4 ms (rt-p4, budget 10931) to 71.7 ms (out-base), one dispatch 0.16 to 22-39 ms. docs/findings.md has the runs.
@@ -304,8 +306,8 @@ VICTORY_STEPS_LEAN=1
 VICTORY_JOIN_QUEUES=1
 VICTORY_JOIN_LISTS=96
 VICTORY_TABLE_LEAN=1
-# The title's own level-of-detail distance at 0.3: 0.5 was -2.95 ms against 1; 0.3 takes 1.1 ms more off the card and 1.6 off the screen's p95 (lod03 against rsc-u0c, PresentMon), with no plant or pot more absent in the video (lod03vid). 1 gives its own distance back.
-VICTORY_LOD_SCALE=0.3
+# The title's own level-of-detail distance: the picture is never lowered to win time (0.3 was some 4 ms cheaper than 1; a player's choice in the panel).
+VICTORY_LOD_SCALE=1
 VICTORY_JOIN_READS=1
 # textures of 1 MiB or more looked at again every 60 frames past the schedule (9 were stale for 400 frames); not run in the game yet.
 VICTORY_RECHECK_LARGE=60
@@ -393,5 +395,20 @@ VICTORY_TARGETS_READY_CACHE=1
 VICTORY_INPUT_READY_CACHE=1
 # Cap empty blocks in PC-RAM pools (STAGING/STAGING_LASTING/MAPPED), release buffer refs from free dynamic descriptor slots, and drop D3D12 upload buffers of clean already-uploaded static textures after 2 s (memcut3-1204-1531 vs memcut-1204-1500: upload pool 1,843 -> 966 MB commit / 1,377 -> 539 MB RAM, PC pool 1,343 -> 512 MB, private WS 10.6 -> 9.0 GB, commit 21.2 -> 19.8 GB, 56.5 fps / 17.7 ms p50, 0 crashes, 0 freezes).
 VICTORY_POOL_SPARES_LEAN=1
+# DLSS second generation transformer (M): the picture over card time (E measured some -2.3 ms, sxopt1-1204-1612; a player's choice in the panel).
+VICTORY_DLSS_PRESET=m
 VICTORY_SWEEP_SLOT_BUFFERS=1
 VICTORY_STAGING_DROP_UPLOAD=1
+# Reduce >50 ms frame tail while spinning on Series X (spin60-tailfix4-1205-0118 vs spin60-native-1205-0014, quick 60 s controlled spin: >50 ms 114/1,799 -> 15/2,016 [-86.8%], p50 32.2 -> 29.4 ms, p95 51.7 -> 41.3 ms, p99 61.8 -> 48.4 ms, p99.9 88.1 -> 55.5 ms, 0 crashes).
+VICTORY_RESULTS_RING=1
+VICTORY_TEXTURE_FRAME_MS=4
+VICTORY_SWEEP_NO_SETTLE=1
+VICTORY_HEAP_PASS_CLAIM=1
+VICTORY_WRITTEN_SKIP_UNGUARDED=1
+VICTORY_HOLES_SHARED=1
+VICTORY_DSTORAGE_WORKERS=6
+# The title's mip streaming on our pager, geometry pieces and video planes on the card, larger title capacities, ported from CNF-Larp (smoke-A-base vs smoke-B-mem, one pair of 100 s runs, last 30 s: frame mean 36.0 -> 30.8 ms, peak working set 23.2 -> 20.8 GB, least free RAM 0.3 -> 1.4 GB, 0 crashes). Set any to 0 to take it out.
+VICTORY_STREAM_PAGER=1
+VICTORY_PIECES=1
+VICTORY_VIDEO_PLANES=1
+VICTORY_CAPACITIES=1

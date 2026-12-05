@@ -26,6 +26,10 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// Host ray queries in place of structure walks (`emit::sites`), a child module likewise.
+#[path = "rayquery.rs"]
+mod rayquery;
+
 mod descriptor_data;
 mod geometry;
 mod lanes;
@@ -327,6 +331,9 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    /// The queries of the sites with a candidate body, by site ordinal
+    /// ([`rayquery::OpenQuery`]).
+    ray_queries: HashMap<u32, rayquery::OpenQuery>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -486,6 +493,29 @@ pub(crate) fn loop_lane_exit_mode() -> u8 {
 
 /// Loops that got the lane exit, in the programs translated by this process (the flight recorder says the rate).
 pub(crate) static LANE_EXIT_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_COUNTED_LOOPS=1` (off by default, read once; part of the shader cache key): a loop that counts to a
+/// literal (`super::counted`) has no hang guard. The guard (128 passes in a pixel program, 256 in a vertex or mesh
+/// one) cuts such a loop short, a picture the console does not draw. Not applied under a named
+/// `VICTORY_SHADER_LOOP_LIMIT`.
+pub(crate) fn counted_loops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_COUNTED_LOOPS").is_ok_and(|v| v == "1"))
+}
+
+/// `VICTORY_SELF_MUL=1` (off by default, read once; part of the shader cache key): a legacy multiply of a source
+/// by itself has no zero guard. Exact for every input: the guard gives +0 where x == 0 holds (+-0, or a denormal
+/// where the host's compare flushes it), and there x*x is +0 too (a denormal's square is below half the least
+/// denormal); everywhere else the legacy product is the plain one.
+fn self_mul() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SELF_MUL").is_ok_and(|v| v == "1"))
+}
+
+/// Loops left without the guard and legacy multiplies left without it, in the programs translated by this
+/// process (the flight recorder says the rate).
+pub(crate) static COUNTED_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SELF_MUL_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What reads a value.
 #[derive(Clone, Copy)]
@@ -1662,6 +1692,7 @@ impl<'a> Lower<'a> {
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
+            ray_queries: HashMap::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -2405,13 +2436,17 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`).
+        // Loop headers count iterations (`LOOP_LIMIT`), but those of loops that count to a literal
+        // (`counted_loops`).
+        let counted = (counted_loops() && super::loop_limit() == LOOP_LIMIT).then(|| super::counted::Counted::new(p));
         for &b in &order {
-            let header = p.blocks[b]
-                .preds
-                .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
-            if header {
+            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
+            if p.blocks[b].preds.iter().any(|&q| back(q)) {
+                if let Some(passes) = counted.as_ref().and_then(|c| c.passes(b, back)) {
+                    COUNTED_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    super::wave_why!("COUNTED-LOOP at {:#x}: {passes} passes", p.blocks[b].offset);
+                    continue;
+                }
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
@@ -4213,9 +4248,27 @@ impl<'a> Lower<'a> {
     #[cfg(not(feature = "diagnostics"))]
     fn legacy_note(&mut self, _z: V, _m: V) {}
 
+    /// Whether [`Self::fsrc`] reads sources 0 and 1 of `inst` as one value: the same operand with the same
+    /// selection and modifiers, source 0 not replaced by another lane's value.
+    fn squares(&self, inst: &Inst) -> bool {
+        let Fields::Valu(v) = &inst.fields else {
+            return false;
+        };
+        !v.src.is_empty()
+            && v.src.first() == v.src.get(1)
+            && self.src0.is_none()
+            && Self::sdwa_src(inst, 0) == Self::sdwa_src(inst, 1)
+            && v.abs & 1 == v.abs >> 1 & 1
+            && v.neg & 1 == v.neg >> 1 & 1
+    }
+
     /// `0 × anything = 0`, as in D3D9.
-    fn legacy_mul(&mut self, a: V, b: V) -> V {
+    fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
+        if self_mul() && self.squares(inst) {
+            SELF_MUL_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         if host_rdna() & super::rdna::LEGACY == 0 && self.legacy_plain() {
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
@@ -6016,6 +6069,9 @@ impl<'a> Lower<'a> {
         if ordered {
             self.memory_fence();
         }
+        if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
+        }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
@@ -6842,8 +6898,9 @@ impl<'a> Lower<'a> {
     /// inside `bound` emit no extra instructions.
     fn bounded_raw_dwords(&mut self, h: V, addr: V, count: u32, bound: u32) -> Vec<V> {
         let max_off = bound.saturating_sub(4 * count);
-        if let V::Const(off) = addr {
-            if off <= max_off {
+        // `V::Const` names an entry in the constant pool, not its value.
+        if let Some((32, off)) = self.s.m.int_k(addr) {
+            if off <= u64::from(max_off) {
                 return self.raw_dwords(h, addr, count);
             }
             return vec![self.s.m.i32(0); count as usize];
@@ -8776,7 +8833,7 @@ impl<'a> Lower<'a> {
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                    "v_mul_legacy_f32" => self.legacy_mul(a, bb),
+                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
@@ -8954,7 +9011,7 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                     _ => {
-                        let m = self.legacy_mul(a, bb);
+                        let m = self.legacy_mul(inst, a, bb);
                         // (the watch can end the block: add where the product is)
                         self.s.m.bin(self.cur, Bin::Add, m, acc)
                     }
@@ -8964,7 +9021,7 @@ impl<'a> Lower<'a> {
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_fma_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let m = if name == "v_fma_legacy_f32" {
-                    self.legacy_mul(a, bb)
+                    self.legacy_mul(inst, a, bb)
                 } else {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };

@@ -13,7 +13,9 @@
 //! core; the feature itself is `nvngx_dlss.dll`, looked for beside our
 //! executable and in `VICTORY_DLSS_DIR` (by default the SDK's own folder,
 //! named at build time). `VICTORY_DLSS_PRESET=<letter>` asks for a render
-//! preset (`J`, `K`, `L`, `M`; unset: the driver's default for the mode).
+//! preset (`E`, `J`, `K`, `L`, `M`; unset: the driver's default for the mode),
+//! and `VICTORY_DLSS_CNN=1` switches an unset preset to CNN Preset E (`5`) with
+//! in-run A/B support (`VICTORY_AB=...,VICTORY_DLSS_CNN`).
 //!
 //! The NGX calls are C functions (`NVSDK_CONV` is `__cdecl`). Parameter
 //! names and values are the SDK's (`nvsdk_ngx_defs.h`,
@@ -149,6 +151,47 @@ pub(crate) fn resolve(
     }
 }
 
+#[cfg_attr(not(dlss), allow(dead_code))]
+pub(crate) const CNN_PRESET: u32 = 5;
+
+/// Parses `VICTORY_DLSS_PRESET=<letter>` as NGX's preset number (`E` 5, `J` 10, `K` 11, ...).
+/// Empty or `"default"` leaves the driver's default (`None`).
+#[cfg_attr(not(dlss), allow(dead_code))]
+pub(crate) fn parse_preset(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    (chars.next().is_none() && letter.is_ascii_uppercase()).then(|| u32::from(letter) - u32::from('A') + 1)
+}
+
+/// Which NGX feature instance ran on an evaluation when `VICTORY_DLSS_PRESET` is unset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(dlss), allow(dead_code))]
+pub(crate) enum ActiveModel {
+    Default,
+    Cnn,
+}
+
+/// Tracks the previous frame's active model so switching between default and CNN
+/// forces `Reset = 1` for that single frame without corrupting temporal history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(dlss), allow(dead_code))]
+pub(crate) struct ModelTracker {
+    last: Option<ActiveModel>,
+}
+
+#[cfg_attr(not(dlss), allow(dead_code))]
+impl ModelTracker {
+    pub(crate) fn step(&mut self, next: ActiveModel, caller_reset: bool) -> bool {
+        let switched = self.last.is_some_and(|prev| prev != next);
+        self.last = Some(next);
+        caller_reset || switched
+    }
+}
+
 /// Whether an NGX log line is only its first look for a core of its own beside
 /// the executable: NGX tries `_nvngx.dll` and `nvngx.dll` in the folders it was
 /// given and then in the driver's store, so error 126 (module not found) while
@@ -170,7 +213,7 @@ mod sdk {
     use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
     use windows::core::Interface;
 
-    use super::{Create, Inputs, quality};
+    use super::{ActiveModel, CNN_PRESET, Create, Inputs, ModelTracker, parse_preset, quality};
 
     type Result32 = u32;
     const SUCCESS: Result32 = 1;
@@ -332,18 +375,38 @@ mod sdk {
         Ok(())
     }
 
-    /// One DLSS feature: its handle and the parameters it is evaluated with.
-    pub struct Feature {
-        handle: *mut c_void,
-        parameters: Mutex<usize>,
-        create: Create,
+    /// `VICTORY_DLSS_CNN=1`: when `VICTORY_DLSS_PRESET` is unset, evaluate with
+    /// CNN Preset E (`5`) instead of the driver default, A/B-toggleable in-run.
+    fn cnn_asked() -> bool {
+        crate::toggled_off!("VICTORY_DLSS_CNN")
     }
 
-    // SAFETY: NGX handles and parameters are used from one thread at a time
-    // (the mutex), on a free-threaded device.
-    unsafe impl Send for Feature {}
-    // SAFETY: as above.
-    unsafe impl Sync for Feature {}
+    /// One NGX feature instance: its handle and the parameters it is evaluated with.
+    #[derive(Clone, Copy)]
+    struct Instance {
+        handle: usize,
+        parameters: usize,
+    }
+
+    enum CnnState {
+        Uninit,
+        Ready(Instance),
+        Refused,
+    }
+
+    struct State {
+        default: Instance,
+        cnn: CnnState,
+        tracker: ModelTracker,
+    }
+
+    /// One DLSS feature: its primary NGX instance, an optional lazy CNN Preset E
+    /// instance for `VICTORY_DLSS_CNN`, and model-switch tracking.
+    pub struct Feature {
+        state: Mutex<State>,
+        create: Create,
+        allow_cnn: bool,
+    }
 
     /// A feature's NGX objects, given back when this is dropped.
     struct Released {
@@ -353,7 +416,7 @@ mod sdk {
 
     impl Drop for Released {
         fn drop(&mut self) {
-            // SAFETY: made by `Feature::new`, given back once.
+            // SAFETY: made by `create_instance`, given back once.
             unsafe {
                 NVSDK_NGX_D3D12_ReleaseFeature(self.handle as *mut c_void);
                 NVSDK_NGX_D3D12_DestroyParameters(self.parameters as *mut c_void);
@@ -366,66 +429,83 @@ mod sdk {
         /// sent: its NGX objects go once every submission running or queued
         /// now has finished (`crate::host::retire`).
         fn drop(&mut self) {
-            let parameters = *self.parameters.get_mut().unwrap_or_else(|e| e.into_inner());
-            crate::host::retire(Released { handle: self.handle as usize, parameters });
+            let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+            crate::host::retire(Released { handle: state.default.handle, parameters: state.default.parameters });
+            if let CnnState::Ready(cnn) = std::mem::replace(&mut state.cnn, CnnState::Uninit) {
+                crate::host::retire(Released { handle: cnn.handle, parameters: cnn.parameters });
+            }
         }
+    }
+
+    fn create_instance(
+        list: &ID3D12GraphicsCommandList,
+        create: Create,
+        preset: Option<u32>,
+    ) -> Result<Instance, String> {
+        let mut parameters = std::ptr::null_mut();
+        // SAFETY: NGX was started.
+        let code = unsafe { NVSDK_NGX_D3D12_AllocateParameters(&mut parameters) };
+        if code != SUCCESS || parameters.is_null() {
+            return Err(format!("NGX gave no parameters (code {code:#x})"));
+        }
+        let f = create.flags;
+        let flags = i32::from(f.hdr)
+            | i32::from(f.low_res_motion) << 1
+            | i32::from(f.jittered_motion) << 2
+            | i32::from(f.inverted_depth) << 3
+            | i32::from(f.auto_exposure) << 6;
+        let mode = quality(create.render, create.output);
+        // SAFETY: parameters NGX gave and NUL-terminated names.
+        unsafe {
+            let ui = |n: &CStr, v| NVSDK_NGX_Parameter_SetUI(parameters, n.as_ptr(), v);
+            let i = |n: &CStr, v| NVSDK_NGX_Parameter_SetI(parameters, n.as_ptr(), v);
+            ui(c"CreationNodeMask", 1);
+            ui(c"VisibilityNodeMask", 1);
+            ui(c"Width", create.render[0]);
+            ui(c"Height", create.render[1]);
+            ui(c"OutWidth", create.output[0]);
+            ui(c"OutHeight", create.output[1]);
+            i(c"PerfQualityValue", mode);
+            i(c"DLSS.Feature.Create.Flags", flags);
+            i(c"DLSS.Enable.Output.Subrects", 0);
+            if let Some(preset) = preset {
+                for n in [
+                    c"DLSS.Hint.Render.Preset.DLAA",
+                    c"DLSS.Hint.Render.Preset.Quality",
+                    c"DLSS.Hint.Render.Preset.Balanced",
+                    c"DLSS.Hint.Render.Preset.Performance",
+                    c"DLSS.Hint.Render.Preset.UltraPerformance",
+                    c"DLSS.Hint.Render.Preset.UltraQuality",
+                ] {
+                    ui(n, preset);
+                }
+            }
+        }
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: an open list, parameters set above.
+        let code = unsafe {
+            NVSDK_NGX_D3D12_CreateFeature(list.as_raw(), FEATURE_SUPER_SAMPLING, parameters, &mut handle)
+        };
+        if code != SUCCESS || handle.is_null() {
+            // SAFETY: given back, the feature was not made.
+            unsafe { NVSDK_NGX_D3D12_DestroyParameters(parameters) };
+            return Err(format!("DLSS was not made for {create:?} (code {code:#x})"));
+        }
+        tracing::info!(?create, mode, flags = format_args!("{flags:#x}"), ?preset, "DLSS: feature made");
+        Ok(Instance { handle: handle as usize, parameters: parameters as usize })
     }
 
     impl Feature {
         /// Makes the feature, recording its first work into `list`.
         pub fn new(list: &ID3D12GraphicsCommandList, create: Create) -> Result<Feature, String> {
             available()?;
-            let mut parameters = std::ptr::null_mut();
-            // SAFETY: NGX was started.
-            let code = unsafe { NVSDK_NGX_D3D12_AllocateParameters(&mut parameters) };
-            if code != SUCCESS || parameters.is_null() {
-                return Err(format!("NGX gave no parameters (code {code:#x})"));
-            }
-            let f = create.flags;
-            let flags = i32::from(f.hdr)
-                | i32::from(f.low_res_motion) << 1
-                | i32::from(f.jittered_motion) << 2
-                | i32::from(f.inverted_depth) << 3
-                | i32::from(f.auto_exposure) << 6;
-            let mode = quality(create.render, create.output);
-            // SAFETY: parameters NGX gave and NUL-terminated names.
-            unsafe {
-                let ui = |n: &CStr, v| NVSDK_NGX_Parameter_SetUI(parameters, n.as_ptr(), v);
-                let i = |n: &CStr, v| NVSDK_NGX_Parameter_SetI(parameters, n.as_ptr(), v);
-                ui(c"CreationNodeMask", 1);
-                ui(c"VisibilityNodeMask", 1);
-                ui(c"Width", create.render[0]);
-                ui(c"Height", create.render[1]);
-                ui(c"OutWidth", create.output[0]);
-                ui(c"OutHeight", create.output[1]);
-                i(c"PerfQualityValue", mode);
-                i(c"DLSS.Feature.Create.Flags", flags);
-                i(c"DLSS.Enable.Output.Subrects", 0);
-                if let Some(preset) = preset() {
-                    for n in [
-                        c"DLSS.Hint.Render.Preset.DLAA",
-                        c"DLSS.Hint.Render.Preset.Quality",
-                        c"DLSS.Hint.Render.Preset.Balanced",
-                        c"DLSS.Hint.Render.Preset.Performance",
-                        c"DLSS.Hint.Render.Preset.UltraPerformance",
-                        c"DLSS.Hint.Render.Preset.UltraQuality",
-                    ] {
-                        ui(n, preset);
-                    }
-                }
-            }
-            let mut handle = std::ptr::null_mut();
-            // SAFETY: an open list, parameters set above.
-            let code = unsafe {
-                NVSDK_NGX_D3D12_CreateFeature(list.as_raw(), FEATURE_SUPER_SAMPLING, parameters, &mut handle)
-            };
-            if code != SUCCESS || handle.is_null() {
-                // SAFETY: given back, the feature was not made.
-                unsafe { NVSDK_NGX_D3D12_DestroyParameters(parameters) };
-                return Err(format!("DLSS was not made for {create:?} (code {code:#x})"));
-            }
-            tracing::info!(?create, mode, flags = format_args!("{flags:#x}"), preset = ?preset(), "DLSS: feature made");
-            Ok(Feature { handle, parameters: Mutex::new(parameters as usize), create })
+            let explicit = preset();
+            let default = create_instance(list, create, explicit)?;
+            Ok(Feature {
+                state: Mutex::new(State { default, cnn: CnnState::Uninit, tracker: ModelTracker::default() }),
+                create,
+                allow_cnn: explicit.is_none(),
+            })
         }
 
         pub fn create(&self) -> Create {
@@ -442,10 +522,28 @@ mod sdk {
                 inputs.frame_ms,
                 self.create.render,
             );
-            let guard = self.parameters.lock().unwrap_or_else(|e| e.into_inner());
-            let parameters = *guard as *mut c_void;
-            // SAFETY: the feature's parameters, live textures held by the
-            // caller's list, NUL-terminated names.
+            let want_cnn = self.allow_cnn && cnn_asked();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if want_cnn && matches!(state.cnn, CnnState::Uninit) {
+                match create_instance(list, self.create, Some(CNN_PRESET)) {
+                    Ok(instance) => state.cnn = CnnState::Ready(instance),
+                    Err(why) => {
+                        tracing::warn!(
+                            id = "E-GPU-DLSS-CNN-REFUSED",
+                            "DLSS: CNN preset E refused ({why}); falling back to default"
+                        );
+                        state.cnn = CnnState::Refused;
+                    }
+                }
+            }
+            let (model, instance) = match (want_cnn, &state.cnn) {
+                (true, CnnState::Ready(cnn)) => (ActiveModel::Cnn, *cnn),
+                _ => (ActiveModel::Default, state.default),
+            };
+            let reset = state.tracker.step(model, inputs.reset);
+            let parameters = instance.parameters as *mut c_void;
+            // SAFETY: the chosen instance's handle and parameters are owned by `state`
+            // under this lock, live textures are held by `list`, and names are NUL-terminated.
             let code = unsafe {
                 let res = |n: &CStr, r: Option<&ID3D12Resource>| {
                     NVSDK_NGX_Parameter_SetD3d12Resource(
@@ -465,7 +563,7 @@ mod sdk {
                 f(c"Jitter.Offset.Y", v.jitter[1]);
                 f(c"MV.Scale.X", v.motion_scale[0]);
                 f(c"MV.Scale.Y", v.motion_scale[1]);
-                NVSDK_NGX_Parameter_SetI(parameters, c"Reset".as_ptr(), i32::from(inputs.reset));
+                NVSDK_NGX_Parameter_SetI(parameters, c"Reset".as_ptr(), i32::from(reset));
                 ui(c"DLSS.Render.Subrect.Dimensions.Width", v.render[0]);
                 ui(c"DLSS.Render.Subrect.Dimensions.Height", v.render[1]);
                 f(c"DLSS.Pre.Exposure", v.pre_exposure);
@@ -473,24 +571,25 @@ mod sdk {
                 f(c"FrameTimeDeltaInMsec", v.frame_ms);
                 // (Two timestamps of the card around it, a frame in four: the flight line's DLSS figure.)
                 let mut timed = crate::host::stamps::probe(list);
-                let code = NVSDK_NGX_D3D12_EvaluateFeature_C(list.as_raw(), self.handle, parameters, std::ptr::null());
+                let code = NVSDK_NGX_D3D12_EvaluateFeature_C(
+                    list.as_raw(),
+                    instance.handle as *const c_void,
+                    parameters,
+                    std::ptr::null(),
+                );
                 crate::host::stamps::mark(&mut timed, list, crate::flight::P_DLSS);
                 crate::host::stamps::finish(timed, list);
                 code
             };
-            drop(guard);
+            drop(state);
             if code == SUCCESS { Ok(()) } else { Err(format!("DLSS evaluation failed (code {code:#x})")) }
         }
     }
 
-    /// `VICTORY_DLSS_PRESET=<letter>` as NGX's preset number (J 10, K 11, ...).
+    /// `VICTORY_DLSS_PRESET=<letter>` as NGX's preset number (E 5, J 10, K 11, ...).
     fn preset() -> Option<u32> {
         static PRESET: OnceLock<Option<u32>> = OnceLock::new();
-        *PRESET.get_or_init(|| {
-            let set = std::env::var("VICTORY_DLSS_PRESET").ok()?;
-            let letter = set.trim().chars().next()?.to_ascii_uppercase();
-            letter.is_ascii_uppercase().then(|| u32::from(letter) - u32::from('A') + 1)
-        })
+        *PRESET.get_or_init(|| parse_preset(&std::env::var("VICTORY_DLSS_PRESET").ok()?))
     }
 }
 
@@ -538,5 +637,39 @@ mod tests {
         assert_eq!(quality([2258, 1270], [3840, 2160]), 1);
         assert_eq!(quality([1920, 1080], [3840, 2160]), 0);
         assert_eq!(quality([1280, 720], [3840, 2160]), 3);
+    }
+
+    #[test]
+    fn preset_parses_letters_and_default() {
+        assert_eq!(parse_preset(""), None);
+        assert_eq!(parse_preset("default"), None);
+        assert_eq!(parse_preset("DEFAULT"), None);
+        assert_eq!(parse_preset("e"), Some(CNN_PRESET));
+        assert_eq!(parse_preset(" E "), Some(5));
+        assert_eq!(parse_preset("j"), Some(10));
+        assert_eq!(parse_preset("k"), Some(11));
+        assert_eq!(parse_preset("l"), Some(12));
+        assert_eq!(parse_preset("m"), Some(13));
+        assert_eq!(parse_preset("1"), None);
+        assert_eq!(parse_preset("unknown"), None);
+    }
+
+    #[test]
+    fn model_switch_resets_only_for_one_transition_frame() {
+        let mut tracker = ModelTracker::default();
+        assert!(!tracker.step(ActiveModel::Default, false));
+        assert!(!tracker.step(ActiveModel::Default, false));
+        assert!(tracker.step(ActiveModel::Default, true));
+        // Switching Default -> Cnn forces Reset = 1 for that one frame.
+        assert!(tracker.step(ActiveModel::Cnn, false));
+        assert!(!tracker.step(ActiveModel::Cnn, false));
+        // Switching Cnn -> Default forces Reset = 1 for that one frame.
+        assert!(tracker.step(ActiveModel::Default, false));
+        assert!(!tracker.step(ActiveModel::Default, false));
+
+        // Starting directly in Cnn does not fabricate a switch reset on frame 1.
+        let mut cold_cnn = ModelTracker::default();
+        assert!(!cold_cnn.step(ActiveModel::Cnn, false));
+        assert!(cold_cnn.step(ActiveModel::Default, false));
     }
 }

@@ -150,8 +150,8 @@ pub(super) struct Memory {
     data: usize,
     size: u64,
     /// Made ahead by [`ahead`] (`VICTORY_FIRST_SEND_AHEAD`): [`give_back`]
-    /// never lets it go to stay under [`kept`], so the first send of the
-    /// world finds it again however many larger ones were made after it.
+    /// keeps it outside [`kept`] until the load is over or memory is pressured,
+    /// so the first world send usually finds it despite later large sends.
     ahead: bool,
 }
 
@@ -220,6 +220,18 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+/// a new send's capacity. the CPU still fills the same mapped upload or BAR
+/// buffer and the card reads the same bytes until the submission finishes.
+/// above `limit`, `give_back` must drop it, so spare capacity buys no reuse:
+/// a 713 MiB send uses 713 MiB instead of 1024 MiB, with no byte hop changed.
+fn memory_size(size: u64, limit: u64) -> Option<u64> {
+    if size > limit {
+        size.checked_next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))
+    } else {
+        size.max(8 << 20).checked_next_power_of_two()
+    }
+}
+
 /// A spare one that holds `size` bytes, else a new one; with whether it was
 /// made just now.
 fn memory(host: &Host, size: u64) -> Option<(Memory, bool)> {
@@ -235,10 +247,9 @@ fn memory(host: &Host, size: u64) -> Option<(Memory, bool)> {
             return Some((m, false));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
+    let capacity = memory_size(size, kept())?;
     LEAN[2].fetch_add(1, Ordering::Relaxed);
-    let made = make(host, size.max(8 << 20).next_power_of_two());
+    let made = make(host, capacity);
     if let Some(m) = &made {
         in_flight(m.size as i64);
     }
@@ -282,7 +293,7 @@ fn make(host: &Host, size: u64) -> Option<Memory> {
 /// in on the submitting thread, which stood still for seconds there (the
 /// span "copies in the card's memory: taken"; [`take`] says where the time
 /// went when it passes [`SLOW_TAKE_MS`]). Nothing is made when the process
-/// is short of commit. The size is the memory's: a send that needs more makes
+/// is short of RAM or commit. The size is the memory's: a send that needs more makes
 /// its own as before.
 fn first_send_ahead() -> Option<u64> {
     static MB: OnceLock<Option<u64>> = OnceLock::new();
@@ -343,9 +354,9 @@ pub(crate) fn ahead() {
             let Some(host) = crate::host::host() else {
                 return;
             };
-            // Short of commit: the first send makes its own as before.
+            // short of RAM or commit: the first send makes its own as before.
             if crate::residency::critical_commit() || crate::residency::pressured() {
-                tracing::info!(id = "E-GPU-SEND-AHEAD-SKIPPED", "first send ahead (VICTORY_FIRST_SEND_AHEAD): short of commit, not made");
+                tracing::info!(id = "E-GPU-SEND-AHEAD-SKIPPED", "first send ahead (VICTORY_FIRST_SEND_AHEAD): short of RAM or commit, not made");
                 return;
             }
             let began = std::time::Instant::now();
@@ -377,30 +388,45 @@ pub(crate) fn ahead() {
     });
 }
 
-/// The submission has run.
-pub(super) fn give_back(memory: Memory) {
-    in_flight(-(memory.size as i64));
+/// Removes the largest unprotected spares until the others fit `limit`.
+/// `state` gives their bytes and first-send protection; the caller drops the
+/// returned objects outside its lock.
+fn trim_spare<T>(spare: &mut Vec<T>, limit: u64, state: impl Fn(&T) -> (u64, bool)) -> Vec<T> {
     let mut gone = Vec::new();
-    let over = LAST_LARGE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() > LOAD_OVER);
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    if over {
-        spare.iter_mut().for_each(|m| m.ahead = false);
-    }
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+    spare.sort_by_key(|m| std::cmp::Reverse(state(m).0));
     // The largest that was not made ahead goes first. What was made ahead is
     // not counted: 1 GB of it was over the limit alone, so every other one
     // went, and every submission made its memory anew on the submitting
     // thread (5.4 ms a frame of waiting for the driver, p4-1129-1516).
-    let mut held = spare.iter().filter(|m| !m.ahead).map(|m| m.size).sum::<u64>();
-    while held > kept() {
-        let Some(at) = spare.iter().position(|m| !m.ahead) else {
+    let mut held = spare.iter().map(&state).filter(|(_, ahead)| !ahead).map(|(size, _)| size).sum::<u64>();
+    while held > limit {
+        let Some(at) = spare.iter().position(|m| !state(m).1) else {
             break;
         };
         let memory = spare.remove(at);
-        held -= memory.size;
-        LEAN[1].fetch_add(memory.size, Ordering::Relaxed);
+        held -= state(&memory).0;
         gone.push(memory);
+    }
+    gone
+}
+
+/// The submission has run.
+pub(super) fn give_back(memory: Memory) {
+    in_flight(-(memory.size as i64));
+    let over = LAST_LARGE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() > LOAD_OVER);
+    let pressure = crate::residency::pressured();
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    spare.push(memory);
+    if over || pressure {
+        // these uploads are idle: their submissions have finished. under
+        // pressure the first-send reservation must fit the same cap too;
+        // removing its protection lets the largest buffer go before small
+        // buffers in steady use, instead of emptying the pool around it.
+        spare.iter_mut().for_each(|m| m.ahead = false);
+    }
+    let gone = trim_spare(&mut spare, kept(), |m| (m.size, m.ahead));
+    for memory in &gone {
+        LEAN[1].fetch_add(memory.size, Ordering::Relaxed);
     }
     LEAN[3].store(spare.iter().map(|m| m.size).sum(), Ordering::Relaxed);
     drop(spare);
@@ -772,5 +798,55 @@ unsafe fn record<'a>(
             }
             super::stamps::mark(probe, list, crate::flight::P_SEND_PASSES);
         }
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::{memory_size, trim_spare};
+
+    #[test]
+    fn send_capacity_changes_only_above_the_spare_cap() {
+        let cap = 256 << 20;
+        for (needed, expected) in [
+            (0, 8 << 20),
+            (8 << 20, 8 << 20),
+            ((8 << 20) + 1, 16 << 20),
+            (255 << 20, cap),
+            (cap, cap),
+            (cap + 1, cap + (64 << 10)),
+            (713 << 20, 713 << 20),
+            ((713 << 20) + 1, (713 << 20) + (64 << 10)),
+        ] {
+            assert_eq!(memory_size(needed, cap), Some(expected), "{needed} bytes");
+        }
+        assert_eq!(memory_size(0, 0), Some(8 << 20));
+        assert_eq!(memory_size(1, 0), Some(64 << 10));
+        assert_eq!(memory_size(u64::MAX, cap), None);
+        assert_eq!(memory_size(u64::MAX, u64::MAX), None);
+    }
+
+    #[test]
+    fn an_unprotected_first_send_leaves_small_spares_reusable() {
+        for size in [256, 1024] {
+            // give_back removes first-send protection under host pressure.
+            let mut spare = vec![(size, false), (32, false), (16, false)];
+            assert_eq!(trim_spare(&mut spare, 256, |m| *m), vec![(size, false)]);
+            assert_eq!(spare, vec![(32, false), (16, false)]);
+        }
+    }
+
+    #[test]
+    fn a_protected_first_send_does_not_empty_the_normal_pool() {
+        let mut spare = vec![(1024, true), (256, false), (32, false), (16, false)];
+        assert_eq!(trim_spare(&mut spare, 256, |m| *m), vec![(256, false)]);
+        assert_eq!(spare, vec![(1024, true), (32, false), (16, false)]);
+    }
+
+    #[test]
+    fn an_unprotected_spare_within_the_limit_is_kept() {
+        let mut spare = vec![(256, false)];
+        assert!(trim_spare(&mut spare, 256, |m| *m).is_empty());
+        assert_eq!(spare, vec![(256, false)]);
     }
 }

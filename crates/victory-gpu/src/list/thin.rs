@@ -220,6 +220,44 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SLOWEST_US: AtomicU64 = AtomicU64::new(0);
+static SLOWEST_LIST: Mutex<Option<SlowList>> = Mutex::new(None);
+
+struct SlowList {
+    us: u64,
+    calls: u64,
+    kind: u32,
+    pipes: Option<(usize, Vec<String>)>,
+}
+
+fn note_slow(us: u64, calls: u64, kind: u32, back: This) {
+    #[cfg(windows)]
+    let pipes = super::host_pipelines_summary(back, 4);
+    #[cfg(not(windows))]
+    let pipes: Option<(usize, Vec<String>)> = None;
+    let mut slot = held(&SLOWEST_LIST);
+    if slot.as_ref().is_none_or(|s| us > s.us) {
+        SLOWEST_US.store(us, Relaxed);
+        *slot = Some(SlowList { us, calls, kind, pipes });
+    }
+}
+
+/// Slowest single list chunk translation (>= 5 ms) since the last call.
+pub(crate) fn take_slowest() -> Option<String> {
+    SLOWEST_US.store(0, Relaxed);
+    let item = held(&SLOWEST_LIST).take()?;
+    let pipe_desc = match item.pipes {
+        Some((total, names)) if !names.is_empty() => format!(", {total} pipes: {}", names.join(", ")),
+        Some((total, _)) if total > 0 => format!(", {total} pipes"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "kind={} {:.1} ms ({} calls{pipe_desc})",
+        item.kind,
+        item.us as f64 / 1e3,
+        item.calls
+    ))
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -312,6 +350,12 @@ impl Recording {
                         if self.abandoned.load(Acquire) || (!hazard && inner.looked.iter().all(|&(at, words)| record_now(at) == words)) {
                             inner.looked.clear();
                         } else {
+                            #[cfg(feature = "diagnostics")]
+                            for &(at, words) in &inner.looked {
+                                if record_now(at) != words {
+                                    crate::announce::record_changed(at as usize);
+                                }
+                            }
                             inner.looked.clear();
                             VERIFIED[1].fetch_add(1, Relaxed);
                             if hazard {
@@ -366,8 +410,12 @@ impl Recording {
             crate::draw::set_inplace_veto(false);
             victory_core::ring::translating(0);
             spent.end();
+            let us = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            STATS[1].fetch_add(us, Relaxed);
+            if us >= 5_000 && us > SLOWEST_US.load(Relaxed) {
+                note_slow(us, calls, self.kind, back);
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if looks {
@@ -1198,7 +1246,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS if matches!(w.get(1), Some(2 | 3)) => super::barrier_groups_replayed(list, w),
+            BARRIER_GROUPS if matches!(w.get(1), Some(2 | 3 | 6)) => super::barrier_groups_replayed(list, w),
             BARRIER_GROUPS => super::barrier_groups_waited(list, n as u32, w[1] & 1 != 0, w[1] & super::PAST != 0),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),

@@ -33,11 +33,16 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+pub mod pager;
+#[cfg(windows)]
+pub mod placement;
 pub mod rpcrt4;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod sleep_watch;
 pub mod speech;
 pub mod storage;
+pub mod stream_band;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -77,6 +82,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(net::module());
     all.push(rpcrt4::module());
+    // The title's `CreateThread`, only with `VICTORY_PLACEMENT` set (the import is bound once).
+    #[cfg(windows)]
+    if placement::serving() {
+        all.push(placement::module());
+    }
     #[cfg(windows)]
     all.push(xmem::module());
     #[cfg(windows)]

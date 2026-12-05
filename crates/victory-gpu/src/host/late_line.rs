@@ -7,6 +7,11 @@ use super::*;
 /// per frame since the last one.
 pub(super) fn late_line(frames: f64) {
     crate::native_r2::log(frames);
+    crate::table_fill::log(frames);
+    crate::copyback::log(frames);
+    crate::video_planes::log(frames);
+    crate::capacities::log();
+    crate::title_tables::log(frames);
     if !late() {
         return;
     }

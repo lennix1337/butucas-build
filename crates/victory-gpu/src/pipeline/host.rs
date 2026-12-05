@@ -153,6 +153,48 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// Single-line, size-bounded text for a failed graphics PSO. It must never
+/// copy a shader, root-signature blob, or pointer into the player's log.
+fn failure_text(text: &str, limit: usize) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(limit)
+        .collect()
+}
+
+/// Derived D3D12 state at the *failed* creation call (not the console state).
+/// `GraphicsState::describe` includes input semantic names and all original
+/// blend/depth/rasterizer fields; the effective blend is separately recorded.
+fn graphics_failure_details(
+    g: &GraphicsState,
+    desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    root_blob: &[u8],
+) -> String {
+    let root_hash = blake3::hash(root_blob);
+    format!(
+        "root_version=1.1 root_hash={} root_bytes={} topology={} targets={} rtv={:?} dsv={} inputs={} samples={:?} sample_mask={} strip_cut={} flags={} node_mask={} vs_bytes={} ps_bytes={} gs_bytes={} blend={:?} depth={:?} rasterizer={:?} original_state={}",
+        &root_hash.to_hex()[..16],
+        root_blob.len(),
+        desc.PrimitiveTopologyType.0,
+        desc.NumRenderTargets,
+        desc.RTVFormats,
+        desc.DSVFormat.0,
+        desc.InputLayout.NumElements,
+        desc.SampleDesc,
+        desc.SampleMask,
+        desc.IBStripCutValue.0,
+        desc.Flags.0,
+        desc.NodeMask,
+        desc.VS.BytecodeLength,
+        desc.PS.BytecodeLength,
+        desc.GS.BytecodeLength,
+        desc.BlendState,
+        desc.DepthStencilState,
+        desc.RasterizerState,
+        failure_text(&g.describe(), 2048),
+    )
+}
+
 /// D3D12's limit on input elements in a layout
 /// (`D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT`).
 const MAX_INPUT_ELEMENTS: usize = 32;
@@ -920,6 +962,15 @@ pub(crate) struct Stage {
     /// ([`sampler_table`]): the root parameter, the offset of the block in
     /// the tail and its length; none for static samplers or no samplers.
     pub(crate) samplers: Option<(u32, u32, u32)>,
+    /// The program walks structures by the sites table (`victory_shader::emit::sites::listed`) and
+    /// binds no host structure view: what `crate::rt::walks_bound` is told of at each bind.
+    pub(crate) walks_listed: bool,
+    /// Its replacement picks structures from the view heap (`replace::heap_structures`): each bind
+    /// keeps what the heap's structure slots show (`crate::rt::heap_structures`).
+    pub(crate) heap_structures: bool,
+    /// Host ray tracing is on and the program traces no host structure but reads title memory by
+    /// address (the title's walkers of its own structures): `crate::rt::walks_unbuilt`.
+    pub(crate) walks_unbuilt: bool,
 }
 
 impl Stage {
@@ -1065,7 +1116,18 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 table_cbvs: Vec::new(),
                 samplers: None,
+                walks_listed: false,
+                heap_structures: false,
+                walks_unbuilt: false,
             };
+            // (host ray tracing alone: off, no program is looked up)
+            if victory_shader::emit::sites::enabled() {
+                let traced = t.root_srvs.iter().any(|&s| victory_shader::emit::sites::is_rtas_slot(s));
+                stage.walks_listed = !traced
+                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(victory_shader::emit::sites::listed);
+                stage.heap_structures = super::replace::heap_structures(&shader.hash);
+                stage.walks_unbuilt = !traced && t.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY);
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -1105,16 +1167,23 @@ impl HostPipeline {
                     // runs, so the driver may cache it as read-only.
                     let data_static = match kind {
                         D3D12_ROOT_PARAMETER_TYPE_CBV => static_bits & 1 != 0,
-                        D3D12_ROOT_PARAMETER_TYPE_SRV => static_bits & if translated.stores { 4 } else { 2 } != 0,
+                        D3D12_ROOT_PARAMETER_TYPE_SRV => {
+                            !victory_shader::emit::sites::is_rtas_slot(slot)
+                                && static_bits & if translated.stores { 4 } else { 2 } != 0
+                        }
                         _ => false,
                     };
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
+                    // (ray tracing's too: a structure is bound by address alone.)
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
+                            || slot == victory_shader::emit::sites::SLOT_RT_COUNTS
+                            || crate::rt::is_positions_slot(slot)
                     } else {
-                        slot == victory_shader::emit::SLOT_STRIDES
+                        victory_shader::emit::sites::is_rtas_slot(slot)
+                            || slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
                             || slot == victory_shader::emit::SLOT_ARENA
@@ -1500,6 +1569,22 @@ impl HostPipeline {
             Ok(pso) => pso,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, id = "E-GPU-PIPELINE-HOST-HOST-PIPELINE-REFUSED", "host pipeline refused");
+                // Opt-in, at most four graphics failures per process. No work
+                // and no new logging in the normal path; the refusal and the
+                // driver's existing messages remain unchanged.
+                static DETAILS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *ENABLED.get_or_init(|| {
+                    std::env::var_os("VICTORY_PIPELINE_FAILURE_DETAILS").is_some_and(|v| v == "1")
+                }) && DETAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
+                {
+                    tracing::warn!(
+                        target: "victory_gpu::pipeline::host",
+                        id = "E-GPU-PIPELINE-HOST-FAILURE-DETAILS",
+                        "failed graphics PSO description: {}",
+                        graphics_failure_details(g, &desc, &root_blob)
+                    );
+                }
                 host.log_messages();
                 return None;
             }
@@ -1790,6 +1875,29 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn failed_graphics_pso_details_are_derived_and_sanitized() {
+        let mut state = GraphicsState::default();
+        state.targets.NumRenderTargets = 1;
+        state.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            RTVFormats: state.targets.RTFormats,
+            SampleDesc: state.samples,
+            ..Default::default()
+        };
+        let details = graphics_failure_details(&state, &desc, &[1, 2, 3]);
+        assert!(details.contains("root_version=1.1"));
+        assert!(details.contains("root_bytes=3"));
+        assert!(details.contains("topology=3 targets=1"));
+        assert!(details.contains("inputs=0"));
+        assert!(details.contains("vs_bytes=0 ps_bytes=0 gs_bytes=0"));
+        assert!(!details.contains('\n'));
+        assert_eq!(failure_text("a\r\nb\tç", 4), "a  b");
+        assert_eq!(failure_text("çé☺", 2), "çé");
+    }
 
     /// A static sampler as the translator hands them over.
     fn static_sampler(filter: u32, address: u32, border: u32) -> victory_shader::emit::StaticSampler {

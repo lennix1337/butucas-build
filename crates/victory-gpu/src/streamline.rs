@@ -289,9 +289,10 @@ static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 /// held across the sleep, and never while waiting for [`CALLS`] (the
 /// present takes that one first).
 static REFLEX_FRAMES: Mutex<reflex::Frames> = Mutex::new(reflex::Frames::new());
-/// With Reflex by itself: one frame token is made and in use at a time
+/// One frame token's index is in use at a time, with or without Reflex
 /// ([`Token`] holds this from where the token is made until the call that
-/// reads it has returned). Taken last, with [`CALLS`] or [`REFLEX_FRAMES`]
+/// reads its index has returned). The sleep does not read that index (see
+/// [`reflex_sleep`]). Taken last, with [`CALLS`] or [`REFLEX_FRAMES`]
 /// held or neither, and nothing else is taken while it is held. The
 /// upscaling holds it for as long as DLSS takes to record, so a marker of
 /// another thread may wait that long ([`REFLEX_TOKEN_WAITS`] says how long
@@ -1001,30 +1002,26 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     unsafe { IDXGISwapChain3::from_raw(raw) }
 }
 
-/// A frame token and, with Reflex by itself, the lock that keeps the next
-/// one from being made while this one is in use.
+/// A frame token and the lock that keeps the next one from being made while
+/// this one is in use.
 ///
-/// The token is Streamline's object, not ours, and the headers do not say
-/// how many of them it keeps: `sl_core_api.h` only notes that it expects no
-/// more than three frames in flight, and the guide (2.10) makes one token a
-/// frame and hands that one to every task of the frame. Here a token is
-/// made at each use instead, and with Reflex by itself that is about nine a
-/// frame on three or more threads (the sleep, each marker's time, the
-/// upscaling, frame generation's constants). If the tokens come from a few
-/// that are used in turn, one made early and read late would by then name
-/// another frame: constants and tags on the wrong frame, an upscaling with
-/// another frame's constants. So nothing is assumed: while a token is in
-/// use no other is made. Without the switch there is no lock and the calls
-/// are those made before it existed.
+/// Streamline 2.14.16's `sl.cpp::slGetNewFrameToken` returns a slot in a
+/// fixed ring and advances it for each different index requested. Its own
+/// mutex protects that request, not a caller still reading a returned
+/// slot. Here a token is made at each use on several threads, so a token
+/// made before a wait could name another frame afterwards. Keep the ring
+/// still until the last call that reads the index returns. Upscaling and
+/// presenting use different threads even without the optional Reflex
+/// markers, so this holds with that switch off too.
 struct Token {
     token: *mut abi::FrameToken,
-    /// [`TOKENS`], with Reflex by itself.
-    _in_use: Option<std::sync::MutexGuard<'static, ()>>,
+    /// [`TOKENS`], until the last call using the token has returned.
+    _in_use: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Token {
-    /// The token by itself: from here on another may be made, on any
-    /// thread, while this one is still read.
+    /// For `slReflexSleep` only, which does not read the slot's mutable
+    /// frame index in SDK 2.14.16 (see [`reflex_sleep`]).
     fn let_go(self) -> *mut abi::FrameToken {
         self.token
     }
@@ -1036,24 +1033,21 @@ impl Token {
 /// marker, on whichever thread they happen. The caller keeps what this
 /// returns until the last Streamline call that reads the token has returned
 /// ([`Token`]), and takes no lock of ours meanwhile.
-fn frame_token(sl: &Sl, index: u32) -> Option<Token> {
-    // With Reflex by itself the title's threads make tokens too. The header
-    // calls `slGetNewFrameToken` thread safe, the programming guide (2.10)
-    // says it is not: one at a time then, and none while one is in use.
-    // Without the switch, as before: no lock.
-    let in_use = reflex_marking().then(|| {
-        let asked = std::time::Instant::now();
-        let held = lock(&TOKENS);
-        // What this thread stood here for, for the ten-second line (an
-        // upscaling being recorded keeps a token for as long as it takes).
+fn frame_token(get_new_frame_token: abi::SlGetNewFrameToken, index: u32) -> Option<Token> {
+    // The SDK's lock ends when this function returns, so it cannot protect
+    // our later reads of the ring slot. Take ours even without Reflex: the
+    // present used to make its token before waiting for CALLS then, while
+    // an upscaling could still make another one.
+    let asked = std::time::Instant::now();
+    let in_use = lock(&TOKENS);
+    if reflex_marking() {
         let waited = asked.elapsed().as_micros() as u64;
         REFLEX_TOKEN_WAITS[0].fetch_add(waited, Relaxed);
         REFLEX_TOKEN_WAITS[1].fetch_max(waited, Relaxed);
-        held
-    });
+    }
     let mut token = std::ptr::null_mut();
     // SAFETY: an out pointer and an index.
-    let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
+    let code = unsafe { get_new_frame_token(&mut token, &index) };
     (code == 0 && !token.is_null()).then_some(Token { token, _in_use: in_use })
 }
 
@@ -1086,7 +1080,7 @@ fn send_markers(
     // Kept until the last marker below has returned: no other token is made
     // meanwhile ([`Token`]). Made with the frames' lock still held (taken
     // last, as the rule of [`TOKENS`] allows), so the order holds.
-    let token = frame_token(sl, index);
+    let token = frame_token(sl.get_new_frame_token, index);
     drop(frames);
     let Some(token) = token else {
         once!(warn, index, "Reflex: no frame token for a frame's markers; they are not sent");
@@ -1120,20 +1114,18 @@ fn reflex_sleep(sl: &Sl, sleep: abi::SlReflexSleep, index: u32, at: usize) {
         return;
     }
     let place = if at == AT_READING { "at a reading" } else { "at the origin wait" };
-    // The sleep's token is the one token read with [`TOKENS`] let go: held
-    // across the sleep, the lock would stop every marker of the frame
-    // before, on the presenting thread too, for as long as Reflex sleeps.
-    // So the token is made last, with nothing between it and the call, and
-    // the other threads go on making theirs while this one sleeps. Whether
-    // the sleep reads its token after its first moment the header does not
-    // say.
-    let Some(token) = frame_token(sl, index).map(Token::let_go) else {
+    // SDK 2.14.16, reflexEntry.cpp::slSetData: the sleep branch finds the
+    // token's structure header, then calls compute->sleep() without reading
+    // its frame index. The ring only changes that index, so the token may
+    // be let go here. Keeping TOKENS across the sleep would block the
+    // preceding frame's markers on the presenting thread for its duration.
+    let Some(token) = frame_token(sl.get_new_frame_token, index).map(Token::let_go) else {
         once!(warn, index, "Reflex: no frame token for a sleep; no sleep");
         return;
     };
     let began = std::time::Instant::now();
-    // SAFETY: this frame's token, made just above; the header calls the
-    // sleep thread safe.
+    // SAFETY: the SDK's live token object; its immutable structure header
+    // stays valid when the ring changes its index, which sleep does not read.
     let code = unsafe { sleep(token) };
     let took = began.elapsed().as_micros() as u64;
     REFLEX_SLEEPS[at].fetch_add(1, Relaxed);
@@ -1221,19 +1213,76 @@ pub(crate) fn frame_begins(origin: u64) {
 /// lock of its own here, whoever waits for it stands too, which the sleeps'
 /// longest in the ten-second line would show.
 pub fn input_sampling() {
-    if !reflex_marking() {
-        return;
+    // With the title's tick hooked the simulation opens at the tick, not at a reading.
+    if !TICK_HOOKED.load(Relaxed) {
+        open_simulation();
     }
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
-    let (Some(sleep), Some(marker)) = (functions.reflex_sleep, functions.pcl_set_marker) else { return };
+}
+
+/// [`input_sampling`]'s sleep and markers; the index of the simulation opened, if one was.
+fn open_simulation() -> Option<u32> {
+    if !reflex_marking() {
+        return None;
+    }
+    let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
+    let (sleep, marker) = (functions.reflex_sleep?, functions.pcl_set_marker?);
     let thread = crate::host::thread_id();
     // (The frames' lock goes at the end of this statement, before the sleep.)
     let sample = lock(&REFLEX_FRAMES).sample(thread, crate::host::now_us());
-    let reflex::Sample::Open(index) = sample else { return };
+    let reflex::Sample::Open(index) = sample else { return None };
     reflex_sleep(sl, sleep, index, AT_READING);
     let mut frames = lock(&REFLEX_FRAMES);
     let owed = frames.sampled(index, crate::host::now_us());
     send_markers(sl, marker, index, owed, frames);
+    Some(index)
+}
+
+// `VICTORY_REFLEX_TICK=1` (off without it; needs `VICTORY_REFLEX`; ported from the fork CNF-Larp,
+// NOTICE.md): the sleep and the simulation's markers stand around the title's in-game tick, on
+// its update thread, in place of the pad reading that opens a simulation. The place is a fact of
+// the title (`reflex.tick`), detoured by the launcher; the frame's number still reaches its
+// present by the origin token ([`frame_begins`]).
+
+static TICK_HOOKED: AtomicBool = AtomicBool::new(false);
+/// The title's tick as it was.
+pub static TICK_ORIGINAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TICKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the tick hook is asked for.
+pub fn tick_wanted() -> bool {
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+    set("VICTORY_REFLEX_TICK") && set("VICTORY_REFLEX")
+}
+
+/// The hook was placed.
+pub fn tick_hooked() {
+    TICK_HOOKED.store(true, Relaxed);
+    println!("reflex tick: installed 1 hooks; the sleep and the simulation's markers stand around the title's tick (VICTORY_REFLEX_TICK)");
+    drop(std::thread::Builder::new().name("victory-reflex-tick-count".into()).spawn(|| {
+        let mut said = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            let (ticks, opened) = (TICKS[0].load(Relaxed), TICKS[1].load(Relaxed));
+            if ticks != said {
+                said = ticks;
+                println!("reflex tick: since the start {ticks} ticks, {opened} opened a simulation");
+            }
+        }
+    }));
+}
+
+/// In place of the title's tick (its update thread), which takes the state alone.
+pub extern "system" fn ticking(state: usize) -> usize {
+    // SAFETY: the function as it was, set before the hook was placed.
+    let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(TICK_ORIGINAL.load(std::sync::atomic::Ordering::Acquire)) };
+    TICKS[0].fetch_add(1, Relaxed);
+    let opened = open_simulation();
+    let result = original(state);
+    if let Some(index) = opened {
+        TICKS[1].fetch_add(1, Relaxed);
+        reflex_reach(index, reflex::Stage::SimulationEnd);
+    }
+    result
 }
 
 /// The title submits command lists to a queue that draws (its
@@ -1292,7 +1341,7 @@ fn reflex_present_begins(present: u64) -> Option<Presenting> {
     // What the frame still owes (all of it, if the title began no frame for
     // this present), the end of its submissions, the present's start.
     reflex_reach(index, reflex::Stage::PresentStart);
-    Some(Presenting { token: std::ptr::null_mut(), frame: index })
+    Some(Presenting { frame: index })
 }
 
 /// Reflex by itself, about every ten seconds, on the presenting thread
@@ -1725,13 +1774,12 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     calls.last = Some((mode, camera.render, output));
     // (Its fields first: the token is made when all is ready for it.)
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
-    // With Reflex by itself the token stays in our keeping from here until
+    // The token stays in our keeping from here until
     // the evaluation below has returned ([`Token`]): the constants and the
     // evaluation must name the same frame, and other threads would make
     // several tokens meanwhile. Their markers wait for as long as DLSS
-    // takes to record (the Reflex line has the wait). Without the switch
-    // nothing is held.
-    let token = frame_token(sl, id as u32).ok_or("no frame token")?;
+    // takes to record (the Reflex line has the wait).
+    let token = frame_token(sl.get_new_frame_token, id as u32).ok_or("no frame token")?;
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token.token, &viewport) };
     if code != 0 {
@@ -2070,11 +2118,8 @@ pub(crate) struct Planes<'a> {
 
 /// What [`present_begins`] began, for [`present_ends`].
 pub(crate) struct Presenting {
-    /// The frame's token as made before the present (null with Reflex by
-    /// itself, whose markers get a token made from `frame` where they are
-    /// sent).
-    token: *mut abi::FrameToken,
-    /// The index the frame's tokens are made from.
+    /// Keep the index across Present, not a borrowed SDK token: upscaling
+    /// can make more tokens while the presenting thread waits.
     frame: u32,
 }
 
@@ -2120,31 +2165,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     } else {
         frame as u32
     };
-    // Without the switch: the frame's one token, made here, before the lock
-    // of the calls is waited for, as it always was; it serves every call
-    // below and the present's end. With Reflex by itself none is made yet
-    // (null): it would wait in nobody's keeping for as long as an upscaling
-    // that holds that lock takes to record, while other threads make
-    // tokens. The one for the constants and tags is made further down.
-    let made_first = if marking { std::ptr::null_mut() } else { frame_token(sl, frame)?.let_go() };
-    // (Called without the switch only: with it the frame's markers go
-    // through [`reflex_reach`], each with a token of its own.)
-    let mark = |m: u32| {
+    let mark = |m: u32, token: *mut abi::FrameToken| {
         let began = std::time::Instant::now();
-        // SAFETY: a marker for a token of ours.
-        unsafe { marker(m, made_first) };
+        // SAFETY: the caller keeps the token until this call returns.
+        unsafe { marker(m, token) };
         spent(T_MARKERS, began);
     };
     let mut calls = calls();
-    if !marking {
-        if calls.simulating != Some(frame) {
-            mark(abi::SIMULATION_START);
-        }
-        calls.simulating = None;
-        mark(abi::SIMULATION_END);
-        mark(abi::RENDER_SUBMIT_START);
-        mark(abi::RENDER_SUBMIT_END);
-    }
     let fresh = {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
@@ -2152,12 +2179,19 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
-    // With Reflex by itself: the token of the constants and tags, made only
-    // now, with the lock of the calls ours already, and kept ([`Token`])
-    // until the last of them has returned. No marker is sent and no lock of
-    // ours is taken while it is kept.
-    let kept = if marking { Some(frame_token(sl, frame)?) } else { None };
-    let token = kept.as_ref().map_or(made_first, |kept| kept.token);
+    // Take the token last, after CALLS and the submitted inputs: an
+    // upscaling cannot replace it while this thread waits for either.
+    let kept = frame_token(sl.get_new_frame_token, frame)?;
+    let token = kept.token;
+    if !marking {
+        if calls.simulating != Some(frame) {
+            mark(abi::SIMULATION_START, token);
+        }
+        calls.simulating = None;
+        mark(abi::SIMULATION_END, token);
+        mark(abi::RENDER_SUBMIT_START, token);
+        mark(abi::RENDER_SUBMIT_END, token);
+    }
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
@@ -2168,6 +2202,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        let constants_ready = code == 0;
         if code != 0 {
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
@@ -2219,7 +2254,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             mvec_scale = ?constants.mvec_scale,
             "DLSS Frame Generation: first frame with depth and motion vectors tagged"
         );
-        code == 0
+        // Tags alone do not make a frame valid: DLSS-G must receive the
+        // camera constants for that same frame (the SDK guide, section 8).
+        constants_ready && code == 0
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
@@ -2314,11 +2351,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     if marking {
         reflex_reach(frame, reflex::Stage::PresentStart);
     } else {
-        mark(abi::PRESENT_START);
+        let token = frame_token(sl.get_new_frame_token, frame)?;
+        mark(abi::PRESENT_START, token.token);
     }
     spent(T_BEFORE, began);
-    // (The token is read at the present's end without the switch only.)
-    Some(Presenting { token: made_first, frame })
+    Some(Presenting { frame })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -2410,12 +2447,21 @@ pub(crate) fn shown_per_frame() -> u32 {
     FG_PER.load(Relaxed).max(1)
 }
 
+/// Monotonic counts of base presents made with FG enabled and of frames the
+/// SDK reports presenting for those calls. The latter is not a DXGI scanout
+/// count; a display trace is needed to measure what reached the screen.
+/// Only the frame-times log without `diagnostics` reads it.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn presentation_totals() -> (u64, u64) {
+    (FG_ON_ALL.load(Relaxed), FG_SHOWN_ALL.load(Relaxed))
+}
+
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports. With Reflex by itself
 /// the next frame's first marker is not sent here, and about every ten
 /// seconds its state is logged.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame }) = presenting else { return };
+    let Some(Presenting { frame }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let Some(marker) = functions.pcl_set_marker else { return };
     let began = std::time::Instant::now();
@@ -2435,12 +2481,14 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         }
         calls()
     } else {
-        // SAFETY: a marker for this frame's token.
-        unsafe { marker(abi::PRESENT_END, token) };
+        if let Some(token) = frame_token(sl.get_new_frame_token, frame) {
+            // SAFETY: this frame's token, kept until the marker returns.
+            unsafe { marker(abi::PRESENT_END, token.token) };
+        }
         let mut calls = calls();
-        if let Some(next) = frame_token(sl, frame.wrapping_add(1)).map(Token::let_go) {
+        if let Some(next) = frame_token(sl.get_new_frame_token, frame.wrapping_add(1)) {
             // SAFETY: as above, for the next frame.
-            unsafe { marker(abi::SIMULATION_START, next) };
+            unsafe { marker(abi::SIMULATION_START, next.token) };
             calls.simulating = Some(frame.wrapping_add(1));
         }
         spent(T_MARKERS, began);
@@ -2806,5 +2854,50 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    static CURRENT: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" fn reuse_token(token: *mut *mut abi::FrameToken, index: *const u32) -> i32 {
+        // SAFETY: frame_token gives this stub writable pointer storage and
+        // a live index. The opaque token is read only by this test.
+        unsafe {
+            CURRENT.store(*index, SeqCst);
+            *token = std::ptr::from_ref(&CURRENT).cast_mut().cast();
+        }
+        0
+    }
+
+    #[test]
+    fn another_thread_cannot_replace_a_token_while_its_calls_use_it() {
+        // No Streamline or optional Reflex setup: the upscaling and present
+        // still have to protect tokens when those markers are off. Model an
+        // SDK that reuses a token's storage on the next request.
+        let first = frame_token(reuse_token, 7).expect("first token");
+        let (asking, asked) = mpsc::channel();
+        let (made, received) = mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                asking.send(()).unwrap();
+                let next = frame_token(reuse_token, 8).expect("next token");
+                made.send(CURRENT.load(SeqCst)).unwrap();
+                drop(next);
+            });
+            asked.recv().unwrap();
+            let replaced_early = received.recv_timeout(Duration::from_millis(50)).ok();
+            let still_named = CURRENT.load(SeqCst);
+            drop(first);
+            let next = replaced_early.or_else(|| received.recv_timeout(Duration::from_secs(5)).ok());
+            assert_eq!(replaced_early, None, "another request ran while the first token was in use");
+            assert_eq!(still_named, 7);
+            assert_eq!(next, Some(8));
+        });
     }
 }

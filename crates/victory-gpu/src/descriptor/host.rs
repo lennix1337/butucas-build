@@ -2139,7 +2139,9 @@ pub(crate) static SERVED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync
 /// placed in memory, or a texture object.
 pub(crate) fn is_texture_view(view: &View) -> bool {
     match view {
-        View::Placed(false, resource, _) => resource[0] != 1,
+        // (A mip handle's view is made from its host texture as it is, with
+        // no texture pass and no wait: `crate::texevents`.)
+        View::Placed(false, resource, _) => resource[0] != 1 && !crate::texevents::takes(view),
         View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
         _ => false,
     }
@@ -4474,6 +4476,9 @@ impl HostHeap {
         if self.sampler {
             return Vec::new();
         }
+        // A mip handle's view describes no title memory (`crate::mips`):
+        // no span, no texture pass; noted as a slot of no buffer.
+        let view = view.filter(|v| !crate::texevents::takes(v));
         // Measured for the texture side of the same gap (textures a shader
         // picks by a computed index are neither made, if placed, nor
         // uploaded): slots written with a placed texture view, and with a
@@ -5740,11 +5745,40 @@ impl HostHeap {
         quick_mirror() && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
     }
 
+    /// Makes host slot `index` again from the record at `handle` even if it
+    /// was made from that record already: a mip handle's slot whose texture
+    /// changed under the same record (`crate::texevents::due`).
+    pub(crate) fn remake(&self, index: u32, handle: u64) {
+        if index >= self.count {
+            return;
+        }
+        {
+            let _made = self.made.lock_as(1, index);
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+        }
+        self.mirror(index, handle, false);
+    }
+
     /// [`HostHeap::mirror`] with `for_draw`, for `heap_buffer_pass`: with
     /// `quiet` a slot the pass itself makes is not put among the changes
     /// again (`VICTORY_HEAP_QUIET`, and always in the warm pass).
     pub(crate) fn mirror_heap_pass_as(&self, index: u32, handle: u64, quiet: bool) -> Option<View> {
         self.mirror_inner(index, handle, true, !quiet)
+    }
+
+    /// Makes host slot `index` from the record at `handle` again though the record has not
+    /// changed: a structure view, whose host structure has (`crate::rt`).
+    pub(crate) fn remake_structure(&self, index: u32, handle: u64) {
+        if index >= self.count {
+            return;
+        }
+        {
+            let _held = self.made.lock_as(0, index);
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+        }
+        self.mirror_inner(index, handle, false, true);
     }
 
     fn mirror_inner(&self, index: u32, handle: u64, for_draw: bool, record_change: bool) -> Option<View> {
@@ -5781,6 +5815,9 @@ impl HostHeap {
         let held = crate::slowmake::timed(crate::slowmake::MADE_LOCK, || self.made.lock_as(if for_draw { 0 } else { 1 }, index));
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        if let Some(mip) = view.as_ref().and_then(crate::texevents::handle_of) {
+            crate::texevents::slot_written(mip, handle);
+        }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -5887,10 +5924,16 @@ impl HostHeap {
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
+            // Host ray tracing: a structure view shows our top level at its address (programs
+            // that pick structures from the heap), made at once, whoever asks.
+            let structure = if self.sampler { None } else { crate::bvh::structure_view(&view) };
+            let later = later && structure.is_none();
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
                 None
+            } else if let Some(title) = structure {
+                crate::rt::show(handle, title, self.at(index)).map(Some)
             } else {
                 crate::slowmake::timed(crate::slowmake::MAKE, || make_twinned(&view, self.at(index), self.twin(index), false))
             };
@@ -6972,6 +7015,9 @@ fn make_twinned(
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
+    if crate::texevents::takes(view) {
+        return mip_view(view, at);
+    }
     match view {
         &View::Constant(address, size) => {
             // The lowest page of a process is never mapped, so a constant buffer
@@ -6998,10 +7044,14 @@ fn make_twinned(
             // before. Bytes in a copy: title memory -> this copy (refreshed with the lists
             // that show its slot) -> the card's read of it; no hop added to a view that
             // worked, since the view that took this branch was null.
+            // A piece's address is not memory (`crate::pieces`): the own copy is of its system copy's bytes, where no
+            // program was declared to write the piece.
+            let bytes_at = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants)
+                .unwrap_or(address);
             let (shadow, gpu) = if gpu % 256 != 0 && view_bytes() {
-                match crate::shadow::exact(address, u64::from(size)) {
+                match crate::shadow::exact(bytes_at, u64::from(size)) {
                     Some(own) => {
-                        let gpu = own.gpu(address);
+                        let gpu = own.gpu(bytes_at);
                         (own, gpu)
                     }
                     None => (shadow, gpu),
@@ -7687,6 +7737,25 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
     }
 }
 
+/// The host view of a mip handle's view (`crate::mips`): of the texture
+/// the registry has for the handle now (`crate::texevents::lookup`, which
+/// keeps the texture shown before while the new one's copies may be behind
+/// a list that reads the slot), its levels moved to the host texture's.
+/// `None` (a null view of the kind): no texture for it yet, or one the host
+/// had no memory for. The slot keeps the texture it shows.
+fn mip_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
+    let host = host()?;
+    let (hosted, words) = crate::texevents::lookup(view).ok()?;
+    let texture = hosted.texture(crate::texevents::Maker::Slot)?;
+    let mut desc = srv_desc(&words);
+    if !fits(texture, Some(&mut desc.Format), false) {
+        return None;
+    }
+    // SAFETY: a live texture and a slot of our heap.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&raw const desc), at) };
+    Some(Some(texture.clone()))
+}
+
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
@@ -7694,6 +7763,10 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     let View::Placed(false, resource, desc) = view else {
         return None;
     };
+    // A mip handle's view: no title memory (`mip_view`).
+    if crate::texevents::takes(view) {
+        return None;
+    }
     if resource[0] == BUFFER {
         return None;
     }
@@ -8500,7 +8573,9 @@ mod tests {
             // SAFETY: a live buffer.
             unsafe { made.GetDesc() }.Width
         };
-        for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
+        // a page plus 8 can land on a 456-byte element of the larger host
+        // window (4096 + 8 = 9 * 456); plus 12 stays off both 16 and 456.
+        for (off, raw, len) in [(8, true, 128u64), (12, false, 4 * 456)] {
             let v = view(start + off, raw);
             // The copy of a view's own bytes has 256 bytes of room, from which
             // its start is put on 256 (`crate::shadow::exact`).

@@ -459,6 +459,8 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
+        #[cfg(windows)]
+        super::placement::title_thread();
         constrain_then_suspend(&constrain, &suspend);
         finish("title suspended");
     });

@@ -141,6 +141,8 @@ fn append_to_log(text: &str) {
 /// a failure that is not one.
 fn leave_crash_files(text: &str, info: *const EXCEPTION_POINTERS) {
     use std::sync::atomic::Ordering;
+    // The lines that led here may still be queued (`VICTORY_LOG_ASYNC`); the process ends after this.
+    victory_core::logging::drain();
     // Held for the whole call: a second failure on another thread (the
     // host's own report after a device loss, say) waits here instead of
     // ending the process while the first one is still writing the dump,

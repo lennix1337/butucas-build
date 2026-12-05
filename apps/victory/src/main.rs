@@ -10,7 +10,7 @@
 #[global_allocator]
 static HEAP: victory_hle::memcensus::Watch<mimalloc::MiMalloc> = victory_hle::memcensus::Watch(mimalloc::MiMalloc);
 
-/// mimalloc's own counters for the memory census (`VICTORY_MEM_CENSUS=1`): resident, committed and peak bytes.
+/// Process counters read through mimalloc for the memory census (`VICTORY_MEM_CENSUS=1`), not allocator retention.
 #[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
 fn heap_probe() -> String {
     unsafe extern "C" {
@@ -30,7 +30,7 @@ fn heap_probe() -> String {
     // SAFETY: eight words for the eight outputs; the function only writes them.
     unsafe { mi_process_info(p, p.add(1), p.add(2), p.add(3), p.add(4), p.add(5), p.add(6), p.add(7)) };
     format!(
-        "mimalloc holds {} MB resident ({} MB at the peak), {} MB committed ({} MB at the peak), {} page faults",
+        "{} MB resident ({} MB at the peak), {} MB committed ({} MB at the peak), {} page faults",
         v[3] >> 20,
         v[4] >> 20,
         v[5] >> 20,
@@ -44,10 +44,18 @@ mod agility;
 mod census;
 mod inspect;
 #[cfg(windows)]
+#[cfg(windows)]
+mod pieces;
 mod play;
+#[cfg(windows)]
+mod mips;
+#[cfg(windows)]
+mod port_hooks;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+#[cfg(windows)]
+mod subrender;
 mod shader;
 #[cfg(windows)]
 mod smooth_motion;

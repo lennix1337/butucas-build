@@ -267,6 +267,12 @@ if ($Fast) {
     $settings.VICTORY_REFRESH_SET = '1'; $settings.VICTORY_TITLE_WRITE_RANGE = '1'
     $settings.VICTORY_UNDER_PARTS = '1'; $settings.VICTORY_SEND_THREAD = '1'
 }
+# The speed defaults every launcher shares go over the older values above; the options below, the F1 menu and -More
+# still win. At another rate than 60 their own pacing is left out (as `victory play` does).
+foreach ($line in Get-Content -LiteralPath (Join-Path $repo 'apps\victory\play-defaults.txt')) {
+    if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)=(.*)$') { $settings[$Matches[1]] = $Matches[2].Trim() }
+}
+if ($fpsWanted -ne 60) { $settings.Remove('VICTORY_FRAME_INTERVAL_MS') }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }

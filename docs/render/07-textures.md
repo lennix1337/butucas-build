@@ -160,10 +160,14 @@ emptiest-first sweeping), `HELD`, `RECENT` (textures made in the last second,
 
 `pool/allocator.rs`: `Pool<B>` of `Block<B>` (`free: Ranges`, `held`, `used_to`,
 `made`). `BLOCK` = 64 MiB; pieces over half a block are not pooled (a whole
-block with blocks made ahead). `REST` = 2500 ms: a piece given back is free
-after 2.5 s or once every submission that could read it is buried
-(`after <= buried`). Best fit: the ripe block whose smallest fitting range is
-smallest, then the fullest. `again` says the byte range was used before.
+block with blocks made ahead). `REST` = 2500 ms: by default a piece given
+back is free after 2.5 s or once its submission boundary is buried
+(`after <= buried`). With `VICTORY_POOL_FENCE_STRICT=1` (off by default),
+pieces tied to a submission instead wait for burial even after 2.5 s; staging
+and failed creations tagged `ONLY_REST` still wait only for time. The opt-in
+may retain extra memory if submissions stop and has no in-game verification.
+Best fit: the ripe block whose smallest fitting range is smallest, then the
+fullest. `again` says the byte range was used before.
 `pool/reclaim.rs`: a fake COM object attached as private data to a placed
 texture; its last Release gives the piece back (`pool/mod.rs::release_piece`). If
 the driver refuses the private data the piece is leaked on purpose.
@@ -205,6 +209,43 @@ E_OUTOFMEMORY), `AVAILABLE_COMMIT` (sampled at most every 32 ms).
   `host.rs::ram_idle_ms`: 300 s with >= 12 GiB free and not limited RAM, else
   10 s / 5 s (< 4 GiB) / 2 s (< 2 GiB). Both also need 4 frames idle.
 - Retirement lag: `host.rs::bury_lag`, 64 submissions (16 on limited RAM).
+
+### 4.3b Card-only mip levels (`mips.rs`, `texevents.rs`), off by default
+
+With `VICTORY_STREAM_PAGER=1` (ported from the fork CNF-Larp) the title's mip
+streaming gets handles (bit 62) where it asked the pager for ranges: a read lands in a
+transient buffer of `mips.rs` (`victory-hle` `dstorage`: `destination` at the
+enqueue, `landed` before the status entry), is detiled into upload memory and
+copied into a host texture cut from the pool (`texheap.rs`), ahead of the next
+submission (`host/mips_queue.rs`, the first list of the submission). Bytes:
+disk -> transient buffer -> upload memory -> card, once each; title memory never
+holds them. A slot of a handle shows the handle's texture once the submission its
+copy went ahead of has finished, the one before it until then
+(`texevents::lookup`); the slots are made again by the drain (`texevents::due`).
+Kept textures (`mips::Store`) stay on the card while the budget allows
+(`cardmem`). The front end (`apps/victory/src/mips.rs`) replaces 15 of the
+title's functions, the 8 CPU view fills and 2 calls of the colour ramp whole, at
+the places of the title's facts (`mips.*`), all or none; then it arms the layer.
+A loaded texture (a resource's, placed with its bytes) is held under a handle of
+its own (`mips::hand_out_loaded`): detiled at the place, uploaded at the next
+drain, its title pages given back to the system when the place ends (the loader's
+placement hook, `victory_loader::on_placed`). A resource object at such a handle
+(`resource.rs` `at_handle`) has no memory; its host copy is the handle's texture,
+which rests in shader-read and copy-source states between lists
+(`HostTexture::rest`, `HostList::own_back`). The title's CPU readers of loaded
+texels get plain images: from upload memory until the drain's submission has
+finished, then read back from the card (`Host::read_now`). The pager and these
+replacements go in as one unit, all or none (`run.rs` `stream_hooks`): the
+replaced pager init builds neither the node table nor the page pool of the title's
+block allocator, which the title's mip functions take from and give back to past
+the replaced map functions. Every other user of that state was traced in the
+title's code to these replacements, or to a test that stays false with them (no
+pool view, no span of pool pages). Refused and said (`E-GPU-MIPS-REFUSED`), the
+pager with it, without the placement hook, with a fact missing or bytes that
+differ; with it off nothing here runs. Interplay: `VICTORY_PIECES` (geometry)
+needs the pager and is independent otherwise;
+`VICTORY_COPYBACK` has nothing to copy back for a handle's texture, which no
+shader writes. Not run in the game yet.
 
 ### 4.4 Levels on demand (tiles.rs), off in the launcher
 
@@ -268,8 +309,10 @@ With it off the code in `upload_from` (`on_demand`, `waiting`), `card_writes` an
    brought up to date (`E-GPU-DRAW-TEXTURE-ALREADY-CARD-BROUGHT`).
 3. Due slots come from the texture queue (`HostHeap::texture_slots_due_known`,
    newest write first; the queue is in descriptor/host.rs, see
-   03-descriptors-and-constants.md). With `VICTORY_TEXTURE_FIRST_UPLOAD` slots never
-   uploaded are served before looks at already uploaded ones.
+   03-descriptors-and-constants.md). With `VICTORY_TEXTURE_FIRST_UPLOAD` and
+   room on the card, slots never uploaded are served before looks at already
+   uploaded ones. When the card is full, rechecks take priority so host copies
+   already resident can be brought up to date without allocating new VRAM.
 4. Per slot: `admit_texture_pass`; view and resource; skip textures the host
    writes (`title_written`); `texture::unchanged` compares the host copy's digest
    with the memory's (no staging made: counted `HEAP_TEXTURES_SAME`).
@@ -383,7 +426,7 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
 | VICTORY_HEAP_TEXTURES | not set (on) | the whole pass for textures picked by index | once, on unless 0 |
 | VICTORY_TEXTURE_STAGE_MB / _MS | not set | per-frame byte budget (default by card) / span (250 ms) | once |
 | VICTORY_TEXTURE_CATCHUP | not set (on) | x3 bytes and time with 1,024+ due slots | once, on unless 0 |
-| VICTORY_TEXTURE_FIRST_UPLOAD | 1 | never-uploaded slots before re-looks | asked_for! |
+| VICTORY_TEXTURE_FIRST_UPLOAD | 1 | never-uploaded slots before re-looks while the card has room; rechecks first if full | asked_for! |
 | VICTORY_HELD_LEVELS | not set (on) | read and upload from the first level a view shows | once, on unless 0 (and tiles off) |
 | VICTORY_STAGING_NO_ZERO | 1 | pieces handed out without zero-fill when detiling covers them | once, off unless 1 |
 | VICTORY_STAGING_APART | not set (on) | staging that stays with its texture in blocks of its own | toggled! |

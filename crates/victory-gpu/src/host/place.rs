@@ -495,6 +495,60 @@ impl HostList {
         Some(made)
     }
 
+    /// A copy of the title's to or from a piece's address (`crate::pieces`): neither side is memory, so it is made on
+    /// the card at its place in the list, from the source's host copy into the destination's. A side that is title
+    /// memory is handled as a shader's read or write of its copy: brought up to date before the lists, or declared
+    /// written and put back into title memory after the submission. False if neither side is a piece's. Where there is
+    /// no copy of a side (a piece released) it is refused and counted.
+    pub(crate) fn pieces_copy(&self, dst: usize, src: usize, len: usize) -> bool {
+        if len == 0 || !(crate::pieces::holds(dst as u64, len as u64) || crate::pieces::holds(src as u64, len as u64)) {
+            return false;
+        }
+        let found = (
+            crate::shadow::find(src as u64, len as u64),
+            crate::shadow::find(dst as u64, len as u64),
+            host(),
+        );
+        let (Some(from), Some(to), Some(host)) = found else {
+            crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
+            return true;
+        };
+        if from.left(src as u64) < len as u64 || to.left(dst as u64) < len as u64 {
+            crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
+            return true;
+        }
+        from.refresh(self, src as u64, len as u64);
+        to.refresh(self, dst as u64, len as u64);
+        let (offset, at) = (from.offset(src as u64), to.offset(dst as u64));
+        // SAFETY: an open list; live buffers (the list holds the copies), ranges inside them (checked above).
+        unsafe {
+            wait_for_all(host, &self.list);
+            if from.buffer.as_raw() == to.buffer.as_raw() {
+                // One buffer: through one of the list's own.
+                let Some(between) = self.between(host, len as u64) else {
+                    crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
+                    return true;
+                };
+                self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                self.list.ResourceBarrier(&[
+                    transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&to.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+            } else {
+                self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64);
+            }
+            self.list.ResourceBarrier(&[transition(&to.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            wait_for_all(host, &self.list);
+        }
+        to.gpu_writes(self, dst as u64, len as u64);
+        if !crate::pieces::holds(dst as u64, len as u64) {
+            self.deferred().title_written(dst, dst + len);
+        }
+        self.changed_something();
+        true
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {

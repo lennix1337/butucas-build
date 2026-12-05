@@ -1,5 +1,45 @@
 use super::{Pool, upload_class};
 
+/// Each child has fresh switch caches and no device; changing this process's environment would
+/// race the device tests. Run in both builds to keep full tracing restricted to diagnostics.
+#[test]
+fn dred_light_is_explicit_in_each_build() {
+    const CASE: &str = "VICTORY_DRED_TEST_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        let diagnostics = cfg!(feature = "diagnostics");
+        let expected = match case.as_str() {
+            "unset" => (false, false, false, true),
+            "0" => (false, false, false, false),
+            "light" => (false, true, false, true),
+            "faults" => (false, false, diagnostics, true),
+            "1" | "LIGHT" => (diagnostics, false, false, true),
+            _ => panic!("unknown DRED test case {case}"),
+        };
+        assert_eq!(
+            (super::dred_on(), super::dred_light(), super::dred_faults(), super::dred_page_faults()),
+            expected,
+            "DRED={case} with diagnostics={diagnostics}",
+        );
+        assert_eq!(super::dred_any(), expected.0 || expected.1 || expected.2);
+        return;
+    }
+    for case in ["unset", "0", "light", "faults", "1", "LIGHT"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "host::tests::dred_light_is_explicit_in_each_build", "--nocapture"]);
+        child.env(CASE, case).env_remove("VICTORY_D3D12_DRED");
+        if case != "unset" {
+            child.env("VICTORY_D3D12_DRED", case);
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "DRED={case}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
 /// Four classes to an octave, 64 KiB the least, 16 MiB the most, and
 /// never more than a fifth over the ask.
 #[test]

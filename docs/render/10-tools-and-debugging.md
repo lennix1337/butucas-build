@@ -257,6 +257,10 @@ ours). `target/` is git-ignored, so `cargo clean` or a fresh clone loses them.
 - **The flight recorder** (`flight.rs`, always on in every build; `VICTORY_FLIGHT=0` off,
   `VICTORY_FLIGHT_CARD=0` leaves out the card's timestamp lists). One run tells what each
   part did, with no A/B and no diagnostics build:
+  - memory: up to 32 thread rings and two card rings, each with a 1 MiB event buffer.
+    Published rings stay alive for recorders and dump readers. A candidate that loses
+    the atomic slot registration was never published; its ring and event buffer are
+    freed immediately, rather than being abandoned beside the bounded registry.
   - a line a second, target `victory_gpu::flight`: `flight: <fps> fps over <s> s; card <ms>
     ms/frame (<n> submissions: ours <ms>, title compute queue <ms>), <ms> idle between ours (cut by
     what it waited for: the title's next call, ours before the hand-over, the send thread, after the call),
@@ -328,6 +332,13 @@ ours). `target/` is git-ignored, so `cargo clean` or a fresh clone loses them.
   `VICTORY_FAULT_BOOK` (scripts/faultbook.py), `VICTORY_FETCH_CHECK=1`
   (`host/torn.rs`: counts fetched pieces that were not what their flight ended with),
   `VICTORY_CARD_STEPS` (a feature, not a probe; stage 2 in the launcher).
+  With `VICTORY_D3D12_DRED=light` explicitly set, release builds also ask
+  the runtime for automatic operation breadcrumbs and page-fault data, but not
+  the debug layer, marker text or diagnostics-only list notes. The default
+  stays page-fault data only: breadcrumb tracking has an unmeasured cost and
+  is for one diagnostic run, not the normal player build. If a device is lost,
+  the resulting report may identify the interrupted list/operation; it does
+  not necessarily identify the source of the failure.
 
 ### 5.6 Probes kept as a patch (flicker-probes-1201.patch)
 
@@ -385,12 +396,15 @@ the switch can be named in `VICTORY_AB` in an `ab` build.
 | `VICTORY_BURN_US` | not set (250) | length of one burn | once |
 | `VICTORY_BURN`, `VICTORY_CARD_BURN_US` | not set | thread and card burn | live when named, else once |
 | `VICTORY_RECORD`, `_AT`, `_FRAMES`, `_ALWAYS` | not set | frame recorder (diag) | once |
-| `VICTORY_D3D12_DEBUG`, `_DRED` | not set | debug layer, breadcrumbs | once |
+| `VICTORY_D3D12_DEBUG`, `_DRED` | not set | debug layer; DRED page faults by default, exactly `light` opts into release breadcrumbs | once |
 | `VICTORY_PRELOAD_ONLY`, `_PRELOAD_AUTO` | not set / not set | launcher: preload and stop; auto-preload (0 never) | launcher |
 | `VICTORY_CLEAN_MEMORY` | not set | 0 skips clean-memory.ps1 | launcher |
 | `VICTORY_RUNNER` | not set | the exe the launcher runs | launcher |
 
 Switches that the flicker probes move (all in docs/tried.md): see section 8.4. The probes themselves are a patch (5.6).
+
+Writer census (`VICTORY_ANNOUNCE_CENSUS=<folder>`, diagnostics build, `announce.rs`): who writes and reads title memory, by
+code address. Needs `VICTORY_NATIVE_R2=0` and `VICTORY_LAND_ONLY_READ=0`; resolve with `scripts/announce-resolve.py`.
 
 ## 7. Invariants and races
 

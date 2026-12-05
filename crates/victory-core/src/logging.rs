@@ -16,7 +16,8 @@
 //! abwideB (28/11) that burst took 0.25 to 0.98 s with gaps of 12 to 125 ms,
 //! while the title's present waited for the submit thread. When the queue is
 //! full a line is dropped and counted, never waited for. Lines still queued
-//! when the process ends are lost, so leave it off to read a crash.
+//! when the process ends are lost, unless the one ending it calls [`drain`]
+//! first (the crash reports do).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -39,6 +40,19 @@ const QUEUE_LINES: usize = 16384;
 /// Lines dropped because the queue was full (see `VICTORY_LOG_ASYNC`).
 pub static DROPPED_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Lines queued and not yet written.
+static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Waits until the queued lines are written, two seconds at most (the thread
+/// that crashed may hold what the writer needs). For a thread about to end
+/// the process; without `VICTORY_LOG_ASYNC` it returns at once.
+pub fn drain() {
+    let began = std::time::Instant::now();
+    while PENDING.load(std::sync::atomic::Ordering::Acquire) != 0 && began.elapsed().as_secs() < 2 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// A writer that only queues: it never blocks and never touches a file or
 /// the console, so a title or submit thread can log without waiting.
 #[derive(Clone)]
@@ -46,7 +60,9 @@ struct Queued(std::sync::mpsc::SyncSender<Vec<u8>>);
 
 impl std::io::Write for Queued {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        PENDING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if self.0.try_send(buf.to_vec()).is_err() {
+            PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             DROPPED_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(buf.len())
@@ -63,14 +79,16 @@ fn pump<W: std::io::Write + Send + 'static>(mut sink: W) -> std::io::Result<(Que
     let thread = std::thread::Builder::new().name("victory-log".into()).spawn(move || {
         while let Ok(line) = rx.recv() {
             let _ = sink.write_all(&line);
+            PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
         let _ = sink.flush();
     })?;
     Ok((Queued(tx), thread))
 }
 
-/// Warnings and errors this process has logged, by `id` (`-` for a line
-/// with none), counted as the log file's lines are written (a run with no `VICTORY_LOG_FILE` counts none; `victory play` always names one), so a line the filter hides is not counted.
+/// Warnings and errors this process emits, by `id` (`-` for a line with
+/// none), counted on stderr, which every launch uses. The optional file
+/// receives the same events without counting them again; filtered lines do not count.
 static COUNTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 /// The warnings and errors logged so far, by id, the most frequent first.
@@ -80,11 +98,31 @@ pub fn warning_counts() -> Vec<(String, u64)> {
     all
 }
 
-/// Counts the warning or error that a formatted line holds, by its `id="..."` field (the layers' own text:
-/// `<time>  WARN <target>: <message> id="E-..."`). Done on the text, as `victory-core` has no `tracing` of its own
+/// Counts the warning or error that a formatted line holds, by its `id="..."` field (the layers' own text,
+/// possibly coloured: `<time>  WARN <target>: <message> id="E-..."`). Done on the text, as `victory-core` has no `tracing` of its own
 /// to name an event with, and a new dependency would change `Cargo.lock`, which every translation is keyed on.
 fn count_line(line: &[u8]) {
     let text = String::from_utf8_lossy(line);
+    // The console formatter colours both the level and the field names. Strip
+    // its SGR sequences only for counting; the writer keeps the original bytes.
+    let mut plain;
+    let text: &str = if text.contains("\x1b[") {
+        plain = String::with_capacity(text.len());
+        let mut parts = text.split("\x1b[");
+        plain.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            match part.find(|c: char| !c.is_ascii_digit() && c != ';') {
+                Some(end) if part.as_bytes()[end] == b'm' => plain.push_str(&part[end + 1..]),
+                _ => {
+                    plain.push_str("\x1b[");
+                    plain.push_str(part);
+                }
+            }
+        }
+        &plain
+    } else {
+        &text
+    };
     if !text.split_whitespace().nth(1).is_some_and(|level| level == "WARN" || level == "ERROR") {
         return;
     }
@@ -149,17 +187,17 @@ pub fn init(default_level: &str) {
         .map(|file| {
             let layer = tracing_subscriber::fmt::layer().with_target(true).with_ansi(false);
             match queued.then(|| file.try_clone().and_then(pump)).transpose() {
-                Ok(Some((q, _))) => layer.with_writer(move || Counted(q.clone())).boxed(),
+                Ok(Some((q, _))) => layer.with_writer(move || q.clone()).boxed(),
                 _ => {
                     let shared = Shared(std::sync::Arc::new(Mutex::new(file)));
-                    layer.with_writer(move || Counted(shared.clone())).boxed()
+                    layer.with_writer(move || shared.clone()).boxed()
                 }
             }
         });
     let stderr = tracing_subscriber::fmt::layer().with_target(true);
     let stderr = match queued.then(|| pump(std::io::stderr())).transpose() {
-        Ok(Some((q, _))) => stderr.with_writer(move || q.clone()).boxed(),
-        _ => stderr.with_writer(std::io::stderr).boxed(),
+        Ok(Some((q, _))) => stderr.with_writer(move || Counted(q.clone())).boxed(),
+        _ => stderr.with_writer(|| Counted(std::io::stderr())).boxed(),
     };
     let _ = tracing_subscriber::registry()
         .with(CAP)
@@ -188,11 +226,41 @@ mod tests {
     #[test]
     fn warnings_and_errors_are_counted_by_id() {
         let before = |id: &str| warning_counts().iter().find(|(i, _)| i == id).map_or(0, |(_, n)| *n);
-        let (a, b) = (before("E-TEST-COUNT"), before("-"));
-        count_line(b"2026-12-04T00:37:51.9Z  WARN victory_gpu::x: a thing id=\"E-TEST-COUNT\"\n");
-        count_line(b"2026-12-04T00:37:51.9Z ERROR victory_gpu::x: no id here\n");
-        count_line(b"2026-12-04T00:37:51.9Z  INFO victory_gpu::x: fine id=\"E-TEST-COUNT\"\n");
-        assert_eq!((before("E-TEST-COUNT") - a, before("-") - b), (1, 1));
+        for with_file in [false, true] {
+            for ansi in [false, true] {
+                let id = format!("E-TEST-COUNT-{with_file}-{ansi}");
+                let (a, b) = (before(&id), before("-"));
+                let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let copy = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut stderr = Counted(Sink(out.clone()));
+                let mut file = with_file.then(|| Sink(copy.clone()));
+                let mut expected = Vec::new();
+                for (level, named) in [("WARN", true), ("ERROR", true), ("ERROR", false), ("INFO", true)] {
+                    let field = if !named {
+                        String::new()
+                    } else if ansi {
+                        format!(" \x1b[3mid\x1b[0m\x1b[2m=\x1b[0m\"{id}\"")
+                    } else {
+                        format!(" id=\"{id}\"")
+                    };
+                    let line = if ansi {
+                        format!("\x1b[2m2026-12-04T00:37:51.9Z\x1b[0m \x1b[33m{level:>5}\x1b[0m victory_core::test: WARN in the message{field}\n")
+                    } else {
+                        format!("2026-12-04T00:37:51.9Z {level:>5} victory_core::test: WARN in the message{field}\n")
+                    };
+                    stderr.write_all(line.as_bytes()).unwrap();
+                    if let Some(file) = &mut file {
+                        file.write_all(line.as_bytes()).unwrap();
+                    }
+                    expected.extend_from_slice(line.as_bytes());
+                }
+                assert_eq!((before(&id) - a, before("-") - b), (2, 1));
+                assert_eq!(*out.lock().unwrap(), expected);
+                if with_file {
+                    assert_eq!(*copy.lock().unwrap(), expected);
+                }
+            }
+        }
     }
 
     #[test]

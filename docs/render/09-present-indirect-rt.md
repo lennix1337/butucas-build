@@ -32,7 +32,7 @@ Five things live here, each with its own entry point, and they share one frame:
 - **D. The stand-in for the title's indirect light** (`ambient.rs`), and the other compute passes of ours that are
   recorded into lists.
 - **E. Ray tracing.** The title's own builder and traversal run as translated shaders on title memory by address
-  (`memory.rs`); the host does not use DXR. Off in the launcher.
+  (`memory.rs`); the host does not use DXR beyond a probe of sizes (`rt_host.rs`). Off in the launcher.
 
 ## 2. Where it sits
 
@@ -187,7 +187,12 @@ Key structures:
   `queue::present`).
 - Streamline path: `streamline::Upscale` (context, list, 7 resources with their FidelityFX states, camera,
   pre-exposure, frame time), `Noted` (depth, motion, camera of an upscale waiting for the present), `Planes` (base,
-  overlay, size, `hdr_blend`), `Presenting` (the frame's token and index).
+  overlay, size, `hdr_blend`), `Presenting` (the frame index). The SDK token is acquired at each use and kept
+  protected through the calls that read its index, with or without optional Reflex markers; a borrowed token is
+  not retained across `Present`. The exception is `slReflexSleep`: in SDK 2.14.16 it does not read that mutable
+  index, so it releases the token lock before sleeping and lets the preceding frame's markers finish.
+- Frame generation is ready only when both `slSetConstants` and the resource tags succeed for the frame.
+  Successful tags cannot replace rejected camera constants. Either failure retains its warning.
 
 ### 4.3 Argument clamp
 
@@ -412,7 +417,8 @@ Upscaling, frame generation, Reflex:
 |---|---|---|---|
 | `VICTORY_DLSS` | set, `ngx` | `ngx`: DLSS through NGX (`dlss.rs`). `1`: through Streamline (needs `sl.interposer.dll`). Else the title's FSR | once |
 | `VICTORY_DLSS_MODE` | set, `performance` | the render scale the title is patched to (native, quality, balanced, performance, ultra) | once, at start (`upscale.rs`; `streamline::Asked`) |
-| `VICTORY_DLSS_PRESET` | not set | model preset (J, K, L, M) | once |
+| `VICTORY_DLSS_PRESET` | not set | model preset (E, J, K, L, M) | once |
+| `VICTORY_DLSS_CNN` | not set | NGX path (`dlss.rs`) when `VICTORY_DLSS_PRESET` is unset: switches to CNN Preset E (`5`), A/B-toggleable in-run | every upscale (`toggled_off!`) |
 | `VICTORY_DLSS_DIR`, `VICTORY_DLSS_SDK` | not set | where `nvngx_dlss.dll` and the SDK are | once |
 | `VICTORY_FRAME_GEN` | set, 0 | DLSS-G on the NGX path (`fg.rs`); any value but 0 turns it on; needs `VICTORY_DLSS=ngx` | once |
 | `VICTORY_FRAME_GEN_UI` | set, 1 | the interface scaled to the back buffer's size on the card and tagged (only with FRAME_GEN) | once |
@@ -462,6 +468,7 @@ Ray tracing and memory by address:
 |---|---|---|---|
 | `VICTORY_BVH_BUILDER` | set, 0 | 1: the title's builder and traversal run; the ambient stand-in steps aside | once (`make::builder_asked`) |
 | `VICTORY_RT_NATIVE` | not set | 1: asks for the builder too, and interposes the title's builder DLL (counts) | once |
+| `VICTORY_RT_HOST` | not set | `probe`: interposes the builder DLL and asks the host's prebuild of what the title asks to be built (`rt_host.rs`); builds nothing. `build`: also records host bottom-level builds that nothing reads ([rt-host-plan.md](../rt-host-plan.md)) | once |
 | `VICTORY_BVH_QUARANTINE` | not set | the builder's stores stay out of title memory | once |
 | `VICTORY_BVH_ONE_ARENA`, `_FAST_MEM`, `_SIZES_SYNC`, `_FAULTS_ALL` | set (1, 1, 1, 16384) only with the builder | one reserved arena with direct dirty uploads; read-only fast path for trace shaders; sync compaction bursts; fault page budget | `switch::on` at make; `SIZES_SYNC` is `toggled_off!` |
 | `VICTORY_CARD_ROOM_FOR_ARENA` | set, 1 | the texture queue leaves room for the arena; has effect only with `BVH_ONE_ARENA` too | once |
@@ -604,7 +611,9 @@ Log lines (grep these words; most need `VICTORY_LOG=info` or an `VICTORY_LOG=war
   execution dropped` (warn), `indirect draw dropped: pipeline does not match the command`.
 - Ambient: `a stand-in for the indirect light` (first five times), `no stand-in for the indirect light: ...` (warn,
   once per reason), `a stand-in for reflections (VICTORY_AMBIENT_SPECULAR=${share},${sky})` (every ten seconds),
-  `stand-in status (not an error)` (probes).
+  `reflections stand-in status (not an error)` (once per outcome, info), `stand-in status (not an error)`
+  (probes, info). Expected outcomes and successful passes stay at info; rejected resources and failed passes
+  keep their own warnings. No-depth and bounded outcomes are separate counters, not a subset of one another.
 - Ray tracing: `title memory by address:` (every ten seconds: pages, arenas, faults, ms), `submission synced for BVH
   compacted sizes`, `the ray-tracing structure builder rests`.
 

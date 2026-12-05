@@ -210,6 +210,11 @@ pub fn run(
     list_no_host: bool,
     worker: bool,
 ) -> Result<()> {
+    // the listed programs are made as a run with host ray tracing makes them.
+    #[cfg(windows)]
+    if victory_gpu::bvh::on() && victory_gpu::bvh::supported() {
+        victory_gpu::bvh::substitute();
+    }
     let dir = folder()?;
     if worker {
         return work(&dir, jobs.unwrap_or(1).max(1));

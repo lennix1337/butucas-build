@@ -10,10 +10,12 @@
 pub mod config;
 pub mod errid;
 pub mod facts;
+pub mod finals;
 pub mod logging;
 pub mod policy;
 pub mod r2gap;
 pub mod ring;
+pub mod table_fill;
 pub mod title;
 
 pub use config::Config;

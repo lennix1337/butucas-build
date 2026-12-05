@@ -260,6 +260,10 @@ impl Shader {
                     if t.marked && native::code(&self.hash).is_some() {
                         t.marked = false;
                     }
+                    // `VICTORY_SHADER_REPLACE`: hand-written code, which marks nothing either.
+                    if replace::accept(&self.hash, self.stage, &mut t.host) {
+                        t.marked = false;
+                    }
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -300,6 +304,10 @@ impl Shader {
         // `VICTORY_NATIVE_PASSES`: hand-made code for this program, if the folder has it (`native`).
         if let Some(native) = native::code(&self.hash) {
             return Some(native);
+        }
+        // `VICTORY_SHADER_REPLACE`: the replacement taken at the translation.
+        if let Some(replaced) = replace::code(&self.hash) {
+            return Some(replaced);
         }
         let mut code = self.code.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((bytes, used)) = code.as_mut() {
@@ -813,6 +821,18 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// [`making`], for the wait at the title's render phases.
+#[cfg(windows)]
+pub(crate) fn queued() -> u64 {
+    make::waiting()
+}
+
+/// Something stands waiting for the workers: the boost of a starved draw.
+#[cfg(windows)]
+pub(crate) fn hurry() {
+    make::hurry();
+}
+
 /// What is queued and what the workers do (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn queue_line() -> String {
@@ -824,6 +844,18 @@ pub(crate) fn queue_line() -> String {
 #[cfg(windows)]
 pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
+}
+
+/// The line of the shader patches (`VICTORY_SHADER_PATCH=1`); none with it off.
+#[cfg(windows)]
+pub(crate) fn patch_line() -> Option<String> {
+    make::patch_line()
+}
+
+/// The line of the replacement shaders (`VICTORY_SHADER_REPLACE=1`); none with it off.
+#[cfg(windows)]
+pub(crate) fn replace_line() -> Option<String> {
+    replace::line()
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -1201,6 +1233,8 @@ mod make;
 pub(crate) use make::waits_text;
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod replace;
 #[cfg(windows)]
 pub(crate) mod failures;
 #[cfg(windows)]

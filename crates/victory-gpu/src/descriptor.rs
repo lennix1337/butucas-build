@@ -189,6 +189,33 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Makes the host slot of the structure view at `handle` again (`crate::rt`: its top level was
+/// built since the slot was made), if a shader-visible heap holds it.
+#[cfg(windows)]
+pub(crate) fn remake_structure(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
+        return;
+    };
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes the lock held here.
+    let heap = unsafe { &*(at as *const Heap) };
+    if let (Some(index), Some(Some(host))) = (heap.index(handle), heap.host.get()) {
+        host.remake_structure(index, handle);
+    }
+}
+
+/// The title address of the top level the structure view at `handle` names, if a shader-visible
+/// heap holds one there.
+#[cfg(windows)]
+pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if !heaps.iter().any(|&(start, end, _)| (start..end).contains(&handle)) {
+        return None;
+    }
+    let [_, i, generation] = record_at(handle)?;
+    view_at(i, generation).as_ref().and_then(crate::bvh::structure_view)
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -981,6 +1008,10 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
     host::view_line(frames);
+    #[cfg(windows)]
+    if crate::mips::on() {
+        crate::mips::line(frames);
+    }
     crate::shadow::find_line(frames);
     let [twins, moved, lost, copied] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
@@ -1430,6 +1461,8 @@ impl View {
     #[cfg(windows)]
     fn is_buffer(&self) -> bool {
         match self {
+            // A mip handle's view is made at once, from its host texture.
+            View::Placed(..) if crate::texevents::takes(self) => false,
             View::Constant(..) | View::Placed(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
                 crate::resource::buffer_bytes(*r as This).is_some()
@@ -2187,8 +2220,51 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::sampled(crate::announce::Category::Textures, "make a placed shader view", handle as usize, 0);
     if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, false)) {
+        // A view writer that names a mip handle where the address was
+        // (`crate::mips`, `VICTORY_STREAM_PAGER`): counted as such.
+        #[cfg(windows)]
+        if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) && crate::mips::on() {
+            crate::mips::view_of(&resource, &desc, handle, true);
+            return;
+        }
+        // A view in a resource's chunk of the streaming arena is counted
+        // (`crate::mips::arena_texture`, must be none: loaded textures are at
+        // their handles).
+        #[cfg(windows)]
+        if crate::mips::on() {
+            let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if crate::pieces::in_arena(at as usize, 1) {
+                crate::mips::arena_texture(at, true, &resource);
+            }
+        }
         record(handle, View::Placed(false, resource, desc));
+    }
+}
+
+/// The title slot `handle` holds `view`, a view of a mip handle
+/// (`crate::mips::view_of`): recorded as any view, and its host slots made
+/// from the handle's texture (`crate::texevents`).
+#[cfg(windows)]
+pub(crate) fn write_mip_view(handle: u64, view: View) {
+    record(handle, view);
+}
+
+/// Makes again the host slot behind the title slot `handle` from the record
+/// there, if a shader-visible heap holds it: a slot of a mip handle whose
+/// texture changed (`crate::texevents::due`).
+#[cfg(windows)]
+pub(crate) fn remake(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
+        return;
+    };
+    // SAFETY: a registered heap, live while the lock is held.
+    let heap = unsafe { &*(at as *const Heap) };
+    if let (Some(index), Some(Some(host))) = (heap.index(handle), heap.host.get()) {
+        host.remake(index, handle);
     }
 }
 
@@ -2198,6 +2274,8 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::sampled(crate::announce::Category::Textures, "make a placed unordered view", handle as usize, 0);
     if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, true)) {
         record(handle, View::Placed(true, resource, desc));
     }

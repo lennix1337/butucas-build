@@ -1321,6 +1321,10 @@ impl Memory {
             self.why = WHY_RANGE;
             return false;
         }
+        // A piece's address (`crate::pieces`) is no memory of the process's: there if a buffer of pieces is.
+        if crate::pieces::holds(page * PAGE, PAGE) {
+            return crate::pieces::answer(page * PAGE).is_some();
+        }
         if self.refused.contains(&page) {
             self.why = WHY_AGAIN;
             return false;
@@ -1372,13 +1376,30 @@ impl Memory {
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
-        if self.copy_of(page).is_some() {
+        // A buffer of pieces: the pages name its host copy. (A buffer of a piece's own may be gone and another in its
+        // slots: a page that names another copy is given the one there now.)
+        let piece_buffer = crate::pieces::holds(page * PAGE, PAGE).then(|| crate::pieces::answer(page * PAGE)).flatten();
+        if let Some(n) = self.copy_of(page)
+            && piece_buffer.as_ref().is_none_or(|b| self.copies.get(n).is_some_and(|c| Arc::ptr_eq(c, b)))
+        {
             return true;
         }
         if !self.possible(page) {
             return false;
         }
         let start = page * PAGE;
+        if let Some(shadow) = piece_buffer {
+            let Some(n) = self.number(shadow.clone()) else {
+                return self.refuse(WHY_NO_NUMBER);
+            };
+            let (first, len) = shadow.span();
+            let mut at = first;
+            while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+                self.set_entry(at / PAGE, n, at - first, true);
+                at += PAGE;
+            }
+            return self.copy_of(page).is_some() || self.refuse(WHY_NO_COPY);
+        }
         // The card's own memory (`crate::native_r2`) is the card's already, in place: this walk takes copies of the
         // title's memory by reading it on the CPU, which across the bus is 0.1 GB/s.
         if crate::native_r2::owns(start, PAGE) {

@@ -360,6 +360,24 @@ const BUFFER_ACCESS: u32 = 0x1 | 0x2 | 0x4 | 0x10 | 0x80 | 0x100 | 0x200 | 0x400
 const MOST_PRECISE: usize = 16;
 
 impl Scoped {
+    /// Whether the barrier publishes the writes before it to the command processor's read of arguments: the
+    /// shading stages that produce are before it, and the execute-indirect stage and the indirect-argument access
+    /// after (the title's state for an indirect read, 0x800 and 0x200; `VICTORY_CLAMP_PROVED`).
+    pub(crate) fn publishes(&self) -> bool {
+        const EXECUTE_INDIRECT: u32 = 0x800;
+        // All, all shading, compute shading: the stages the title's producers run in.
+        const PRODUCERS: u32 = 0x1 | 0x1000 | 0x80;
+        self.sync_before & PRODUCERS != 0
+            && self.sync_after & (EXECUTE_INDIRECT | 0x1) != 0
+            && self.access_after & crate::indirect::straight::INDIRECT_ARGUMENT != 0
+    }
+
+    /// Whether the state the barrier leaves the buffer in lets a shader or a copy write it (unordered access,
+    /// stream output, copy destination, acceleration structure write).
+    pub(crate) fn writable(&self) -> bool {
+        self.access_after & (UNORDERED_ACCESS | 0x100 | 0x400 | 0x8000) != 0
+    }
+
     /// Whether the barrier makes the buffer's earlier writes visible to
     /// reads as indirect arguments (`VICTORY_CLAMP_GONE`).
     pub(crate) fn names_indirect(&self) -> bool {
@@ -494,6 +512,52 @@ pub(crate) unsafe fn naming(count: u32, groups: *const u8) -> Vec<Scoped> {
         }
     }
     named
+}
+
+/// Every buffer barrier of the call `(count, groups)`, whatever it asks for (`VICTORY_CLAMP_PROVED`: a barrier that
+/// leaves a state is what ends a note). `None` if any of it cannot be read as a buffer barrier (an unknown group,
+/// an unknown bit, no resource, more than 256 barriers): the caller forgets every note. Global and texture groups
+/// name no buffer and are left out.
+///
+/// # Safety
+/// As [`wait_needed`].
+pub(crate) unsafe fn all_buffers(count: u32, groups: *const u8) -> Option<Vec<Scoped>> {
+    if count == 0 || groups.is_null() {
+        return Some(Vec::new());
+    }
+    if count > MOST {
+        return None;
+    }
+    let mut all = Vec::new();
+    for i in 0..count as usize {
+        // SAFETY: the caller's groups; unaligned reads of plain words.
+        let (kind, n, barriers) = unsafe {
+            let group = groups.add(i * 16);
+            (
+                group.cast::<u32>().read_unaligned(),
+                group.add(4).cast::<u32>().read_unaligned(),
+                group.add(8).cast::<usize>().read_unaligned() as *const u8,
+            )
+        };
+        match kind {
+            GLOBAL | TEXTURE => continue,
+            BUFFER => {}
+            _ => return None,
+        }
+        if barriers.is_null() || n > 256 || all.len() + n as usize > 256 {
+            return None;
+        }
+        for j in 0..n as usize {
+            // SAFETY: the caller's barriers; unaligned reads of their words (a buffer barrier names its resource
+            // right after them).
+            let (words, resource) = unsafe {
+                let at = barriers.add(j * 40);
+                (at.cast::<[u32; 4]>().read_unaligned(), at.add(16).cast::<u64>().read_unaligned())
+            };
+            all.push(Scoped::of_buffer(words, resource)?);
+        }
+    }
+    Some(all)
 }
 
 /// Whether a global group of the call `(count, groups)` has a barrier that
@@ -753,6 +817,50 @@ mod tests {
         let g = group(kind, n, bytes.as_ptr());
         // SAFETY: a group built here, with the barriers it points to.
         unsafe { plan(1, g.as_ptr()) }
+    }
+
+    /// The buffer barrier shapes the title's logs show (4/12, many runs), as the title's state table makes them:
+    /// what publishes to the front end and what leaves a buffer writable.
+    #[test]
+    fn the_title_publishes_only_with_execute_indirect_after_the_producers() {
+        let s = |w: [u32; 4]| Scoped { resource: 1, sync_before: w[0], sync_after: w[1], access_before: w[2], access_after: w[3] };
+        // Unordered access to indirect: publishes, readable only.
+        let a = s([0x1000, 0x800, 0x10, 0x200]);
+        assert!(a.publishes() && !a.writable());
+        // To indirect and shader resource: the same.
+        let b = s([0x1000, 0x1800, 0x10, 0x280]);
+        assert!(b.publishes() && !b.writable());
+        // To indirect, shader resource and unordered access: publishes, and a shader may write after it.
+        let c = s([0x1000, 0x1880, 0x10, 0x290]);
+        assert!(c.publishes() && c.writable());
+        // Unordered access to unordered access, and leaving indirect: publish nothing.
+        assert!(!s([0x1000, 0x1000, 0x10, 0x10]).publishes());
+        assert!(!s([0x800, 0x1000, 0x200, 0x10]).publishes());
+        assert!(!s([0x1800, 0x1000, 0x210, 0x10]).publishes());
+        // Indirect access without the stage, or without the stage that produces before it: nothing.
+        assert!(!s([0x1000, 0x1000, 0x10, 0x200]).publishes());
+        assert!(!s([0x200, 0x800, 0x400, 0x200]).publishes());
+    }
+
+    #[test]
+    fn every_buffer_barrier_of_a_call_is_listed_and_an_unreadable_one_voids_the_list() {
+        let mut bytes = buffer([0x1000, 0x800, 0x10, 0x200], 7);
+        bytes.extend(buffer([0x800, 0x1000, 0x200, 0x10], 9));
+        let g = group(BUFFER, 2, bytes.as_ptr());
+        // SAFETY: a group built here, with the barriers it points to.
+        let all = unsafe { all_buffers(1, g.as_ptr()) }.expect("readable");
+        assert_eq!(all.iter().map(|s| s.resource).collect::<Vec<_>>(), [7, 9]);
+        assert!(all[0].publishes() && !all[1].publishes());
+        // A bit the buffer cannot have (render target), or no resource: not readable.
+        let odd = buffer([0x1000, 0x800, 0x10, 0x8], 7);
+        // SAFETY: as above.
+        assert!(unsafe { all_buffers(1, group(BUFFER, 1, odd.as_ptr()).as_ptr()) }.is_none());
+        let none = buffer([0x1000, 0x800, 0x10, 0x200], 0);
+        // SAFETY: as above.
+        assert!(unsafe { all_buffers(1, group(BUFFER, 1, none.as_ptr()).as_ptr()) }.is_none());
+        // Nothing to read is an empty list, not an unreadable one.
+        // SAFETY: a null group is not read.
+        assert_eq!(unsafe { all_buffers(0, std::ptr::null()) }.map(|v| v.len()), Some(0));
     }
 
     #[test]

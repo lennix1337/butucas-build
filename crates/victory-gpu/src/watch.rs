@@ -376,6 +376,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::announce::asked(first, last, &pages);
         Some(pages)
     })
 }
@@ -2354,14 +2356,28 @@ fn placeholder(block: usize) -> bool {
     status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
 }
 
+/// Whether [`title_memory_allocated`] and [`look_at_holes`] inspect `g.held`
+/// under a shared `GUARDS.read()` lock first (`VICTORY_HOLES_SHARED=1`, off by
+/// default, read once) instead of taking exclusive `GUARDS.write()` every frame
+/// or allocation.
+fn holes_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOLES_SHARED").is_some_and(|v| v == "1"))
+}
+
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 || !known_holes() {
         return;
     }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if holes_shared() && !guards_shared().held.0.any(first, last) {
+        crate::dirty::event_span(at, len);
+        return;
+    }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.held.range(first..last).collect();
     for block in blocks {
         g.held.remove(block);
         unpublish(block);
@@ -2379,13 +2395,13 @@ pub(crate) fn look_at_holes() {
         return;
     }
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let blocks: Vec<usize> = {
-        let g = guards();
+    let sample = |g: &Guards| -> Vec<usize> {
         let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g.held.range(from..).take(g.held.len() / PARTS + 1).collect();
         FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
         part
     };
+    let blocks = if holes_shared() { sample(&guards_shared()) } else { sample(&guards()) };
     let mut until = 0;
     for block in blocks {
         if block >= until {
@@ -2846,6 +2862,8 @@ static LANDED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::p
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::card_wrote(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -3754,11 +3772,34 @@ fn open_run(from: usize, to: usize) -> bool {
     done
 }
 
+/// Whether a guard of ours protects `block` ([`crate::announce`] then leaves it to the guard).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn census_guarded(block: usize) -> bool {
+    PROTECTED.any(block, block + 1)
+}
+
+/// Runs `arm` with the guards held alone and no kernel write able to begin, giving it the test of a block that
+/// neither has a hand in (the writer census, [`crate::announce`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn census_arming(arm: impl FnOnce(&dyn Fn(usize) -> bool)) {
+    let g = guards();
+    let writes = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    arm(&|block| {
+        !PROTECTED.any(block, block + 1)
+            && !g.held.contains(block)
+            && !writes.iter().any(|&(first, last)| (first..last).contains(&block))
+            && !g.changing.iter().any(|&(first, last)| (first..last).contains(&block))
+    });
+}
+
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    victory_core::finals::end(at, len);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::told("runtime write notice", at, len);
     writing_as(writers::Writer::Notice, at, len);
     // DirectStorage also uses this notice after writing through its own view.
     // A pass made before that completion must not leave the old bytes out.
@@ -3811,6 +3852,7 @@ fn kernel_write_shared() -> bool {
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    victory_core::finals::end(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if len != 0 {
         {
@@ -3819,6 +3861,9 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
         KERNEL_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+    // After the write is listed: nothing arms these blocks from here to its end.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::told("kernel write", at, len);
     let fast_done = kernel_write_shared()
         && port_guard()
         && !PROTECTED.any(first, last)
@@ -3923,13 +3968,35 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// the pages once more when dropped; page destinations are reported at
 /// each address showing them). Here it is counted always and acted on as
 /// [`page_writes`] says. Called without the runtime's page-table lock;
-/// takes the guards' lock, then, alone, the lock of the ranges kept for
-/// the texture pass.
+/// takes the guards' lock when a guarded block may lie under it, then, alone,
+/// the lock of the ranges kept for the texture pass.
+///
+/// Whether [`title_memory_written`] checks [`PROTECTED`] before taking the
+/// exclusive guards lock (`VICTORY_WRITTEN_SKIP_UNGUARDED=1`, off by default,
+/// read once).
+///
+/// Why: `title_memory_written` runs on every DirectStorage page-backed
+/// completion (`xmem::pages_written`); taking `GUARDS.write()` unconditionally
+/// serialized 16 `dstorage` workers and list threads behind `waiting for the
+/// guards' lock`. `PROTECTED` (`SeqCst` bits) is set before a block becomes
+/// read-only, so `!PROTECTED.any(first, last)` with `light()` leaves zero
+/// guarded blocks to open (same contract as `writing_as`).
+fn written_skip_unguarded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITTEN_SKIP_UNGUARDED").is_some_and(|v| v == "1"))
+}
+
+fn written_needs_guards(skip_unguarded: bool, light_mode: bool, protected_any: bool) -> bool {
+    !skip_unguarded || !light_mode || protected_any
+}
+
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
         return;
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::told(if pages { "streamed into pages" } else { "read finished" }, at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     // Completion precedes the title's notification, even when the texture
@@ -3947,9 +4014,10 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
-        let g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if written_needs_guards(written_skip_unguarded(), light(), PROTECTED.any(first, last)) {
+        let g = guards_timed();
+        let guarded = g.protected.range(first..last).count() as u64;
         if pages {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
@@ -4370,6 +4438,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    victory_core::finals::end(at, len);
     // What was found readable there is not known to be ("VICTORY_MAPPED_CACHE").
     crate::host::card_steps::invalidate_mapped_range(at, len);
     crate::texback::remapped(at, len);
@@ -4385,6 +4454,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    victory_core::finals::end(at, len);
     crate::host::card_steps::invalidate_mapped_range(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -4412,6 +4482,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    victory_core::finals::end(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) });
     if crate::lazy::any() {
         crate::lazy::forget(at, if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) });
     }
@@ -4514,6 +4585,8 @@ fn forget_views(first: usize, last: usize) {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::gone(at, len);
     // Before anything is looked at again, and once more by the callers after
     // their change (a copy that certified the span between the two is told by
     // the second).
@@ -4666,6 +4739,10 @@ pub(crate) fn install() {
         // Debug strings and language exceptions also reach this handler,
         // including during process teardown after Rust's thread state is gone.
         // Only memory faults may enter the tracing machinery.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if crate::announce::stepped(info) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
             return match crate::safecopy::failing_exit(r.ExceptionAddress as usize) {
                 Some(exit) => {
@@ -4683,6 +4760,11 @@ pub(crate) fn install() {
             && r.NumberParameters >= 2
             && crate::lazy::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == 1)
         {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // The writer census's own pages: noted and given back before anyone else looks.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS && crate::announce::fault(info) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         const READ: usize = 0;
@@ -4728,6 +4810,11 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if PROTECTED.any(block, block + 1) {
+            // SAFETY: the context the system passes.
+            crate::announce::guard_fault(unsafe { &*context }, at);
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -7640,6 +7727,14 @@ mod dirty_tests {
         check("title_memory_remapped", &|| title_memory_remapped(one, BLOCK));
         drop_views(section, &[one, two], SIZE);
         crate::title_memory_section_gone(section);
+    }
+
+    #[test]
+    fn written_skip_unguarded_still_opens_when_protected() {
+        assert!(!written_needs_guards(true, true, false));
+        assert!(written_needs_guards(true, true, true));
+        assert!(written_needs_guards(true, false, false));
+        assert!(written_needs_guards(false, true, false));
     }
 }
 

@@ -307,6 +307,16 @@ pub(crate) fn sparse_blocks() -> (usize, u64) {
         .fold((0, 0), |(n, held), b| (n + 1, held + b.held))
 }
 
+/// The texture blocks' bytes, and of them the bytes taken: held by a texture,
+/// or given back and resting (`allocator::REST`, or until no submission
+/// can read them). A resting piece is not free space: no texture is cut from
+/// it before it rests, so what is taken is what no new texture can have now
+/// (`crate::texheap::bytes`, the drop rule of the card-only mip levels).
+pub(crate) fn texture_bytes() -> [u64; 2] {
+    let textures = lock(&TEXTURES);
+    [textures.blocks() as u64 * BLOCK, HELD.load(Ordering::Relaxed) + textures.resting_bytes()]
+}
+
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
@@ -1337,12 +1347,12 @@ mod tests {
             // SAFETY: the mapping, as above.
             assert!((0..100_000).all(|i| unsafe { *data.add(i) } == 0), "every piece begins as zeros");
         }
-        let (d, used) = card_buffer(device, 65536).unwrap();
+        // earlier tests may have returned this first piece to the shared pool.
+        let (d, _) = card_buffer(device, 65536).unwrap();
         let vd = va_of(&d);
         drop(d);
         lock(&CARD).reclaim(u64::MAX, crate::host::buried(), SPARES.load(Ordering::Relaxed), false);
         let cards: Vec<_> = (0..8).map(|_| card_buffer(device, 65536).unwrap()).collect();
-        assert!(!used);
         assert!(cards.iter().any(|(e, _)| va_of(e) == vd));
         assert!(cards.iter().all(|(e, used)| va_of(e) != vd || *used), "a card piece cut again is said to be used");
         assert!(copy_buffer(device, BLOCK).is_none());

@@ -506,6 +506,10 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
     if pinning::active() {
         pinning::note(0, thread, format_args!("mask {mask:#x}"), pinning::mask_touches(mask));
     }
+    // `VICTORY_PLACEMENT` (`super::placement`): the mask may not be passed on.
+    if let Some(answer) = super::placement::affinity_mask(mask) {
+        return answer;
+    }
     let mask = victory_gpu::note_pinned_thread(thread as usize, mask).unwrap_or(mask);
     // (`VICTORY_CPUS`: only the processors the process has.)
     let mask = victory_gpu::cpus::fit(mask);
@@ -576,6 +580,10 @@ pub extern "system" fn SetThreadGroupAffinity(
         let asked = read_title(affinity);
         let touches = asked.is_some_and(|a| a.Group == 0 && pinning::mask_touches(a.Mask));
         pinning::note(4, thread, format_args!("group {:?} mask {:#x}", asked.map(|a| a.Group), asked.map_or(0, |a| a.Mask)), touches);
+    }
+    // `VICTORY_PLACEMENT` (`super::placement`): translated or not passed on.
+    if let Some(done) = super::placement::group_affinity(thread, affinity.cast(), previous.cast()) {
+        return done;
     }
     // The title's recording threads (`victory_gpu::note_title_thread`): with
     // neither VICTORY_TITLE_RECORD_* switch named it is a cheap no, and the

@@ -12,9 +12,11 @@
 //! bake) are there at once as before; past the budget a draw or dispatch
 //! whose pipeline is not ready is dropped, as an untranslated one is.
 //!
-//! The default budget is half a second per title frame. A pass the title
-//! runs only once and whose pipeline takes longer is lost. Passes over the
-//! screen (no vertex input, no depth) have workers and a longer budget of
+//! The default graphics budget ends half a second after the frame's first
+//! wait; parallel waits share that deadline instead of reserving it away
+//! from one another. A pass the title runs only once and whose pipeline takes
+//! longer is lost. Passes over the screen (no vertex input, no depth) have
+//! workers and a longer budget of
 //! their own ([`screen_budget`]): the title fills its lighting tables with
 //! such draws once, at the world's first frame, and behind a world's worth of
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
@@ -63,6 +65,8 @@ pub(crate) struct Pending {
     compute: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Run by a shader patch ([`runs_patched`]); its dispatches are counted.
+    patched: bool,
     /// When a draw or dispatch first asked for it ([`stamp`]; 0: none has),
     /// and when it was put on [`Queue::requested`] (0: it was not). Both for
     /// [`skip_wait`].
@@ -194,7 +198,36 @@ mod skip_tests {
     }
 }
 
+/// Whether the pipeline holds a program that `VICTORY_SHADER_PATCH=1` (`victory_shader::patch`) gives a form
+/// a host of 32-lane waves runs a lane at a time, so none of the lists below keeps it out: the programs of
+/// `shader.patch_runs` of the title's facts (the decal heap's defragmentation: its walk over the heap, spread
+/// over a wave of 64, is done by one thread). Not those whose patch only mends a read of unwritten shared
+/// memory (the water's): they keep their cost, and their own switches run them.
+fn runs_patched(shaders: &[Arc<Shader>]) -> bool {
+    victory_shader::patch::on()
+        && victory_shader::emit::host_settings()[0] == 32
+        && victory_core::title::list("shader.patch_runs").iter().any(|h| shaders.iter().any(|s| s.is(h)))
+}
+
+/// Draws and dispatches asked of pipelines of [`runs_patched`] since the last [`patch_line`].
+static PATCHED_ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// The periodic line of `VICTORY_SHADER_PATCH=1`; none with it off.
+pub(crate) fn patch_line() -> Option<String> {
+    victory_shader::patch::on().then(|| {
+        format!(
+            "shader patches (VICTORY_SHADER_PATCH): {} programs patched in translations made since the start; \
+             {} dispatches of programs it runs asked for since the last line",
+            victory_shader::patch::applied(),
+            PATCHED_ASKED.swap(0, Ordering::Relaxed)
+        )
+    })
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    if runs_patched(shaders) {
+        return None;
+    }
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().iter().any(|h| s.is(h))) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
@@ -274,12 +307,14 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let patched = runs_patched(&shaders);
         let compute = matches!(shaders.as_slice(), [cs] if cs.stage == "compute");
         Pending {
             screen,
             scene_input,
             compute,
             left_out,
+            patched,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -724,6 +759,11 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Counts as a draw waiting now ([`boosted`]), with none to name.
+pub(crate) fn hurry() {
+    STARVED_AT.store(stamp(), Ordering::Relaxed);
+}
+
 /// Workers making a pipeline now (diagnostics).
 static BUSY: AtomicU64 = AtomicU64::new(0);
 
@@ -751,6 +791,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
+    }
+    if p.patched {
+        PATCHED_ASKED.fetch_add(1, Ordering::Relaxed);
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
@@ -1037,20 +1080,22 @@ fn cold_budget() -> Option<Duration> {
     })
 }
 
-/// `VICTORY_PIPELINE_WAIT_DEADLINE=1` (off unless exactly 1, read once; joins
-/// the in-run A/B in diagnostics builds): the frame's budget is a time, the
-/// first wait of a frame plus the budget, and every thread waits for its own
-/// pipeline until then, side by side. With the shared budget the first thread
-/// to wait takes all of it and the others, whose pipelines may be nearly made,
-/// are dropped at once; the frame then stood for the budget and lost draws
-/// besides. Not for passes over the screen or compute programs.
+/// The shared graphics budget is time since the frame's first wait: every
+/// thread may wait for its pipeline until that deadline. Reserving the whole
+/// budget for one waiter dropped parallel draws before their budget expired.
+/// Time between waits counts too, so later waits get less than under the old
+/// sum of completed waits. `VICTORY_PIPELINE_WAIT_DEADLINE=0` restores that
+/// reservation; `VICTORY_PIPELINE_WAIT_SHARED=0` keeps its unreserved sum.
+/// Read once, and joins the in-run A/B in diagnostics builds. Screen passes
+/// and compute keep their own rules. The effect in the game is not measured.
 fn deadline_budget() -> bool {
-    crate::asked_for!("VICTORY_PIPELINE_WAIT_DEADLINE")
+    crate::toggled!("VICTORY_PIPELINE_WAIT_DEADLINE")
 }
 
-/// Whether the frame's budget is one for all threads together: a thread
-/// that waits takes what is left of it and gives back what it did not
-/// use. Counted only when a wait had ended, the budget was one per thread:
+/// Whether the frame's budget is one for all threads together. Graphics
+/// uses [`deadline_budget`]; without it, and for screen passes, a waiter
+/// reserves what is left and gives back what it did not use. Counted only
+/// when a wait had ended, the budget was one per thread:
 /// each of the title's five recording threads began its first wait of a
 /// frame with nothing counted yet and waited the whole half second, 2.5 s
 /// of waiting in every frame in which pipelines were being made (runs
@@ -1059,6 +1104,20 @@ fn deadline_budget() -> bool {
 fn shared_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
+}
+
+/// Time left from this frame's first wait. Called under its budget lock by
+/// list threads; an older frame arriving late cannot restart either budget.
+/// Each pipeline's budget applies to the same start, including a cold one.
+fn deadline_left(first: &mut (u64, Option<Instant>), frame: u64, now: Instant, budget: Duration) -> Duration {
+    if first.1.is_some() && frame < first.0 {
+        return Duration::ZERO;
+    }
+    if first.0 != frame {
+        *first = (frame, None);
+    }
+    let began = *first.1.get_or_insert(now);
+    budget.saturating_sub(now.saturating_duration_since(began))
 }
 
 /// `VICTORY_PIPELINE_WAIT_BACKLOG=n` (read once, unset by default): past
@@ -1146,18 +1205,15 @@ fn wait(p: &Pending, frame: u64, first: bool) {
     static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
     let spent_of = &SPENT[if compute { 2 } else { usize::from(screen) }];
     let shared = !compute && shared_budget();
-    let deadline = !compute && !screen && deadline_budget();
-    let left = if deadline {
+    let deadline = shared && !screen && deadline_budget();
+    let (left, timed_from) = if deadline {
         // One budget for the frame whose waits all end at the same time.
         // (From the frame's first wait, each pipeline's own budget: a compile
         // that is not known to be a load ends sooner than the others.)
         static FIRST: Mutex<(u64, Option<Instant>)> = Mutex::new((u64::MAX, None));
         let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
-        if first.0 != frame {
-            *first = (frame, None);
-        }
-        let began = *first.1.get_or_insert_with(Instant::now);
-        (began + budget).saturating_duration_since(Instant::now())
+        let now = Instant::now();
+        (deadline_left(&mut first, frame, now, budget), Some(now))
     } else {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
@@ -1167,7 +1223,7 @@ fn wait(p: &Pending, frame: u64, first: bool) {
         if shared {
             spent.1 += left;
         }
-        left
+        (left, None)
     };
     if left.is_zero() {
         // The frame's budget is spent, and this draw is dropped.
@@ -1183,7 +1239,8 @@ fn wait(p: &Pending, frame: u64, first: bool) {
     } else {
         "waiting for a host pipeline (the frame's budget)"
     });
-    let started = Instant::now();
+    // A deadline also counts scheduling and phase setup before the condvar wait.
+    let started = timed_from.unwrap_or_else(Instant::now);
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut reaped = Instant::now();
@@ -1224,12 +1281,10 @@ fn wait(p: &Pending, frame: u64, first: bool) {
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
     }
-    {
+    if !deadline {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
-        if deadline {
-            // (Nothing was reserved: every wait ends at the same time.)
-        } else if spent.0 == frame {
+        if spent.0 == frame {
             if shared {
                 spent.1 = spent.1.saturating_sub(left - waited);
             } else {
@@ -1382,7 +1437,7 @@ impl Queue {
     /// screen waits. It does not count in `slow_now` and is not marked
     /// `was_slow`: the workers' own limit and places stay as they are.
     fn take_slow(&mut self) -> Option<Arc<Pending>> {
-        if !self.requested.is_empty() || !self.screen.is_empty() {
+        if !self.requested.is_empty() || !self.screen.is_empty() || !self.compute.is_empty() {
             return None;
         }
         // (One promoted since it was queued is skipped, as in `pop`.)
@@ -1453,6 +1508,7 @@ fn next(kind: Kind) -> Arc<Pending> {
             if EXTRAS.load(Ordering::Relaxed) > 0
                 && queue.requested.is_empty()
                 && queue.screen.is_empty()
+                && queue.compute.is_empty()
                 && !queue.slow.is_empty()
             {
                 AVAILABLE.notify_all();
@@ -1861,6 +1917,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parallel_graphics_waits_keep_the_same_deadline() {
+        let began = Instant::now();
+        let budget = Duration::from_millis(500);
+        let later = began + Duration::from_millis(20);
+        let mut first = (u64::MAX, None);
+        assert_eq!(deadline_left(&mut first, 7, began, budget), budget);
+        // The first waiter keeps waiting: it must not reserve the second one's time.
+        let left = deadline_left(&mut first, 7, later, budget);
+        assert_eq!(left, Duration::from_millis(480));
+        assert_eq!(later + left, began + budget);
+        assert_eq!(deadline_left(&mut first, 7, later, budget), left);
+        // Phase setup or a held condvar mutex uses time from the same instant.
+        let resumed = later + Duration::from_millis(100);
+        let rest = left.saturating_sub(resumed.saturating_duration_since(later));
+        assert_eq!(rest, Duration::from_millis(380));
+        assert_eq!(resumed + rest, began + budget);
+        let resumed = later + budget;
+        assert_eq!(left.saturating_sub(resumed.saturating_duration_since(later)), Duration::ZERO);
+        assert_eq!(deadline_left(&mut first, 7, began + budget, budget), Duration::ZERO);
+        assert_eq!(deadline_left(&mut first, 7, began + budget + budget, budget), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_new_frame_renews_the_deadline_and_a_late_old_frame_cannot() {
+        let began = Instant::now();
+        let budget = Duration::from_millis(500);
+        let next = began + Duration::from_secs(1);
+        let mut first = (u64::MAX, None);
+        assert_eq!(deadline_left(&mut first, 7, began, budget), budget);
+        assert_eq!(deadline_left(&mut first, 8, next, budget), budget);
+        assert_eq!(deadline_left(&mut first, 7, next + Duration::from_millis(10), budget), Duration::ZERO);
+        assert_eq!(deadline_left(&mut first, 8, next + Duration::from_millis(20), budget), Duration::from_millis(480));
+        assert_eq!(first, (8, Some(next)));
+    }
+
+    #[test]
+    fn cold_graphics_waits_use_their_shorter_budget_from_the_same_start() {
+        let began = Instant::now();
+        let budget = Duration::from_millis(500);
+        let cold = Duration::from_millis(40);
+        let mut first = (u64::MAX, None);
+        assert_eq!(deadline_left(&mut first, 7, began, budget), budget);
+        assert_eq!(deadline_left(&mut first, 7, began + Duration::from_millis(20), cold), Duration::from_millis(20));
+        assert_eq!(deadline_left(&mut first, 7, began + cold, cold), Duration::ZERO);
+        assert_eq!(deadline_left(&mut first, 7, began + cold, budget), budget - cold);
+        // A cold wait that comes first must not reduce another pipeline's budget.
+        assert_eq!(deadline_left(&mut first, 8, began, cold), cold);
+        assert_eq!(deadline_left(&mut first, 8, began + cold, budget), budget - cold);
+    }
+
+    #[test]
+    fn a_large_graphics_budget_does_not_overflow_the_clock() {
+        let began = Instant::now();
+        let mut first = (u64::MAX, None);
+        assert_eq!(deadline_left(&mut first, 0, began, Duration::MAX), Duration::MAX);
+        assert_eq!(deadline_left(&mut first, 0, began + Duration::from_secs(1), Duration::MAX), Duration::MAX - Duration::from_secs(1));
+    }
+
+    #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count_for(None, 1, false), 2);
         assert_eq!(worker_count_for(None, 24, false), 16);
@@ -1967,7 +2082,7 @@ mod tests {
         #[cfg(feature = "diagnostics")]
         assert_eq!(
             missing(&p).as_deref(),
-            Some("left out on purpose: shades ray-tracing hits without BVH, left out")
+            Some("left out: shades ray-tracing hits without BVH, left out")
         );
     }
 
@@ -2097,6 +2212,14 @@ mod tests {
             assert!(queue.take_slow().is_none());
             assert!(Arc::ptr_eq(&queue.pop(true, 0).unwrap(), &screen));
         }
+        let compute = {
+            let mut p = Pending::new(Vec::new(), None);
+            p.compute = true;
+            Arc::new(p)
+        };
+        assert_eq!(queue.push(&compute, REQUESTED), Some(true));
+        assert!(queue.take_slow().is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 0).unwrap(), &compute));
         assert!(Arc::ptr_eq(&queue.take_slow().unwrap(), &long));
         assert_eq!(long.queue_state.load(Ordering::Relaxed), MAKING);
         assert!(!long.was_slow.load(Ordering::Relaxed));

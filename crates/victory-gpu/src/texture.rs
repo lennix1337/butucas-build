@@ -32,6 +32,36 @@ macro_rules! once {
     }};
 }
 
+/// One subresource to detile into upload memory: the title's level and
+/// array slice, and where its rows go (the footprint's offset is from
+/// `data`) with their count. Ported from the fork CNF-Larp by recklessfish,
+/// for the card-only mip levels (`crate::mips`).
+pub(crate) struct Part {
+    pub(crate) mip: u32,
+    pub(crate) slice: u32,
+    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(crate) rows: u32,
+}
+
+/// Detiles the subresources `parts` of a texture laid out as `layout` from
+/// `tiled` (its memory from the start, at least as far as the levels named
+/// reach) into upload memory at `data`. False if one could not be detiled
+/// (said once).
+pub(crate) fn detile_into(layout: &victory_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+    for p in parts {
+        let f = p.footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let len = pitch * p.rows as usize * f.Depth as usize;
+        // SAFETY: the caller's upload memory holds every part's footprint.
+        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+            once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, id = "E-GPU-TEXTURE-MIP-LEVELS-DETILED", "mip levels not detiled");
+            return false;
+        }
+    }
+    true
+}
+
 /// Mapped D3D12 upload memory backing a [`Staging`] entry while it is being
 /// detiled or copied to the card. Dropped once the texture is uploaded and
 /// clean (`VICTORY_STAGING_DROP_UPLOAD=1`) so static world textures do not pin
@@ -64,6 +94,8 @@ fn staging_drop_upload() -> bool {
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
+    /// `VICTORY_VIDEO_PLANES`: the statement number of the movie plane a submitted list's upload put in the host copy.
+    plane_held: Arc<std::sync::atomic::AtomicU64>,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -927,7 +959,7 @@ pub(crate) fn let_go_idle() {
         keep
     });
     if went > 0 {
-        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+        crate::host::trail_sweep(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
 }
 
@@ -1218,6 +1250,15 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // concurrent frames never overwrite each other or stall on staging hashes.
     if staging.movie_plane() {
         let (at, len) = staging.memory();
+        // `VICTORY_VIDEO_PLANES`: the host copy already holds the frame the player last said was complete.
+        let stated = crate::video_planes::stated(at);
+        if let Some(number) = stated {
+            let held = staging.plane_held.load(Relaxed) == number;
+            crate::video_planes::counted(held);
+            if held {
+                return;
+            }
+        }
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
@@ -1230,6 +1271,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         record_upload(list, resource, texture, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
+        if let Some(number) = stated {
+            // Said once the list is submitted: a list recorded before that uploads for itself.
+            let held = staging.plane_held.clone();
+            list.defer_host(move || held.store(number, Relaxed));
+        }
         return;
     }
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
@@ -2966,6 +3012,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         unzeroed: std::sync::atomic::AtomicBool::new(unzeroed),
+        plane_held: Arc::default(),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

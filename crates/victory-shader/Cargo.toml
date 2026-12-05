@@ -11,6 +11,9 @@ publish.workspace = true
 victory-core.workspace = true
 thiserror.workspace = true
 zlib-rs.workspace = true
+# Programs are known by their hash, and their sites are read from the title folder (`emit::sites`).
+blake3.workspace = true
+toml.workspace = true
 
 [features]
 # Host D3D12 pipeline checks (`emit::host`).

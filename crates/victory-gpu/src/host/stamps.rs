@@ -101,17 +101,32 @@ pub(super) fn take(kind: u8) -> Option<usize> {
     Some(at)
 }
 
-/// A send on the direct queue that is not a title submission (`kind`: `K_SENDS`, `K_FETCH`): the
-/// list that goes behind it, which dates its end, and the send time noted. None unless this frame
-/// is stamped. Flight recorder only (the timeline's slots are another thing).
-fn other(kind: u8) -> Option<ID3D12CommandList> {
+/// `VICTORY_FLIGHT_SEND_START=1` (off by default, read once): stamp the GPU
+/// start of sampled copy sends too. The ordinary flight stamp records only
+/// their end; its estimated start includes queue waits and other GPU work.
+/// This is a diagnosis, not a speed switch: one extra closed GPU list is
+/// submitted for each sampled send. The existing ring and retirement own it.
+fn send_start_stamp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FLIGHT_SEND_START").is_some_and(|v| v == "1"))
+}
+
+/// A send on the direct queue that is not a title submission (`kind`: `K_SENDS`, `K_FETCH`):
+/// the optional list just ahead and the list just behind it. Flight recorder
+/// only; neither list is taken unless this frame is sampled.
+fn other(kind: u8) -> Option<(Option<ID3D12CommandList>, ID3D12CommandList)> {
     if crate::timeline::on() {
         return None;
     }
     let at = take(kind)?;
     crate::flight::note_sent(at);
     let (_, behind) = lists(at)?;
-    Some(behind)
+    let ahead = if kind == crate::flight::K_SENDS && send_start_stamp() {
+        Some(STAMPS.get()?.as_ref()?.lists[at].clone())
+    } else {
+        None
+    };
+    Some((ahead, behind))
 }
 
 /// What a submission's stamp ends: lists of ours alone (`submit`: the present's, a settled copy) or the
@@ -144,9 +159,9 @@ pub(super) unsafe fn fetch(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12Com
     unsafe { execute(queue, crate::flight::K_FETCH, lists) }
 }
 
-/// `queue.ExecuteCommandLists(lists)`, with the list that dates its end behind them in the same call
-/// when this frame is stamped, so the card's time of a send that is not a title submission is told
-/// apart in the flight line (`kind`).
+/// `queue.ExecuteCommandLists(lists)`, optionally bracketed by timestamp
+/// lists in the same call. With an ahead stamp, the flight line can separate
+/// the actual GPU duration from time spent waiting for the queue to reach it.
 ///
 /// # Safety
 /// As `ExecuteCommandLists`: closed lists of this device, the caller's to keep until they have run.
@@ -154,8 +169,11 @@ unsafe fn execute(queue: &ID3D12CommandQueue, kind: u8, lists: &[Option<ID3D12Co
     match other(kind) {
         // SAFETY: the caller's.
         None => unsafe { queue.ExecuteCommandLists(lists) },
-        Some(behind) => {
-            let mut all = Vec::with_capacity(lists.len() + 1);
+        Some((ahead, behind)) => {
+            let mut all = Vec::with_capacity(lists.len() + 1 + usize::from(ahead.is_some()));
+            if let Some(ahead) = ahead {
+                all.push(Some(ahead));
+            }
             all.extend_from_slice(lists);
             all.push(Some(behind));
             // SAFETY: the caller's lists, and the stamp's own, closed.

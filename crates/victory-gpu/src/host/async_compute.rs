@@ -258,7 +258,7 @@ pub(super) fn plan_spans<'a>(ranges: impl Iterator<Item = (&'a std::sync::Arc<cr
 
 /// Whether submissions are followed for what they share between the queues:
 /// the switch is on, or compute lists were made and may still be in the air.
-pub(super) fn tracking() -> bool {
+pub(crate) fn tracking() -> bool {
     EVER.load(Relaxed) || asked()
 }
 
@@ -888,6 +888,11 @@ pub(super) fn before_sends(host: &Host, dirty: &[(std::sync::Arc<crate::shadow::
         let _ = unsafe { host.queue.Wait(&st.lc, v) };
         STATS[S_SENDS_WAIT].fetch_add(1, Relaxed);
     }
+}
+
+/// The compute queue, if one was made (the pieces' copies are waited for on it too).
+pub(super) fn compute_queue() -> Option<ID3D12CommandQueue> {
+    state().map(|st| st.queue.clone())
 }
 
 /// As [`before_sends`], before tile mappings are made on the direct queue

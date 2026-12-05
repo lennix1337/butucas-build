@@ -60,19 +60,37 @@ fn stage() -> u32 {
 /// thread was found on a slow one in 1,529 looks of 24,021. (A selection of
 /// processors is a preference the scheduler keeps unless nothing of it is
 /// free.) The title's threads are not asked for.
+/// What each frame thread runs first, set once by who places the title's threads
+/// (`VICTORY_PLACEMENT`, `victory_hle`'s placement). Called from the `keep_*` functions, which
+/// such threads call as they start.
+static ON_FRAME_THREAD: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn on_frame_thread(start: fn()) {
+    let _ = ON_FRAME_THREAD.set(start);
+}
+
+fn frame_thread() {
+    if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
 pub(crate) fn keep_on_fast_cores(what: &str) {
+    frame_thread();
     ask(what, 1);
 }
 
 /// [`keep_on_fast_cores`] for one of the threads a submission's preparing or
 /// a landing shares its work with.
 pub(crate) fn keep_helper_on_fast_cores(what: &str) {
+    frame_thread();
     ask(what, 2);
 }
 
 /// [`keep_on_fast_cores`] for one of many threads whose work is ahead of what
 /// a frame waits for.
 pub(crate) fn keep_many_on_fast_cores(what: &str) {
+    frame_thread();
     ask(what, 3);
 }
 

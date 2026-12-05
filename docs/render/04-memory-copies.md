@@ -187,6 +187,21 @@ per change; data the card made stays on the card until a CPU read needs it
 (lazy landing, section 6); an `in_place` copy does nothing in `update`,
 `gpu_writes`, `writing` (they return at once).
 
+Send uploads return to `host/send.rs::SPARE` only after their submission has run.
+The first-send reservation normally stays outside `VICTORY_SEND_KEEP_MB` until
+120 seconds after the last large send. Host memory pressure also removes that
+protection: the largest idle uploads are then released until the existing cap
+is met, preserving smaller reusable buffers. In-flight uploads and their bytes
+are untouched. This may release the reserved 256 MiB on a limited host; it is
+not a measured cure for paging, and a pool already within the cap keeps its memory.
+
+A demand upload larger than `VICTORY_SEND_KEEP_MB` cannot survive that cap after
+its submission returns. When no spare fits, such a buffer is sized to the next
+64 KiB boundary, not the next power of two. Smaller demand buffers retain their
+growth policy. The layout, bytes copied from C to U and then G, and the fence
+that releases U are unchanged. A 713 MiB load therefore needs about 713 MiB of
+capacity instead of 1 GiB; this is a capacity bound, not a measured frame-time gain.
+
 ### 4.3 The write watch: `watch.rs`
 
 - Title GPU memory is reserved by xmem with `MEM_WRITE_WATCH`
@@ -433,7 +448,7 @@ and turned on by the launcher.
 |---|---|---|---|---|
 | `VICTORY_CARD_BUFFERS` | not set | on | copies of buffers at or above the min size get a card side | once |
 | `VICTORY_CARD_BUFFERS_MIN_KB` | 64 | by VRAM | smallest copy that gets one | once |
-| `VICTORY_CARD_BUFFERS_MB` | 1024 | by VRAM | card bytes for such copies | once |
+| `VICTORY_CARD_BUFFERS_MB` | 1536 | by VRAM | card bytes for such copies | once |
 | `VICTORY_CARD_ALL` | not set | off | every copy gets a card side | once |
 | `VICTORY_CARD_ROOM_FOR_BUFFERS` | not set | on | texture queue leaves room for them | once |
 | `VICTORY_WINDOW_KB`, `WINDOW_TAILS` | 256, 1 | 4 MiB grid | window grid / tails | once |
@@ -565,6 +580,14 @@ Known faults and open questions (heading in the doc named):
 - **Memory**: copies are PC memory; `docs/tried.md` and `field-notes.md` hold
   the per-owner numbers ("Memory by owner...", 2026-11-27). Under 3 GiB free
   the layer pages (AGENTS.md).
+
+Final ranges (`VICTORY_STREAMED_FINAL`, off; `finals.rs`, `victory-core/src/finals.rs`): the title's pager hooks
+announce a streamed resource's physical chunks. A copy that no shader writes takes a final range whole once and later
+refreshes pass over it. A write of ours to title memory, a change of mapping, a declaration of shader writes, or a
+physical chunk release (including a slot on a still-committed pager page) ends the range. A read lease serializes final
+refreshes against these invalidations. `VICTORY_FINAL_CHECK=1` detects writes nobody announced. The 05/12 live runs
+had about 8,500 active ranges but passed over no refreshes, so they did not demonstrate a speed gain or exercise the
+checksum-on-skip path (see `docs/tried.md`).
 
 ## 9. How to look at it
 

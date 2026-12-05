@@ -1,12 +1,13 @@
 //! The memory census (`VICTORY_MEM_CENSUS=1`, off, read once; findings, claude/ram-32): one switch that makes the
 //! stats lines say where the process's memory is and who holds it, in a release-like build. It changes no behaviour. What it
-//! costs when on: a mask and two counters at each read of a host copy's CPU side, a stamp on each bind of a host pipeline,
+//! costs when on: a mask and two counters at each instrumented CPU read of a host copy, a stamp on each bind of a host pipeline,
 //! a walk of the address space on a thread of its own every 60 s (about 0.5 s, low priority), and a table of the live
 //! allocations of 1 MiB and more (with the call stack) in the global allocator wrapper [`Watch`].
 //!
 //! Lines (target `victory_gpu::memcensus`): "host copies by kind" (who reads the CPU side of a copy, after how long),
 //! "host copies read by site", "host pipelines idle", "address space walk" (by kind, by maker, the driver's), "large heap
-//! allocations by stack" and "heap" (mimalloc's own numbers).
+//! allocations by stack" and "process" (process counters read through mimalloc).
+//! CPU read counts cover only the sites below; other CPU readers and GPU use are not counted.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::collections::HashMap;
@@ -20,7 +21,7 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MEM_CENSUS").is_some_and(|v| v == "1"))
 }
 
-/// The places the CPU reads the CPU side of a host copy (see `Shadow::note_read`).
+/// Instrumented places the CPU reads the CPU side of a host copy (see `Shadow::note_read`).
 pub(crate) const SITES: [&str; 12] = [
     "verify (title against copy, whole range)",
     "ranges to scan (find_all)",
@@ -91,10 +92,10 @@ pub(crate) fn mapped_in(heap: &'static str, at: &'static Location<'static>, data
     e.2 += size;
 }
 
-/// What the binary registers: mimalloc's numbers as a text.
+/// What the binary registers: process counters read through mimalloc, as text.
 static HEAP_PROBE: OnceLock<fn() -> String> = OnceLock::new();
 
-/// The binary gives the function that reads its allocator's own counters.
+/// The binary gives the function that reads its process's counters.
 pub fn set_heap_probe(f: fn() -> String) {
     let _ = HEAP_PROBE.set(f);
 }
@@ -228,11 +229,12 @@ fn large_lines() -> Vec<String> {
 
 static WALKING: AtomicBool = AtomicBool::new(false);
 static LAST_WALK: AtomicUsize = AtomicUsize::new(0);
-/// Committed and resident bytes of the 1 GiB private reservations at the last walk (the driver's pipeline memory).
+/// Committed bytes of 1 GiB private reservations and valid bytes in their untracked group at the last walk.
+/// Allocation size alone does not identify the owner or prove pipeline memory.
 pub(crate) static RESERVATION: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Per holder: bytes the page table maps (valid), those counted once by the pages' share count (unique: a page two views of
-/// ours map counts half in each), and the valid pages with a share count of 0 (card memory the CPU maps has none).
+/// Per holder: valid bytes, valid bytes divided by max(ShareCount, 1), and valid bytes with ShareCount 0.
+/// ShareCount is the number of sharing processes, capped at 7; the weighted value is not unique physical memory.
 type Valid = (u64, f64, u64);
 
 fn resident(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, valid: &mut HashMap<usize, Valid>) {
@@ -333,7 +335,7 @@ fn walk() -> Vec<String> {
         } else if a.kind == MEM_MAPPED {
             let name = mapped_name(a.first);
             if console {
-                if a.whole >= 1 << 30 { "title page pool views (console addresses, 1 GB and more)" } else { "title page views (console addresses)" }.to_string()
+                if a.whole >= 1 << 30 { "mapped views below 1 TiB, allocations of 1 GiB and more (owner not identified)" } else { "mapped views below 1 TiB (owner not identified)" }.to_string()
             } else if name.is_empty() {
                 format!("mapped, no file, host address, {} MB", a.whole >> 20)
             } else {
@@ -349,11 +351,11 @@ fn walk() -> Vec<String> {
                 at.line()
             )
         } else if a.wc {
-            format!("write-combined, no maker (the driver's), {:.0} MB blocks", a.whole as f64 / (1 << 20) as f64)
+            format!("write-combined, no maker (owner not identified), {:.0} MB blocks", a.whole as f64 / (1 << 20) as f64)
         } else if a.whole == 0xfd_0000 {
-            "process heap segments (15.8 MB)".to_string()
+            "private, 15.8 MiB allocations (owner not identified)".to_string()
         } else if a.whole == 1 << 30 {
-            "private, 1 GiB reservation (the driver's pipelines)".to_string()
+            "private, 1 GiB reservation (owner not identified)".to_string()
         } else {
             format!("private, no maker (title heaps or untracked), {} MiB class", a.whole.next_power_of_two() >> 20)
         };
@@ -402,7 +404,7 @@ fn walk() -> Vec<String> {
     RESERVATION[1].store(res_v, Relaxed);
     let mut order: Vec<usize> = committed.keys().copied().collect();
     order.sort_by_key(|k| std::cmp::Reverse(committed[k].1));
-    let (mut tc, mut tv, mut tu) = (0u64, 0u64, 0f64);
+    let (mut tc, mut tv) = (0u64, 0u64);
     let rows: Vec<String> = order
         .iter()
         .map(|k| {
@@ -410,17 +412,15 @@ fn walk() -> Vec<String> {
             let v = valid.get(k).copied().unwrap_or_default();
             tc += c;
             tv += v.0;
-            tu += v.1;
-            format!("{} MB committed, {} MB valid, {} MB counted once by share count, {} MB valid with share count 0, {n} allocations: {}", c >> 20, v.0 >> 20, v.1 as u64 >> 20, v.2 >> 20, labels[*k])
+            format!("{} MB committed, {} MB valid, {} MB valid / max(ShareCount, 1), {} MB valid with share count 0, {n} allocations: {}", c >> 20, v.0 >> 20, v.1 as u64 >> 20, v.2 >> 20, labels[*k])
         })
         .collect();
     let mut lines = vec![format!(
-        "address space walk ({} regions, {} ms): {} MB committed, {} MB valid in all, {} MB when each page counts once by its share count; \"valid\" is the page table's bit, also set for the card's memory the CPU maps through the BAR (share count 0), so compare with the private working set of the capture",
+        "address space walk ({} regions, {} ms): {} MB committed, {} MB valid in all; holder weights divide valid bytes by max(ShareCount, 1), where ShareCount counts sharing processes, capped at 7; weighting does not deduplicate physical memory; \"valid\" also includes card memory mapped through the BAR, so compare with the private working set of the capture",
         regions.len(),
         began.elapsed().as_millis(),
         tc >> 20,
-        tv >> 20,
-        tu as u64 >> 20
+        tv >> 20
     )];
     for chunk in rows.chunks(8) {
         lines.push(format!("address space walk, by holder: {}", chunk.join("; ")));
@@ -460,7 +460,7 @@ pub(crate) fn tick(frames: f64) {
             (c > 0).then(|| format!("{}: {:.0} reads, {:.2} MB a frame, of them {:.2} MB in copies of 64 MiB and more", SITES[i], c as f64 / frames, b as f64 / frames / 1e6, big as f64 / frames / 1e6))
         })
         .collect();
-    tracing::info!("memory census, CPU reads of host copies' CPU sides per frame: {}", calls.join("; "));
+    tracing::info!("memory census, CPU reads of host copies' CPU sides recorded per frame: {}", calls.join("; "));
     // Host pipelines idle.
     {
         let now = seconds();
@@ -469,7 +469,7 @@ pub(crate) fn tick(frames: f64) {
         let idle = |sec: u32| stamps.iter().filter(|s| now.saturating_sub(s.load(Relaxed)) > sec).count();
         let (c, v) = (RESERVATION[0].load(Relaxed), RESERVATION[1].load(Relaxed));
         tracing::info!(
-            "memory census, host pipelines idle: {} alive, {} unbound for over 60 s, {} over 300 s, {} over 900 s; the 1 GiB private reservations hold {} MB committed, {} MB valid at the last walk ({:.2} MB valid a pipeline)",
+            "memory census, host pipelines idle: {} alive, {} unbound for over 60 s, {} over 300 s, {} over 900 s; the 1 GiB private reservations hold {} MB committed, their untracked group {} MB valid at the last walk ({:.2} MB valid / live pipelines, ratio only; ownership not identified)",
             stamps.len(),
             idle(60),
             idle(300),
@@ -483,7 +483,7 @@ pub(crate) fn tick(frames: f64) {
         tracing::info!("memory census, {line}");
     }
     if let Some(f) = HEAP_PROBE.get() {
-        tracing::info!("memory census, heap: {}", f());
+        tracing::info!("memory census, process: {}", f());
     }
     let at = seconds() as usize;
     if at >= 20 && at >= LAST_WALK.load(Relaxed) + 60 && !WALKING.swap(true, Relaxed) {

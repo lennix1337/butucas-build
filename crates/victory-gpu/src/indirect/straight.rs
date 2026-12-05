@@ -93,7 +93,35 @@ pub(crate) fn on() -> bool {
 /// Whether the wait comes from the title's own barriers (`VICTORY_CLAMP_GONE=1`,
 /// see above; `VICTORY_AB=<s>,VICTORY_CLAMP_GONE` in an `ab` build).
 pub(crate) fn gone() -> bool {
-    crate::toggled_off!("VICTORY_CLAMP_GONE") && enhanced_barriers()
+    (crate::toggled_off!("VICTORY_CLAMP_GONE") || crate::toggled_off!("VICTORY_CLAMP_PROVED")) && enhanced_barriers()
+}
+
+/// Whether the notes follow the rule the title's own barrier builder obeys, per barrier and per write
+/// (`VICTORY_CLAMP_PROVED=1`, off by default, read once; `VICTORY_AB=<s>,VICTORY_CLAMP_PROVED` in an `ab` build).
+/// It replaces the notes of `VICTORY_CLAMP_GONE` (and ignores `VICTORY_CLAMP_CARRY` and `VICTORY_CLAMP_RANGE`):
+///
+/// - The title moves a buffer between states with whole-buffer barriers (offset 0, size all: read from the title's own
+///   barrier builder and its table from states to sync and access bits, which are in the title folder's notes). Only a
+///   barrier whose sync after has the execute-indirect stage and whose access after has the indirect-argument bit,
+///   and whose sync before has the shading stages that produce, publishes writes to the front end
+///   ([`crate::list::enhanced::Scoped::publishes`]). Barriers seen in its logs that do: unordered access to
+///   indirect (0x10 to 0x200), to indirect and shader resource (0x10 to 0x280), and to indirect, shader resource and
+///   unordered access (0x10 to 0x290, the last one readable and writable at once). A unordered access to unordered
+///   access barrier (the one between a write and its read in a state that is both) publishes nothing.
+/// - A note is a title address range, the buffer the barrier named, in this list only. It ends at the next barrier on
+///   an overlapping buffer (whatever it asks for: leaving the state is how the title opens a write, and an overlap
+///   is how another buffer would write the same bytes), at a copy into it, and at the list's reset. A buffer the
+///   barrier made readable and writable at once ("volatile") also ends at the next dispatch, draw that stores, or
+///   indirect execution of ours or the title's that may store, because nothing the title asks for sits between
+///   that write and the read.
+pub(crate) fn proved() -> bool {
+    crate::toggled_off!("VICTORY_CLAMP_PROVED") && enhanced_barriers()
+}
+
+/// An execution read, where it lies, a range a title barrier made readable only (19), or one it made readable and
+/// writable that no shader has written since (20).
+pub(crate) fn proved_read(volatile: bool) {
+    COUNTS[19 + usize::from(volatile)].fetch_add(1, Relaxed);
 }
 
 /// Whether the device has enhanced barriers: without them a buffer barrier
@@ -128,7 +156,7 @@ fn enhanced_barriers() -> bool {
 /// not proved.
 pub(crate) fn carry() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_CLAMP_CARRY").is_ok_and(|v| v == "1"))
+    !proved() && *ON.get_or_init(|| std::env::var("VICTORY_CLAMP_CARRY").is_ok_and(|v| v == "1"))
 }
 
 /// Whether a title barrier that names indirect reads on a buffer no single host copy covers (another buffer or a
@@ -144,7 +172,7 @@ pub(crate) fn carry() -> bool {
 /// range, at a title barrier on the same buffer that names no indirect reads, and at the list's reset;
 /// with `VICTORY_CLAMP_CARRY` it also lasts across lists and frames, as the notes by copy do.
 pub(crate) fn range_on() -> bool {
-    crate::toggled_off!("VICTORY_CLAMP_RANGE") && gone()
+    crate::toggled_off!("VICTORY_CLAMP_RANGE") && gone() && !proved()
 }
 
 /// The address ranges a barrier of the title's ever named for indirect reads, in this process (a census of 1,024
@@ -190,7 +218,7 @@ fn quiet_for() -> u64 {
 /// kept their clamp for a layout or a copy (2), for a pipeline being made (3),
 /// for a copy no barrier of the title's named for indirect reads (4);
 /// title barriers made buffer barriers that name one (5).
-static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static COUNTS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 
 /// Executions read where they lie because the title names their copy for
 /// indirect reads in another list or an earlier frame (15), and title
@@ -336,8 +364,8 @@ pub(crate) fn wait(list: &HostList, buffer: &ID3D12Resource) {
 
 /// The frame line: how many executions read the title's records, per frame.
 pub(crate) fn line(frames: f64) {
-    let [straight, waited, layout, recent, unnamed, groups, never, other, cleared, no_bytes, overlap, no_copy, unwritable, idle, written, carried, global, ranged, after_global] =
-        std::array::from_fn::<f64, 19, _>(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
+    let [straight, waited, layout, recent, unnamed, groups, never, other, cleared, no_bytes, overlap, no_copy, unwritable, idle, written, carried, global, ranged, after_global, clean, volatile] =
+        std::array::from_fn::<f64, 21, _>(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
     if !on() && straight + layout + recent + unnamed + groups == 0.0 {
         return;
     }
@@ -346,13 +374,15 @@ pub(crate) fn line(frames: f64) {
          {straight:.0}, {waited:.0} of them after a wait of ours; clamped as before for their layout or copy {layout:.0}, \
          while or within {} s of a pipeline being made {recent:.0}, for a copy the title's barriers did not name for indirect reads {unnamed:.0}; \
          title barrier groups made buffer barriers that name indirect reads {groups:.0}; of the unnamed: no barrier ever named the copy {never:.0}, \
-         named in another list {other:.0}, named here and ended by a copy into it {cleared:.0}; naming barriers left global for want of bytes {no_bytes:.0}, \
+         named in another list {other:.0}, named here and ended (by a copy into it, or with VICTORY_CLAMP_PROVED by a barrier on an overlapping buffer or a shader write) {cleared:.0}; naming barriers left global for want of bytes {no_bytes:.0}, \
          for an overlapping buffer or window {overlap:.0}, for no host copy {no_copy:.0}; of the straight, on copies no shader can write (made without \
          unordered access) {unwritable:.0}; of the clamped, on copies shaders can write: none declared yet {idle:.0}, declared {written:.0}; of the straight, on a copy the title names in another list or an earlier frame {carried:.0}; \
-         title barriers made one global barrier for the front end {global:.0}; of the straight, on a record in an address range a title barrier named (VICTORY_CLAMP_RANGE: now {}) {ranged:.0}; of the clamped, after a global title barrier that names indirect reads in the same list {after_global:.0}",
+         title barriers made one global barrier for the front end {global:.0}; of the straight, on a record in an address range a title barrier named (VICTORY_CLAMP_RANGE: now {}) {ranged:.0}; of the clamped, after a global title barrier that names indirect reads in the same list {after_global:.0}; \
+         VICTORY_CLAMP_PROVED: now {}, of the straight, on a range a title barrier made readable only {clean:.0}, on one it made readable and writable at once with no shader write since {volatile:.0}",
         if on() { "on" } else { "off" },
         if gone() { "on" } else { "off" },
         quiet_for() / 1000,
         if range_on() { "on" } else { "off" },
+        if proved() { "on" } else { "off" },
     );
 }

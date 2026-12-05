@@ -521,6 +521,9 @@ impl Hub {
         victory_gpu::set_mouse_prompts(mouse::enabled());
         hub.poll();
         std::thread::spawn(move || {
+            // (Its callbacks are the title's.)
+            #[cfg(windows)]
+            super::placement::title_thread();
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();

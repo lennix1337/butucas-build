@@ -162,6 +162,8 @@ pub(crate) mod flags {
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// Inline ray queries (`SFI0` bit 20).
+    pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
 }
 
 pub(crate) struct Types {
@@ -335,6 +337,8 @@ pub(crate) struct Shader {
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    /// The slots of [`Shader::root_srvs`] that are ray-tracing structures.
+    pub rtas: Vec<u8>,
     /// Table CBVs promoted to direct root SRVs `t0..` in [`TABLE_CBV_SPACE`]:
     /// `((title_root_slot, table_offset_dwords), handle)`.
     pub table_cbvs: Vec<((u8, u32), V)>,
@@ -403,6 +407,7 @@ impl Shader {
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            rtas: Vec::new(),
             table_cbvs: Vec::new(),
             index_table: None,
             root_uavs: Vec::new(),
@@ -528,6 +533,29 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The handle of a ray-tracing structure bound as root SRV `t<slot>` in
+    /// [`ROOT_CBV_SPACE`] (the root parameter's value is the structure's
+    /// card address), made in the entry block. The slot must not also be a
+    /// raw buffer of [`Shader::root_srv_handle`].
+    pub fn rtas_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            assert!(self.rtas.contains(&slot), "root SRV {slot} is a raw buffer and a structure");
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        // (resource kind 16: a ray-tracing structure)
+        let h = self.annotate(block, h, 16, 0);
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        self.root_srvs.push((slot, h));
+        self.rtas.push(slot);
         h
     }
 
@@ -840,23 +868,35 @@ impl Shader {
                 let mut list = Vec::new();
                 let mut id = 0u32;
                 for (slot, _) in self.root_srvs.clone() {
+                    let (var, kind) = if self.rtas.contains(&slot) {
+                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                        let p = self.m.ptr(ty);
+                        (self.m.undef(p), 16)
+                    } else {
+                        (u, 11)
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, id)),
-                        Some(self.m.md_value(u)),
+                        Some(self.m.md_value(var)),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, kind)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        // (A structure carries DXC's element type tag, u32:
+                        // the validator refuses it without.)
+                        (kind == 16).then(|| {
+                            let tag = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                            self.m.md_node(tag)
+                        }),
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: kind,
                     });
                     id += 1;
                 }
@@ -1135,6 +1175,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

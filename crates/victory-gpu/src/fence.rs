@@ -96,12 +96,16 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
 }
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::sampled(crate::announce::Category::Fences, "title reads a fence value", this as usize, 0);
     let value = fence(this).value.load(Ordering::Acquire);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::polled(this as usize, value);
     value
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::event(crate::announce::Category::Fences, "title waits on a fence by event", this as usize, 0);
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -215,6 +219,8 @@ pub(crate) fn set(this: This, value: u64) {
     }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::event(crate::announce::Category::Fences, "title signals a fence from the CPU", this as usize, 0);
     let _called = crate::timeline::span("a fence set");
     set(this, value);
     // A queue may have waited for it: what it held runs now.
@@ -228,6 +234,8 @@ extern "system" fn creation_flags(this: This) -> u32 {
 }
 /// Where the value lives (GPU addresses are CPU addresses).
 extern "system" fn gpu_address(this: This) -> u64 {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::announce::event(crate::announce::Category::Fences, "title takes the address of a fence value", this as usize, 0);
     (&raw const fence(this).value) as u64
 }
 

@@ -426,6 +426,12 @@ pub struct Options {
     /// what a perfect predictor of shader writes could save; the replay only.
     pub compare_oracle: Option<std::sync::Arc<Vec<u32>>>,
     pub one_submit: bool,
+    /// Not 0: every shader-visible view heap shows at this slot a raw buffer whose word `k` is
+    /// `k`, for shaders translated with the tables' index buffer there
+    /// (`victory_shader::emit::set_index_tables`): a table's address then reads the very heap
+    /// index it named, so the frame must give the same picture and the difference in time is
+    /// the card's price of reading the index.
+    pub index_identity: u32,
     /// Copies of what the CPU wrote leave alone what the card wrote in this
     /// run (`merge`).
     pub merge: bool,
@@ -478,6 +484,7 @@ impl Default for Options {
             skip_title_work: false,
             compare_oracle: None,
             one_submit: false,
+            index_identity: 0,
             merge: true,
             wait_all: false,
             wait_lists: false,
@@ -527,6 +534,7 @@ impl Options {
             skip_title_work: false,
             compare_oracle: None,
             one_submit: false,
+            index_identity: 0,
             wait_all: false,
             wait_lists: false,
             awake: false,
@@ -893,6 +901,8 @@ pub struct Player {
     /// Render target, depth and CPU UAV-clear views by what they are of.
     targets: HashMap<Slot, D3D12_CPU_DESCRIPTOR_HANDLE>,
     _target_heaps: Vec<ID3D12DescriptorHeap>,
+    /// The buffer of `Options::index_identity`, which the heaps' views show.
+    _indices: Option<ID3D12Resource>,
     /// Copies of what the frame changes, as at its start.
     masters: Vec<(u32, ID3D12Resource)>,
     /// What the CPU wrote between submissions, and for each submission
@@ -1046,6 +1056,7 @@ impl Player {
             version_of: Vec::new(),
             targets: HashMap::new(),
             _target_heaps: Vec::new(),
+            _indices: None,
             masters: Vec::new(),
             deltas: None,
             delta_parts: Vec::new(),
@@ -1078,7 +1089,7 @@ impl Player {
         step("resources", &mut at);
         player.make_pipelines(options.shaders.as_deref())?;
         step("pipelines", &mut at);
-        player.make_descriptors()?;
+        player.make_descriptors(options.index_identity)?;
         step("descriptors", &mut at);
         player.load_contents()?;
         step("contents", &mut at);
@@ -1675,7 +1686,47 @@ impl Player {
         }
     }
 
-    fn make_descriptors(&mut self) -> Result<()> {
+    /// The buffer of [`Options::index_identity`]: `entries` words, word `k` being `k`, in
+    /// the card's memory.
+    fn identity_indices(&mut self, entries: u32) -> Result<ID3D12Resource> {
+        let bytes = u64::from(entries) * 4;
+        let none = D3D12_RESOURCE_FLAG_NONE;
+        let (from, data) = gpu::buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, bytes, none)?;
+        for k in 0..entries {
+            // SAFETY: the mapping of `entries` words just made.
+            unsafe { data.cast::<u32>().add(k as usize).write(k) };
+        }
+        let (to, _) = gpu::buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, bytes, none)?;
+        // SAFETY: two buffers of ours of `bytes`; the run is waited for.
+        self.worker.run(|list| unsafe { list.CopyBufferRegion(&to, 0, &from, 0, bytes) })?;
+        Ok(to)
+    }
+
+    fn make_descriptors(&mut self, identity: u32) -> Result<()> {
+        let mut indices: Option<ID3D12Resource> = None;
+        if identity != 0 {
+            let of_views = |h: &u32| {
+                self.frame.descriptor_heaps.iter().any(|d| d.id == *h && d.kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0)
+            };
+            let taken = |slot: u32| {
+                self.frame.descriptor_heaps.iter().filter(|h| of_views(&h.id)).any(|h| {
+                    h.runs.iter().any(|(first, n, s)| s.res != NONE && slot >= *first && slot - first < *n)
+                }) || self.frame.submits.iter().flat_map(|s| &s.views).any(|v| v.1 == slot && of_views(&v.0))
+            };
+            if taken(identity) {
+                let free = (1..identity).rev().find(|&slot| !taken(slot));
+                bail!("the capture has a view at slot {identity}: the next free slot below is {free:?}");
+            }
+            let entries = self
+                .frame
+                .descriptor_heaps
+                .iter()
+                .filter(|h| of_views(&h.id) && h.count > identity)
+                .map(|h| h.count)
+                .max()
+                .with_context(|| format!("no view heap reaches slot {identity}"))?;
+            indices = Some(self.identity_indices(entries)?);
+        }
         // A submission whose views replace ones that were in use gets a
         // version of the heaps of its own: lists are sent without waiting,
         // so a heap cannot be written between them.
@@ -1762,6 +1813,25 @@ impl Player {
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
                     }
                 }
+                if h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0
+                    && identity < h.count
+                    && let Some(indices) = &indices
+                {
+                    let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT(39), // R32_TYPELESS
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: 0,
+                                NumElements: (indices.GetDesc().Width / 4) as u32,
+                                StructureByteStride: 0,
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            },
+                        },
+                    };
+                    self.device.CreateShaderResourceView(indices, Some(&d), at(identity));
+                }
                 let mut all = Vec::new();
                 for changes in &versions {
                     let mine: Vec<&(u32, u32, Slot)> =
@@ -1818,6 +1888,10 @@ impl Player {
             }
         }
         self.descriptors = made;
+        if let Some(indices) = indices {
+            self.notes.push(format!("table index buffer (identity) at view slot {identity} of the heaps"));
+            self._indices = Some(indices);
+        }
         if versions.len() > 1 {
             self.notes.push(format!(
                 "{} versions of the descriptor heaps (views replaced during the frame)",

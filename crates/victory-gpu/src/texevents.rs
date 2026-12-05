@@ -1,0 +1,720 @@
+//! The host textures of the card-only mip levels (`crate::mips`, `VICTORY_STREAM_PAGER`),
+//! by handle. Ported from the fork CNF-Larp by recklessfish (its
+//! `texevents`): the part its mip handles stand on. The fork's registry
+//! also takes the textures the title places in memory and the texture
+//! objects it fills, at the title's events (view creations, releases,
+//! locks); here those stay this layer's (`crate::texture`: the staging
+//! buffers and the write watch), and only the mip handles' textures are
+//! the registry's.
+//!
+//! A mip handle's shown texture is an entry of the registry keyed by the
+//! handle (no address is a handle). A texture given to a handle before any
+//! drain sent its copies waits behind the entry until one does
+//! ([`handle_shows`], [`handle_sent`]): until then a making of a slot that
+//! shows the handle finds the texture before it, whose copies are ahead of
+//! every list sent since.
+//!
+//! **The hold.** Where the fork keeps a slot on its old texture until the
+//! new one's copies run before every list that can read it (its `hold`),
+//! this layer's slots are made from what [`lookup`] finds: the entry's
+//! texture once every submission sent before its first copy has finished
+//! ([`Hosted::copied_before_any_reader`]), else the texture the entry
+//! replaced, kept for that while ([`Entry::previous`]); a handle with none
+//! reads null meanwhile (its first texture: the creation view the title
+//! writes before any read lands is null in the fork too). The drain that
+//! finds the new texture safe drops the previous one and makes the slots
+//! that show the handle again ([`due`]). A slot keeps the texture it shows
+//! (`crate::descriptor::host` `HostHeap::keep`) until it is made again, and
+//! lets it go behind the submissions that may read it: a texture a handle
+//! no longer shows lives while a slot shows it.
+//!
+//! The registry's host textures are made in the copy state and leave each
+//! drain in their resting state ([`Hosted::rest`]: shader read). No barrier
+//! of the title's is passed to them and no list moves them.
+//!
+//! The queue's lock protects the queue: upload memory is made with no lock
+//! held and installed under the lock afterwards, what was decided before
+//! decided again there ([`upload_then`]).
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+use crate::descriptor::View;
+
+/// Upload memory is cut from buffers of this size; a request over
+/// [`OWN_UPLOAD`] gets a buffer of its own.
+const ARENA: u64 = 32 << 20;
+const OWN_UPLOAD: u64 = 8 << 20;
+/// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
+const PLACEMENT: u64 = 512;
+/// The host's shader-read state for textures.
+const SHADER_READ: D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+
+/// The address a placed view's description names (words 10 and 11).
+fn address(desc: &[u32; 16]) -> u64 {
+    u64::from(desc[10]) | u64::from(desc[11]) << 32
+}
+
+/// Whether `view` is the registry's: a shader view of a mip handle's
+/// texture (`crate::mips`).
+pub(crate) fn takes(view: &View) -> bool {
+    handle_of(view).is_some()
+}
+
+/// The mip handle `view` is of, if it is the registry's ([`takes`]).
+pub(crate) fn handle_of(view: &View) -> Option<u64> {
+    match view {
+        View::Placed(false, r, d) if r[0] != 1 && crate::mips::is_handle(address(d)) => Some(address(d)),
+        _ => None,
+    }
+}
+
+/// How the levels of a mip texture of one description, from one first
+/// level, lie in its host texture.
+pub(crate) struct Shape {
+    /// The console layout of the full description, plane 0.
+    layout: victory_formats::texture::Layout,
+    /// The title level that is the host texture's level 0.
+    base: u32,
+    /// The first title level held.
+    held: u32,
+    /// The host texture's levels.
+    levels: u32,
+    /// The host texture's description (the title's from `base` on).
+    desc: [u32; 14],
+}
+
+impl Shape {
+    /// The console layout of the full description.
+    pub(crate) fn layout(&self) -> &victory_formats::texture::Layout {
+        &self.layout
+    }
+
+    /// The title level that is the host texture's level 0, and the first
+    /// title level it holds.
+    pub(crate) fn levels(&self) -> (u32, u32) {
+        (self.base, self.held)
+    }
+}
+
+/// The shape of a mip handle's texture of description `key` that holds the
+/// levels from `first` on (`crate::mips`).
+pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
+    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first)) {
+        return s.clone();
+    }
+    let made = make_shape(key, first).map(Arc::new);
+    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first), made.clone());
+    made
+}
+
+/// Whether the host takes block-compressed textures whose top level is no
+/// multiple of the block.
+fn unaligned_blocks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(host) = crate::host::host() else { return false };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32)
+        };
+        asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool()
+    })
+}
+
+/// Shapes by description key and first level held; `None`: the layout
+/// library does not know the description.
+type Shapes = HashMap<([u32; 14], u32), Option<Arc<Shape>>>;
+static SHAPES: std::sync::LazyLock<Mutex<Shapes>> = std::sync::LazyLock::new(Default::default);
+
+/// The shape of a mip handle's texture of description `key` that holds the
+/// levels from `first` on, of every slice: its levels come from the
+/// handle's reads and card copies, not from title memory.
+fn make_shape(key: &[u32; 14], first: u32) -> Option<Shape> {
+    let layout = crate::resource::placed_layout(key)?;
+    let mips = layout.desc.mips;
+    if layout.desc.swizzle.xor() || mips == 0 {
+        return None;
+    }
+    let held = if first > 0 && first < mips { first } else { 0 };
+    let block = layout.desc.block.max(1);
+    let top = |n: u32| (n >> held).max(1);
+    let unaligned = block > 1 && (top(layout.desc.width) % block != 0 || top(layout.desc.height) % block != 0);
+    let base = if held > 0 && unaligned && !unaligned_blocks() { 0 } else { held };
+    Some(Shape { base, held, levels: mips - base, desc: crate::resource::placed_desc_from(key, base, mips), layout })
+}
+
+/// A host texture of the registry.
+///
+/// Described when a change of a handle opens; the texture itself is made
+/// by the first that needs it ([`Hosted::texture`]): the drain that sends
+/// its upload, or a making of a slot that shows it.
+pub(crate) struct Hosted {
+    /// The host's description of it.
+    desc: D3D12_RESOURCE_DESC,
+    /// The title's description it is made from ([`Shape`]'s).
+    title: [u32; 14],
+    /// The texture and its bytes on the card, once made; `None` inside:
+    /// the host had no memory for it.
+    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// It has had a drain: it is in its resting state.
+    ready: AtomicBool,
+    /// The submission whose lists its first drain's copy went ahead of (0:
+    /// not drained yet): a list of a submission before it may run before
+    /// the copy ([`lookup`]).
+    sent: AtomicU64,
+    /// The state each drain leaves it in, where every slot showing it reads
+    /// it: the shader-read state ([`SHADER_READ`]); a loaded handle's
+    /// texture also the copy-source state ([`Hosted::for_loaded`]).
+    rest: D3D12_RESOURCE_STATES,
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Hosted {}
+// SAFETY: as above.
+unsafe impl Sync for Hosted {}
+
+/// Host textures of the registry alive, and their bytes; made and retired
+/// since the start; not made for want of memory.
+static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static MADE: AtomicU64 = AtomicU64::new(0);
+static RETIRED: AtomicU64 = AtomicU64::new(0);
+static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+/// Those made with another description than the one their footprints were
+/// worked out from (must be 0).
+static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
+
+/// Who needed a registry texture first and so made it.
+#[derive(Clone, Copy)]
+pub(crate) enum Maker {
+    /// A drain: its upload.
+    Drain,
+    /// A making of a slot, or of an object, that shows it.
+    Slot,
+}
+
+impl Hosted {
+    /// For the levels of `shape`: described, not made yet. `None`: the
+    /// description is no texture's.
+    fn make(shape: &Shape) -> Option<Hosted> {
+        crate::host::host()?;
+        let desc = crate::resource::placed_host_desc(&shape.desc)?;
+        Some(Hosted {
+            desc,
+            title: shape.desc,
+            made: OnceLock::new(),
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            rest: SHADER_READ,
+        })
+    }
+
+    /// For the levels of a mip handle's `shape` (`crate::mips`): described,
+    /// not made yet. `None`: the description is no texture's.
+    pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
+        Hosted::make(shape).map(Arc::new)
+    }
+
+    /// For a loaded handle's texture of `shape` (`crate::mips`): as
+    /// [`Hosted::for_handle`], resting in the shader-read and copy-source
+    /// states together, which a view and a copy out of it both read with
+    /// no move (`crate::mips::level_image`).
+    pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
+        let mut hosted = Hosted::make(shape)?;
+        hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        Some(Arc::new(hosted))
+    }
+
+    /// The state each drain leaves it in ([`Hosted::rest`]).
+    pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
+        self.rest
+    }
+
+    /// The host's description of it.
+    pub(crate) fn desc(&self) -> &D3D12_RESOURCE_DESC {
+        &self.desc
+    }
+
+    /// A drain moved it to its resting state, ahead of a submission that is
+    /// not yet the one readers may rely on ([`Hosted::set_sent`] is told
+    /// that one): a mip handle's texture between its first upload and the
+    /// completion of its level set.
+    pub(crate) fn drained(&self) {
+        self.ready.store(true, Relaxed);
+    }
+
+    /// The texture, made now if none needed it before (`by`: who asks; one
+    /// that asks while another makes it waits for that one's). `None`:
+    /// the host had no memory for it, and has none at any later ask.
+    pub(crate) fn texture(&self, _by: Maker) -> Option<&ID3D12Resource> {
+        self.made
+            .get_or_init(|| {
+                let host = crate::host::host()?;
+                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                    NOT_MADE.fetch_add(1, Relaxed);
+                    return None;
+                };
+                // SAFETY: plain queries on a live resource and device.
+                let (made, bytes) = unsafe {
+                    let made = texture.GetDesc();
+                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                };
+                // What the footprints go by (`crate::mips`).
+                let d = &self.desc;
+                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+                    tracing::error!(
+                        ?made,
+                        described = ?d,
+                        id = "E-GPU-TEXEVENTS-UNLIKE",
+                        "mips: a host texture was made with another description than the one its levels' footprints \
+                         were worked out from (said once; counted)"
+                    );
+                }
+                ALIVE[0].fetch_add(1, Relaxed);
+                ALIVE[1].fetch_add(bytes, Relaxed);
+                MADE.fetch_add(1, Relaxed);
+                Some((texture, bytes))
+            })
+            .as_ref()
+            .map(|(texture, _)| texture)
+    }
+
+    /// The texture, if something made it already (none is made here).
+    pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
+        self.made.get()?.as_ref().map(|(texture, _)| texture)
+    }
+
+    /// Its bytes on the card, if it was made.
+    pub(crate) fn bytes(&self) -> Option<u64> {
+        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+    }
+
+    /// The host had no memory for it (it never will).
+    pub(crate) fn unmade(&self) -> bool {
+        matches!(self.made.get(), Some(None))
+    }
+
+    /// Whether it has had a drain (it is in its resting state).
+    pub(crate) fn ready(&self) -> bool {
+        self.ready.load(Relaxed)
+    }
+
+    /// Its drain is recorded: its copy went ahead of submission `number`'s
+    /// lists (the first such number is kept).
+    pub(crate) fn set_sent(&self, number: u64) {
+        let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        self.ready.store(true, Relaxed);
+    }
+
+    /// Whether every list that reads a slot made now runs after its first
+    /// copy: the submission that copy went ahead of has finished. (The fork
+    /// takes the one before it: the direct queue runs the copy ahead of what
+    /// is sent after it. Here a compute list of that submission may run on
+    /// its own queue, `VICTORY_ASYNC_COMPUTE`, so the copy's own submission
+    /// is waited for: one submission later.)
+    pub(crate) fn copied_before_any_reader(&self) -> bool {
+        let sent = self.sent.load(Relaxed);
+        sent != 0 && crate::host::submissions().1 >= sent
+    }
+}
+
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        // (One no drain or slot needed was never made.)
+        let Some(Some((texture, bytes))) = self.made.take() else { return };
+        ALIVE[0].fetch_sub(1, Relaxed);
+        ALIVE[1].fetch_sub(bytes, Relaxed);
+        RETIRED.fetch_add(1, Relaxed);
+        // A running submission may still read it.
+        crate::host::retire_resource(texture);
+    }
+}
+
+/// A mip handle's texture in the registry.
+struct Entry {
+    key: [u32; 14],
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    /// The texture the entry showed before `hosted`, while not every list
+    /// that can read a slot is ordered after `hosted`'s first copy
+    /// ([`lookup`]); dropped by the drain that finds that over ([`due`]).
+    previous: Option<(Arc<Shape>, Arc<Hosted>)>,
+}
+
+#[derive(Default)]
+struct Registry {
+    entries: HashMap<u64, Entry>,
+    /// By mip handle, in the order exchanged: the entries that wait behind
+    /// the handle's entry until a drain has sent their texture's copies
+    /// ([`handle_shows`], [`handle_sent`]).
+    waiting: HashMap<u64, Vec<Entry>>,
+    /// The title slots a host slot was made in from a view of each handle
+    /// (`crate::descriptor::host`, every making): made again when the
+    /// handle's texture changes ([`due`]). A slot written with another view
+    /// since is made from that one, as it would be at its next use.
+    slots: HashMap<u64, BTreeSet<u64>>,
+    /// Handles whose texture changed and whose slots wait to be made again
+    /// ([`due`]); some hold a previous texture meanwhile ([`Entry::previous`]).
+    holding: BTreeSet<u64>,
+}
+
+static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+
+fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
+    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Registry::default))
+}
+
+/// Why the registry has no texture for a view.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Miss {
+    /// A view of another description than the handle's entry.
+    Other,
+    /// A view of a mip handle with no texture yet, or whose first texture's
+    /// copy may still be behind a list that can read the slot.
+    Creation,
+}
+
+/// The host texture and view description for a view of a mip handle
+/// (`View::Placed` at a handle): the entry's (module comment, "The hold"),
+/// with the view's levels moved to the host texture's and clamped to the
+/// levels it holds.
+pub(crate) fn lookup(view: &View) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
+    let View::Placed(false, resource, desc) = view else { return Err(Miss::Other) };
+    let handle = address(desc);
+    let key = crate::resource::placed_desc_key(resource);
+    let (shape, hosted) = with_registry(|r| {
+        let e = r.entries.get(&handle).ok_or(Miss::Creation)?;
+        if e.key != key {
+            return Err(Miss::Other);
+        }
+        if e.hosted.copied_before_any_reader() {
+            return Ok((e.shape.clone(), e.hosted.clone()));
+        }
+        match &e.previous {
+            Some((shape, hosted)) => Ok((shape.clone(), hosted.clone())),
+            None => Err(Miss::Creation),
+        }
+    })
+    .inspect_err(|_| add(LOOKUP_NULL, 1))?;
+    let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else { return Err(Miss::Other) };
+    if crate::resource::first_mip(desc) != shape.held {
+        add(CLAMPED, 1);
+    }
+    if !from_level(&mut words, shape.base, shape.held, shape.levels) {
+        return Err(Miss::Other);
+    }
+    Ok((hosted, words))
+}
+
+/// Moves a texture view's levels (description words) to a host texture
+/// whose level 0 is the title's level `base`, which has `levels` levels and
+/// was filled from title level `held` on: the most detailed level and the
+/// level count, clamped to the levels filled, and the minimum level clamp.
+/// False for a view that is not of a texture.
+fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
+    // Where the minimum level clamp is, by view dimension (1D, 1D array,
+    // 2D, 2D array, 3D, cube, cube array); the most detailed level and the
+    // level count are words 4 and 5 in all of them.
+    let clamp_at = match w[1] {
+        2 | 8 | 9 => 6,
+        3 | 10 => 8,
+        4 => 7,
+        5 => 9,
+        _ => return false,
+    };
+    let levels = levels.max(1);
+    let (first, count) = (w[4], w[5]);
+    let host_first = first.max(held).saturating_sub(base).min(levels - 1);
+    w[5] = if count == u32::MAX {
+        u32::MAX
+    } else {
+        first.saturating_add(count).saturating_sub(base).saturating_sub(host_first).clamp(1, levels - host_first)
+    };
+    w[4] = host_first;
+    let clamp = f32::from_bits(w[clamp_at]);
+    w[clamp_at] = (clamp - base as f32).max(0.0).to_bits();
+    true
+}
+
+/// A host slot behind the title slot `slot` is made from a view of mip
+/// handle `handle` (`crate::descriptor::host` `HostHeap::mirror`): the
+/// slot is made again when the handle's texture changes ([`due`]).
+pub(crate) fn slot_written(handle: u64, slot: u64) {
+    if slot != 0 {
+        with_registry(|r| r.slots.entry(handle).or_default().insert(slot));
+    }
+}
+
+/// The mip handle `handle` was released (`crate::mips`): its entry
+/// leaves, and those waiting behind it. The slots that show its texture
+/// keep it until they are made again (module comment).
+pub(crate) fn handle_released(handle: u64) {
+    add(HANDLE_RELEASES, 1);
+    with_registry(|r| {
+        r.entries.remove(&handle);
+        r.waiting.remove(&handle);
+        r.slots.remove(&handle);
+        r.holding.remove(&handle);
+    });
+}
+
+/// The mip handle `handle` (`crate::mips`) shows `hosted`, of `shape`, of
+/// description `key` from title level `first` on, from now on (its
+/// exchange, queued behind the texture's copies under the ops queue's
+/// lock). `hosted` may be the entry of other handles already, or one that
+/// left the registry and is kept (`crate::mips`, the kept textures).
+///
+/// A texture no drain has sent ([`Hosted::set_sent`]) does not replace an
+/// entry: it waits behind it, and makings go on showing the entry's
+/// texture, whose copies are ahead of every list sent from here on, until
+/// the drain that sends the new texture's copies makes it the entry
+/// ([`handle_sent`]). A texture already sent (a kept one drained before)
+/// replaces the entry at once, and those waiting before it are passed over;
+/// so does any texture at a handle with no entry yet (its first).
+pub(crate) fn handle_shows(handle: u64, key: [u32; 14], _first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
+    with_registry(|r| {
+        let entry = Entry { key, shape, hosted, previous: None };
+        if entry.hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle) {
+            r.waiting.entry(handle).or_default().push(entry);
+            add(HANDLE_WAITED, 1);
+            return;
+        }
+        if let Some(passed) = r.waiting.remove(&handle) {
+            add(HANDLE_PASSED, passed.len() as u64);
+        }
+        replace(r, handle, entry);
+    });
+}
+
+/// `entry` is `handle`'s from now on; the texture it replaces is kept as
+/// its previous one while the new one may be read before its copy.
+///
+/// The handle's slots are made again at the first drain that finds the new
+/// texture safe to show ([`due`]), at once if it is already (a kept texture
+/// drained long ago).
+fn replace(r: &mut Registry, handle: u64, mut entry: Entry) {
+    if let Some(old) = r.entries.remove(&handle) {
+        // The texture slots show now: the old entry's, or what it held on to.
+        entry.previous = if Arc::ptr_eq(&old.hosted, &entry.hosted) || !old.hosted.copied_before_any_reader() {
+            old.previous
+        } else {
+            Some((old.shape, old.hosted))
+        };
+    }
+    r.holding.insert(handle);
+    r.entries.insert(handle, entry);
+}
+
+/// A drain sent `hosted`'s copies ahead of its submission's lists
+/// (`crate::host` `mips_queue`, after [`Hosted::set_sent`]): if it waits
+/// behind the handle's entry ([`handle_shows`]), it is the entry from now
+/// on, and those that waited before it, exchanged earlier and never shown,
+/// are passed over. One that waits behind it stays, for the drain that
+/// sends it.
+pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
+    with_registry(|r| {
+        let Some(waiting) = r.waiting.get_mut(&handle) else { return };
+        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return };
+        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+        if waiting.is_empty() {
+            r.waiting.remove(&handle);
+        }
+        let Some(entry) = ahead.pop() else { return };
+        add(HANDLE_PASSED, ahead.len() as u64);
+        // (The handle's entry leaves only at its release, which takes those
+        // waiting with it.)
+        if r.entries.contains_key(&handle) {
+            replace(r, handle, entry);
+            add(HANDLE_SENT, 1);
+        }
+    });
+}
+
+/// At each drain: the handles whose texture every list that can read a
+/// slot is now ordered after drop the texture they held on to, and the
+/// title slots their views were written in, to be made again now.
+pub(crate) fn due() -> Vec<u64> {
+    with_registry(|r| {
+        if r.holding.is_empty() {
+            return Vec::new();
+        }
+        let mut slots = Vec::new();
+        let Registry { entries, slots: by_handle, holding, .. } = r;
+        holding.retain(|handle| {
+            let Some(e) = entries.get_mut(handle) else { return false };
+            if !e.hosted.copied_before_any_reader() {
+                return true;
+            }
+            e.previous = None;
+            if let Some(s) = by_handle.get(handle) {
+                slots.extend(s.iter().copied());
+            }
+            false
+        });
+        add(SLOTS_REMADE, slots.len() as u64);
+        slots
+    })
+}
+
+/// `len` bytes of the upload memory the registry's copies are cut from: the
+/// buffer, the offset in it, where the CPU writes them (`crate::mips`).
+pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+    upload_then(len, |_, cut| cut)
+}
+
+struct Arena {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    used: u64,
+}
+
+#[derive(Default)]
+struct Queue {
+    arena: Option<Arena>,
+}
+// SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
+// only by the thread that cut the piece.
+unsafe impl Send for Queue {}
+
+/// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
+/// that many bytes, or a new arena.
+enum Want {
+    Own(u64),
+    Arena,
+}
+
+/// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
+enum Made {
+    Own(ID3D12Resource, *mut u8),
+    Arena(Arena),
+}
+
+/// A cut of upload memory: the buffer, the offset in it, where the CPU
+/// writes the bytes.
+type Cut = (ID3D12Resource, u64, *mut u8);
+
+/// The upload memory `want` asks for. Called with no lock held: a creation
+/// is a driver call.
+fn make_upload(want: Want) -> Option<Made> {
+    let host = crate::host::host()?;
+    Some(match want {
+        Want::Own(len) => {
+            let (buffer, data) = host.upload_buffer(len)?;
+            Made::Own(buffer, data)
+        }
+        Want::Arena => {
+            let (buffer, data) = host.upload_buffer(ARENA)?;
+            crate::host::name(&buffer, || "mips' upload memory".into());
+            Made::Arena(Arena { buffer, data, used: 0 })
+        }
+    })
+}
+
+impl Queue {
+    /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
+    /// what must be made first. `made`, memory made for an earlier `Want` of
+    /// the same `len`: a buffer of its own is taken; an arena replaces the
+    /// current one only if that still lacks room. What is not used any more
+    /// (the made arena, or the one it replaced) is handed back, to be let go
+    /// after the lock: an upload cut from it holds its buffer.
+    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
+        if len > OWN_UPLOAD {
+            return match made {
+                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                _ => Err(Want::Own(len)),
+            };
+        }
+        let len = len.next_multiple_of(PLACEMENT);
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+            match made {
+                Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
+                _ => return Err(Want::Arena),
+            }
+        } else {
+            made
+        };
+        let a = self.arena.as_mut().ok_or(Want::Arena)?;
+        let at = a.used;
+        a.used += len;
+        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+    }
+}
+
+/// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
+/// queue with the cut in the same lock section.
+///
+/// `QUEUE` protects the queue only: memory to be made (a new arena, or a
+/// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
+/// ([`make_upload`]), so that the drains are not held up by a creation;
+/// then the lock is taken again and the cut made with the new memory, which
+/// replaces the arena only if it still lacks room (another cut may have
+/// made one meanwhile; the spare is let go after the lock).
+fn upload_then<R>(len: u64, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    let want = {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        match q.cut(len, None) {
+            Ok((cut, _)) => return Some(then(q, cut)),
+            Err(want) => want,
+        }
+    };
+    let made = make_upload(want)?;
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let q = g.get_or_insert_with(Queue::default);
+    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let r = then(q, cut);
+    drop(g);
+    drop(spare);
+    Some(r)
+}
+
+static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+// Counts since the start.
+const LOOKUP_NULL: usize = 0;
+const CLAMPED: usize = 1;
+const HANDLE_RELEASES: usize = 2;
+const HANDLE_WAITED: usize = 3;
+const HANDLE_PASSED: usize = 4;
+const HANDLE_SENT: usize = 5;
+const SLOTS_REMADE: usize = 6;
+const COUNTS: usize = 7;
+static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+fn add(i: usize, n: u64) {
+    COUNT[i].fetch_add(n, Relaxed);
+}
+
+/// The registry's part of the mip handles' line (`crate::mips::line`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line() -> String {
+    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
+    let (entries, waiting, holding) =
+        with_registry(|r| (r.entries.len(), r.waiting.values().map(Vec::len).sum::<usize>(), r.holding.len()));
+    format!(
+        "host textures alive {} ({} MB), made {}, retired {}, not made {}; entries {entries}, waiting for a drain \
+         {waiting}, holding a previous texture {holding}; since the start: views read null {}, clamped to the levels \
+         held {}, released {}, exchanges that waited {}, passed over {}, sent {}, slots made again {}",
+        ALIVE[0].load(Relaxed),
+        ALIVE[1].load(Relaxed) >> 20,
+        MADE.load(Relaxed),
+        RETIRED.load(Relaxed),
+        NOT_MADE.load(Relaxed),
+        c[LOOKUP_NULL],
+        c[CLAMPED],
+        c[HANDLE_RELEASES],
+        c[HANDLE_WAITED],
+        c[HANDLE_PASSED],
+        c[HANDLE_SENT],
+        c[SLOTS_REMADE],
+    )
+}

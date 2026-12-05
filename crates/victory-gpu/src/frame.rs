@@ -289,6 +289,8 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(windows)]
+        crate::title_races::frame(frame);
         // `VICTORY_REFLEX`: the frame's Reflex index is settled here
         // (nothing without the switch). This wait is the title's own start
         // of a frame, once per frame (only a wait that makes a token gets

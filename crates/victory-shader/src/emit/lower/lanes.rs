@@ -30,6 +30,10 @@ pub(super) fn lane_uniform(
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
+            // a ray query (`emit::sites`) reads registers its machine word does not name
+            if crate::emit::sites::Synthetic::of(&inst.machine).is_some() {
+                continue;
+            }
             let ops: Vec<Operand> = match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()

@@ -23,7 +23,9 @@
 //!
 //! Correctness first, the fallback: once a frame a few of the pages the
 //! write watch says were written ([`check_budget`], every
-//! [`check_every`] frames asked) are looked at whole, as before; a slot found
+//! [`check_every`] frames asked) are looked at whole, as before. After the
+//! first unmarked view, every frame asks the watch and drains all its pages,
+//! even with a configured fallback budget of zero. A slot found
 //! with a new view record that no mark told of is made (so it is right from
 //! then on) and counted, with the place in the title's code that last
 //! faulted on its 64 KiB block when the guards saw one ([`faulted`]): a writer
@@ -75,49 +77,52 @@ fn active() -> Option<&'static Active> {
     unsafe { ACTIVE.load(Acquire).as_ref() }
 }
 
-/// What the patched stores read (`victory_loader::descriptor_sites`,
-/// `MARKS_LEN` bytes): the heap's first byte, its length (0: none), the map
-/// of slots, the map of chunks of [`CHUNK`] slots.
+/// One immutable generation read by the patched stores. A store that was
+/// interrupted while a heap was replaced must keep its original bounds and
+/// both maps together; all published generations remain allocated.
 #[repr(C)]
 pub struct Marks {
-    start: AtomicU64,
-    len: AtomicU64,
-    slots: AtomicPtr<AtomicU8>,
-    chunks: AtomicPtr<AtomicU8>,
+    start: u64,
+    len: u64,
+    slots: *mut AtomicU8,
+    chunks: *mut AtomicU8,
 }
 
 const _: () = assert!(size_of::<Marks>() == 32);
 
-pub static MARKS: Marks = Marks {
-    start: AtomicU64::new(0),
-    len: AtomicU64::new(0),
-    slots: AtomicPtr::new(std::ptr::null_mut()),
-    chunks: AtomicPtr::new(std::ptr::null_mut()),
-};
+/// Native stores read this pointer once, then use only that generation.
+pub static MARKS: AtomicPtr<Marks> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Slots a byte of the map of chunks stands for (4 KiB of records).
 const CHUNK: usize = 128;
 
-/// Where the stores' cells are, for `descriptor_sites::apply`.
+/// Where the stores' single snapshot pointer is, for `descriptor_sites::apply`.
 pub fn marks_address() -> usize {
     std::ptr::from_ref(&MARKS) as usize
 }
 
-/// The title's image (base, size) and how many of its stores were patched.
-static IMAGE: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+/// The title's image (base, size), installed and expected store count.
+static IMAGE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 
 /// Told by the launcher: `patched` of the title's record stores in the image
 /// at `base` (`size` bytes) mark their slots.
-pub fn hooked(base: usize, size: usize, patched: usize) {
+pub fn hooked(base: usize, size: usize, patched: usize, expected: usize) {
     IMAGE[0].store(base, Relaxed);
     IMAGE[1].store(size, Relaxed);
     IMAGE[2].store(patched, Relaxed);
+    IMAGE[3].store(expected, Relaxed);
 }
 
 /// Whether [`take`] stands for the heap's changed pages: the switch is on and
 /// the stores were patched.
 fn working() -> bool {
-    on() && IMAGE[2].load(Relaxed) > 0
+    on() && hooks_complete(IMAGE[2].load(Relaxed), IMAGE[3].load(Relaxed))
+}
+
+/// The title has six descriptor record stores. Missing facts or a failed
+/// patch leave the ordinary write-watch sweep responsible for every slot.
+fn hooks_complete(patched: usize, expected: usize) -> bool {
+    expected == 6 && patched == expected
 }
 
 /// The heap whose slots are marked: its slots, and the places in the title's
@@ -158,12 +163,10 @@ fn adopt_now(start: u64, count: u32) -> bool {
     let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
     let len = count as u64 * 32;
     let snapshot: &'static Active = Box::leak(Box::new(Active { start, len, slots, chunks }));
+    // SAFETY: the snapshot and its maps remain valid for the process lifetime.
+    let native = Box::leak(Box::new(Marks { start, len, slots: slots.as_ptr().cast_mut(), chunks: chunks.as_ptr().cast_mut() }));
     ACTIVE.store(std::ptr::from_ref(snapshot).cast_mut(), Release);
-    MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
-    MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
-    MARKS.start.store(start, Release);
-    // Last: a store that sees a length sees the rest.
-    MARKS.len.store(len, Release);
+    MARKS.store(std::ptr::from_ref(native).cast_mut(), Release);
     *adopted = Some(Adopted { start, count, slots, chunks, writers });
     tracing::info!(
         start = format_args!("{start:#x}"),
@@ -179,7 +182,7 @@ pub(crate) fn let_go(start: u64) {
     let mut adopted = ADOPTED.write().unwrap_or_else(|e| e.into_inner());
     if adopted.as_ref().is_some_and(|a| a.start == start) {
         ACTIVE.store(std::ptr::null_mut(), Release);
-        MARKS.len.store(0, Release);
+        MARKS.store(std::ptr::null_mut(), Release);
         *adopted = None;
         tracing::info!(start = format_args!("{start:#x}"), "renderer port 2: the marked view heap went");
     }
@@ -255,7 +258,7 @@ pub(crate) fn taken_slot(runs: &[(u32, u32)], index: u32) -> bool {
 /// A write fault of the title's at `at` (from its instruction at `rip`),
 /// if in the marked heap: who wrote its block last, for [`missed`].
 pub(crate) fn faulted(at: usize, rip: usize) {
-    if MARKS.len.load(Relaxed) == 0 {
+    if MARKS.load(Acquire).is_null() {
         return;
     }
     let Ok(adopted) = ADOPTED.try_read() else { return };
@@ -289,18 +292,54 @@ struct Fallback {
     looked: u64,
     /// The page it goes on from (round the heap).
     next: usize,
+    /// A verified unmarked view makes the write-watch fallback exhaustive.
+    escalated: bool,
 }
 
-static FALLBACK: std::sync::Mutex<Fallback> = std::sync::Mutex::new(Fallback { pages: std::collections::BTreeSet::new(), asked: 0, looked: 0, next: 0 });
+static FALLBACK: std::sync::Mutex<Fallback> = std::sync::Mutex::new(Fallback { pages: std::collections::BTreeSet::new(), asked: 0, looked: 0, next: 0, escalated: false });
+
+/// Once a real miss occurs, configured throttles cannot suppress correctness.
+fn fallback_policy(escalated: bool, every: u64, budget: usize) -> (u64, usize) {
+    if escalated { (1, usize::MAX) } else { (every.max(1), budget) }
+}
+
+impl Fallback {
+    fn missed_view(&mut self) {
+        self.escalated = true;
+    }
+
+    fn ask_due(&mut self, frame: u64, every: u64, budget: usize) -> bool {
+        let (every, budget) = fallback_policy(self.escalated, every, budget);
+        if budget == 0 || self.asked != 0 && frame < self.asked.saturating_add(every) {
+            return false;
+        }
+        self.asked = frame.max(1);
+        true
+    }
+
+    fn drain(&mut self, frame: u64, budget: usize) -> Vec<usize> {
+        if self.looked == frame {
+            return Vec::new();
+        }
+        self.looked = frame;
+        let (_, budget) = fallback_policy(self.escalated, 1, budget);
+        let mut out = Vec::new();
+        while out.len() < budget {
+            let Some(&page) = self.pages.range(self.next..).next().or_else(|| self.pages.iter().next()) else {
+                break;
+            };
+            self.pages.remove(&page);
+            self.next = page.saturating_add(crate::watch::PAGE);
+            out.push(page);
+        }
+        out
+    }
+}
 
 /// Whether to ask the write watch of the marked heap this frame.
 pub(crate) fn ask_due(frame: u64) -> bool {
     let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
-    if check_budget() == 0 || f.asked != 0 && frame < f.asked + check_every() {
-        return false;
-    }
-    f.asked = frame.max(1);
-    true
+    f.ask_due(frame, check_every(), check_budget())
 }
 
 /// What the watch said was written (byte ranges), for later.
@@ -318,20 +357,7 @@ pub(crate) fn asked(ranges: &[(usize, usize)]) {
 /// The pages to look at whole this frame (once a frame; none after).
 pub(crate) fn to_check(frame: u64) -> Vec<usize> {
     let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
-    if f.looked == frame {
-        return Vec::new();
-    }
-    f.looked = frame;
-    let mut out = Vec::new();
-    while out.len() < check_budget() {
-        let from = f.next;
-        let Some(&page) = f.pages.range(from..).next().or_else(|| f.pages.iter().next()) else {
-            break;
-        };
-        f.pages.remove(&page);
-        f.next = page + crate::watch::PAGE;
-        out.push(page);
-    }
+    let out = f.drain(frame, check_budget());
     CHECKED[0].fetch_add(out.len() as u64, Relaxed);
     out
 }
@@ -356,6 +382,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     }
     let n = CHECKED[1].fetch_add(1, Relaxed);
     MISSED_ALL.fetch_add(1, Relaxed);
+    FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).missed_view();
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
     let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
@@ -381,8 +408,8 @@ static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the title's import of `name` (bound to `address`) is bound to: with
-/// the switch, its `memcpy` and `memmove` mark the view records they copy
-/// into the heap (the fallback of run port2-2 found ~250 view records a
+/// the switch, its `memcpy` and `memmove` mark every touched slot, including
+/// partial copies and overwritten views (the fallback found ~250 view records a
 /// frame on 16 pages that the six stores had not told of, the last writers
 /// of their blocks the runtime's `memcpy` among them).
 pub fn import(name: &str, address: usize) -> usize {
@@ -418,26 +445,20 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let real: Copy = unsafe { std::mem::transmute(real) };
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
-    if n >= 4
-        && let Some(active) = active()
-    {
+    if n != 0 && let Some(active) = active() {
         let start = active.start;
-        let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + active.len));
+        let lo = (to as u64).max(start);
+        let hi = (to as u64).saturating_add(n as u64).min(start.saturating_add(active.len));
         if lo < hi {
             COPIES[0].fetch_add(1, Relaxed);
-            // Each slot whose first word now lies in the copy and is a view's.
-            let mut slot = (lo - start).div_ceil(32);
-            let mut marked = 0;
-            while start + slot * 32 + 4 <= hi {
-                let at = start + slot * 32;
-                // SAFETY: just written by the copy, inside the heap.
-                if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
-                    active.mark_slot(slot as usize);
-                    marked += 1;
-                }
-                slot += 1;
+            // A partial copy or an overwrite with non-view bytes can invalidate
+            // a host descriptor too. Mark every intersecting slot.
+            let first = ((lo - start) / 32) as usize;
+            let last = (hi - start).div_ceil(32) as usize;
+            for slot in first..last {
+                active.mark_slot(slot);
             }
-            COPIES[1].fetch_add(marked, Relaxed);
+            COPIES[1].fetch_add((last - first) as u64, Relaxed);
         }
     }
     out
@@ -472,7 +493,7 @@ pub(crate) fn line(frames: f64) {
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
     if !working() {
-        tracing::info!("renderer port 2 (VICTORY_PORT_DESCRIPTORS=1): not working, no store of the title's was patched");
+        tracing::info!(patched = IMAGE[2].load(Relaxed), expected = IMAGE[3].load(Relaxed), "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1): incomplete descriptor store hooks; keeping write-watch sweep");
         return;
     }
     let writers = {
@@ -483,7 +504,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
-         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
+         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} unmarked changed view records, {:.2} changed tabled view records (including marked ones), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
@@ -510,9 +531,52 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    fn fallback_for_test() -> Fallback {
+        Fallback { pages: std::collections::BTreeSet::new(), asked: 0, looked: 0, next: 0, escalated: false }
+    }
+
+    #[test]
+    fn verified_miss_promotes_fallback_to_every_frame() {
+        let mut f = fallback_for_test();
+        assert!(f.ask_due(1, 8, 16));
+        assert!(!f.ask_due(2, 8, 16));
+        f.missed_view();
+        assert_eq!(fallback_policy(f.escalated, 8, 16), (1, usize::MAX));
+        assert!(f.ask_due(2, 8, 16));
+        assert!(!f.ask_due(2, 8, 16));
+        assert!(f.ask_due(3, 8, 16));
+    }
+
+    #[test]
+    fn fallback_budget_expands_and_drains_backlog_after_miss() {
+        let mut f = fallback_for_test();
+        let page = crate::watch::PAGE;
+        f.pages.extend((0..7).map(|i| i * page));
+        assert_eq!(f.drain(1, 2), [0, page]);
+        assert_eq!(f.pages.len(), 5);
+        assert!(f.drain(1, 2).is_empty());
+        f.missed_view();
+        assert_eq!(f.drain(2, 2), [2 * page, 3 * page, 4 * page, 5 * page, 6 * page]);
+        assert!(f.pages.is_empty());
+    }
+
+    #[test]
+    fn zero_configured_budget_still_checks_after_miss() {
+        let mut f = fallback_for_test();
+        let page = crate::watch::PAGE;
+        f.pages.extend([page, 2 * page]);
+        assert!(!f.ask_due(1, 8, 0));
+        assert!(f.drain(1, 0).is_empty());
+        f.missed_view();
+        assert!(f.ask_due(2, 8, 0));
+        assert_eq!(f.drain(2, 0), [page, 2 * page]);
+        assert!(f.ask_due(3, 8, 0));
+    }
+
     #[test]
     fn marks_layout_is_what_the_stores_read() {
-        assert_eq!(size_of::<Marks>(), victory_loader_marks_len());
+        assert_eq!(size_of::<AtomicPtr<Marks>>(), victory_loader_marks_len());
+        assert_eq!(size_of::<Marks>(), 32);
         assert_eq!(std::mem::offset_of!(Marks, start), 0);
         assert_eq!(std::mem::offset_of!(Marks, len), 8);
         assert_eq!(std::mem::offset_of!(Marks, slots), 16);
@@ -521,7 +585,40 @@ mod tests {
 
     /// `victory_loader::descriptor_sites::MARKS_LEN` (no dependency on the loader).
     fn victory_loader_marks_len() -> usize {
-        32
+        8
+    }
+
+    #[test]
+    fn partial_or_missing_hooks_cannot_replace_write_watch() {
+        for expected in 0..=7 {
+            for patched in 0..=7 {
+                assert_eq!(hooks_complete(patched, expected), expected == 6 && patched == 6);
+            }
+        }
+    }
+
+    #[test]
+    fn copies_mark_non_view_overwrites_and_partial_slots() {
+        unsafe extern "system-unwind" fn raw_copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
+            // SAFETY: the test supplies allocated, non-overlapping buffers.
+            unsafe { std::ptr::copy_nonoverlapping(from, to, n) };
+            to
+        }
+        let _guard = ADOPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut memory = vec![0u8; 32 * 8 + 32];
+        let start = (memory.as_mut_ptr() as usize + 31) & !31;
+        let source = [0x33u8; 32]; // No VIEW_TAG.
+        assert!(adopt_now(start as u64, 8));
+        // A whole record changes to non-view bytes, invalidating any old view.
+        unsafe { copied(start as *mut u8, source.as_ptr(), source.len(), raw_copy as *const () as usize) };
+        assert_eq!(take(start as u64).unwrap(), [(0, 1)]);
+        // Two bytes straddling a slot boundary invalidate both slots.
+        unsafe { copied((start + 31) as *mut u8, source.as_ptr(), 2, raw_copy as *const () as usize) };
+        assert_eq!(take(start as u64).unwrap(), [(0, 2)]);
+        // No destination bytes means no marks.
+        unsafe { copied((start + 31) as *mut u8, source.as_ptr(), 0, raw_copy as *const () as usize) };
+        assert!(take(start as u64).unwrap().is_empty());
+        let_go(start as u64);
     }
 
     /// Serializes tests that mutate the global `ADOPTED` / `ACTIVE` singleton.
@@ -557,7 +654,7 @@ mod tests {
         let_go(start);
         mark(start + 5 * 32);
         assert!(take(start).is_none());
-        assert_eq!(MARKS.len.load(Relaxed), 0);
+        assert!(MARKS.load(Relaxed).is_null());
         assert!(active().is_none());
     }
 

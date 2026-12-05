@@ -4,3 +4,4 @@
 *.ps1 text eol=crlf
 # Left out of what is published.
 AGENTS.private.md export-ignore
+plans export-ignore

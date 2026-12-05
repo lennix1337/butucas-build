@@ -320,7 +320,6 @@ fn stub(h: &Hook, displaced: &[u8], back: usize, at: usize) -> Vec<u8> {
 /// # Safety
 /// As `disarm_watchdog`.
 pub(crate) unsafe fn native_ring(base: usize, hash: &blake3::Hash) -> usize {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE as RWX, VirtualAlloc};
     if !std::env::var_os(NATIVE_RING_ENV).is_some_and(|v| v != "0") || !crate::prepare::known_build(hash) {
         return 0;
     }
@@ -355,43 +354,219 @@ pub(crate) unsafe fn native_ring(base: usize, hash: &blake3::Hash) -> usize {
             target: victory_core::ring::recycle as *const () as usize,
         },
     ];
-    let mut applied = 0;
-    for h in &hooks {
-        let (Some(rva), Some(expect)) = (
-            title::number(&format!("{}.rva", h.key)).and_then(|n| usize::try_from(n).ok()),
-            title::bytes(&format!("{}.expect", h.key)),
-        ) else {
-            continue;
+    // SAFETY: forwarded from this function's contract.
+    let applied: usize = hooks.iter().map(|h| unsafe { install(base, h) }).sum();
+    if applied == hooks.len() && std::env::var_os(NATIVE_RING_ENV).is_some_and(|v| v == "2") {
+        victory_core::ring::arm();
+    }
+    applied
+}
+
+/// Environment variable that lets streamed chunks be final from placement to release (`victory_core::finals`).
+pub(crate) const STREAMED_FINAL_ENV: &str = "VICTORY_STREAMED_FINAL";
+
+/// The pager's window globals as addresses: window A's base, the windows' size, window B's base.
+static WINDOWS: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+
+/// The physical chunks of a resource map: (address in window A, bytes). The map holds the counts of virtual
+/// and physical chunks at +0 and +1 and chunks of 24 bytes from +16, the physical after the virtual ones,
+/// each with its destination at +8 and its size at +16 (read from the title's placement and release functions).
+///
+/// # Safety
+/// `map` is a resource map the title passed to one of those functions, alive for the call.
+unsafe fn physical_chunks(map: *const u8) -> impl Iterator<Item = (usize, usize)> {
+    // SAFETY: by the contract, the header.
+    let (virtuals, physicals) = if map.is_null() { (0, 0) } else { unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) } };
+    (virtuals..virtuals + physicals).map(move |i| {
+        // SAFETY: by the contract, the chunks the header counts.
+        unsafe {
+            let chunk = map.add(16 + 24 * i).cast::<u64>();
+            (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
+        }
+    })
+}
+
+/// The address of `at`'s bytes in the other window, or 0.
+fn other_window(at: usize) -> usize {
+    // SAFETY: the title's globals in its mapped image, their addresses stored before the hooks were placed.
+    let read = |i: usize| unsafe { (WINDOWS[i].load(std::sync::atomic::Ordering::Relaxed) as *const usize).read_volatile() };
+    let (a, size, b) = (read(0), read(1), read(2));
+    if at >= a && at - a < size {
+        at - a + b
+    } else {
+        0
+    }
+}
+
+/// The physical chunks are made final at a placement (`VICTORY_STREAMED_FINAL`; the placement hook also stands
+/// for `VICTORY_STREAM_PAGER` alone, which makes nothing final).
+static FINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The placement hook is in.
+static PLACE_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What hears of each placement's physical chunks (window A address, bytes; none empty), as a `fn`; 0: none.
+static PLACED_SINK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the placement hook is in (`VICTORY_STREAMED_FINAL` or `VICTORY_STREAM_PAGER` asked, the facts there and the
+/// bytes the expected ones).
+pub fn place_hooked() -> bool {
+    PLACE_HOOKED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// `sink` hears of each placement's physical chunks from now on, on the thread whose place constructors ran
+/// (`victory_gpu::mips::placed`: the mip handles' loaded textures of that place).
+pub fn on_placed(sink: fn(&[(usize, usize)])) {
+    PLACED_SINK.store(sink as usize, std::sync::atomic::Ordering::Release);
+}
+
+/// In place of the title's write-back of a placed resource's chunks (a console cache operation, nothing on
+/// this host): the physical chunks are final, and the sink hears of them. Runs on the title's streaming threads.
+extern "system" fn chunks_placed(map: *const u8) {
+    use std::sync::atomic::Ordering;
+    if FINAL.load(Ordering::Relaxed) {
+        // SAFETY: the map the title passed.
+        for (at, len) in unsafe { physical_chunks(map) } {
+            victory_core::finals::make(at, other_window(at), len);
+        }
+    }
+    let sink = PLACED_SINK.load(Ordering::Acquire);
+    if sink != 0 {
+        // SAFETY: the map the title passed.
+        let chunks: Vec<(usize, usize)> = unsafe { physical_chunks(map) }.filter(|&(at, len)| at != 0 && len != 0).collect();
+        // SAFETY: a `fn(&[(usize, usize)])` stored by `on_placed`.
+        let sink: fn(&[(usize, usize)]) = unsafe { std::mem::transmute::<usize, fn(&[(usize, usize)])>(sink) };
+        sink(&chunks);
+    }
+}
+
+fn chunk_ends(at: usize, len: usize) {
+    victory_core::finals::end(at, len);
+    let other = other_window(at);
+    if other != 0 {
+        victory_core::finals::end(other, len);
+    }
+}
+
+/// Ahead of the title's release of one chunk (address, size, is physical).
+extern "system" fn chunk_released(at: usize, len: usize, physical: usize) {
+    if physical & 0xff != 0 {
+        chunk_ends(at, len.max(1));
+    }
+}
+
+/// Ahead of the title's release of a resource map: all its physical chunks (small ones and whole maps go
+/// back without the release of one chunk).
+extern "system" fn map_released(_manager: usize, map: *const u8) {
+    // SAFETY: the map the title passed.
+    for (at, len) in unsafe { physical_chunks(map) } {
+        chunk_ends(at, len.max(1));
+    }
+}
+
+/// Installs the three hooks of `VICTORY_STREAMED_FINAL`, all or none (a placement without its releases would
+/// leave memory final after it was given to another); with `VICTORY_STREAM_PAGER=1` alone, the placement hook only
+/// (it makes nothing final then; the mip front end, which goes in with the pager, hears of the placements,
+/// [`on_placed`]). Returns how many applied.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+pub(crate) unsafe fn streamed_final(base: usize, hash: &blake3::Hash) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE as RWX, VirtualAlloc};
+    let finals = std::env::var_os(STREAMED_FINAL_ENV).is_some_and(|v| v != "0");
+    let pager = std::env::var("VICTORY_STREAM_PAGER").is_ok_and(|v| v.trim() == "1");
+    if !(finals || pager) || !crate::prepare::known_build(hash) {
+        return 0;
+    }
+    // (key, target, whether the whole function is left out: its bytes are replaced by a return)
+    let table = [
+        ("streamed.release", chunk_released as *const () as usize, false),
+        ("streamed.release_map", map_released as *const () as usize, false),
+        ("streamed.place", chunks_placed as *const () as usize, true),
+    ];
+    for (slot, key) in WINDOWS.iter().zip(["streamed.window_a", "streamed.window_size", "streamed.window_b"]) {
+        let Some(rva) = title::number(key).and_then(|n| usize::try_from(n).ok()) else {
+            return 0;
         };
-        if expect.len() < 14 {
-            continue;
-        }
-        let at = base + rva;
+        slot.store(base + rva, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut found = Vec::new();
+    for (key, target, whole) in table.into_iter().filter(|&(key, ..)| finals || key == "streamed.place") {
+        let (Some(rva), Some(expect)) = (
+            title::number(&format!("{key}.rva")).and_then(|n| usize::try_from(n).ok()),
+            title::bytes(&format!("{key}.expect")),
+        ) else {
+            return 0;
+        };
         // SAFETY: the offset is inside the mapped code of this exact build.
-        let now = unsafe { std::slice::from_raw_parts(at as *const u8, expect.len()) };
-        if now != expect.as_slice() {
-            tracing::warn!(what = h.what, id = "E-LOADER-HOOKS-HOOK-SKIPPED-BYTES-EXPECTED", "hook skipped: the bytes are not the expected ones");
-            continue;
+        if expect.len() < 14 || unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expect.len()) } != expect.as_slice() {
+            return 0;
         }
-        let code = stub(h, &expect, at + expect.len(), 0);
+        found.push((rva, expect, target, whole));
+    }
+    let mut applied = 0;
+    for (rva, expect, target, whole) in found {
+        let h = Hook { what: "streamed chunks final", key: "", args: &[], target };
+        let ret = [0xC3];
+        let code = stub(&h, if whole { &ret } else { &expect }, base + rva + expect.len(), 0);
         // SAFETY: a new executable block for the stub.
         let block = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, RWX) } as *mut u8;
         if block.is_null() {
-            continue;
+            break;
         }
         // SAFETY: the block is ours and large enough.
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), block, code.len()) };
         let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
         jump.extend((block as u64).to_le_bytes());
         jump.resize(expect.len(), 0x90);
-        let p = Patch { what: h.what, rva, expect, new: jump };
         // SAFETY: forwarded from this function's contract.
-        applied += usize::from(unsafe { apply(base, &p) });
-    }
-    if applied == hooks.len() && std::env::var_os(NATIVE_RING_ENV).is_some_and(|v| v == "2") {
-        victory_core::ring::arm();
+        if !unsafe { apply(base, &Patch { what: h.what, rva, expect, new: jump }) } {
+            // (The releases come first: without them the placement is not hooked.)
+            break;
+        }
+        applied += 1;
+        if whole {
+            FINAL.store(finals, std::sync::atomic::Ordering::Relaxed);
+            PLACE_HOOKED.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
     applied
+}
+
+/// Places one stub hook: 1 when the facts are there and the bytes are the expected ones.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+unsafe fn install(base: usize, h: &Hook) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+    let (Some(rva), Some(expect)) = (
+        title::number(&format!("{}.rva", h.key)).and_then(|n| usize::try_from(n).ok()),
+        title::bytes(&format!("{}.expect", h.key)),
+    ) else {
+        return 0;
+    };
+    if expect.len() < 14 {
+        return 0;
+    }
+    let at = base + rva;
+    // SAFETY: the offset is inside the mapped code of this exact build.
+    let now = unsafe { std::slice::from_raw_parts(at as *const u8, expect.len()) };
+    if now != expect.as_slice() {
+        tracing::warn!(what = h.what, id = "E-LOADER-HOOKS-HOOK-SKIPPED-BYTES-EXPECTED", "hook skipped: the bytes are not the expected ones");
+        return 0;
+    }
+    let code = stub(h, &expect, at + expect.len(), 0);
+    // SAFETY: a new executable block for the stub.
+    let block = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as *mut u8;
+    if block.is_null() {
+        return 0;
+    }
+    // SAFETY: the block is ours and large enough.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), block, code.len()) };
+    let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
+    jump.extend((block as u64).to_le_bytes());
+    jump.resize(expect.len(), 0x90);
+    let p = Patch { what: h.what, rva, expect, new: jump };
+    // SAFETY: forwarded from this function's contract.
+    usize::from(unsafe { apply(base, &p) })
 }
 
 /// # Safety
