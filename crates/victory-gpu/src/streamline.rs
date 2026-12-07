@@ -51,10 +51,12 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+mod hudless;
 pub mod plan;
 mod reflex;
 pub(crate) mod targets;
 
+use hudless::{Tag, Use};
 pub use plan::Mode;
 pub use reflex::Reflex;
 
@@ -340,8 +342,8 @@ static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 /// between frames, one caller at a time.
 #[derive(Default)]
 struct Calls {
-    /// Optimal render sizes by output size and mode.
-    optimal: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
+    /// Only successful optimal render sizes, by output size and mode.
+    optimal: Vec<([u32; 2], u32, [u32; 2])>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
     /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
@@ -374,9 +376,12 @@ static FG_OFF: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN: AtomicU64 = AtomicU64::new(0);
 static EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
-/// Presents with frame generation on, and frames it showed, in all.
+/// Presents with frame generation on, and frames reported by all successful SDK
+/// state queries (the SDK resets this count at every query).
 static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
+static FG_STATE_OK: AtomicU64 = AtomicU64::new(0);
+static FG_STATE_FAILED: AtomicU64 = AtomicU64::new(0);
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
@@ -1341,7 +1346,7 @@ fn reflex_present_begins(present: u64) -> Option<Presenting> {
     // What the frame still owes (all of it, if the title began no frame for
     // this present), the end of its submissions, the present's start.
     reflex_reach(index, reflex::Stage::PresentStart);
-    Some(Presenting { frame: index })
+    Some(Presenting { frame: index, hudless: None })
 }
 
 /// Reflex by itself, about every ten seconds, on the presenting thread
@@ -1715,6 +1720,25 @@ struct Recorded {
     mvec_scale: [f32; 2],
 }
 
+/// A failed SDK query must not poison later attempts for this output/mode.
+/// The callback is the real `slDLSSGetOptimalSettings` query in `record`.
+fn optimal_cached(
+    cache: &mut Vec<([u32; 2], u32, [u32; 2])>,
+    output: [u32; 2],
+    mode: u32,
+    query: impl FnOnce() -> (i32, [u32; 2]),
+) -> Option<[u32; 2]> {
+    if let Some(&(_, _, size)) = cache.iter().find(|(o, m, _)| *o == output && *m == mode) {
+        return Some(size);
+    }
+    let (code, size) = query();
+    if code != 0 || size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    cache.push((output, mode, size));
+    Some(size)
+}
+
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
@@ -1735,17 +1759,13 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     }
     let output = camera.output;
     let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
-        if let Some(&(_, _, size)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
-            return size;
-        }
-        let options = abi::DlssOptions::new(mode, output, plan.asked.preset);
-        let mut settings = abi::DlssOptimalSettings::default();
-        // SAFETY: filled options and a structure to fill.
-        let code = unsafe { optimal_of(&options, &mut settings) };
-        let size = (code == 0 && settings.optimal_render_width > 0)
-            .then_some([settings.optimal_render_width, settings.optimal_render_height]);
-        calls.optimal.push((output, mode, size));
-        size
+        optimal_cached(&mut calls.optimal, output, mode, || {
+            let options = abi::DlssOptions::new(mode, output, plan.asked.preset);
+            let mut settings = abi::DlssOptimalSettings::default();
+            // SAFETY: filled options and a structure to fill.
+            let code = unsafe { optimal_of(&options, &mut settings) };
+            (code, [settings.optimal_render_width, settings.optimal_render_height])
+        })
     };
     // Smallest first, up to the first mode whose render size holds the title's: the larger modes
     // are not asked for (the choice below is the smallest that holds, so they cannot change it).
@@ -1912,34 +1932,15 @@ pub(crate) fn presented(texture: &ID3D12Resource) -> bool {
 }
 
 /// A copy of a presented texture taken in front of the interface composite.
-struct Copied {
-    id: u64,
-    /// The host texture copied (its address).
-    target: usize,
-    texture: ID3D12Resource,
-}
-
-// SAFETY: D3D12 resources are free-threaded.
-unsafe impl Send for Copied {}
-
-/// The copies recorded in lists not submitted yet, and those submitted and
-/// not presented yet, in submission order.
-static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
-static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
-static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-/// The two textures the copies go to in turn (a present reads one while the
-/// next frame's lists may already be recorded), with their size and format.
-struct HudlessTextures {
+struct HudlessSlot {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 2],
+    texture: ID3D12Resource,
+    usage: Use<ID3D12Fence>,
 }
 
-// SAFETY: as above.
-unsafe impl Send for HudlessTextures {}
-
-static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static HUD_TEXTURES: Mutex<[Option<HudlessSlot>; 2]> = Mutex::new([None, None]);
 
 // Since the last line about it (every ten seconds): copies recorded, presents
 // tagged with one, presents with frame generation on that had none, composite
@@ -2003,7 +2004,7 @@ pub(crate) fn before_target_draw(
     }
     let began = std::time::Instant::now();
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = hudless_texture(texture, id, shown) else { return };
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
@@ -2014,10 +2015,6 @@ pub(crate) fn before_target_draw(
     unsafe { list.list.CopyResource(&copy, texture) };
     list.keep(&copy);
     list.keep(texture);
-    let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
-    drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Relaxed);
     spent(T_COPY, began);
@@ -2037,7 +2034,7 @@ pub(crate) fn before_target_draw(
 /// One of the two textures the colour without the interface is copied to
 /// (copy `id`'s), made like `target` in the swap chain's format; `None` if
 /// `target` is no plain 2D texture of a format that is shown.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+fn hudless_texture(target: &ID3D12Resource, id: u64, shown: usize) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -2056,50 +2053,86 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
+    let host = crate::host::host()?;
     let mut textures = lock(&HUD_TEXTURES);
-    if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
-        let device = &crate::host::host()?.device;
-        let make = || texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST);
-        match (make(), make()) {
-            (Ok(a), Ok(b)) => *textures = Some(HudlessTextures { size, format: format.0, textures: [a, b] }),
-            (Err(e), _) | (_, Err(e)) => {
+    let slot = reusable_hudless(&mut textures, host.hudless_copy_completed())?;
+    if slot.as_ref().is_none_or(|s| s.size != size || s.format != format.0) {
+        // Resize replaces only a free slot; a copy or a tag can still own
+        // the old texture. No pixels move outside the card.
+        match texture(&host.device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST) {
+            Ok(texture) => *slot = Some(HudlessSlot { size, format: format.0, texture, usage: Use::default() }),
+            Err(e) => {
                 once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
                 return None;
             }
         }
     }
-    textures.as_ref().map(|t| t.textures[(id % 2) as usize].clone())
+    let slot = slot.as_mut()?;
+    slot.usage.tag = Tag::Recording { id, target: shown };
+    Some(slot.texture.clone())
 }
 
-/// A host list that recorded copy `id` of the colour without the interface
-/// is submitted (in submission order, before the present that follows it).
-pub(crate) fn hudless_submitted(id: u64) {
-    let copied = {
-        let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(copied) = copied {
-        let mut submitted = lock(&HUD_SUBMITTED);
-        if submitted.len() >= 8 {
-            submitted.remove(0);
+// No GPU wait: if both slots are busy, this frame has no HUDless copy.
+fn reusable_hudless(slots: &mut [Option<HudlessSlot>; 2], completed: u64) -> Option<&mut Option<HudlessSlot>> {
+    let available = slots.iter().position(|slot| slot.as_ref().is_none_or(|s| {
+        // SAFETY: the slot owns the D3D12 fence returned by Streamline.
+        s.usage.reusable(completed, |fence| unsafe { fence.GetCompletedValue() })
+    }));
+    // Keep a submitted copy for its present when possible. When the pool
+    // fills, reclaim the oldest untagged copy that the GPU has finished.
+    let i = available.or_else(|| slots.iter().enumerate().filter_map(|(i, slot)| {
+        Some((slot.as_ref()?.usage.unused_copy(completed)?, i))
+    }).min().map(|(_, i)| i))?;
+    Some(&mut slots[i])
+}
+
+/// A host list that recorded copy `id` is submitted. `fence` is the host
+/// queue signal after its copy, not the fence covering Streamline's reads.
+pub(crate) fn hudless_submitted(id: u64, fence: u64, order: usize) {
+    for slot in lock(&HUD_TEXTURES).iter_mut().flatten() {
+        if let Tag::Recording { id: pending, target } = slot.usage.tag
+            && pending == id
+        {
+            slot.usage.copy_fence = fence;
+            slot.usage.tag = Tag::Submitted { target, order };
+            break;
         }
-        submitted.push(copied);
     }
 }
 
-/// At a present of host texture `shown`: it is one the title presents
-/// ([`SHOWN`]), and the first copy of it submitted since its last present,
-/// if any, is the frame's colour without the interface.
-fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
-    let shown = shown.as_raw() as usize;
+/// A list was reset or dropped before it was submitted.
+pub(crate) fn hudless_discarded(id: u64) {
+    if id != 0 {
+        for slot in lock(&HUD_TEXTURES).iter_mut().flatten() {
+            slot.usage.discard(id);
+        }
+    }
+}
+
+/// The first copy of this source submitted since its last present. Consume
+/// the other copies of the same source even if this present needs no tag.
+fn hudless_for(resource: &ID3D12Resource, tag: bool) -> Option<(usize, ID3D12Resource)> {
+    let shown = resource.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(shown, Relaxed);
     }
-    let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown);
-    first.map(|c| c.texture)
+    let mut slots = lock(&HUD_TEXTURES);
+    let choice = slots.iter().enumerate().filter_map(|(i, slot)| {
+        let usage = &slot.as_ref()?.usage;
+        match usage.tag {
+            Tag::Submitted { target, order } if target == shown => Some((usage.copy_fence, order, i)),
+            _ => None,
+        }
+    }).min().filter(|_| tag).map(|(_, _, i)| i);
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if let Some(slot) = slot
+            && matches!(slot.usage.tag, Tag::Submitted { target, .. } if target == shown)
+        {
+            slot.usage.tag = if Some(i) == choice { Tag::Presenting } else { Tag::Available };
+        }
+    }
+    let i = choice?;
+    Some((i, slots[i].as_ref()?.texture.clone()))
 }
 
 /// The planes a present shows (Series S: the scene and the interface over
@@ -2121,6 +2154,7 @@ pub(crate) struct Presenting {
     /// Keep the index across Present, not a borrowed SDK token: upscaling
     /// can make more tokens while the presenting thread waits.
     frame: u32,
+    hudless: Option<usize>,
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
@@ -2142,7 +2176,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     }
     // Where the interface is no plane of its own (Series X): the copy of
     // this texture taken in front of the title's interface composite.
-    let hudless = if planes.overlay.is_none() && !planes.hdr_blend && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+    let copy_wanted = planes.overlay.is_none() && !planes.hdr_blend && hudless_wanted();
     let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
     let (set_options, marker) = (functions.dlssg_set_options?, functions.pcl_set_marker?);
     let began = std::time::Instant::now();
@@ -2192,7 +2226,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         mark(abi::RENDER_SUBMIT_START, token);
         mark(abi::RENDER_SUBMIT_END, token);
     }
+    let wanted = requested_framegen();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    let mut hudless_slot = None;
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
@@ -2206,6 +2242,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         if code != 0 {
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
+        let hudless = if copy_wanted { hudless_for(planes.base.0, constants_ready && wanted != 0) } else { None };
         let mut resources = vec![
             (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
             (motion.tagged(), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
@@ -2216,7 +2253,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         if let Some((over, over_state)) = planes.overlay {
             resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
             resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
-        } else if let Some(copy) = &hudless {
+        } else if let Some((_, copy)) = &hudless {
             // One plane with the interface drawn into it: the copy taken in
             // front of the interface composite (ours, always a copy's
             // destination; Streamline holds it until the tags of the frame
@@ -2235,6 +2272,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         if code != 0 {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
+        } else {
+            hudless_slot = hudless.as_ref().map(|(slot, _)| *slot);
         }
         once!(
             info,
@@ -2258,6 +2297,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // camera constants for that same frame (the SDK guide, section 8).
         constants_ready && code == 0
     } else {
+        if copy_wanted {
+            // Consume this frame's copy even though none is tagged.
+            let _ = hudless_for(planes.base.0, false);
+        }
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
             // no longer hold what it did.
@@ -2270,20 +2313,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     };
     // The constants and tags are set: other threads may make tokens again.
     drop(kept);
-    // What is asked right now (the F1 menu changes it while the title runs): off, or the frames
-    // shown for each one rendered. The swap chain stays Streamline's proxy either way.
-    // `VICTORY_FRAMEGEN_CYCLE=<presents>` (a check with nobody at the keys): the amount is asked
-    // anew every that many presents, in turn 2, 4, off and 6, as the settings menu would.
-    static CYCLE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let every = *CYCLE.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_CYCLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    if every > 0 {
-        static PRESENTS: AtomicU32 = AtomicU32::new(0);
-        let n = PRESENTS.fetch_add(1, Relaxed);
-        if n.is_multiple_of(every) {
-            set_framegen([2, 4, 0, 6][(n / every % 4) as usize]);
-        }
-    }
-    let wanted = framegen_wanted();
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
@@ -2298,6 +2327,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             let mut state = abi::DlssgState::default();
             // SAFETY: a structure to fill, no options.
             let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+            // Even the capability query consumes the SDK's presented-frame count.
+            if calls.framegen_on {
+                record_sdk_query(code, state.num_frames_actually_presented);
+            }
             let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
             if generated > most {
                 tracing::warn!(asked = generated + 1, given = most + 1, id = "E-GPU-STREAMLINE-DLSS-FRAME-GENERATION-MORE", "DLSS Frame Generation: more frames asked than this card generates");
@@ -2320,7 +2353,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         if code == 39 {
             tracing::warn!(times = generated + 1, id = "E-GPU-STREAMLINE-DLSS-FRAME-GENERATION-CARD", "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
         }
-        if code == 0 || code == 39 {
+        if fg_options_applied(code) {
             calls.framegen_on = on;
             // What was asked (the driver may give fewer): not set again until that changes.
             calls.framegen_times = times;
@@ -2355,7 +2388,24 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         mark(abi::PRESENT_START, token.token);
     }
     spent(T_BEFORE, began);
-    Some(Presenting { frame })
+    Some(Presenting { frame, hudless: hudless_slot })
+}
+
+fn requested_framegen() -> u32 {
+    // What is asked right now (the F1 menu changes it while the title runs): off, or the frames
+    // shown for each one rendered. The swap chain stays Streamline's proxy either way.
+    // `VICTORY_FRAMEGEN_CYCLE=<presents>` (a check with nobody at the keys): the amount is asked
+    // anew every that many presents, in turn 2, 4, off and 6, as the settings menu would.
+    static CYCLE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let every = *CYCLE.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_CYCLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if every > 0 {
+        static PRESENTS: AtomicU32 = AtomicU32::new(0);
+        let n = PRESENTS.fetch_add(1, Relaxed);
+        if n.is_multiple_of(every) {
+            set_framegen([2, 4, 0, 6][(n / every % 4) as usize]);
+        }
+    }
+    framegen_wanted()
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -2456,12 +2506,58 @@ pub(crate) fn presentation_totals() -> (u64, u64) {
     (FG_ON_ALL.load(Relaxed), FG_SHOWN_ALL.load(Relaxed))
 }
 
+// slDLSSGGetState reports frames since the previous query, including queries
+// made to change multipliers. A failed query must not count its unfilled state;
+// a successful zero is valid and must remain distinct from failure.
+fn sdk_reported_frames(code: i32, frames: u32) -> Option<u32> {
+    (code == 0).then_some(frames)
+}
+
+fn record_sdk_query(code: i32, frames: u32) {
+    if let Some(frames) = sdk_reported_frames(code, frames) {
+        FG_STATE_OK.fetch_add(1, Relaxed);
+        FG_SHOWN.fetch_add(u64::from(frames), Relaxed);
+        FG_SHOWN_ALL.fetch_add(u64::from(frames), Relaxed);
+    } else {
+        FG_STATE_FAILED.fetch_add(1, Relaxed);
+    }
+}
+
+/// VICTORY_FG_INTERVALS=1: report the frame meter's intervals with SDK
+/// results, query failures and foreground status. This samples foreground
+/// once per frame-rate line, without work on each present; set
+/// VICTORY_LOG=warn,victory_gpu::streamline::fg_stats=info to retain it.
+/// None of these are display scanout times; displayed p99 needs DXGI/ETW.
+fn fg_intervals_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_INTERVALS").is_ok_and(|v| v == "1"))
+}
+
+fn foreground_from_process(process: u32, ours: u32) -> &'static str {
+    if process == 0 {
+        "unknown"
+    } else if process == ours {
+        "foreground"
+    } else {
+        "background"
+    }
+}
+
+fn foreground_now() -> &'static str {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    let mut foreground_pid = 0;
+    // SAFETY: both calls only inspect the current foreground window.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut foreground_pid) };
+    foreground_from_process(foreground_pid, std::process::id())
+}
+
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports. With Reflex by itself
 /// the next frame's first marker is not sent here, and about every ten
 /// seconds its state is logged.
-pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { frame }) = presenting else { return };
+pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
+    let Some(Presenting { frame, hudless }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let Some(marker) = functions.pcl_set_marker else { return };
     let began = std::time::Instant::now();
@@ -2505,10 +2601,10 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         // SAFETY: a structure to fill, no options (no estimate asked).
         let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
         spent(T_STATE, asked);
+        record_sdk_query(code, state.num_frames_actually_presented);
         if code == 0 {
+            hudless_presented(hudless, present_ok, &state);
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
-            FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
-            FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             let before = FG_STATUS.swap(state.status, Relaxed);
             if state.status != before {
                 tracing::warn!(
@@ -2522,23 +2618,73 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     spent(T_AFTER, began);
 }
 
-/// Our swap chain's buffers are about to be made again: frame generation is
-/// off until the next present with an upscaling (Streamline asks so).
-pub(crate) fn resizing() {
-    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+/// Use the SDK's completion fence for the inputs to the just-presented
+/// frame (DLSS-G Programming Guide §15.1), not Victory's copy fence.
+fn hudless_presented(slot: Option<usize>, present_ok: bool, state: &abi::DlssgState) {
+    let Some(i) = slot.filter(|_| present_ok && state.status == 0) else { return };
+    let value = state.last_present_inputs_processing_completion_fence_value;
+    if value == 0 {
         return;
     }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+    // SAFETY: a successful D3D12 GetState returns a borrowed ID3D12Fence
+    // for the last Present on this thread. Own a ref while polling it.
+    let fence = unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }.cloned();
+    if let Some(fence) = fence
+        && let Some(slot) = &mut lock(&HUD_TEXTURES)[i]
+    {
+        slot.usage.tag = Tag::Reading(fence, value);
+    }
+}
+
+/// The SDK applies options even when it warns that the card is over budget.
+pub(crate) fn fg_options_applied(code: i32) -> bool {
+    matches!(code, 0 | 39)
+}
+
+/// Only record OFF after the SDK accepted it. The closure is the actual SDK
+/// call in production and a deterministic return value in the regression.
+pub(crate) fn disable_for_resize(on: &mut bool, off: impl FnOnce() -> i32) -> bool {
+    if !*on {
+        return true;
+    }
+    if !fg_options_applied(off()) {
+        return false;
+    }
+    *on = false;
+    true
+}
+
+/// Our swap chain's buffers are about to be made again: frame generation is
+/// off until the next present with an upscaling (Streamline asks so).
+pub(crate) fn resizing() -> bool {
+    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return true;
+    }
     let mut calls = calls();
     if calls.framegen_on {
+        let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return false };
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        calls.framegen_on = false;
+        let mut code = 0;
+        if !disable_for_resize(&mut calls.framegen_on, || {
+            // SAFETY: filled options.
+            code = unsafe { set_options(&viewport, &options) };
+            code
+        }) {
+            tracing::warn!(id = "E-GPU-STREAMLINE-DLSS-FRAME-GENERATION-RESIZE-OFF-REFUSED", code, result = abi::result_name(code), "DLSS Frame Generation refused OFF before swap chain resize; resize cancelled");
+            return false;
+        }
         calls.framegen_times = 0;
         FG_PER.store(1, Relaxed);
     }
+    // Copies waiting for a tag on the old buffers will not be presented.
+    // Keep their write fence and leave Streamline's in-flight slots alone.
+    for slot in lock(&HUD_TEXTURES).iter_mut().flatten() {
+        if matches!(slot.usage.tag, Tag::Submitted { .. }) {
+            slot.usage.tag = Tag::Available;
+        }
+    }
+    true
 }
 
 /// `victory upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
@@ -2578,9 +2724,11 @@ fn shut_down() -> Option<String> {
         ready.store(false, Release);
     }
     *lock(&SUBMITTED) = None;
-    lock(&HUD_SUBMITTED).clear();
     // SAFETY: initialised; nothing of it is in use or called from here on.
     let code = unsafe { (sl.shutdown)() };
+    if code == 0 {
+        *lock(&HUD_TEXTURES) = [None, None];
+    }
     Some(format!("Streamline shut down: {} ({code})", abi::result_name(code)))
 }
 
@@ -2745,7 +2893,16 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 camera,
             });
             if let Some(copy) = &copy {
-                lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
+                let mut slots = lock(&HUD_TEXTURES);
+                if let Some(slot) = reusable_hudless(&mut slots, host.hudless_copy_completed()) {
+                    // The stand-in is never written. Use the same tag path as a title copy.
+                    *slot = Some(HudlessSlot {
+                        size: output,
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM.0,
+                        texture: copy.clone(),
+                        usage: Use { copy_fence: 0, tag: Tag::Submitted { target: base.as_raw() as usize, order: 0 } },
+                    });
+                }
             }
             host.present_planes(&base, 0, None, frame);
             std::thread::sleep(std::time::Duration::from_millis(16));
@@ -2828,6 +2985,20 @@ pub(crate) fn line(frames: f64) {
             FG_STATUS.load(Relaxed),
             if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" }
         );
+        let (queries_ok, queries_failed) = (
+            FG_STATE_OK.swap(0, Relaxed),
+            FG_STATE_FAILED.swap(0, Relaxed),
+        );
+        if fg_intervals_enabled() {
+            let foreground_at_line_end = foreground_now();
+            tracing::info!(
+                target: "victory_gpu::streamline::fg_stats",
+                foreground_at_line_end, base_fg_on_attempts = on, base_fg_off_attempts = off,
+                sdk_frames_reported = shown,
+                queries_ok, queries_failed,
+                "FG frame-rate interval (SDK reported, not display scanout)"
+            );
+        }
         // Where the time of a frame goes in Streamline's calls.
         let t: Vec<u64> = TIMES.iter().map(|t| t.swap(0, Relaxed)).collect();
         if on + off > 0 {
@@ -2899,5 +3070,107 @@ mod token_tests {
             assert_eq!(still_named, 7);
             assert_eq!(next, Some(8));
         });
+    }
+}
+
+#[cfg(test)]
+mod fg_telemetry_tests {
+    use super::{foreground_from_process, sdk_reported_frames};
+
+    #[test]
+    fn sdk_queries_keep_zero_distinct_from_failure_and_missing() {
+        assert_eq!(sdk_reported_frames(39, 99), None);
+        assert_eq!(sdk_reported_frames(0, 0), Some(0));
+        assert_eq!(sdk_reported_frames(0, 2), Some(2));
+        // A pre-options GetState consumes the same count as a post-Present
+        // GetState; collecting both is necessary to retain all SDK frames.
+        let polls = [(0, 2), (0, 1), (39, 99), (0, 0)];
+        assert_eq!(polls.into_iter().filter_map(|(code, frames)| sdk_reported_frames(code, frames)).sum::<u32>(), 3);
+    }
+
+    #[test]
+    fn foreground_process_can_be_unknown_or_different() {
+        assert_eq!(foreground_from_process(0, 123), "unknown");
+        assert_eq!(foreground_from_process(123, 123), "foreground");
+        assert_eq!(foreground_from_process(321, 123), "background");
+    }
+}
+
+#[cfg(test)]
+mod resize_off_tests {
+    use super::{disable_for_resize, fg_options_applied};
+
+    #[test]
+    fn refused_off_preserves_state_and_retries_actual_sdk_callback() {
+        let mut on = true;
+        let mut invoked = 0;
+        assert!(!disable_for_resize(&mut on, || {
+            invoked += 1;
+            5
+        }));
+        assert!(on);
+        assert!(disable_for_resize(&mut on, || {
+            invoked += 1;
+            0
+        }));
+        assert!(!on);
+        assert_eq!(invoked, 2);
+        assert!(disable_for_resize(&mut on, || panic!("SDK must not be called when already off")));
+    }
+
+    #[test]
+    fn warning_39_applies_off_but_other_errors_do_not() {
+        assert!(fg_options_applied(0));
+        assert!(fg_options_applied(39));
+        assert!(!fg_options_applied(1));
+        let mut on = true;
+        assert!(disable_for_resize(&mut on, || 39));
+        assert!(!on);
+    }
+}
+
+#[cfg(test)]
+mod optimal_cache_tests {
+    use super::optimal_cached;
+
+    #[test]
+    fn failed_and_invalid_sdk_queries_retry_then_cache_only_valid_sizes() {
+        let mut cache = Vec::new();
+        let output = [2560, 1440];
+        let mode = 2;
+        let mut sdk_calls = 0;
+        assert_eq!(optimal_cached(&mut cache, output, mode, || {
+            sdk_calls += 1;
+            (5, [1280, 720])
+        }), None);
+        assert_eq!(optimal_cached(&mut cache, output, mode, || {
+            sdk_calls += 1;
+            (0, [0, 720])
+        }), None);
+        assert_eq!(optimal_cached(&mut cache, output, mode, || {
+            sdk_calls += 1;
+            (0, [1280, 0])
+        }), None);
+        assert!(cache.is_empty(), "neither SDK errors nor invalid dimensions can be cached");
+        assert_eq!(optimal_cached(&mut cache, output, mode, || {
+            sdk_calls += 1;
+            (0, [1280, 720])
+        }), Some([1280, 720]));
+        assert_eq!(optimal_cached(&mut cache, output, mode, || {
+            sdk_calls += 1;
+            panic!("a valid cached size must not call the SDK again")
+        }), Some([1280, 720]));
+        assert_eq!(sdk_calls, 4);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn cached_optimal_size_is_separated_by_output_and_mode() {
+        let mut cache = Vec::new();
+        assert_eq!(optimal_cached(&mut cache, [2560, 1440], 2, || (0, [1280, 720])), Some([1280, 720]));
+        assert_eq!(optimal_cached(&mut cache, [1920, 1080], 2, || (0, [960, 540])), Some([960, 540]));
+        assert_eq!(optimal_cached(&mut cache, [2560, 1440], 3, || (0, [1600, 900])), Some([1600, 900]));
+        assert_eq!(optimal_cached(&mut cache, [2560, 1440], 2, || panic!("wrong output or mode key")), Some([1280, 720]));
+        assert_eq!(cache.len(), 3);
     }
 }

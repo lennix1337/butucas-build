@@ -35,3 +35,5 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked -- --skip lds_sub_ --skip wave_local_tests --skip med3_clamp_matches --skip minmax_nonzero_matches --skip parked_waiters_get_the_claim_after_release
+      - name: Launcher preflight
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-launch-log.ps1

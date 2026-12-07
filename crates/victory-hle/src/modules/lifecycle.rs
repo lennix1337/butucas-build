@@ -10,7 +10,8 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -28,56 +29,114 @@ type Routine = extern "system" fn(flag: u8, context: *mut c_void);
 /// Registration id, routine and context.
 type Registration = (usize, Routine, usize);
 
-/// Each suspend routine.
-static ROUTINES: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
-
-/// Each constrained-change routine.
-static CONSTRAINED: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
-
-fn routines() -> MutexGuard<'static, Vec<Registration>> {
-    ROUTINES.lock().unwrap_or_else(|e| e.into_inner())
+struct Subscribers {
+    entries: Vec<Registration>,
+    /// Callbacks in flight. Unregister waits for other threads to finish
+    /// calling a removed entry before the caller may free its context.
+    running: Vec<(usize, ThreadId)>,
+    /// Only one notification pass can call the title's callbacks at a time.
+    /// Otherwise two callbacks for the same token can each unregister itself
+    /// and wait forever for the other. A reentrant pass on the same thread
+    /// must not recursively deliver the same callback again.
+    notifying: Option<ThreadId>,
 }
 
-fn constrained() -> MutexGuard<'static, Vec<Registration>> {
-    CONSTRAINED.lock().unwrap_or_else(|e| e.into_inner())
+struct Notifications {
+    subscribers: Mutex<Subscribers>,
+    done: Condvar,
 }
+
+impl Notifications {
+    const fn new() -> Self {
+        Self {
+            subscribers: Mutex::new(Subscribers { entries: Vec::new(), running: Vec::new(), notifying: None }),
+            done: Condvar::new(),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
+    }
+
+    fn register(&self, routine: Option<Routine>, context: *mut c_void, registration: *mut usize) -> u32 {
+        let Some(routine) = routine else { return ERROR_INVALID_PARAMETER };
+        if registration.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: checked non-null; publish the token before this callback
+        // can become visible to another thread that delivers notifications.
+        unsafe { registration.write(id) };
+        subscribers.entries.push((id, routine, context as usize));
+        0
+    }
+
+    fn unregister(&self, id: usize) {
+        let me = std::thread::current().id();
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        subscribers.entries.retain(|entry| entry.0 != id);
+        // Never wait for our own callback: it is allowed to unregister
+        // itself. Another thread must finish before its context is freed.
+        while subscribers.running.iter().any(|&(running, thread)| running == id && thread != me) {
+            subscribers = self.done.wait(subscribers).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn notify(&self) {
+        let me = std::thread::current().id();
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(owner) = subscribers.notifying {
+            if owner == me {
+                return; // nested notification on this callback's own thread
+            }
+            subscribers = self.done.wait(subscribers).unwrap_or_else(|e| e.into_inner());
+        }
+        subscribers.notifying = Some(me);
+        let ids: Vec<_> = subscribers.entries.iter().map(|entry| entry.0).collect();
+        drop(subscribers);
+        for id in ids {
+            let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((_, routine, context)) = subscribers.entries.iter().find(|entry| entry.0 == id).copied() else {
+                continue;
+            };
+            subscribers.running.push((id, me));
+            drop(subscribers);
+            routine(1, context as *mut c_void);
+            let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = subscribers.running.iter().rposition(|&entry| entry == (id, me)) {
+                subscribers.running.swap_remove(index);
+            }
+            drop(subscribers);
+            self.done.notify_all();
+        }
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        subscribers.notifying = None;
+        drop(subscribers);
+        self.done.notify_all();
+    }
+}
+
+/// Title callbacks, notified in registration order.
+static ROUTINES: Notifications = Notifications::new();
+static CONSTRAINED: Notifications = Notifications::new();
 
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
-/// Adds `routine` to `list` and writes its registration id.
-fn register(
-    mut list: MutexGuard<'static, Vec<Registration>>,
-    routine: Option<Routine>,
-    context: *mut c_void,
-    registration: *mut usize,
-) -> u32 {
-    let Some(routine) = routine else {
-        return ERROR_INVALID_PARAMETER;
-    };
-    if registration.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    list.push((id, routine, context as usize));
-    // SAFETY: checked non-null; the title passes room for its registration.
-    unsafe { registration.write(id) };
-    0
-}
-
 pub extern "system" fn RegisterAppStateChangeNotification(
     routine: Option<Routine>,
     context: *mut c_void,
     registration: *mut usize,
 ) -> u32 {
-    register(routines(), routine, context, registration)
+    ROUTINES.register(routine, context, registration)
 }
 
 pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize) {
-    routines().retain(|&(id, ..)| id != registration);
+    ROUTINES.unregister(registration);
 }
 
 /// The host's own version never calls the routine (a desktop app is never
@@ -87,11 +146,11 @@ pub extern "system" fn RegisterAppConstrainedChangeNotification(
     context: *mut c_void,
     registration: *mut usize,
 ) -> u32 {
-    register(constrained(), routine, context, registration)
+    CONSTRAINED.register(routine, context, registration)
 }
 
 pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: usize) {
-    constrained().retain(|&(id, ..)| id != registration);
+    CONSTRAINED.unregister(registration);
 }
 
 /// The window procedure a title window had before ours.
@@ -437,11 +496,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let constrain = constrained().clone();
-    let suspend = routines().clone();
     tracing::info!(
-        constrained = constrain.len(),
-        routines = suspend.len(),
+        constrained = CONSTRAINED.count(),
+        routines = ROUTINES.count(),
         "{why}: suspending the title"
     );
     // Whoever comes first (the routines or the deadline) runs `then`; the
@@ -461,7 +518,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     std::thread::spawn(move || {
         #[cfg(windows)]
         super::placement::title_thread();
-        constrain_then_suspend(&constrain, &suspend);
+        constrain_then_suspend(&CONSTRAINED, &ROUTINES);
         finish("title suspended");
     });
     std::thread::spawn(move || {
@@ -474,10 +531,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 /// routines (quiesced), as the console does when it suspends a title.
 /// The title's suspend routine waits for a state that only its
 /// constrained routine brings about; called alone it never returns.
-fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
-    for &(_, routine, context) in constrain.iter().chain(suspend) {
-        routine(1, context as *mut c_void);
-    }
+fn constrain_then_suspend(constrain: &Notifications, suspend: &Notifications) {
+    constrain.notify();
+    suspend.notify();
 }
 
 /// Set in the environment of a relaunched `victory`: an inherited handle
@@ -585,7 +641,8 @@ mod tests {
             0
         );
         UnregisterAppStateChangeNotification(a);
-        let left: Vec<_> = routines().iter().map(|r| r.0).collect();
+        let left: Vec<_> = ROUTINES
+            .subscribers.lock().unwrap().entries.iter().map(|r| r.0).collect();
         assert_eq!(left, [b]);
     }
 
@@ -605,7 +662,8 @@ mod tests {
             ERROR_INVALID_PARAMETER
         );
         UnregisterAppConstrainedChangeNotification(a);
-        let left: Vec<_> = constrained().iter().map(|r| r.0).collect();
+        let left: Vec<_> = CONSTRAINED
+            .subscribers.lock().unwrap().entries.iter().map(|r| r.0).collect();
         assert_eq!(left, [b]);
     }
 
@@ -619,8 +677,112 @@ mod tests {
     #[test]
     fn constrained_routines_run_before_suspend_routines() {
         let r: Routine = recording_routine;
-        constrain_then_suspend(&[(1, r, 10), (2, r, 11)], &[(3, r, 20), (4, r, 21)]);
+        let constrain = Notifications::new();
+        let suspend = Notifications::new();
+        let mut id = 0;
+        for context in [10, 11] {
+            constrain.register(Some(r), context as *mut c_void, &mut id);
+        }
+        for context in [20, 21] {
+            suspend.register(Some(r), context as *mut c_void, &mut id);
+        }
+        constrain_then_suspend(&constrain, &suspend);
         assert_eq!(*CALLS.lock().unwrap(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
+    }
+
+    #[test]
+    fn constrained_callback_can_cancel_a_later_suspend_callback() {
+        struct State {
+            suspend: Notifications,
+            cancelled: usize,
+            calls: Mutex<Vec<u8>>,
+        }
+        extern "system" fn prepare(_: u8, context: *mut c_void) {
+            // SAFETY: the local test owns this state until notifications finish.
+            let state = unsafe { &*context.cast::<State>() };
+            state.calls.lock().unwrap().push(1);
+            state.suspend.unregister(state.cancelled);
+        }
+        extern "system" fn suspended(_: u8, context: *mut c_void) {
+            // SAFETY: the same caller-owned test state remains alive.
+            unsafe { &*context.cast::<State>() }.calls.lock().unwrap().push(2);
+        }
+        let mut state = State { suspend: Notifications::new(), cancelled: 0, calls: Mutex::new(Vec::new()) };
+        let context = std::ptr::from_mut(&mut state).cast();
+        assert_eq!(state.suspend.register(Some(suspended), context, &mut state.cancelled), 0);
+        let mut kept = 0;
+        assert_eq!(state.suspend.register(Some(suspended), context, &mut kept), 0);
+        let constrained = Notifications::new();
+        let mut prepare_id = 0;
+        assert_eq!(constrained.register(Some(prepare), context, &mut prepare_id), 0);
+        constrain_then_suspend(&constrained, &state.suspend);
+        assert_eq!(*state.calls.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn self_unregister_and_nested_notification_do_not_reenter_a_callback() {
+        struct State {
+            notifications: Notifications,
+            id: usize,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        extern "system" fn on_notify(_: u8, context: *mut c_void) {
+            // SAFETY: the caller's local state lives for the full notification.
+            let state = unsafe { &*context.cast::<State>() };
+            state.calls.fetch_add(1, Ordering::SeqCst);
+            state.notifications.notify(); // the same thread must not recurse
+            state.notifications.unregister(state.id);
+        }
+        let mut state = State { notifications: Notifications::new(), id: 0, calls: AtomicUsize::new(0) };
+        let context = std::ptr::from_mut(&mut state).cast();
+        assert_eq!(state.notifications.register(Some(on_notify), context, &mut state.id), 0);
+        state.notifications.notify();
+        state.notifications.notify();
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn two_simultaneous_notifiers_do_not_deadlock_on_self_unregister() {
+        use std::sync::mpsc;
+
+        struct State {
+            notifications: Notifications,
+            id: usize,
+            calls: AtomicUsize,
+            entered: mpsc::Sender<()>,
+            allow_return: Mutex<mpsc::Receiver<()>>,
+        }
+        extern "system" fn on_notify(_: u8, context: *mut c_void) {
+            // SAFETY: the scoped threads finish before their local state ends.
+            let state = unsafe { &*context.cast::<State>() };
+            state.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = state.entered.send(());
+            // Allow another notification to contend while this callback runs.
+            let _ = state.allow_return.lock().unwrap()
+                .recv_timeout(Duration::from_secs(2));
+            state.notifications.unregister(state.id);
+        }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (allow_tx, allow_rx) = mpsc::channel();
+        let mut state = State {
+            notifications: Notifications::new(),
+            id: 0,
+            calls: AtomicUsize::new(0),
+            entered: entered_tx,
+            allow_return: Mutex::new(allow_rx),
+        };
+        let context = std::ptr::from_mut(&mut state).cast();
+        assert_eq!(state.notifications.register(Some(on_notify), context, &mut state.id), 0);
+        std::thread::scope(|scope| {
+            let note = &state.notifications;
+            let first = scope.spawn(|| note.notify());
+            assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+            let second = scope.spawn(|| note.notify());
+            let _ = allow_tx.send(());
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

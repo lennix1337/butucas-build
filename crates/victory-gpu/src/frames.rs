@@ -59,8 +59,8 @@ struct Count {
     last_times: u64,
 }
 
-#[cfg(not(feature = "diagnostics"))]
-/// Said once, with the first frame-rate line: the value each switch of the combined run has in this process (the
+/// Said once, with the first presentation in diagnostics or first frame-rate
+/// line in release: the value each switch of the combined run has in this process (the
 /// layer reads each once; "-" is unset). Without it a log cannot tell a switch the launcher did not pass from one
 /// that was passed and logs nothing.
 fn switches_once() {
@@ -236,6 +236,10 @@ fn present_log() {
 /// (the last second's) and the frame times are logged.
 pub(crate) fn presented() {
     // (A diagnostics build writes these lines from `host::Meter`; only the perf-drop window runs there.)
+    // Capture effective launch settings in diagnostics too; its frame-rate
+    // lines come from Meter instead of the release-only branch below.
+    #[cfg(feature = "diagnostics")]
+    switches_once();
     #[cfg(not(feature = "diagnostics"))]
     let verbose = on();
     let now = crate::host::now_us();

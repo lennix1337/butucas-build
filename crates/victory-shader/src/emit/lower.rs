@@ -494,13 +494,18 @@ pub(crate) fn loop_lane_exit_mode() -> u8 {
 /// Loops that got the lane exit, in the programs translated by this process (the flight recorder says the rate).
 pub(crate) static LANE_EXIT_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `VICTORY_COUNTED_LOOPS=1` (off by default, read once; part of the shader cache key): a loop that counts to a
-/// literal (`super::counted`) has no hang guard. The guard (128 passes in a pixel program, 256 in a vertex or mesh
-/// one) cuts such a loop short, a picture the console does not draw. Not applied under a named
-/// `VICTORY_SHADER_LOOP_LIMIT`.
+/// `VICTORY_COUNTED_LOOPS=0` disables recognizing loops bounded by a literal (on by default,
+/// read once, part of the shader cache key). The safety guard stops pixel loops after 128
+/// iterations even when their own fixed-count branch would finish later, leaving lighting
+/// tables incomplete. Only loops whose scalar counter, unique back edge and finite exit are
+/// proven by `super::counted` are exempt, and never with `VICTORY_SHADER_LOOP_LIMIT` set.
+fn counted_loops_enabled(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
 pub(crate) fn counted_loops() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_COUNTED_LOOPS").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| counted_loops_enabled(std::env::var("VICTORY_COUNTED_LOOPS").ok().as_deref()))
 }
 
 /// `VICTORY_SELF_MUL=1` (off by default, read once; part of the shader cache key): a legacy multiply of a source
@@ -3372,6 +3377,145 @@ impl<'a> Lower<'a> {
         Some((h, byte))
     }
 
+    /// An aligned group of one to four dwords may straddle two separately mapped
+    /// 64 KiB title pages. Use one raw operation when it fits, or split the
+    /// component masks and resolve the second page's own descriptor when it
+    /// crosses. The scalar and vector memory paths share this rule; the per-page
+    /// descriptor can name a different allocation (or the null view).
+    fn memory_group(
+        &mut self,
+        lo: V,
+        hi: V,
+        guard: Option<V>,
+        store: bool,
+        count: u8,
+        mut access: impl FnMut(&mut Self, V, V, std::ops::Range<u8>) -> Vec<V>,
+    ) -> Vec<V> {
+        const PAGE_BYTES: u32 = 1 << 16;
+        let (handle, byte) = self.memory(lo, hi, guard, store);
+        if count == 1 {
+            return access(self, handle, byte, 0..1);
+        }
+
+        let c = self.cur;
+        let page_mask = self.s.m.i32(PAGE_BYTES - 1);
+        let within = self.s.m.bin(c, Bin::And, lo, page_mask);
+        let fast = self.s.m.new_block();
+        let split = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        let last_start = self.s.m.i32(PAGE_BYTES - 4 * u32::from(count));
+        let fits = self.s.m.cmp(c, pred::IULE, within, last_start);
+        self.s.m.terminate(c, Term::CondBr(fits, fast, split));
+
+        self.cur = fast;
+        let words = access(self, handle, byte, 0..count);
+        let mut paths = vec![(self.cur, words)];
+        self.s.m.terminate(self.cur, Term::Br(join));
+
+        self.cur = split;
+        // The last aligned dword gives the following page, including the
+        // carry when the low 32 address bits wrap.
+        let (last_lo, next_hi) = self.address_plus(lo, hi, 4 * i32::from(count - 1));
+        let mask = self.s.m.i32(!(PAGE_BYTES - 1));
+        let next_lo = self.s.m.bin(self.cur, Bin::And, last_lo, mask);
+        let (next_handle, next_byte) = self.memory(next_lo, next_hi, guard, store);
+        for first in (1..count).rev() {
+            let next_case = if first > 1 {
+                let c = self.cur;
+                let first_limit = self.s.m.i32(PAGE_BYTES - 4 * u32::from(first));
+                let fits = self.s.m.cmp(c, pred::IULE, within, first_limit);
+                let here = self.s.m.new_block();
+                let rest = self.s.m.new_block();
+                self.s.m.terminate(c, Term::CondBr(fits, here, rest));
+                self.cur = here;
+                Some(rest)
+            } else {
+                None
+            };
+            let mut words = access(self, handle, byte, 0..first);
+            words.extend(access(self, next_handle, next_byte, first..count));
+            paths.push((self.cur, words));
+            self.s.m.terminate(self.cur, Term::Br(join));
+            if let Some(next_case) = next_case {
+                self.cur = next_case;
+            }
+        }
+
+        self.cur = join;
+        (0..paths[0].1.len())
+            .map(|index| {
+                let result = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(
+                    result,
+                    paths.iter().map(|(block, words)| (words[index], *block)).collect(),
+                );
+                result
+            })
+            .collect()
+    }
+
+    fn memory_load_group(&mut self, lo: V, hi: V, guard: Option<V>, count: u8) -> Vec<V> {
+        let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        self.memory_group(lo, hi, guard, false, count, |l, handle, byte, words| {
+            let n = words.end - words.start;
+            let mask = l.s.m.i8((1u8 << n) - 1);
+            let c = l.cur;
+            let result = l.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                l.s.t.res_ret,
+                139,
+                &[handle, byte, iu, mask, align],
+            );
+            (0..n)
+                .map(|k| {
+                    let x = l.s.m.extract(c, result, u32::from(k));
+                    l.as_int(x)
+                })
+                .collect()
+        })
+    }
+
+    /// The optional uniform-arena shortcut assumes its raw load is within
+    /// the first guest page. Keep that shortcut for noncrossing lanes, while
+    /// crossing lanes resolve both guest pages through their descriptors.
+    fn memory_load_fast_group(&mut self, lo: V, hi: V, guard: Option<V>, count: u8) -> Vec<V> {
+        if count == 1 {
+            return self.memory_load_fast(lo, hi, guard, count);
+        }
+        let c = self.cur;
+        let mask = self.s.m.i32(0xFFFF);
+        let within = self.s.m.bin(c, Bin::And, lo, mask);
+        let limit = self.s.m.i32((1 << 16) - 4 * u32::from(count));
+        let fits = self.s.m.cmp(c, pred::IULE, within, limit);
+        let fast = self.s.m.new_block();
+        let crossing = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        self.s.m.terminate(c, Term::CondBr(fits, fast, crossing));
+
+        self.cur = fast;
+        let first = self.memory_load_fast(lo, hi, guard, count);
+        let first_end = self.cur;
+        self.s.m.terminate(first_end, Term::Br(join));
+
+        self.cur = crossing;
+        let second = self.memory_load_group(lo, hi, guard, count);
+        let second_end = self.cur;
+        self.s.m.terminate(second_end, Term::Br(join));
+
+        self.cur = join;
+        first
+            .into_iter()
+            .zip(second)
+            .map(|(a, b)| {
+                let result = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(result, vec![(a, first_end), (b, second_end)]);
+                result
+            })
+            .collect()
+    }
+
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
     /// memory by address (`resource::MEMORY`): the address is the VGPR
     /// pair, each lane its own.
@@ -3418,26 +3562,14 @@ impl<'a> Lower<'a> {
                 return Err("a global load result");
             };
             if super::fast_memory() && !crate::spill::is_spilled(self.x.native) {
-                let vals = self.memory_load_fast(lo, hi, guard, n);
+                let vals = self.memory_load_fast_group(lo, hi, guard, n);
                 for (k, &x) in vals.iter().enumerate() {
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
                 return Ok(());
             }
-            let (h, byte) = self.memory(lo, hi, guard, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let words = self.memory_load_group(lo, hi, guard, n);
+            for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
             return Ok(());
@@ -3446,15 +3578,17 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
-            let mut args = vec![h, byte, iu];
-            args.extend(&vals);
-            args.resize(3 + 4, iu);
-            args.push(self.s.m.i8((1u8 << n) - 1));
-            args.push(align);
             let at = self.begin_guarded(guard);
-            self.s
-                .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            self.memory_group(lo, hi, None, true, n, |l, handle, byte, words| {
+                let count = words.end - words.start;
+                let mask = l.s.m.i8((1u8 << count) - 1);
+                let mut args = vec![handle, byte, iu];
+                args.extend_from_slice(&vals[usize::from(words.start)..usize::from(words.end)]);
+                args.resize(3 + 4, iu);
+                args.extend([mask, align]);
+                l.s.op(l.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+                Vec::new()
+            });
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -3594,7 +3728,7 @@ impl<'a> Lower<'a> {
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
@@ -3604,24 +3738,11 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
-        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let words = self.memory_load_group(lo, hi, None, n);
+            for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
         }

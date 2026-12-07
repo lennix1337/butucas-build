@@ -530,18 +530,21 @@ impl Wanted<'_> {
     /// handle on the data file.
     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
         thread_local! {
-            static READER: std::cell::OnceCell<Option<std::fs::File>> = const { std::cell::OnceCell::new() };
+            static READER: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };
         }
         let mut record = vec![0u8; loc.record_len() as usize];
         let read = READER.with(|reader| {
-            let file = reader.get_or_init(|| {
-                OpenOptions::new()
+            let mut reader = reader.borrow_mut();
+            if reader.is_none() {
+                // An opening can fail transiently. Do not cache that failure
+                // for the lifetime of a DirectStorage worker thread.
+                *reader = OpenOptions::new()
                     .read(true)
                     .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                     .open(&store.data)
-                    .ok()
-            });
-            file.as_ref().map(|f| read_all_at(f, &mut record, loc.offset).is_ok())
+                    .ok();
+            }
+            reader.as_ref().map(|f| read_all_at(f, &mut record, loc.offset).is_ok())
         });
         let Some(read) = read else {
             return Err(Unread::NoReader);
@@ -641,5 +644,47 @@ fn counter() {
             CHECKED.load(Relaxed),
             DIFFERENT.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_reader_open_is_retried_on_the_same_worker() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("victory-dstorage-reader-{}-{unique}.bin", std::process::id()));
+        let worker_path = path.clone();
+        std::thread::spawn(move || {
+            let store = Store {
+                data: worker_path.clone(),
+                cap: 1024,
+                index: RwLock::new(HashMap::new()),
+                queue: Mutex::new(VecDeque::new()),
+                wake: Condvar::new(),
+            };
+            let file = FileId { path: "test".into(), path_hash: 0, size: 0, time: 0 };
+            let wanted = Wanted { key: Key([7; KEY]), file: &file };
+            let payload = [11u8, 22, 33, 44];
+            let loc = Loc { offset: 0, path_len: 4, len: payload.len() as u32, crc: zlib_rs::crc32::crc32(0, &payload) };
+            assert!(matches!(wanted.read(&store, loc), Err(Unread::NoReader)));
+
+            let mut record = Vec::new();
+            record.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+            record.extend_from_slice(&loc.path_len.to_le_bytes());
+            record.extend_from_slice(&wanted.key.0);
+            record.extend_from_slice(file.path.as_bytes());
+            record.extend_from_slice(&payload);
+            std::fs::write(&worker_path, record).unwrap();
+            assert_eq!(wanted.read(&store, loc).ok().expect("retry reads stored bytes").bytes(), payload);
+        })
+        .join()
+        .unwrap();
+        // Windows keeps the cached File open until the worker exits.
+        std::fs::remove_file(path).unwrap();
     }
 }

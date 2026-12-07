@@ -4,7 +4,9 @@
 # dip, some 70-85 s in) MEASURE seconds (20) are measured: frame times, the
 # layer's lines, the GPU's and the PC's counters, a screenshot. Then the game
 # is closed and report.py prints one line (p50/p95/p99). About 105 s a run.
-# KEYS_UNTIL (120): seconds A is pressed through; KEYS: the whole VICTORY_KEYS script instead.
+# KEYS_UNTIL (120): seconds Enter navigates the menus; KEYS: custom inputs,
+# with Enter navigation prepended if it does not contain Enter. NAVIGATE=0
+# explicitly disables the automatic navigation (the gameplay gate still applies).
 # Opt-in, each costing time or frames: TIMING=lists (the card's time per host
 # list, two stamps a list, VICTORY_GPU_TIMING_LISTS), TIMING=lite (per command,
 # short names, VICTORY_GPU_TIMING_LITE), TIMING=1 (the card timed per command,
@@ -49,6 +51,10 @@ if [ "${PANEL:-0}" = 1 ]; then
     set -- "${panel_vars[@]}" "$@"
 fi
 MEASURE=${MEASURE:-20}
+if [ -n "${GAME_MAX_S:-}" ]; then
+    [[ "$GAME_MAX_S" =~ ^[0-9]+$ ]] && [ "$GAME_MAX_S" -ge 20 ] && [ "$GAME_MAX_S" -le 200 ] ||
+        { echo "$name: NOT RUN, GAME_MAX_S must be between 20 and 200 seconds"; exit 2; }
+fi
 if [ "${ETW_HARDFAULT:-0}" != 0 ] && [ "${PROFILE:-0}" = 1 ]; then
     echo "$name: NOT RUN, use either PROFILE=1 or ETW_HARDFAULT, not both (one global WPR session)"
     exit 2
@@ -72,7 +78,20 @@ for a in "$@"; do case $a in VICTORY_DATA_DIR=*) [ $BUILD = diag ] || [ $BUILD =
 if [ "${FRAME_DIAGNOSE:-0}" = 1 ]; then
     case "$BUILD" in release|quick) L="$D/game.log" ;; esac
 fi
-KEYS="${KEYS:-$(for t in $(seq 5 5 ${KEYS_UNTIL:-120}); do printf "%d-%d:Enter," $t $((t+3)); done | sed 's/,$//')}"
+navigation_keys() {
+    for t in $(seq 5 5 "${KEYS_UNTIL:-120}"); do printf '%d-%d:Enter,' "$t" "$((t+3))"; done
+}
+if [ "${NAVIGATE:-1}" != 0 ]; then
+    # An explicit camera-only KEYS must not bypass the menu. Preserve its
+    # timing, and do not add Enter when the caller already scripted it.
+    if [ -z "${KEYS:-}" ]; then
+        KEYS=$(navigation_keys); KEYS=${KEYS%,}
+    elif ! [[ ",$KEYS," =~ :[Ee]nter([+,]|$) ]]; then
+        KEYS="$(navigation_keys)$KEYS"
+    fi
+else
+    KEYS=${KEYS:-}
+fi
 # Preserve the exact scripted camera/input path beside the measured window:
 # a screenshot alone cannot prove that the same camera motion was requested.
 printf '%s\n' "$KEYS" > "$D/scripted-keys.txt"
@@ -102,6 +121,7 @@ LOCK=/d/VIctory-data/capture.lock
 Q=/d/VIctory-data/capture.queue; mkdir -p "$Q"
 me="$(date +%s%N)-$$"; : > "$Q/$me"
 LOCKED=0
+watchdog_pid=""
 ETW_STARTED=0
 ETW_STATUS="$D/etw-hardfault-status.txt"
 etw_stop() {
@@ -130,7 +150,19 @@ desk() {
     TASKS+=("$tn")
     st /create /f /tn "$tn" /sc once /st 00:00 /it /tr "cmd /c $(cygpath -w "$2")" && st /run /tn "$tn"
 }
+stop_watchdog() {
+    if [ -n "$watchdog_pid" ]; then
+        kill "$watchdog_pid" 2>/dev/null || true
+        wait "$watchdog_pid" 2>/dev/null || true
+        watchdog_pid=""
+    fi
+}
 cleanup() {
+    # The deadline belongs to this run, not a later capture using runner/victory.exe.
+    stop_watchdog
+    # An early abort can bypass stop(): close only the original PID/start-ticks
+    # pair. Before the runner starts, kill_mine may not yet be defined.
+    if declare -F kill_mine >/dev/null; then kill_mine; fi
     # A successful WPR start belongs to this capture and must be stopped even
     # on a crash or Ctrl+C. Never cancel a WPR session we did not start.
     if [ "$ETW_STARTED" = 1 ]; then etw_stop || true; fi
@@ -195,19 +227,36 @@ extra=(VICTORY_RUNNER="$RW\victory.exe" VICTORY_LOG_WINDOW="$log_window")
 # This run's game: the copy it runs. Another session's game (a replay, a run
 # of its own) is neither stopped nor measured.
 mine="Get-Process victory -ErrorAction SilentlyContinue | Where-Object Path -eq '$RW\victory.exe'"
-kill_mine() { powershell -NoProfile -Command "$mine | Stop-Process -Force" >/dev/null 2>&1; }
 # The runner's process PATH is the identity check. Record its PID at first
 # observation; never infer a flight dump's owner from the newest file alone.
 game_pid=""
+game_started_ticks=""
+owned_query() {
+    [[ "$game_pid" =~ ^[0-9]+$ && "$game_started_ticks" =~ ^[0-9]+$ ]] || return 1
+    # Do not derive ownership from a mutable query (or the first process at a
+    # reused path). The PID and creation ticks are pinned at initial capture.
+    printf "Get-Process -Id %s -ErrorAction SilentlyContinue | Where-Object { \$_.Path -eq '%s' -and \$_.StartTime.ToUniversalTime().Ticks -eq %s }" "$game_pid" "$RW\victory.exe" "$game_started_ticks"
+}
+kill_mine() {
+    local owned
+    owned=$(owned_query) || return 0
+    powershell -NoProfile -Command "\$p=$owned | Select-Object -First 1; if (\$p) { \$p | Stop-Process -Force }" >/dev/null 2>&1
+}
 alive() {
-    local found
-    found=$(powershell -NoProfile -Command "$mine | Select-Object -First 1 -ExpandProperty Id" 2>/dev/null | tr -d '\r\n')
-    [[ "$found" =~ ^[0-9]+$ ]] || return 1
+    local found id ticks
+    local query
+    query=$(owned_query) || query="$mine | Select-Object -First 1"
+    found=$(powershell -NoProfile -Command "$query | Select-Object -First 1 | ForEach-Object { '{0}:{1}' -f \$_.Id, \$_.StartTime.ToUniversalTime().Ticks }" 2>/dev/null | tr -d '\r\n')
+    [[ "$found" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    id=${found%%:*}
+    ticks=${found#*:}
     if [ -z "$game_pid" ]; then
-        game_pid="$found"
+        game_pid="$id"
+        game_started_ticks="$ticks"
         printf '%s\n' "$game_pid" > "$D/game.pid"
+        printf '%s\n' "$game_started_ticks" > "$D/game.started-ticks"
     fi
-    [ "$found" = "$game_pid" ]
+    [ "$id" = "$game_pid" ] && [ "$ticks" = "$game_started_ticks" ]
 }
 copy_flights() {
     # Flight writes beside the title's effective log. The launcher can choose
@@ -219,7 +268,7 @@ copy_flights() {
         printf '%s\n' '{"result":"SKIPPED_NO_VERIFIED_GAME_PID; no files copied"}' > "$D/flight-copy-status.json"
     elif [ "$RW" = "$W" ]; then
         printf '%s\n' '{"result":"DIRECT_TO_CAPTURE; no runner copy needed"}' > "$D/flight-copy-status.json"
-    elif ! python -I "$HERE/frame_diagnose.py" "$(cygpath -w "$D")" \
+    elif ! python -B -I "$HERE/frame_diagnose.py" "$(cygpath -w "$D")" \
             --copy-flight-only --runner-dir "$(cygpath -w "$R")" \
             --game-pid "$game_pid" --run-start-unix "$t0" \
             > "$D/flight-copy-status.json" 2> "$D/flight-copy-errors.txt"; then
@@ -239,7 +288,14 @@ fda="${FLIGHT_DUMP_AT:-$(( ${AT:-0} + MEASURE / 2 ))}"
 [ "$fda" != 0 ] && extra+=(VICTORY_FLIGHT_DUMP_AT="$fda")
 run=".\Play-VIctory.cmd diag"
 if [ $BUILD = release ] || [ $BUILD = quick ]; then
-    extra+=(VICTORY_FRAME_TIMES=1 "VICTORY_LOG=${CAPTURE_LOG:-warn,victory_gpu::frames=info}" "VICTORY_LOG_FILE=$(cygpath -w "$L")")
+    # The gameplay gate reads draws/frame from this target. A custom census
+    # log filter must not silently remove the proof that the world was entered.
+    log_filter=${CAPTURE_LOG:-warn}
+    case ",$log_filter," in
+        *,victory_gpu::frames=info,*) ;;
+        *) log_filter="$log_filter,victory_gpu::frames=info" ;;
+    esac
+    extra+=(VICTORY_FRAME_TIMES=1 "VICTORY_LOG=$log_filter" "VICTORY_LOG_FILE=$(cygpath -w "$L")")
     run=".\Play-VIctory.cmd"
 fi
 # Translations are keyed by the translator's own sources and by the switches, so the
@@ -308,6 +364,17 @@ else
         cmd //c "$run" >/dev/null 2>&1 & )
 fi
 echo "$t0" > "$D/t0"
+# GAME_MAX_S is a hard game-process cap, including world warmup and measurement.
+# The watchdog checks both executable path and the original PID/start time so it
+# cannot terminate another capture or the player's own game after this run ends.
+if [ -n "${GAME_MAX_S:-}" ]; then
+    (
+        sleep "$GAME_MAX_S"
+        powershell -NoProfile -Command "\$expected=Get-Content '$(cygpath -w "$D/game.pid")' -ErrorAction SilentlyContinue | Select-Object -First 1; \$started=Get-Content '$(cygpath -w "$D/game.started-ticks")' -ErrorAction SilentlyContinue | Select-Object -First 1; \$p=$mine | Where-Object { \$_.StartTime.ToUniversalTime() -ge [DateTimeOffset]::FromUnixTimeSeconds($t0).UtcDateTime -and ([string]\$_.Id -eq [string]\$expected) -and ([string]\$_.StartTime.ToUniversalTime().Ticks -eq [string]\$started) }; if (\$p) { \$p | Stop-Process -Force; 'WATCHDOG_STOPPED_OWNED_GAME' }" \
+            > "$D/game-deadline.txt" 2>&1
+    ) &
+    watchdog_pid=$!
+fi
 # The fps samples (one each 5 s) since the start, oldest first.
 samples() { [ "$L" -nt "$L.start" ] && sed 's/\x1b\[[0-9;]*m//g' "$L" | grep -oE '[0-9.]+ fps, [0-9.]+ ms/frame \(' | awk '{print $1}'; }
 # The same lines' fps and draws a frame (-1 where the line has none: a
@@ -321,45 +388,98 @@ stop() {
     echo "$name: STOPPED at $(( $(date +%s) - t0 )) s: $1"
     exit 1
 }
-# Steady: where the lines say draws a frame, the world is the first line with
-# WORLD_DRAWS (1000) or more (the loading screen draws a handful), and two
-# lines in a row there within 15% of each other are steady: some 10 s after
-# the world shows instead of up to 240 s. Lines without draws: after the
-# world's load dip (a sample under 5 fps), three samples in a row within 15%
-# of each other. Under MIN_FPS there: stopped. No dip by 240 s, or not
-# steady by 270 s: measured anyway, and said.
+within_game_deadline() {
+    [ -z "${GAME_MAX_S:-}" ] || [ $(( $(date +%s) - t0 )) -lt "$GAME_MAX_S" ] ||
+        stop "game deadline reached (${GAME_MAX_S}s)"
+}
+# The measurement gate MUST prove gameplay using recent draws/frame samples.
+# Neither a menu at a steady 60 fps nor an unknown-draws release log qualifies.
+# The samples must be consecutive world lines and the last three within 10%.
+# Keep this pure so the synthetic-log regression can exercise it without a game.
+gameplay_status() {
+    awk -v w="${WORLD_DRAWS:-1000}" -v s="${WORLD_SETTLE:-6}" '
+        { if ($2 >= w) { a[++n] = $1; } else { n = 0; delete a; } }
+        END {
+            if (n < s || n < 3) { print "wait"; exit }
+            lo = a[n]; hi = a[n];
+            for (i = n - 2; i < n; i++) { if (a[i] < lo) lo = a[i]; if (a[i] > hi) hi = a[i] }
+            print (lo > 0 && hi <= lo * 1.10 ? "steady" : "wait")
+        }'
+}
+gameplay_recent() {
+    # After AT, a spinning camera legitimately changes frame rate. Require
+    # recent world draws, not a second stable-FPS test. A return to the menu
+    # resets the consecutive count and can never be a measured gameplay run.
+    awk -v w="${WORLD_DRAWS:-1000}" -v s="${WORLD_SETTLE:-6}" '
+        { if ($2 >= w) { n++ } else { n = 0 } }
+        END { print (n >= s ? "world" : "wait") }'
+}
 note=""
 while :; do
     sleep 2
+    within_game_deadline
     el=$(( $(date +%s) - t0 ))
     alive || [ $el -lt 20 ] || stop "the game is gone (crash?)"
     # The first world lines still stream (fuse-1127-2112 rose 20.6, 27.2,
     # 28.2 and pd-1127-2049 went on to 32-35 fps), so WORLD_SETTLE (6, some
     # 30 s) world lines pass first, then three in a row within 10%.
-    world=$(worlds | awk -v w="${WORLD_DRAWS:-1000}" -v s="${WORLD_SETTLE:-6}" '{ if ($2 < 0) {none = 1; exit} if ($2 >= w) a[++n] = $1 }
-        END { if (none) {print "none"; exit} if (n < s || n < 3) {print "wait"; exit}
-              lo = a[n]; hi = a[n]; for (i = n - 2; i < n; i++) { if (a[i] < lo) lo = a[i]; if (a[i] > hi) hi = a[i] }
-              print (hi <= lo * 1.10 ? "steady " a[n] : "wait") }')
-    case "$world" in steady*) note=" (world by its draws)"; break ;; wait) [ $el -lt 270 ] && continue ;; esac
-    state=$(samples | awk 'BEGIN {d = 0} { if (!d && $1 < 5) {d = 1; n = 0; next} if (d) a[++n] = $1 }
-        END { if (!d) {print "nodip"; exit} if (n < 3) {print "wait"; exit}
-              x = a[n]; y = a[n-1]; z = a[n-2]; lo = x; hi = x
-              if (y < lo) lo = y; if (z < lo) lo = z; if (y > hi) hi = y; if (z > hi) hi = z
-              print (hi <= lo * 1.15 ? "steady " x : "wait") }')
-    case "$state" in
-        steady*) break ;;
-        # (120 s measured the loading screen once, its own 30 fps, with
-        # builds beside the game: leave1-1127-1952. 240 s now.)
-        nodip) [ $el -ge 240 ] && { note=" (no load dip seen)"; break; } ;;
-        *) [ $el -ge 270 ] && { note=" (never steady)"; break; } ;;
-    esac
+    world=$(worlds | gameplay_status)
+    if [ "$world" = steady ]; then note=" (gameplay verified by recent draws)"; break; fi
+    [ "$el" -lt "${WORLD_TIMEOUT:-270}" ] || stop "no verified gameplay (recent draws/frame below ${WORLD_DRAWS:-1000} or not steady); refusing measurement"
 done
 # AT=<s>: the measure starts no earlier than that many seconds after the game
 # started (the runs at ~240 s were 4-5 ms faster than those at ~120 s, the same
 # build: pd-1127-2049 against lt-capped-1127-2126).
-while [ $(( $(date +%s) - t0 )) -lt "${AT:-0}" ]; do alive || stop "the game is gone (crash?)"; sleep 2; done
+while [ $(( $(date +%s) - t0 )) -lt "${AT:-0}" ]; do within_game_deadline; alive || stop "the game is gone (crash?)"; sleep 2; done
+# The player can return to the menu during AT's delay. Never measure such a
+# window merely because gameplay was seen earlier in this process.
+[ "$(worlds | gameplay_recent)" = world ] || stop "recent gameplay draws were not verified immediately before measurement"
+if [ -n "${GAME_MAX_S:-}" ] && [ $(( $(date +%s) - t0 + MEASURE + 8 )) -ge "$GAME_MAX_S" ]; then
+    stop "insufficient time for complete measurement before game deadline (${GAME_MAX_S}s)"
+fi
 fps=$(samples | tail -3 | sort -n | sed -n 2p)
 awk -v f="${fps:-0}" -v m="${MIN_FPS:-5}" 'BEGIN {exit !(f < m)}' && stop "median ${fps:-0} fps (under ${MIN_FPS:-5})"
+# Verify a single focus sample before opening the window. This is NOT proof
+# that the window remains focused throughout the measured interval. A desktop
+# session may have stolen focus after the previous gameplay check.
+alive || stop "the verified game process exited before the measurement"
+focus_pid() {
+    powershell -NoProfile -Command '
+        Add-Type -Namespace Capture -Name Foreground -MemberDefinition @"
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        public static extern System.IntPtr GetForegroundWindow();
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(System.IntPtr window, out uint pid);
+"@
+        $window = [Capture.Foreground]::GetForegroundWindow()
+        [uint32] $process = 0
+        [void] [Capture.Foreground]::GetWindowThreadProcessId($window, [ref] $process)
+        Write-Output $process
+    ' 2>/dev/null | tr -d '\r\n'
+}
+focused_before=$(focus_pid)
+{
+    echo "sample_unix=$(date +%s)"
+    echo "game_pid=$game_pid"
+    echo "foreground_pid_before=$focused_before"
+    echo "continuous_focus_verified=false"
+} > "$D/focus-status.txt"
+if [ "$focused_before" != "$game_pid" ]; then
+    # One non-invasive activation attempt; never start an unrelated process.
+    powershell -NoProfile -Command "(New-Object -ComObject WScript.Shell).AppActivate([int]$game_pid)" >/dev/null 2>&1 || true
+    sleep 1
+fi
+focused_after=$(focus_pid)
+if [ "$focused_after" != "$game_pid" ]; then
+    # A simple COM AppActivate is insufficient on some Windows builds when
+    # the operator's browser stays foreground. Reacquire only the capture's
+    # verified runner PID; always re-check GetForegroundWindow afterwards.
+    powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HERE/focus-window.ps1")" \
+        -GamePid "$game_pid" -CaptureDir "$W" > "$D/focus-reacquire.txt" 2>&1 || true
+    focused_after=$(focus_pid)
+fi
+echo "foreground_pid_at_window=$focused_after" >> "$D/focus-status.txt"
+[ "$focused_after" = "$game_pid" ] || stop "game window not foreground at measurement start (see focus-status.txt)"
 from=$(date +%s)
 echo "$from $((from + MEASURE))" > "$D/window"
 # ETW_HARDFAULT is a short trace of sampled CPU, wait stacks, per-process hard
@@ -430,16 +550,22 @@ fi
 # game: the run is marked, not hidden.
 built=""
 while [ $(date +%s) -lt $((from + MEASURE + 1)) ]; do
+    within_game_deadline
+    alive || stop "game exited during measurement (window incomplete)"
     [ "$etw_requested" = 1 ] && [ "$(date +%s)" -ge "$((from + etw_after))" ] && etw_start
     [ -z "$built" ] && tasklist | grep -qiE "^(rustc|link)\.exe" && built=" (a build ran during the measure)"
     sleep 2
 done
 if [ "$ETW_STARTED" = 1 ]; then etw_stop || true; fi
+# Keep the final picture and memory sample tied to the same process as the
+# completed frame window, not another process at the runner's reused path.
+alive || stop "game exited at the measurement boundary (window incomplete)"
+owned=$(owned_query) || stop "game identity missing for final measurements"
 # The picture of the game's window and the memory counters come after the measure: a copy
 # taken inside the window stalls the present for a second or more and spoils the frame times.
 # The window alone is copied (PrintWindow, full content), never the screen: the desktop may hold
 # what is nobody's business, and the game may stand behind another window.
-shot="\$p=$mine | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1; if (\$p) { Add-Type -AssemblyName System.Drawing; Add-Type -Namespace S -Name W -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool PrintWindow(IntPtr h, IntPtr d, uint f); [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr h, out RECT r); public struct RECT { public int L, T, R, B; }'; \$r=New-Object S.W+RECT; [void][S.W]::GetWindowRect(\$p.MainWindowHandle,[ref]\$r); \$i=New-Object System.Drawing.Bitmap (\$r.R-\$r.L),(\$r.B-\$r.T); \$g=[System.Drawing.Graphics]::FromImage(\$i); \$d=\$g.GetHdc(); [void][S.W]::PrintWindow(\$p.MainWindowHandle,\$d,2); \$g.ReleaseHdc(\$d); \$i.Save('$W\screen.png') }"
+shot="\$p=$owned | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1; if (\$p) { Add-Type -AssemblyName System.Drawing; Add-Type -Namespace S -Name W -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool PrintWindow(IntPtr h, IntPtr d, uint f); [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr h, out RECT r); public struct RECT { public int L, T, R, B; }'; \$r=New-Object S.W+RECT; [void][S.W]::GetWindowRect(\$p.MainWindowHandle,[ref]\$r); \$i=New-Object System.Drawing.Bitmap (\$r.R-\$r.L),(\$r.B-\$r.T); \$g=[System.Drawing.Graphics]::FromImage(\$i); \$d=\$g.GetHdc(); [void][S.W]::PrintWindow(\$p.MainWindowHandle,\$d,2); \$g.ReleaseHdc(\$d); if (\$p.HasExited -or \$p.StartTime.ToUniversalTime().Ticks -ne $game_started_ticks) { exit }; \$i.Save('$W\screen.png') }"
 if [ "$SESSION" = 0 ]; then
     # (Session 0 has no screen to copy from; the picture comes during the rest of the measure.)
     printf '%s\r\n' "$shot" > "$D/shot.ps1"
@@ -450,9 +576,13 @@ else
 fi
 # What the game holds: RAM (working set, commit) and the card's memory
 # (dedicated: VRAM; shared: PC memory the card maps).
-powershell -NoProfile -Command "\$p=$mine | Select-Object -First 1; if (\$p) { \$g=(Get-Counter \"\GPU Process Memory(pid_\$(\$p.Id)_*)\Dedicated Usage\",\"\GPU Process Memory(pid_\$(\$p.Id)_*)\Shared Usage\" -ErrorAction SilentlyContinue).CounterSamples; \$d=(\$g | Where-Object Path -like '*dedicated*' | Measure-Object CookedValue -Sum).Sum; \$s=(\$g | Where-Object Path -like '*shared*' | Measure-Object CookedValue -Sum).Sum; \$w=(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter \"IDProcess=\$(\$p.Id)\").WorkingSetPrivate; 'ws {0} commit {1} vram {2} shared {3} private {4}' -f \$p.WorkingSet64,\$p.PrivateMemorySize64,\$d,\$s,\$w }" > "$D/mem.txt" 2>/dev/null
+powershell -NoProfile -Command "\$p=$owned | Select-Object -First 1; if (\$p) { \$g=(Get-Counter \"\GPU Process Memory(pid_\$(\$p.Id)_*)\Dedicated Usage\",\"\GPU Process Memory(pid_\$(\$p.Id)_*)\Shared Usage\" -ErrorAction SilentlyContinue).CounterSamples; \$d=(\$g | Where-Object Path -like '*dedicated*' | Measure-Object CookedValue -Sum).Sum; \$s=(\$g | Where-Object Path -like '*shared*' | Measure-Object CookedValue -Sum).Sum; \$w=(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter \"IDProcess=\$(\$p.Id)\").WorkingSetPrivate; if (-not \$p.HasExited -and \$p.StartTime.ToUniversalTime().Ticks -eq $game_started_ticks) { 'ws {0} commit {1} vram {2} shared {3} private {4}' -f \$p.WorkingSet64,\$p.PrivateMemorySize64,\$d,\$s,\$w } }" > "$D/mem.txt" 2>/dev/null
+alive || stop "game exited before the final memory sample could be validated"
 [ "$L" = "$D/game.log" ] || cp "$L" "$D/game.log"
 kill_mine
+# The ordinary wait also includes the deadline subshell: cancel it before
+# waiting for GPU counters and other capture helpers to finish.
+stop_watchdog
 wait
 copy_flights
 # The elevated wpr is not ours to wait for: its trace lands some seconds on.
@@ -471,17 +601,17 @@ if [ "${FRAME_DIAGNOSE:-0}" = 1 ]; then
     # Offline outputs are under $D/frame_diagnose, never in the source tree;
     # Generate before report.py so both summaries use identical frame membership.
     # No per-frame file I/O enters the game.
-    if ! python -I "$HERE/frame_diagnose.py" "$D"; then
+    if ! python -B -I "$HERE/frame_diagnose.py" "$D"; then
         echo "$name: FRAME_DIAGNOSE failed (inspect game.log; the capture was preserved)"
     fi
 fi
-python -I "$HERE/report.py" "$D"
+python -B -I "$HERE/report.py" "$D"
 # The error ledger (outside the repo): <run>/errors.json and an "Erros"
 # section at the end of report.md. VICTORY_ERROS_TOOL names another copy;
 # a missing tool is skipped quietly, a slow or failing one never fails the run.
 ERROS_TOOL="${VICTORY_ERROS_TOOL:-D:/VIctory-data/tools/erros/erros.py}"
 if [ -f "$ERROS_TOOL" ]; then
-    timeout 300 python -I "$ERROS_TOOL" "$D" --no-html --append-report >/dev/null 2>&1 || true
+    timeout 300 python -B -I "$ERROS_TOOL" "$D" --no-html --append-report >/dev/null 2>&1 || true
 fi
 exit
 }

@@ -713,10 +713,64 @@ pub extern "system" fn ReadFile(
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
-    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
-        buffer, size, count, stream,
-    )
+    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    let Some(total) = size.checked_mul(count) else {
+        // Let the CRT diagnose invalid item counts, as with null/zero inputs.
+        return read(buffer, size, count, stream);
+    };
+    if buffer.is_null() || stream.is_null() || total == 0 {
+        return read(buffer, size, count, stream);
+    }
+    const CHUNK: usize = 1 << 20;
+    // A single CRT fread excludes another thread from the same FILE stream.
+    // The chunked version must keep that exclusion across every chunk or
+    // concurrent fread/fseek calls can change which bytes each caller gets.
+    // _fread_nolock is used only under this same CRT stream lock.
+    let lock = host!("ucrtbase.dll", "_lock_file": extern "C" fn(File));
+    let unlock = host!("ucrtbase.dll", "_unlock_file": extern "C" fn(File));
+    let read_locked = host!("ucrtbase.dll", "_fread_nolock": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    struct Unlock(File, extern "C" fn(File));
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            (self.1)(self.0);
+        }
+    }
+    thread_local! {
+        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let cap = total.min(CHUNK);
+    let read_into = |beside: &mut Vec<u8>| {
+        beside.resize(cap, 0);
+        lock(stream);
+        let _unlock = Unlock(stream, unlock);
+        let mut done = 0usize;
+        while done < total {
+            let want = (total - done).min(CHUNK);
+            let n = read_locked(beside.as_mut_ptr(), 1, want, stream);
+            if n != 0 {
+                let at = buffer as usize + done;
+                // No guard is held across the CRT read: only bytes the CRT
+                // actually returned are opened and copied from user mode.
+                victory_gpu::kernel_will_write(at, n);
+                // SAFETY: the caller provides total bytes; done+n <= total,
+                // and the temporary scratch never aliases the destination.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
+                victory_gpu::title_memory_written(at, n, false);
+                done += n;
+            }
+            if n < want {
+                break;
+            }
+        }
+        // A final incomplete item is copied as bytes, but not counted.
+        done / size
+    };
+    BESIDE
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut beside) => read_into(&mut beside),
+            Err(_) => read_into(&mut vec![0u8; cap]),
+        })
+        .unwrap_or_else(|_| read_into(&mut vec![0u8; cap]))
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -946,6 +1000,8 @@ mod tests {
 
     #[test]
     fn fread_reads_beside_in_chunks() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.bin");
         // Over two chunks, and not a whole number of 3-byte items.
@@ -960,12 +1016,24 @@ mod tests {
 
         // Asked for far more than the file holds: the whole file, in items.
         let f = open();
-        let mut out = vec![0xaau8; bytes.len() + 64];
-        let items = fread(out.as_mut_ptr(), 3, out.len() / 3, f);
+        let out_len = bytes.len() + 64;
+        // A real Windows write-watched title-like allocation, large enough
+        // for multiple scratch chunks. Guard arming itself is GPU-internal.
+        let out = unsafe {
+            VirtualAlloc(std::ptr::null(), out_len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as *mut u8;
+        assert!(!out.is_null());
+        // SAFETY: the allocation holds out_len writable bytes.
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
+        out_slice.fill(0xaa);
+        let items = fread(out, 3, out_len / 3, f);
         assert_eq!(items, bytes.len() / 3);
-        assert_eq!(&out[..bytes.len()], &bytes[..], "the partial last item's bytes too");
-        assert!(out[bytes.len()..].iter().all(|&b| b == 0xaa), "nothing past what was read");
+        assert_eq!(&out_slice[..bytes.len()], &bytes[..], "the partial last item's bytes too");
+        assert!(out_slice[bytes.len()..].iter().all(|&b| b == 0xaa), "nothing past what was read");
+        assert_eq!(fread(out, 1, 1, f), 0, "EOF does not emit another byte");
         fclose(f);
+        // SAFETY: owned Win32 allocation, no outstanding users.
+        assert_ne!(unsafe { VirtualFree(out.cast(), 0, MEM_RELEASE) }, 0);
 
         // Exact reads continue where the last one stopped.
         let f = open();
@@ -976,6 +1044,68 @@ mod tests {
         assert_eq!(a, bytes[..1000]);
         assert_eq!(b, bytes[1000..1000 + b.len()]);
         fclose(f);
+    }
+
+    #[test]
+    fn fread_error_then_new_stream_recovers_without_touching_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recover.bin");
+        let name = w(&path.to_string_lossy());
+        let fclose = host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32);
+        let ferror = host!("ucrtbase.dll", "ferror": extern "C" fn(File) -> i32);
+        let bad = _wfopen(name.as_ptr(), w("wb").as_ptr());
+        assert!(!bad.is_null());
+        let mut out = [0xa5u8; 32];
+        assert_eq!(fread(out.as_mut_ptr(), 4, 8, bad), 0);
+        assert_ne!(ferror(bad), 0, "the real CRT must report a read error");
+        assert_eq!(out, [0xa5; 32], "failed read must leave the destination alone");
+        fclose(bad);
+
+        std::fs::write(&path, b"recovered").unwrap();
+        let good = _wfopen(name.as_ptr(), w("rb").as_ptr());
+        assert!(!good.is_null());
+        assert_eq!(fread(out.as_mut_ptr(), 3, 10, good), 3);
+        assert_eq!(&out[..9], b"recovered");
+        assert!(out[9..].iter().all(|&v| v == 0xa5));
+        fclose(good);
+    }
+
+    #[test]
+    fn fread_multiple_chunks_keep_each_crt_stream_read_contiguous() {
+        use std::sync::{Arc, Barrier};
+        const CHUNK: usize = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.bin");
+        let bytes: Vec<u8> = (0..6 * CHUNK).map(|i| ((i / 251) ^ (i / CHUNK * 41)) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let stream = _wfopen(w(&path.to_string_lossy()).as_ptr(), w("rb").as_ptr());
+        assert!(!stream.is_null());
+        // This is one FILE* shared by both readers, not two separately opened
+        // streams. Either whole read may win; their chunks must not interleave.
+        let address = stream as usize;
+        let gate = Arc::new(Barrier::new(3));
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    let mut out = vec![0u8; 3 * CHUNK];
+                    gate.wait();
+                    assert_eq!(fread(out.as_mut_ptr(), 1, out.len(), address as File), out.len());
+                    out
+                })
+            })
+            .collect();
+        gate.wait();
+        let mut got = tasks.into_iter().map(|t| t.join().unwrap());
+        let a = got.next().unwrap();
+        let b = got.next().unwrap();
+        assert!(
+            (a == bytes[..3 * CHUNK] && b == bytes[3 * CHUNK..])
+                || (b == bytes[..3 * CHUNK] && a == bytes[3 * CHUNK..]),
+            "each fread must consume an uninterrupted range on the same FILE*"
+        );
+        let fclose = host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32);
+        assert_eq!(fclose(stream), 0);
     }
 
     fn text(v: &[u16]) -> String {

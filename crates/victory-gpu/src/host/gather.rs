@@ -122,7 +122,15 @@ impl Entry {
     /// and the word the last byte lies in (and the one after it, which a
     /// part word may read) in reach of a 32-bit offset.
     pub(super) fn fits(&self) -> bool {
-        self.len > 0 && self.src.is_multiple_of(4) && self.dst.is_multiple_of(4) &&self.src.max(self.dst) + self.len + 4 <= u64::from(u32::MAX)
+        self.len > 0
+            && self.src.is_multiple_of(4)
+            && self.dst.is_multiple_of(4)
+            && self
+                .src
+                .max(self.dst)
+                .checked_add(self.len)
+                .and_then(|end| end.checked_add(4))
+                .is_some_and(|end| end <= u64::from(u32::MAX))
     }
 
     /// The end of the words the destination touches.
@@ -547,6 +555,12 @@ mod tests {
         // Nothing to copy, and out of reach of a word offset.
         assert!(schedule(&[e(0, 0, 0)], 1).is_none());
         assert!(schedule(&[e(0, u64::from(u32::MAX) - 8, 16)], 1).is_none());
+        // A wrapped 64-bit offset must not be accepted as a 32-bit address.
+        assert!(e(0, u64::from(u32::MAX) - 11, 4).fits());
+        assert!(!e(0, u64::from(u32::MAX) - 11, 8).fits());
+        assert!(!e(u64::MAX - 3, 0, 4).fits());
+        assert!(!e(0, u64::MAX - 3, 4).fits());
+        assert!(schedule(&[e(u64::MAX - 3, 0, 4)], 1).is_none());
         // Too many dispatches: a chain of overlaps.
         let chain: Vec<Entry> = (0..40).map(|_| e(0, 0, 16)).collect();
         assert!(schedule(&chain, 1).is_none());

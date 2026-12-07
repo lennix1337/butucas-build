@@ -51,6 +51,10 @@ pub(crate) struct Pending {
     failed: AtomicBool,
     /// Made again on a thread with [`RESCUE_STACK`] after its worker ended.
     rescued: AtomicBool,
+    /// A one-time scene draw with it was dropped when the frame's shared
+    /// scene deadline ended ([`wait_for_worker`]): its next draw waits with a
+    /// deadline of its own ([`scene_wait_deadline`]).
+    dropped_once: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -262,21 +266,40 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 
 /// The programs of the first scene's producers, by the hashes of the title's
 /// own containers (`Shader::is` also matches them when made from pieces):
-/// `pipeline.scene_input` of the title's facts, none without them.
+/// `pipeline.scene_input` and `draw.bake_geometry` of the title's facts,
+/// none without them. The shared geometry of a one-shot ped/decoration bake
+/// also identifies pixel-shader variants not present in `draw.bake_pixel`.
+fn scene_inputs_from_lists(
+    scene: Vec<&'static str>,
+    bake_geometry: Vec<&'static str>,
+) -> Vec<&'static str> {
+    let mut names = Vec::with_capacity(scene.len() + bake_geometry.len());
+    for name in scene.into_iter().chain(bake_geometry) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn scene_inputs() -> &'static [&'static str] {
     static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
-    LIST.get_or_init(|| victory_core::title::list("pipeline.scene_input"))
+    LIST.get_or_init(|| {
+        scene_inputs_from_lists(
+            victory_core::title::list("pipeline.scene_input"),
+            victory_core::title::list("draw.bake_geometry"),
+        )
+    })
 }
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
+fn matches_scene_input(shaders: &[Arc<Shader>], scene: &[&str], bake_pixel: &[&str]) -> bool {
+    shaders.iter().any(|s| scene.iter().chain(bake_pixel).any(|h| s.is(h)))
+}
+
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
-    shaders.iter().any(|s| {
-        scene_inputs()
-            .iter()
-            .chain(crate::draw::bake_pixel_shaders())
-            .any(|h| s.is(h))
-    })
+    matches_scene_input(shaders, scene_inputs(), crate::draw::bake_pixel_shaders())
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -286,6 +309,14 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    /// The structure builder is off for the run. Do not compile its stages
+    /// on a speculative bind or on a warm start: every dispatch drops them.
+    pub(super) fn exclude_disabled_builder(&mut self, asked: bool) {
+        if !asked {
+            self.left_out.get_or_insert("the ray-tracing structure builder is off");
+        }
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let mut key = blake3::Hasher::new();
         for s in &shaders {
@@ -324,6 +355,7 @@ impl Pending {
             building: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             rescued: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             asked_ms: AtomicU64::new(0),
@@ -375,6 +407,14 @@ impl Pending {
                 }
             };
             let _ = self.made.set(made);
+            // `now` and `made_here` can finish a requested pipeline before a
+            // worker takes its queued entry. The old head is not backlog for
+            // another draw: refresh the age hint while holding the queue lock,
+            // but only for this uncommon synchronous completion.
+            if self.queue_state.load(Ordering::Relaxed) == REQUESTED {
+                let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                FRONT_MS.store(queue.front_ms(), Ordering::Relaxed);
+            }
         }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -500,7 +540,9 @@ fn note_wait(p: &Pending, state0: u8, waited: Duration, dropped: bool) {
         REQUESTED => "asked for late, no worker had it",
         _ => "a worker was making it",
     };
-    let made = p.made.get().is_some();
+    // `Some(None)` means the worker finished but the host refused the PSO.
+    // Counting it as made hides a permanently missing first-scene producer.
+    let made = p.made.get().is_some_and(Option::is_some);
     let refused = matches!(p.made.get(), Some(None));
     let slow = super::library::slow_ms(&p.key);
     let why = format!(
@@ -785,9 +827,13 @@ pub(crate) fn queue_line() -> String {
     )
 }
 
-/// The host pipeline if it is made (or is made within the frame's budget);
+/// The host pipeline if it is made (or is made within its wait budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    ready_with_scene_wait(p, scene_waits)
+}
+
+fn ready_with_scene_wait(p: &Arc<Pending>, scene_wait: impl Fn() -> bool) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -806,12 +852,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let first = p.asked_ms.load(Ordering::Relaxed) == 0
             && p.asked_ms.compare_exchange(0, stamp(), Ordering::Relaxed, Ordering::Relaxed).is_ok();
         start(p, REQUESTED);
-        if p.compute && compute_waits() {
-            wait_for_worker(p);
-        } else {
-            made_here(p);
-            if p.made.get().is_none() {
-                wait(p, crate::frame::current(), first);
+        match worker_wait_kind(p, scene_wait(), compute_waits()) {
+            WorkerWait::Scene => {
+                // Graphics and compute producers named in the scene list
+                // share one deadline, even if lists of different frames
+                // arrive out of order on recording workers.
+                let deadline = scene_wait_deadline(p, Instant::now(), || {
+                    scene_deadline(crate::frame::current(), Instant::now())
+                });
+                wait_for_worker(p, deadline, true);
+            }
+            WorkerWait::Compute => wait_for_worker(p, Instant::now() + WORKER_WAIT_CAP, false),
+            WorkerWait::Budget => {
+                made_here(p);
+                if p.made.get().is_none() {
+                    wait(p, crate::frame::current(), first);
+                }
             }
         }
     }
@@ -846,10 +902,10 @@ fn made_here(p: &Pending) {
 
 /// The longest a dispatch waits for its compute pipeline ([`compute_waits`]):
 /// below the title's 30 s watchdog, which ends the run.
-const COMPUTE_WAIT_CAP: Duration = Duration::from_secs(10);
+const WORKER_WAIT_CAP: Duration = Duration::from_secs(10);
 
 /// Whether a dispatch waits for its compute pipeline until a worker has made
-/// it (or [`COMPUTE_WAIT_CAP`]), whatever the frame's budget
+/// it (or [`WORKER_WAIT_CAP`]), whatever the frame's budget
 /// ([`wait_budget`]): `VICTORY_PIPELINE_COMPUTE_WAIT=1` (off unless exactly 1,
 /// read once; with it unset a dispatch waits within the budget and is dropped
 /// after it, as before; the older `VICTORY_COMPUTE_WAIT_MS` budget still
@@ -867,21 +923,127 @@ fn compute_waits() -> bool {
     crate::asked_for!("VICTORY_PIPELINE_COMPUTE_WAIT")
 }
 
-/// Waits for a worker to make the compute pipeline `p` (queued by the caller),
-/// at most [`COMPUTE_WAIT_CAP`]; one given up ([`give_up`]) ends the wait.
-fn wait_for_worker(p: &Pending) {
+/// `VICTORY_SCENE_PIPELINE_WAIT=1` (off unless exactly 1, read once): wait for
+/// the worker making a confirmed one-time scene producer independently of the
+/// material graphics wait budget and queue backlog. Its draw may never recur:
+/// skipping a lighting-table or decoration bake leaves its output unwritten.
+/// All these waits share a 10 s frame deadline, below the title's watchdog.
+fn scene_waits() -> bool {
+    crate::asked_for!("VICTORY_SCENE_PIPELINE_WAIT")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WorkerWait {
+    Scene,
+    Compute,
+    Budget,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WorkerOutcome {
+    Ready,
+    Refused,
+    Failed,
+    Pending,
+}
+
+fn worker_outcome(p: &Pending) -> WorkerOutcome {
+    match p.made.get() {
+        Some(Some(_)) => WorkerOutcome::Ready,
+        Some(None) => WorkerOutcome::Refused,
+        None if p.failed.load(Ordering::Acquire) => WorkerOutcome::Failed,
+        None => WorkerOutcome::Pending,
+    }
+}
+
+fn worker_wait_kind(p: &Pending, scene: bool, compute: bool) -> WorkerWait {
+    if p.scene_input && scene {
+        WorkerWait::Scene
+    } else if p.compute && compute {
+        WorkerWait::Compute
+    } else {
+        WorkerWait::Budget
+    }
+}
+
+/// The deadline of a one-time scene draw's wait: the frame's shared one
+/// ([`scene_deadline`]), unless a draw with the same pipeline was already
+/// dropped at it. Then the wait has [`WORKER_WAIT_CAP`] of its own: a frame
+/// whose first producers took the shared 10 s would otherwise drop it again,
+/// and the target it writes once (skin decorations, env BRDF / area light /
+/// hair LUTs) stays black. Ported from larp `dropped_once` (gamingwithhomie/larp
+/// #335): a pipeline dropped once gets the full wait on its next use.
+fn scene_wait_deadline(p: &Pending, now: Instant, shared: impl FnOnce() -> Instant) -> Instant {
+    if p.dropped_once.load(Ordering::Relaxed) {
+        now + WORKER_WAIT_CAP
+    } else {
+        shared()
+    }
+}
+
+struct SceneFrameDeadlines {
+    newest: u64,
+    started: VecDeque<(u64, Instant)>,
+}
+
+fn scene_deadline(frame: u64, now: Instant) -> Instant {
+    static FIRST: Mutex<SceneFrameDeadlines> = Mutex::new(SceneFrameDeadlines { newest: 0, started: VecDeque::new() });
+    let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    scene_deadline_from(&mut first, frame, now)
+}
+
+fn scene_deadline_from(first: &mut SceneFrameDeadlines, frame: u64, now: Instant) -> Instant {
+    // A list from an older frame can reach this worker after a newer frame.
+    // Keep its original absolute deadline; do not discard its one-shot LUT
+    // solely because the other recording worker arrived first.
+    if let Some(&(_, since)) = first.started.iter().find(|&&(f, _)| f == frame) {
+        return since + WORKER_WAIT_CAP;
+    }
+    // Cap retained frames while covering at least ten seconds of 60 FPS
+    // frame numbers. Once a frame falls outside this window, never renew a
+    // previously expired deadline for that very old frame.
+    const WINDOW: u64 = 1024;
+    if frame < first.newest.saturating_sub(WINDOW) {
+        return now;
+    }
+    first.newest = first.newest.max(frame);
+    first.started.push_back((frame, now));
+    let oldest = first.newest.saturating_sub(WINDOW);
+    first.started.retain(|&(f, _)| f >= oldest);
+    now + WORKER_WAIT_CAP
+}
+
+/// Waits for a worker until an absolute deadline. A worker
+/// given up ([`give_up`]) ends the wait. Scene producers share one deadline;
+/// compute pipelines keep their existing independent 10 s cap.
+fn wait_for_worker(p: &Pending, deadline: Instant, scene: bool) {
     let state0 = p.queue_state.load(Ordering::Relaxed);
-    let _phase = crate::freeze::enter("waiting for a host compute pipeline (up to 10 s)");
+    let _phase = crate::freeze::enter(if scene {
+        "waiting for a host scene pipeline (up to 10 s)"
+    } else {
+        "waiting for a host compute pipeline (up to 10 s)"
+    });
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut reaped = Instant::now();
     while p.made.get().is_none() && !p.failed.load(Ordering::Acquire) {
-        let rest = COMPUTE_WAIT_CAP.saturating_sub(started.elapsed());
+        let rest = deadline.saturating_duration_since(Instant::now());
         if rest.is_zero() {
             break;
         }
         held = done.wait_timeout(held, rest.min(Duration::from_secs(1))).unwrap_or_else(|e| e.into_inner()).0;
+        // The independent scene/compute wait bypasses `wait`, which normally
+        // tells the extra pipeline workers when a frame is starved. Keep that
+        // signal alive while this producer is still pending: a worker already
+        // making another cold pipeline may otherwise leave the extra workers
+        // asleep for the entire wait, even though this request is queued.
+        if started.elapsed() >= Duration::from_millis(100)
+            && p.made.get().is_none()
+            && !p.failed.load(Ordering::Acquire)
+        {
+            note_starved(p);
+        }
         if rescues() && reaped.elapsed() >= Duration::from_secs(1) {
             drop(held);
             reap();
@@ -892,16 +1054,30 @@ fn wait_for_worker(p: &Pending) {
     drop(held);
     let waited = started.elapsed();
     note_wait(p, state0, waited, false);
-    if p.made.get().is_none() {
-        tracing::warn!(
-            ms = waited.as_millis() as u64,
-            pipeline = %p.key,
-            failed = p.failed.load(Ordering::Relaxed),
-            id = "E-GPU-PIPELINE-MAKE-COMPUTE-WAIT-ENDED",
-            "a dispatch waited for its compute pipeline and it is still not made (the wait is capped at 10 s): the dispatch is dropped"
-        );
+    let outcome = worker_outcome(p);
+    if outcome != WorkerOutcome::Ready {
+        if scene && outcome == WorkerOutcome::Pending {
+            p.dropped_once.store(true, Ordering::Relaxed);
+        }
+        if scene {
+            tracing::warn!(
+                ms = waited.as_millis() as u64,
+                pipeline = %p.key,
+                reason = ?outcome,
+                id = "E-GPU-PIPELINE-MAKE-SCENE-WAIT-ENDED",
+                "a one-time scene draw waited for its host pipeline but none was made (timeout, failed or refused): the draw is dropped"
+            );
+        } else {
+            tracing::warn!(
+                ms = waited.as_millis() as u64,
+                pipeline = %p.key,
+                reason = ?outcome,
+                id = "E-GPU-PIPELINE-MAKE-COMPUTE-WAIT-ENDED",
+                "a dispatch waited for its compute pipeline but none was made (timeout, failed or refused, wait capped at 10 s): the dispatch is dropped"
+            );
+        }
     } else if waited >= Duration::from_millis(500) {
-        tracing::info!(ms = waited.as_millis() as u64, pipeline = %p.key, "a dispatch waited for its compute pipeline (VICTORY_PIPELINE_COMPUTE_WAIT=1)");
+        tracing::info!(ms = waited.as_millis() as u64, pipeline = %p.key, kind = if scene { "scene" } else { "compute" }, "a one-time draw or dispatch waited for its host pipeline");
     }
 }
 
@@ -1446,10 +1622,14 @@ impl Queue {
         Some(p)
     }
 
-    /// When the oldest requested pipeline no worker has taken was queued
-    /// ([`FRONT_MS`]).
+    /// When the oldest still-unmade requested pipeline was queued
+    /// ([`FRONT_MS`]). A synchronous `now` or `made_here` may have finished
+    /// a head entry that a worker has not popped yet; that entry must not make
+    /// a new material draw skip its first wait for an apparently old backlog.
     fn front_ms(&self) -> u64 {
-        self.requested.front().map_or(0, |p| p.queued_ms.load(Ordering::Relaxed))
+        self.requested.iter()
+            .find(|p| p.made.get().is_none() && !p.failed.load(Ordering::Acquire))
+            .map_or(0, |p| p.queued_ms.load(Ordering::Relaxed))
     }
 }
 
@@ -1917,6 +2097,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_disabled_builder_pipelines_are_left_out() {
+        let shader = super::super::shader("compute", b"synthetic builder pipeline");
+        let mut disabled = Pending::new(vec![shader.clone()], None);
+        disabled.exclude_disabled_builder(false);
+        let disabled = Arc::new(disabled);
+        assert_eq!(state(&disabled), "left out");
+        early(&disabled);
+        bound_ahead(&disabled);
+        assert!(ready(&disabled).is_none());
+        assert_eq!(disabled.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        let mut enabled = Pending::new(vec![shader], None);
+        enabled.exclude_disabled_builder(true);
+        assert_eq!(state(&enabled), "never queued");
+    }
+
+    #[test]
     fn parallel_graphics_waits_keep_the_same_deadline() {
         let began = Instant::now();
         let budget = Duration::from_millis(500);
@@ -2038,7 +2235,7 @@ mod tests {
         p.compute = true;
         let p = Arc::new(p);
         let q = p.clone();
-        let waiter = std::thread::spawn(move || wait_for_worker(&q));
+        let waiter = std::thread::spawn(move || wait_for_worker(&q, Instant::now() + WORKER_WAIT_CAP, false));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!waiter.is_finished());
         let _ = p.made.set(None);
@@ -2048,6 +2245,185 @@ mod tests {
             done.notify_all();
         }
         waiter.join().unwrap();
+    }
+
+    /// A cold requested compute pass must wake the already-started extra
+    /// workers while it is pending, not only after its ten-second deadline.
+    /// Both callers must still receive a worker's terminal answer.
+    #[test]
+    fn pending_compute_wait_signals_starvation_and_recovers_both_callers() {
+        let mut pending = Pending::new(Vec::new(), None);
+        pending.compute = true;
+        let pending = Arc::new(pending);
+        let old_signal = STARVED_AT.load(Ordering::Relaxed);
+        let (began_tx, began_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut waiters = Vec::new();
+        for _ in 0..2 {
+            let p = pending.clone();
+            let began_tx = began_tx.clone();
+            let done_tx = done_tx.clone();
+            waiters.push(std::thread::spawn(move || {
+                let began = Instant::now();
+                began_tx.send(()).unwrap();
+                wait_for_worker(&p, began + Duration::from_secs(6), false);
+                done_tx.send((began.elapsed(), worker_outcome(&p))).unwrap();
+            }));
+        }
+        for _ in 0..2 {
+            began_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        while STARVED_AT.load(Ordering::Relaxed) == old_signal && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(STARVED_AT.load(Ordering::Relaxed), old_signal, "a pending compute wait must wake extra workers");
+        assert_eq!(worker_outcome(&pending), WorkerOutcome::Pending);
+        assert!(done_rx.try_recv().is_err(), "the callers must not return before the worker's answer");
+
+        // The worker reports a refused shader; the waiters are released by
+        // the production completion and notification path, not by timeout.
+        pending.make_with(|| None);
+        for _ in 0..2 {
+            let (elapsed, outcome) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(elapsed < Duration::from_secs(6));
+            assert_eq!(outcome, WorkerOutcome::Refused);
+        }
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn one_time_scene_waits_share_an_absolute_deadline() {
+        let began = Instant::now();
+        let mut first = SceneFrameDeadlines { newest: 0, started: VecDeque::new() };
+        let deadline = scene_deadline_from(&mut first, 7, began);
+        assert_eq!(deadline, began + WORKER_WAIT_CAP);
+        assert_eq!(scene_deadline_from(&mut first, 7, began + Duration::from_secs(2)), deadline);
+        // Descheduling a thread past the expiry cannot renew the same frame.
+        let late = began + Duration::from_secs(12);
+        assert!(scene_deadline_from(&mut first, 7, late) < late);
+        assert_eq!(scene_deadline_from(&mut first, 8, late), late + WORKER_WAIT_CAP);
+        // A late list of the older frame keeps the first absolute deadline,
+        // rather than being discarded when frame 8's list got here first.
+        assert_eq!(scene_deadline_from(&mut first, 7, late), deadline);
+        assert_eq!(scene_deadline_from(&mut first, 6, late), late + WORKER_WAIT_CAP);
+        // Ancient frames cannot create an unbounded series of renewed waits.
+        assert_eq!(scene_deadline_from(&mut first, 1100, late), late + WORKER_WAIT_CAP);
+        assert_eq!(scene_deadline_from(&mut first, 7, late), late);
+    }
+
+    #[test]
+    fn a_scene_draw_dropped_at_the_shared_deadline_waits_on_its_own_next_time() {
+        let p = Pending::new(Vec::new(), None);
+        let now = Instant::now();
+        // The frame's shared deadline already ended.
+        assert_eq!(scene_wait_deadline(&p, now, || now), now);
+        // Its draw is dropped there, the pipeline still being made.
+        wait_for_worker(&p, now, true);
+        assert!(p.dropped_once.load(Ordering::Relaxed));
+        assert_eq!(scene_wait_deadline(&p, now, || now), now + WORKER_WAIT_CAP);
+    }
+
+    #[test]
+    fn a_refused_scene_pipeline_is_not_marked_dropped() {
+        let p = Pending::new(Vec::new(), None);
+        let _ = p.made.set(None);
+        wait_for_worker(&p, Instant::now(), true);
+        assert!(!p.dropped_once.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn scene_compute_producers_take_the_shared_scene_budget_first() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.compute = true;
+        p.scene_input = true;
+        assert_eq!(worker_wait_kind(&p, true, true), WorkerWait::Scene);
+        assert_eq!(worker_wait_kind(&p, false, true), WorkerWait::Compute);
+        assert_eq!(worker_wait_kind(&p, false, false), WorkerWait::Budget);
+    }
+
+    #[test]
+    fn an_unlisted_bake_pixel_still_gets_the_scene_wait_from_its_geometry() {
+        let shader = |stage, hash: &str| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                ambient: None,
+                identified: OnceLock::new(),
+                program: None,
+                stock: OnceLock::new(),
+                translated: OnceLock::new(),
+                code: Mutex::new(None),
+            })
+        };
+        // Deliberately non-hex synthetic fixture names: no title hashes in Git.
+        let geometry_hash = "geometry-fixture";
+        let shaders = vec![
+            shader("vertex", geometry_hash),
+            shader("pixel", "pixel-fixture"),
+        ];
+        let scene = scene_inputs_from_lists(vec!["unrelated-scene"], vec![geometry_hash, geometry_hash]);
+        assert_eq!(scene.len(), 2);
+        assert!(matches_scene_input(&shaders, &scene, &["other-pixel"]));
+        // The pixel is NOT in the bake list. Without the shared geometry
+        // fact this same one-time compositor would use the graphics budget.
+        assert!(!matches_scene_input(
+            &shaders,
+            &["unrelated-scene"],
+            &["other-pixel"]
+        ));
+        let mut p = Pending::new(Vec::new(), None);
+        p.scene_input = matches_scene_input(&shaders, &scene, &[]);
+        assert_eq!(worker_wait_kind(&p, true, false), WorkerWait::Scene);
+        // The longer scene wait still requires the explicit opt-in.
+        assert_eq!(worker_wait_kind(&p, false, false), WorkerWait::Budget);
+    }
+
+    #[test]
+    fn refused_scene_pipeline_is_not_reported_as_made() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.scene_input = true;
+        assert_eq!(worker_outcome(&p), WorkerOutcome::Pending);
+        assert!(p.made.set(None).is_ok());
+        // A completed refusal was previously counted as `made=yes` and
+        // silently bypassed the scene wait warning, losing a one-shot draw.
+        assert_eq!(worker_outcome(&p), WorkerOutcome::Refused);
+        assert!(!p.made.get().is_some_and(Option::is_some));
+
+        let p = Pending::new(Vec::new(), None);
+        p.failed.store(true, Ordering::Release);
+        assert_eq!(worker_outcome(&p), WorkerOutcome::Failed);
+    }
+
+    /// Opening-scene table producers get their worker's answer even when
+    /// their normal graphics wait would share a frame budget with materials.
+    #[test]
+    fn a_one_time_scene_draw_waits_for_its_worker() {
+        let mut pending = Pending::new(Vec::new(), None);
+        pending.scene_input = true;
+        // The synthetic pipeline is in a worker's hands: start must not
+        // compile an empty pipeline or claim it a second time.
+        pending.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(pending);
+        let q = p.clone();
+        let waiter = std::thread::spawn(move || ready_with_scene_wait(&q, || true).is_none());
+        let started = Instant::now();
+        while p.asked_ms.load(Ordering::Relaxed) == 0 && started.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert_ne!(p.asked_ms.load(Ordering::Relaxed), 0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiter.is_finished());
+        let _ = p.made.set(None);
+        {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        assert!(waiter.join().unwrap());
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
@@ -2118,6 +2494,38 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn completed_requested_head_does_not_drop_a_new_material_wait() {
+        let refused = Arc::new(Pending::new(Vec::new(), None));
+        let young = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&refused, REQUESTED, false), Some(true));
+        refused.queued_ms.store(1, Ordering::Relaxed);
+        assert_eq!(queue.push_as(&young, REQUESTED, false), Some(true));
+        young.queued_ms.store(9_900, Ordering::Relaxed);
+        let now = 10_000;
+        let budget = Duration::from_millis(500);
+
+        // In a cold queue the old head would correctly stop a first wait.
+        assert_eq!(queue.front_ms(), 1);
+        assert_eq!(skip_wait(false, since(queue.front_ms(), now), Some(Duration::ZERO), budget), Some(Skip::Behind));
+
+        // A one-shot synchronous make (`now` or `made_here`) can finish with
+        // a refusal while its queue entry remains until a worker takes it.
+        refused.make_with(|| None);
+        assert_eq!(worker_outcome(&refused), WorkerOutcome::Refused);
+        assert_eq!(queue.front_ms(), 9_900, "a finished head is not a worker backlog");
+        assert_eq!(skip_wait(false, since(queue.front_ms(), now), Some(Duration::ZERO), budget), None);
+
+        // The completed entry is still consumed normally for accounting,
+        // and the new material is still there for a worker to make.
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &refused));
+        let next = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&next, &young));
+        assert_eq!(worker_outcome(&next), WorkerOutcome::Pending);
+        assert_eq!(queue.front_ms(), 0);
     }
 
     /// The early list is made in the order the last run first drew with its

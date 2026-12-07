@@ -30,6 +30,7 @@ $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDriver
 $prebuilt = Test-Path (Join-Path $root 'target\release\PREBUILT')
 . (Join-Path $PSScriptRoot 'folders.ps1')
 . (Join-Path $PSScriptRoot 'memcheck.ps1')
+. (Join-Path $PSScriptRoot 'larp.ps1')
 function Local([string]$name) { Local-Get $name }
 function Find-Sdk {
     @((Join-Path $root 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $home_ 'nvidia-sdk\Streamline\bin\x64')) |
@@ -45,6 +46,9 @@ if ($prebuilt -and -not ($Print -or $Preset -or $Set -or $Shot)) {
 # A note starting with '!' is amber: not proven here. One starting with '$' says what the choice costs in frame rate.
 # Tabs: 0 Imagem, 1 Desempenho, 2 Controles, 3 Experimental, 4 Diagnóstico, 5 Pastas (not made of options).
 $options = @(
+    @{ id = 'engine'; tab = 0; label = (T 'Motor' 'Engine'); values = @(
+        @('victory', 'VIctory', (T 'O motor padrão deste launcher.' 'This launcher''s default engine.')),
+        @('larp', 'Larp', (T 'Fork comunitário (CNF), instalado e atualizado pelo GitHub. Usa o console abaixo e o seu próprio options.ini.' 'Community fork (CNF), installed and updated from GitHub. Uses the console below and its own options.ini.'))) }
     @{ id = 'console'; tab = 0; label = (T 'Console' 'Console'); values = @(
         @('series-s', 'Series S', (T 'O perfil medido: o mais leve, cena em 1080p.' 'The measured profile: the lightest, a 1080p picture.')),
         @('series-x', 'Series X', (T '!Imagem maior e mais pesada. Pouco rodado nesta linha.' '!A bigger, heavier picture. Little run on this line.'))) }
@@ -145,6 +149,7 @@ $tabIntro = '', '', (T 'Teclado, mouse e controle (Xbox, DualShock 4 e DualSense
     (T 'As pastas podem ser trocadas quando quiser. Trocar uma pasta não apaga nada.' 'You can change the folders any time. Changing a folder deletes nothing.')
 # One plain line for each choice: it shows when the pointer rests on the row.
 $tips = @{
+    engine = (T 'Qual motor roda o jogo. VIctory é o padrão deste launcher; Larp é o fork comunitário (CNF).' 'Which engine runs the game. VIctory is this launcher''s default; Larp is the community fork (CNF).')
     console = (T 'Qual console o jogo imita. O Series S é o mais leve e o mais testado.' 'Which console the game imitates. Series S is the lightest and the most tested.')
     res = (T 'Tamanho da imagem de saída. No Series S só existe 1080p.' 'Size of the output picture. Series S only has 1080p.')
     dlss = (T 'Desenha em tamanho menor e amplia com a IA da NVIDIA, para ganhar FPS. Performance é o mais leve.' 'Draws smaller and enlarges with NVIDIA''s AI to gain FPS. Performance is the lightest.')
@@ -189,12 +194,14 @@ $presets = @(
 
 $now = @{}
 foreach ($o in $options) { $now[$o.id] = Def $o }
+$script:larpVersion = 'latest'
 $fresh = $Preset -or $Set -or $Shot   # a dry run or a picture of the window starts from the defaults, not from the saved choices
 if (-not $fresh -and (Test-Path $file)) {
     try {
         $saved = Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($o in $options) { $v = $saved.($o.id); if ($null -ne $v -and @($o.values | ForEach-Object { $_[0] }) -contains "$v") { $now[$o.id] = "$v" } }
         if ($saved._zoom -ge 1 -and $saved._zoom -le 3) { $now._zoom = [double]$saved._zoom }
+        if ($saved._larpVersion -and "$($saved._larpVersion)".Trim() -match '^[A-Za-z0-9._-]+$') { $script:larpVersion = "$($saved._larpVersion)".Trim() }
     } catch { }
 }
 if ($Preset) {
@@ -316,7 +323,9 @@ function Why([string]$id, [string]$v) {
     ''
 }
 # Picks the first value that can be, where the one picked no longer can.
+# Skipped while Larp is selected so VIctory-only choices stay untouched in panel.json.
 function Settle {
+    if ($now.engine -eq 'larp') { return }
     foreach ($o in $options) {
         if (Why $o.id $now[$o.id]) {
             $ok = @($o.values | Where-Object { -not (Why $o.id $_[0]) })
@@ -562,6 +571,7 @@ $xs = @'
           <TextBlock x:Name="Diff" TextWrapping="Wrap" Foreground="#A89FC0" FontSize="12.5" Margin="0,0,0,6"/>
           <TextBlock x:Name="Warn" TextWrapping="Wrap" Foreground="#FFB067" FontSize="13" Margin="0,0,0,12"/>
           <Button x:Name="Upd" Style="{StaticResource Card}" BorderBrush="#FF3D8B" Visibility="Collapsed" Margin="0,0,0,10"/>
+          <Button x:Name="UpdLarp" Style="{StaticResource Card}" BorderBrush="#2DE2C8" Visibility="Collapsed" Margin="0,0,0,10"/>
           <Button x:Name="Fix" Style="{StaticResource Card}" BorderBrush="#FFB067" Visibility="Collapsed" Margin="0,0,0,10"/>
           <Button x:Name="Go" Style="{StaticResource Play}" Height="62" IsDefault="True"/>
           <TextBlock x:Name="Status" TextWrapping="Wrap" Foreground="#A89FC0" FontSize="12" Margin="0,12,0,0"/>
@@ -592,7 +602,7 @@ foreach ($k in $tok.Keys) { $xs = $xs.Replace("@$k@", $tok[$k]) }
 [xml]$xaml = $xs
 $win = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $xaml))
 $ui = @{}
-foreach ($n in 'PresetsTitle', 'Presets', 'Summary', 'Diff', 'Warn', 'Upd', 'Fix', 'Go', 'Status', 'Keys', 'Intro', 'Zoom', 'Min', 'Close', 'Tabs', 'Body', 'Scroll', 'BodyShift', 'Strip') { $ui[$n] = $win.FindName($n) }
+foreach ($n in 'PresetsTitle', 'Presets', 'Summary', 'Diff', 'Warn', 'Upd', 'UpdLarp', 'Fix', 'Go', 'Status', 'Keys', 'Intro', 'Zoom', 'Min', 'Close', 'Tabs', 'Body', 'Scroll', 'BodyShift', 'Strip') { $ui[$n] = $win.FindName($n) }
 # Size: the 1120×760 base is drawn at a zoom. Ctrl + and Ctrl − change it, Ctrl 0 brings the screen's own back; it is kept with the choices.
 # A screen of 1440p or more at 100 % starts at 1.25 or 1.5: the window is a fixed size of device-independent pixels, so a 4K screen at 200 % needs nothing.
 $wa = [Windows.SystemParameters]::WorkArea
@@ -635,14 +645,16 @@ function Page-In {
 function Update {
     if (-not $rows.Count) { return }
     Settle
+    $isLarp = $now.engine -eq 'larp'
     $script:busy = $true
     $changed = 0
     foreach ($o in $options) {
         $r = $rows[$o.id]
-        $r.box.Visibility = if ($o.tab -eq $script:tab) { 'Visible' } else { 'Collapsed' }
+        $showRow = if ($isLarp -and $o.tab -eq 0 -and $o.id -notin 'engine', 'console') { $false } else { $o.tab -eq $script:tab }
+        $r.box.Visibility = if ($showRow) { 'Visible' } else { 'Collapsed' }
         $def = Def $o
         foreach ($b in $r.buttons) {
-            $why = Why $o.id $b.Tag[1]
+            $why = if ($isLarp -and $o.id -in 'engine', 'console') { '' } else { Why $o.id $b.Tag[1] }
             $b.IsEnabled = -not $why
             $b.ToolTip = if ($why) { $why } else { $null }
             $b.IsChecked = $now[$o.id] -eq $b.Tag[1]
@@ -660,10 +672,13 @@ function Update {
         } else { $r.chg.Text = '' }
     }
     $script:busy = $false
+    if ($larpBox) {
+        $larpBox.Visibility = if ($isLarp -and $script:tab -eq 0) { 'Visible' } else { 'Collapsed' }
+    }
     if ($folderBox) {
         $folderBox.Visibility = if ($script:tab -eq 5) { 'Visible' } else { 'Collapsed' }
         $resetRow.Visibility = if ($script:tab -eq 5) { 'Collapsed' } else { 'Visible' }
-        $resetBtn.IsEnabled = $changed -gt 0
+        $resetBtn.IsEnabled = $changed -gt 0 -or $script:larpVersion -ne 'latest'
         if ($script:tab -eq 5) { Refresh-Folders }
     }
     if ($keyBox) {
@@ -678,28 +693,56 @@ function Update {
         $i++
     }
     foreach ($b in $ui.Presets.Children) {
-        $on = $true
-        foreach ($k in $b.Tag.Keys) { if ($now[$k] -ne $b.Tag[$k]) { $on = $false } }
+        $b.IsEnabled = -not $isLarp
+        $b.Opacity = if ($isLarp) { 0.45 } else { 1.0 }
+        $on = -not $isLarp
+        if ($on) {
+            foreach ($k in $b.Tag.Keys) { if ($now[$k] -ne $b.Tag[$k]) { $on = $false } }
+        }
         $b.BorderBrush = Brush $(if ($on) { '#2DE2C8' } else { '#2E2250' })
     }
     $name = { param($id) $o = @($options | Where-Object { $_.id -eq $id })[0]; @($o.values | Where-Object { $_[0] -eq $now[$id] })[0][1] }
-    $dlss = if ($now.dlss -eq 'off') { 'FSR' } else { 'DLSS ' + (& $name 'dlss') }
-    $fg = if ($now.fg -eq '0') { '' } else { ' · FG ' + $now.fg + '×' }
-    $ui.Summary.Text = "$(& $name 'console') · $(& $name 'res')" + [Environment]::NewLine + "$dlss$fg · $(& $name 'cap') FPS · $(& $name 'screen')"
-    $ui.Diff.Text = if ($changed) { (T "$changed escolha(s) fora do padrão. A predefinição Padrão volta tudo." "$changed choice(s) off the default. The Default preset brings them back.") } else { T 'Tudo no padrão do launcher (●).' 'Everything at the launcher default (●).' }
-    $ui.Intro.Text = $tabIntro[$script:tab]
-    $ui.Intro.Foreground = Brush $(if ($script:tab -eq 2) { '#A89FC0' } else { '#FFB067' })
-    $ui.Intro.Visibility = if ($tabIntro[$script:tab]) { 'Visible' } else { 'Collapsed' }
+    if ($isLarp) {
+        $verLabel = if ($script:larpVersion -eq 'latest') {
+            if ($script:larpLatest) { (T 'mais recente' 'latest') + " ($($script:larpLatest))" } else { T 'mais recente' 'latest' }
+        } else { $script:larpVersion }
+        $ui.Summary.Text = "Larp · $verLabel" + [Environment]::NewLine + "$(& $name 'console') · options.ini"
+        $ui.Diff.Text = T 'As opções do VIctory ficam salvas sem uso enquanto o Larp está escolhido.' 'VIctory options stay saved unused while Larp is picked.'
+    } else {
+        $dlss = if ($now.dlss -eq 'off') { 'FSR' } else { 'DLSS ' + (& $name 'dlss') }
+        $fg = if ($now.fg -eq '0') { '' } else { ' · FG ' + $now.fg + '×' }
+        $ui.Summary.Text = "$(& $name 'console') · $(& $name 'res')" + [Environment]::NewLine + "$dlss$fg · $(& $name 'cap') FPS · $(& $name 'screen')"
+        $ui.Diff.Text = if ($changed) { (T "$changed escolha(s) fora do padrão. A predefinição Padrão volta tudo." "$changed choice(s) off the default. The Default preset brings them back.") } else { T 'Tudo no padrão do launcher (●).' 'Everything at the launcher default (●).' }
+    }
+    if ($isLarp -and $script:tab -in 1, 2, 3, 4) {
+        $ui.Intro.Text = T 'Motor Larp ativo: estas opções são só do VIctory e ficam salvas sem alteração. O Larp usa o options.ini da pasta dele.' 'Larp engine active: these options are VIctory-only and stay saved untouched. Larp uses its own options.ini.'
+        $ui.Intro.Foreground = Brush '#A89FC0'
+        $ui.Intro.Visibility = 'Visible'
+    } else {
+        $ui.Intro.Text = $tabIntro[$script:tab]
+        $ui.Intro.Foreground = Brush $(if ($script:tab -eq 2) { '#A89FC0' } else { '#FFB067' })
+        $ui.Intro.Visibility = if ($tabIntro[$script:tab]) { 'Visible' } else { 'Collapsed' }
+    }
     $w = @()
-    if ($now.console -eq 'series-x') { $w += (T 'O Series X é experimental nesta linha.' 'Series X is experimental on this line.') }
-    if ($now.rt -ne '0') { $w += (T 'Ray tracing ainda não funciona direito.' 'Ray tracing does not work properly yet.') }
-    if ($now.tudo) { $w += (T 'O conjunto não rodado está ligado: um defeito pode vir de qualquer item dele.' 'The not-yet-run set is on: a fault may come from any item in it.') }
-    if (($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off' -and -not $sdk) { $w += (T 'Os arquivos da NVIDIA (70 MB) serão baixados antes.' 'NVIDIA''s files (70 MB) will be fetched first.') }
+    if ($isLarp) {
+        if ($script:larpOffline -and -not $script:larpInstalled.Count) { $w += (T 'Sem conexão com o GitHub e nenhuma versão do Larp instalada.' 'No GitHub connection and no Larp version installed.') }
+    } else {
+        if ($now.console -eq 'series-x') { $w += (T 'O Series X é experimental nesta linha.' 'Series X is experimental on this line.') }
+        if ($now.rt -ne '0') { $w += (T 'Ray tracing ainda não funciona direito.' 'Ray tracing does not work properly yet.') }
+        if ($now.tudo) { $w += (T 'O conjunto não rodado está ligado: um defeito pode vir de qualquer item dele.' 'The not-yet-run set is on: a fault may come from any item in it.') }
+        if (($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off' -and -not $sdk) { $w += (T 'Os arquivos da NVIDIA (70 MB) serão baixados antes.' 'NVIDIA''s files (70 MB) will be fetched first.') }
+    }
     $ui.Warn.Text = $w -join ' '
     $ui.Warn.Visibility = if ($w) { 'Visible' } else { 'Collapsed' }
 }
-function Pick($id, $v) { $now[$id] = $v; if ($controlVars.ContainsKey($id)) { Write-Controls }; Update }
-function Save { if (-not $Shot) { $now | ConvertTo-Json | Set-Content $file -Encoding UTF8 } }
+function Pick($id, $v) { $now[$id] = $v; if ($controlVars.ContainsKey($id)) { Write-Controls }; Update; if ($id -eq 'engine') { State } }
+function Save {
+    if ($Shot) { return }
+    $out = [ordered]@{}
+    foreach ($k in $now.Keys) { $out[$k] = $now[$k] }
+    if ($now.engine -eq 'larp' -or $script:larpVersion -ne 'latest') { $out._larpVersion = $script:larpVersion }
+    $out | ConvertTo-Json | Set-Content $file -Encoding UTF8
+}
 
 foreach ($p in $presets) {
     $b = New-Object Windows.Controls.Button
@@ -727,10 +770,114 @@ $resetBtn.Style = $win.Resources['Act']; $resetBtn.Content = T 'Restaurar padrã
 $resetBtn.ToolTip = T 'Volta todas as escolhas para o padrão do launcher. As pastas não mudam.' 'Puts every choice back to the launcher''s default. The folders do not change.'
 $resetBtn.Add_Click({
     $r = [Windows.MessageBox]::Show((T 'Voltar todas as escolhas para o padrão? As pastas não mudam.' 'Put every choice back to the default? The folders do not change.'), "Butuca's Build", 'YesNo', 'Question')
-    if ($r -eq 'Yes') { foreach ($o in $options) { $now[$o.id] = Def $o }; Write-Controls; Update }
+    if ($r -eq 'Yes') { foreach ($o in $options) { $now[$o.id] = Def $o }; $script:larpVersion = 'latest'; Write-Controls; Refresh-LarpVersions; Update; State }
 })
 [void]$resetRow.Children.Add($resetBtn)
 [void]$ui.Body.Children.Add($resetRow)
+
+# --- Larp version card (shown under Motor/Engine when Larp is picked; list cached and refreshed in background).
+$script:larpRoot = Get-LarpRoot
+$script:larpCacheFile = Join-Path $home_ 'larp-releases.json'
+$script:larpInstalled = @(Get-LarpInstalled $script:larpRoot)
+$script:larpReleases = @()
+if (Test-Path -LiteralPath $script:larpCacheFile -PathType Leaf) {
+    try {
+        $cachedLarp = Get-Content -LiteralPath $script:larpCacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $script:larpReleases = @($cachedLarp | Where-Object { $_ -and $_.tag } | ForEach-Object {
+            @{ tag = [string]$_.tag; date = [string]$_.date; prerelease = [bool]$_.prerelease }
+        })
+    } catch { }
+}
+$script:larpLatest = $null
+function Update-LarpLatest {
+    $l = Get-LarpLatestRelease $script:larpReleases
+    $script:larpLatest = if ($l) { $l.tag } else { $null }
+}
+Update-LarpLatest
+$script:larpOffline = $false
+$script:larpFetching = $false
+$script:larpInstallProc = $null
+$script:larpNewer = $null
+$script:larpCardKey = ''
+
+$larpInner = New-Object Windows.Controls.StackPanel
+$larpHead = New-Object Windows.Controls.DockPanel
+$larpHead.Margin = '0,0,0,8'
+$larpLabel = Text (T 'Versão do Larp' 'Larp version') 15 '#F6F1FA'
+$larpChg = Text '' 12 '#2DE2C8'; $larpChg.VerticalAlignment = 'Bottom'; $larpChg.Margin = '14,0,0,1'
+foreach ($c in $larpLabel, $larpChg) { [void]$larpHead.Children.Add($c) }
+$larpWrap = New-Object Windows.Controls.WrapPanel
+$larpNote = Text '' 12.5 '#A89FC0'; $larpNote.Margin = '0,2,0,8'
+$larpActRow = New-Object Windows.Controls.WrapPanel
+$larpOpen = New-Object Windows.Controls.Button
+$larpOpen.Style = $win.Resources['Act']; $larpOpen.Content = T 'Abrir pasta do Larp' 'Open Larp folder'
+$larpOpen.ToolTip = T 'Abre a pasta onde ficam as versões e o options.ini do Larp' 'Opens the folder with Larp versions and options.ini'
+$larpOpen.Add_Click({ try { Open-Path $script:larpRoot } catch { Notice "$_" } })
+[void]$larpActRow.Children.Add($larpOpen)
+foreach ($c in $larpHead, $larpWrap, $larpNote, $larpActRow) { [void]$larpInner.Children.Add($c) }
+$larpBox = New-Card $larpInner
+$larpBox.ToolTip = T 'Escolha "Mais recente" para usar a última versão, ou fixe uma versão específica do Larp.' 'Pick "Latest" to use the newest version, or pin a specific Larp tag.'
+$larpBox.Visibility = 'Collapsed'
+
+function Refresh-LarpVersions {
+    $script:busy = $true
+    $larpWrap.Children.Clear()
+    $instByTag = @{}
+    foreach ($i in $script:larpInstalled) {
+        if (-not $instByTag.ContainsKey($i.tag)) { $instByTag[$i.tag] = $i }
+    }
+    $relByTag = @{}
+    foreach ($r in $script:larpReleases) {
+        if (-not $relByTag.ContainsKey($r.tag)) { $relByTag[$r.tag] = $r }
+    }
+    # Always offer Latest first, then installed tags + up to 12 newest releases + pinned choice.
+    $bLatest = New-Object Windows.Controls.RadioButton
+    $sLatest = New-Object Windows.Controls.StackPanel; $sLatest.Orientation = 'Horizontal'
+    [void]$sLatest.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = (T 'Mais recente' 'Latest') }))
+    [void]$sLatest.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = ' ●'; FontSize = 8; Opacity = 0.55; VerticalAlignment = 'Center'; Margin = '2,1,0,0' }))
+    $bLatest.Style = $win.Resources['Seg']; $bLatest.Content = $sLatest; $bLatest.Tag = 'latest'; $bLatest.GroupName = 'larpVersion'
+    $bLatest.IsChecked = ($script:larpVersion -eq 'latest')
+    $bLatest.ToolTip = if ($script:larpLatest) { (T 'Usa a versão mais recente: ' 'Uses the latest release: ') + $script:larpLatest } else { T 'Usa a versão mais recente disponível (ou a instalada se estiver offline).' 'Uses the newest available release (or the installed one if offline).' }
+    $bLatest.Add_Checked({ if (-not $script:busy) { $script:larpVersion = 'latest'; Update; State } })
+    [void]$larpWrap.Children.Add($bLatest)
+
+    $tagSet = New-Object Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    $tags = New-Object Collections.Generic.List[string]
+    foreach ($i in $script:larpInstalled) { if ($tagSet.Add($i.tag)) { $tags.Add($i.tag) } }
+    $added = 0
+    foreach ($r in $script:larpReleases) {
+        if ($added -ge 12) { break }
+        if ($tagSet.Add($r.tag)) { $tags.Add($r.tag); $added++ }
+    }
+    if ($script:larpVersion -ne 'latest' -and $tagSet.Add($script:larpVersion)) { $tags.Add($script:larpVersion) }
+    $sortedTags = Sort-LarpTags $tags.ToArray()
+    foreach ($t in $sortedTags) {
+        $isInst = $instByTag.ContainsKey($t)
+        $b = New-Object Windows.Controls.RadioButton
+        $b.Style = $win.Resources['Seg']
+        $b.Content = if ($isInst) { "$t ✓" } else { $t }
+        $b.Tag = $t; $b.GroupName = 'larpVersion'
+        $b.IsChecked = ($script:larpVersion -eq $t)
+        $tipParts = @()
+        if ($relByTag.ContainsKey($t) -and $relByTag[$t].date) { $tipParts += $relByTag[$t].date }
+        if ($isInst) { $tipParts += ((T 'Instalada em ' 'Installed at ') + $instByTag[$t].path) } else { $tipParts += (T 'Será baixada ao jogar' 'Will be downloaded on play') }
+        $b.ToolTip = $tipParts -join ' · '
+        $b.Add_Checked({ if (-not $script:busy) { $script:larpVersion = $this.Tag; Update; State } })
+        [void]$larpWrap.Children.Add($b)
+    }
+    $script:busy = $false
+
+    $larpChg.Text = if ($script:larpFetching) { T 'buscando versões no GitHub…' 'fetching versions from GitHub…' }
+        elseif ($script:larpLatest) { (T 'mais recente: ' 'latest: ') + $script:larpLatest }
+        elseif ($script:larpOffline) { T 'offline · apenas instaladas' 'offline · installed only' }
+        else { '' }
+    $newestInst = Get-LarpNewestInstalled $script:larpInstalled
+    $instMsg = if ($newestInst) { (T 'Mais recente instalada: ' 'Newest installed: ') + $newestInst.tag + ' (' + $newestInst.path + '). ' } else { T 'Nenhuma versão instalada ainda (será baixada ao clicar em JOGAR). ' 'No version installed yet (will download when you press PLAY). ' }
+    $larpNote.Text = $instMsg + (T 'Pasta do Larp: ' 'Larp folder: ') + $script:larpRoot + (T ' (options.ini, controls.ini e game-dir.txt são mantidos ao atualizar).' ' (options.ini, controls.ini and game-dir.txt carry over on update).')
+    $larpOpen.IsEnabled = [bool](Test-Path -LiteralPath $script:larpRoot -PathType Container)
+}
+Refresh-LarpVersions
+
 foreach ($o in $options) {
     $inner = New-Object Windows.Controls.StackPanel
     $box = New-Card $inner
@@ -756,6 +903,7 @@ foreach ($o in $options) {
     }
     foreach ($c in $head, $wrap, $note) { [void]$inner.Children.Add($c) }
     [void]$ui.Body.Children.Add($box)
+    if ($o.id -eq 'engine') { [void]$ui.Body.Children.Add($larpBox) }
     $rows[$o.id] = @{ box = $box; note = $note; chg = $chg; buttons = @($buttons) }
 }
 
@@ -875,7 +1023,9 @@ function Start-NvidiaDownload {
 }
 function Copy-Diagnostic {
     $off = @($options | Where-Object { $now[$_.id] -ne (Def $_) } | ForEach-Object { "$($_.id)=$($now[$_.id])" })
-    $extra = @('panel choices off default: ' + $(if ($off) { $off -join ', ' } else { 'none' }), ('panel language: ' + $(if ($pt) { 'pt' } else { 'en' })))
+    $newestLarp = Get-LarpNewestInstalled $script:larpInstalled
+    $larpInfo = "engine=$($now.engine), version=$($script:larpVersion), installed=" + $(if ($newestLarp) { $newestLarp.tag } else { 'none' }) + ', root=' + (Mask $script:larpRoot)
+    $extra = @('panel choices off default: ' + $(if ($off) { $off -join ', ' } else { 'none' }), ('panel language: ' + $(if ($pt) { 'pt' } else { 'en' })), "larp: $larpInfo")
     [Windows.Clipboard]::SetText((Get-Diagnostic $extra))
     Notice (T 'Diagnóstico copiado. Cole na conversa com quem está ajudando.' 'Diagnostic copied. Paste it in the chat with whoever is helping.')
 }
@@ -956,7 +1106,12 @@ function Update-Strip($pr, $built) {
     Chip 'driver' $(if ($script:oldDriver) { 'warn' } else { 'ok' }) $(if ($script:oldDriver) { T 'Driver antigo' 'Old driver' } else { 'Driver' })
     Chip 'ram' $(if ($ramGb -ge 16) { 'ok' } else { 'warn' }) "$ramGb GB RAM"
     Chip 'folders' $(if ($pr -and $pr.folders) { 'bad' } else { 'ok' }) $(if ($pr -and $pr.folders) { T 'Pastas' 'Folders' } else { T 'Pastas ok' 'Folders ok' })
-    Chip 'build' $(if ($built) { 'ok' } else { 'bad' }) $(if ($built) { T 'Programa pronto' 'Built' } else { T 'Falta compilar' 'Not built' })
+    if ($now.engine -eq 'larp') {
+        $inst = Get-LarpNewestInstalled $script:larpInstalled
+        Chip 'build' $(if ($inst) { 'ok' } else { 'warn' }) $(if ($inst) { "Larp $($inst.tag)" } else { T 'Larp (baixar)' 'Larp (fetch)' })
+    } else {
+        Chip 'build' $(if ($built) { 'ok' } else { 'bad' }) $(if ($built) { T 'Programa pronto' 'Built' } else { T 'Falta compilar' 'Not built' })
+    }
 }
 # Free RAM before the game starts: the shared check of scripts/memcheck.ps1 (also used by setup.ps1), at most every 5 s.
 $script:ramAt = [datetime]::MinValue; $script:ramText = $null
@@ -969,6 +1124,19 @@ function Get-RamNote {
 # The first thing that stops the game or is worth saying, as @{ text; label; act; folders }, or $null. Only a missing exe or an unfit game or
 # title folder stops the PLAY button; the rest is said and a button offers the fix.
 function Get-Problem {
+    if ($now.engine -eq 'larp') {
+        $hasLarpGameDir = [bool](@($script:larpInstalled | Where-Object { Test-Path -LiteralPath (Join-Path $_.path 'game-dir.txt') -PathType Leaf }).Count -gt 0)
+        $gameF = $script:Folders | Where-Object { $_.kind -eq 'game' } | Select-Object -First 1
+        if (-not $hasLarpGameDir -and $gameF) {
+            $gc = Folder-Check $gameF (Folder-Value $gameF)
+            if (-not $gc.ok) { return @{ folders = $true; text = $gameF.label + ': ' + $gc.msg; label = (T 'Abrir a aba Pastas' 'Open the Folders tab'); act = { $ui.Tabs.Children[5].IsChecked = $true } } }
+        }
+        if (-not $script:osOk) { return @{ text = T 'Este programa precisa do Windows 11. Atualize o Windows.' 'This needs Windows 11. Update Windows.' } }
+        if (-not $script:rtx) { return @{ text = T 'Não achei uma placa NVIDIA RTX. Este programa só roda em placa RTX; se você tem uma, instale o driver da NVIDIA.' 'No NVIDIA RTX card found. This only runs on an RTX card; if you have one, install NVIDIA''s driver.'; label = (T 'Abrir a página de drivers da NVIDIA' 'Open NVIDIA''s driver page'); act = { Start-Process 'https://www.nvidia.com/drivers' } } }
+        if (-not (Running)) { $ram = Get-RamNote; if ($ram) { return @{ text = $ram } } }
+        if ($script:oldDriver) { return @{ text = T 'O driver da NVIDIA tem mais de um ano. Se der erro ou ficar lento, atualize.' 'The NVIDIA driver is over a year old. If you get errors or slowness, update it.'; label = (T 'Abrir a página de drivers da NVIDIA' 'Open NVIDIA''s driver page'); act = { Start-Process 'https://www.nvidia.com/drivers' } } }
+        return $null
+    }
     if (-not (Test-Path $runner)) {
         return @{ text = $(if ($prebuilt) { T 'Faltam arquivos do programa (target\release\victory.exe). O antivírus pode tê-lo removido: descompacte o zip de novo.' 'Program files are missing (target\release\victory.exe). An antivirus may have removed it: unzip the package again.' } else { T 'Falta compilar: cargo build --release --locked -p victory' 'Not built: cargo build --release --locked -p victory' }) }
     }
@@ -987,7 +1155,7 @@ function Get-Problem {
     $null
 }
 $script:fixAct = $null
-function Running { @(Get-Process victory -ErrorAction SilentlyContinue).Count -gt 0 }
+function Running { @(Get-Process victory, larp -ErrorAction SilentlyContinue).Count -gt 0 }
 $script:started = $null
 
 # --- a newer version: the branch this clone follows is asked of its remote once, in a job beside the window (git ls-remote).
@@ -1006,7 +1174,7 @@ $AskNewer = { param($r)
 $script:ask = if (-not $Shot -and (Test-Path "$root\.git") -and (Get-Command git -ErrorAction SilentlyContinue)) { Start-Job -ScriptBlock $AskNewer -ArgumentList $root }
 $script:newer = $null
 $script:updating = $null
-function Set-UpdateCard($title, $badge, $sub, $tip) {
+function Set-UpdateCard($title, $badge, $sub, $tip, $target = $null) {
     $root = New-Object Windows.Controls.StackPanel
     $top = New-Object Windows.Controls.DockPanel
     $top.LastChildFill = $true
@@ -1066,8 +1234,9 @@ function Set-UpdateCard($title, $badge, $sub, $tip) {
         $st.Margin = '14,4,0,0'
         [void]$root.Children.Add($st)
     }
-    $ui.Upd.Content = $root
-    $ui.Upd.ToolTip = if ($tip) { $tip } else { $null }
+    $btn = if ($target) { $target } else { $ui.Upd }
+    $btn.Content = $root
+    $btn.ToolTip = if ($tip) { $tip } else { $null }
 }
 Set-UpdateCard (T 'Atualização disponível' 'Update available') $null (T 'Clique para baixar e compilar' 'Click to pull and build') $null
 
@@ -1089,6 +1258,29 @@ $AskRelease = { param($pre)
 $preFile = Join-Path $root 'target\release\PREBUILT'
 $script:askRel = if ($Shot -and $env:VICTORY_PANEL_FAKE_REL) { $script:rel = @{ tag = $env:VICTORY_PANEL_FAKE_REL; note = 'Fake note for the picture.' }; $null }
     elseif (-not $Shot -and $prebuilt -and -not (Test-Path "$root\.git")) { Start-Job -ScriptBlock $AskRelease -ArgumentList $preFile }
+
+# --- Larp releases: fetched once in a background job beside the window (offline-safe; cached in larp-releases.json).
+$AskLarp = { param($larpScript)
+    $ErrorActionPreference = 'Stop'
+    try {
+        . $larpScript
+        $rels = @(Get-LarpReleases | ForEach-Object { @{ tag = [string]$_.tag; date = [string]$_.date; prerelease = [bool]$_.prerelease } })
+        @{ ok = $true; releases = $rels }
+    } catch {
+        @{ ok = $false; releases = @() }
+    }
+}
+$script:askLarp = if (-not $Shot) { $script:larpFetching = $true; Start-Job -ScriptBlock $AskLarp -ArgumentList (Join-Path $PSScriptRoot 'larp.ps1') } else { $null }
+if ($script:larpFetching -and -not $script:larpLatest) { Refresh-LarpVersions }
+function Start-LarpInstall([string]$tag) {
+    if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid Larp tag: $tag" }
+    if (Running) { $script:notice = @{ text = (T 'O jogo está aberto. Feche o jogo antes de instalar.' 'The game is running. Close it before installing.'); until = (Get-Date).AddSeconds(8) }; State; return }
+    $s = (Join-Path $PSScriptRoot 'larp.ps1') -replace "'", "''"
+    $doneMsg = (T 'Enter para fechar' 'Press Enter to close') -replace "'", "''"
+    $cmd = "try { & '$s' -Install '$tag' } catch { Write-Host `$_.Exception.Message -ForegroundColor Red }; Write-Host ''; Read-Host '$doneMsg' | Out-Null"
+    $script:larpInstallProc = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmd -WorkingDirectory $root -PassThru
+    Notice (T "Instalando Larp $tag numa janela..." "Installing Larp $tag in a window...")
+}
 function Start-ReleaseUpdate {
     if (Running) { $script:notice = @{ text = (T 'O jogo está aberto. Feche o jogo antes de atualizar.' 'The game is running. Close it before updating.'); until = (Get-Date).AddSeconds(8) }; State; return }
     # The updater runs from a copy in %TEMP%: it replaces this panel's own files, so it waits for the panel to close and reopens it.
@@ -1123,6 +1315,24 @@ function State {
         Remove-Job $script:askRel -Force
         $script:askRel = $null
     }
+    if ($script:askLarp -and $script:askLarp.State -ne 'Running') {
+        $lres = @(Receive-Job $script:askLarp -ErrorAction SilentlyContinue | Where-Object { $_ -is [hashtable] })[-1]
+        Remove-Job $script:askLarp -Force
+        $script:askLarp = $null
+        $script:larpFetching = $false
+        if ($lres -and $lres.ok -and @($lres.releases).Count -gt 0) {
+            $script:larpOffline = $false
+            $script:larpReleases = @($lres.releases | ForEach-Object { @{ tag = [string]$_.tag; date = [string]$_.date; prerelease = [bool]$_.prerelease } })
+            if (-not $Shot) {
+                try { ConvertTo-Json -InputObject @($script:larpReleases) | Set-Content -LiteralPath $script:larpCacheFile -Encoding UTF8 } catch { }
+            }
+        } else {
+            $script:larpOffline = $true
+        }
+        Update-LarpLatest
+        Refresh-LarpVersions
+        Update
+    }
     if ($script:rel) {
         $cleanNote = if ($script:rel.note) { ($script:rel.note -replace '^(Changes|What''s new|Novidades):\s*', '').Trim() } else { '' }
         $shortNote = if ($cleanNote.Length -gt 120) { $cleanNote.Substring(0, 117).TrimEnd() + '...' } else { $cleanNote }
@@ -1130,30 +1340,71 @@ function State {
         Set-UpdateCard (T 'Nova versão' 'New version') $script:rel.tag $sub $cleanNote
     }
     $updating = $script:updating -and -not $script:updating.HasExited
+    $larpInstalling = $script:larpInstallProc -and -not $script:larpInstallProc.HasExited
+    if ($script:larpInstallProc -and $script:larpInstallProc.HasExited) {
+        $script:larpInstallProc = $null
+        $script:larpInstalled = @(Get-LarpInstalled $script:larpRoot)
+        Refresh-LarpVersions
+        Update
+    }
     $run = Running
     if ($script:started -and $script:started.HasExited -and -not $run) {
         $script:failed = if ($script:started.ExitCode) { $script:started.ExitCode } else { $null }
         $script:started = $null
+        if ($now.engine -eq 'larp') {
+            $script:larpInstalled = @(Get-LarpInstalled $script:larpRoot)
+            Refresh-LarpVersions
+            Update
+        }
         if ($win.WindowState -eq 'Minimized') { $win.WindowState = 'Normal'; [void]$win.Activate() }
+    }
+    $newestLarp = Get-LarpNewestInstalled $script:larpInstalled
+    $script:larpNewer = if ($newestLarp -and (Test-LarpUpdateAvailable -InstalledTag $newestLarp.tag -LatestTag $script:larpLatest)) { $script:larpLatest } else { $null }
+    if ($script:larpNewer) {
+        $cardKey = "$($script:larpNewer)|$($newestLarp.tag)"
+        if ($script:larpCardKey -ne $cardKey) {
+            $script:larpCardKey = $cardKey
+            Set-UpdateCard (T "Larp $($script:larpNewer) disponível" "Larp $($script:larpNewer) available") (T 'Instalar' 'Install') (T "Instalada: $($newestLarp.tag) · Clique para instalar" "Installed: $($newestLarp.tag) · Click to install") $null $ui.UpdLarp
+        }
     }
     $script:sdk = Find-Sdk
     $built = Test-Path $runner
     $pr = Get-Problem
     $script:fixAct = if ($pr) { $pr.act }
     $ui.Upd.Visibility = if (($script:newer -or $script:rel) -and -not $run -and -not $script:started) { 'Visible' } else { 'Collapsed' }
+    $ui.UpdLarp.Visibility = if ($script:larpNewer -and -not $run -and -not $script:started -and -not $larpInstalling) { 'Visible' } else { 'Collapsed' }
     $ui.Fix.Visibility = if ($pr -and $pr.label -and -not $run -and -not $script:started) { 'Visible' } else { 'Collapsed' }
     if ($pr -and $pr.label) { $ui.Fix.Content = $pr.label }
-    $ui.Go.IsEnabled = $built -and -not $run -and -not $script:started -and -not $updating
+    $ready = if ($now.engine -eq 'larp') { $true } else { $built }
+    $ui.Go.IsEnabled = $ready -and -not $run -and -not $script:started -and -not $updating -and -not $larpInstalling
     $ui.Go.Content = if ($run -or $script:started) { T 'JOGO ABERTO' 'RUNNING' } elseif ($pr -and $pr.folders) { T 'ACERTAR PASTAS' 'FIX FOLDERS' } else { T 'JOGAR' 'PLAY' }
     $amber = $true
     $ui.Status.Text = if ($script:notice -and (Get-Date) -lt $script:notice.until) { $script:notice.text }
         elseif ($pr) { $pr.text }
         elseif ($script:failed) { T "O jogo fechou (código $($script:failed)). Se ele caiu, abra a aba Pastas e aperte Copiar diagnóstico." "The game closed (code $($script:failed)). If it crashed, open the Folders tab and press Copy diagnostic." }
+        elseif ($now.engine -eq 'larp') {
+            $amber = $false
+            if ($larpInstalling) { T 'Instalando Larp numa janela...' 'Installing Larp in a window...' }
+            elseif ($newestLarp) { (T 'Larp instalado: ' 'Larp installed: ') + $newestLarp.tag }
+            else { T 'Larp será baixado ao clicar em JOGAR.' 'Larp will be downloaded when you press PLAY.' }
+        }
         else { $amber = $false; (T 'Versão de ' 'Built ') + (Get-Item $runner).LastWriteTime.ToString('g') }
     Update-Strip $pr $built
     $ui.Status.Foreground = Brush $(if ($amber) { '#FFB067' } else { '#A89FC0' })
 }
 function Start-Game {
+    if ($now.engine -eq 'larp') {
+        Save
+        $pr = Get-Problem
+        if ($pr -and $pr.folders) { $script:failed = $null; $ui.Tabs.Children[5].IsChecked = $true; State; return }
+        $larpArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + (Join-Path $PSScriptRoot 'larp.ps1') + '"'), '-Play', '-Version', $script:larpVersion)
+        if ($now.console -eq 'series-s') { $larpArgs += '-SeriesS' }
+        $script:failed = $null
+        $script:started = Start-Process powershell.exe -ArgumentList $larpArgs -WorkingDirectory $root -PassThru
+        $win.WindowState = 'Minimized'
+        State
+        return
+    }
     Save
     Write-Controls
     $pr = Get-Problem
@@ -1168,19 +1419,25 @@ function Start-Game {
     # The game's messages go to a file the player can send; the log window, when asked for, follows that file.
     [void](New-Item -ItemType Directory -Force (Split-Path $script:RunLog))
     $lines += 'set "VICTORY_LOG_FILE=' + $script:RunLog + '"'
-    if ($now.log -ne '1') { $lines += 'set "VICTORY_LOG_WINDOW=0"' }
+    $lines += 'set "VICTORY_LOG_WINDOW=' + $now.log + '"'
     $lines += 'call "' + "$root\Play-VIctory.cmd" + '"'
     $lines += 'exit /b %errorlevel%'
     $script:failed = $null
     $launch = Join-Path $home_ 'panel-launch.cmd'
     [IO.File]::WriteAllText($launch, (($lines -join [Environment]::NewLine) + [Environment]::NewLine), (New-Object Text.UTF8Encoding $false))
-    $style = if ($now.log -eq '1') { 'Normal' } else { 'Minimized' }
-    $script:started = Start-Process cmd.exe -ArgumentList '/c', ('"' + $launch + '"') -WorkingDirectory $root -WindowStyle $style -PassThru
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = $env:ComSpec
+    $start.Arguments = '/d /c ""' + $launch + '""'
+    $start.WorkingDirectory = $root
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $script:started = [System.Diagnostics.Process]::Start($start)
     $win.WindowState = 'Minimized'
     State
 }
 $ui.Go.Add_Click({ try { Start-Game } catch { $ui.Status.Text = "$_" } })
 $ui.Upd.Add_Click({ try { Start-Update } catch { $ui.Status.Text = "$_" } })
+$ui.UpdLarp.Add_Click({ try { if ($script:larpNewer) { Start-LarpInstall $script:larpNewer } } catch { $ui.Status.Text = "$_" } })
 $ui.Fix.Add_Click({ try { if ($script:fixAct) { & $script:fixAct }; State } catch { $ui.Status.Text = "$_" } })
 $ui.Min.Add_Click({ $win.WindowState = 'Minimized' })
 $ui.Close.Add_Click({ $win.Close() })

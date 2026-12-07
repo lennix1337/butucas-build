@@ -216,9 +216,12 @@ One title pipeline, from creation to a draw.
 3. `make::early`: if the pipeline is an opening-scene producer or the last run's early list has its key
    (`library::wanted_early`), it is queued at EARLY (REQUESTED for scene producers) with its previous first-use time. Slow
    ones (`library::slow`) go to the `slow` list. Order within a list: frame of last first use, compute before others,
-   then time (`early_key`, `insert_early`); unknown last. Pipelines left out (`left_out`) are never queued.
+   then time (`early_key`, `insert_early`); unknown last. Pipelines left out (`left_out`) are never queued. This includes
+   the structure builder's stages unless `VICTORY_BVH_BUILDER=1` or `VICTORY_RT_NATIVE=1`. Recording still collects the
+   builder's size queries; dispatch still applies the builder's all-or-none check.
 4. The title binds the pipeline in a list. `list/thin.rs` calls `ask_ahead` -> `make::bound_ahead` (only with
-   `VICTORY_THIN_PIPELINE_AHEAD=1`, only if workers run, and stops at half the backlog limit): queue at EARLY, never a request.
+   `VICTORY_THIN_PIPELINE_AHEAD=1`, only if workers run, and stops at half the backlog limit): queue eligible pipelines
+   at EARLY, never a request.
 5. A draw or dispatch is translated by a list thread: `draw.rs::prepare_inner` / `dispatch` -> `pipeline::host_pipeline` ->
    `make::ready`. Left out: counted in `LEFT_OUT`, returns None. First ask: `library::note_used` (so the next run starts it early).
 6. `ready` -> `start(p, REQUESTED)`: the pipeline goes to one of three request lists, in this priority when popped
@@ -241,7 +244,9 @@ One title pipeline, from creation to a draw.
       store (or `LATER`). Pipelines with static samplers skip the library (`with_static_samplers`) because the driver's
       places for static samplers differ between processes. E_OUTOFMEMORY from the driver is retried 3 times, 150 ms apart.
 9. Meanwhile the draw's thread, still in `ready`, runs `make::wait` if the pipeline is not made: it takes the budget that applies
-   (compute with `COMPUTE_WAIT`: `wait_for_worker`, up to 10 s, outside any budget; screen passes: `screen_budget` 10 s; with
+   (compute with `COMPUTE_WAIT`: `wait_for_worker`, up to 10 s, outside any budget; confirmed first-scene passes with
+   `SCENE_PIPELINE_WAIT=1`: a separate 10 s deadline shared by those passes in a frame, rather than a reservation
+   by the first screen waiter; other screen passes: `screen_budget` 10 s; with
    `VICTORY_COMPUTE_WAIT_MS` its own; else `wait_budget` 500 ms a frame shared by all threads, or `cold_budget` for a pipeline
    not known to be cheap) and waits on `DONE`. Shared graphics waits normally use one deadline from the frame's
    first wait: a waiting thread cannot reserve the time away from another, and time between waits counts too.
@@ -253,7 +258,8 @@ One title pipeline, from creation to a draw.
    empty budget, calls `note_starved` (boost for 3 s).
 10. Past the budget `ready` returns None: `prepare_inner` returns false and the draw is dropped for this frame (counted in
     `DROPPED`, the frame line says "dropped N without a host pipeline (M being made)"). The next draw of it finds the pipeline if
-    it is made. A dropped dispatch may never be redone (the title runs some compute passes once).
+    it is made. A dropped dispatch or first-scene draw may never be redone. Dedicated scene waits still end after
+    the 10 s deadline or worker failure, so a sufficiently cold pipeline can still leave the table unwritten.
 11. Once made: `draw.rs::bind` sets the root signature and pipeline state and fills each stage's bindings from `Stage` (see 03);
     meshes go through `dispatch_mesh`.
 12. When the workers drain (`make::drained`): the line "host pipelines all made" (if a batch of 10 or more) and
@@ -340,6 +346,7 @@ Pipeline making and waiting (`pipeline/make.rs`, `pipeline.rs`):
 | `VICTORY_PIPELINE_WORKERS` | unset (2/3 of processors, 2 to 16) | number of workers | once |
 | `VICTORY_PHASE_WAIT` | unset (off) | the title is held at its render phase builder until no host pipeline is queued, 120 s at most (`title_races.rs`; needs the title facts `races.*`) | once |
 | `VICTORY_PIPELINE_WAIT_MS` | unset (500) | per-frame budget a draw may wait for a pipeline; 0 = never wait | once |
+| `VICTORY_SCENE_PIPELINE_WAIT` | 1 | confirmed first-scene and decoration producers wait on their workers within a separate, shared 10 s scene deadline; 0 uses screen/graphics wait rules | asked_for! |
 | `VICTORY_SCREEN_WAIT_MS` | unset (10000) | same for passes over the screen; 0 = like the others, and no screen workers | once |
 | `VICTORY_COMPUTE_WAIT_MS` | unset (0, off) | own budget for compute pipelines, capped 10 s | once |
 | `VICTORY_PIPELINE_COMPUTE_WAIT` | 1 (also in play.rs) | a dispatch waits for its compute pipeline up to 10 s whatever the budget | asked_for! |
@@ -425,7 +432,7 @@ Translation (victory-shader; all baked into the cache key; none live):
 | `VICTORY_PORT_CBV`, `VICTORY_NATIVE_DRAW`, `VICTORY_BVH_FAST_MEM`, `VICTORY_BVH_FENCES`, `VICTORY_BVH_BOUNDS` | unset (FAST_MEM=1 only with the builder) | constants as raw bytes, index tables, builder memory forms |
 | `VICTORY_SHADER_LOOP_LIMIT` | unset | diagnostics only: lower the translated loop limit (2^20 default) |
 | `VICTORY_LOOP_LANE_EXIT` | unset | `1`: a compute loop closed by an unconditional jump leaves, through the hang guard's exit, when no lane of the host wave has its EXEC bit at the back edge (c4183d3c spun 4,096 passes: 0.46 ms); `2` without the proof about the loop's ways out; replay only so far (findings 3/12) |
-| `VICTORY_COUNTED_LOOPS` | unset | `1`: a loop that counts to a literal (`emit/counted.rs`) has no hang guard; three BRDF-integration pixel programs count 256 and 512 passes and were left after 128; stats counter `translator.counted_loops`; not run in the game |
+| `VICTORY_COUNTED_LOOPS` | unset (on), `0` disables | a scalar loop proven to terminate at a literal bound within 4,096 passes (`emit/counted.rs`) keeps its own exit instead of the 128-pass pixel guard; three BRDF/LUT integrators are known to take 256/512 passes. Dynamic or excessive loops retain the guard. Shader cache changes; unit-tested only, not run in the game after this default change |
 | `VICTORY_SELF_MUL` | unset | `1`: no zero guard on a legacy multiply of a source by itself (exact for every input); counter `translator.self_muls`; replay of two captures: same picture, -0.11 ms, under the noise |
 | `VICTORY_HOST_WAVE`, `VICTORY_VIEW_LIMIT`, `VICTORY_INDEX_TABLES` | unset | for `victory translate`: translate as for another host |
 | `VICTORY_DXIL`, `VICTORY_PC_DXC` | unset | path to `dxil.dll` for the validator; dxc for tests |

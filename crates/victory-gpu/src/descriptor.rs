@@ -217,10 +217,12 @@ pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
 }
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
-/// so `Heap::drop` cannot free the heap concurrently.
+/// is in a shader-visible heap. A placed view's explicit create forces its
+/// slot to be made again even when the same address and shape were used by
+/// an earlier resource. Keeps `SHADER_HEAPS` locked for the duration so
+/// `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
-fn mirror(handle: u64) {
+fn mirror(handle: u64, placed_created: bool) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -242,7 +244,11 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                if placed_created {
+                    host.remake(index, handle);
+                } else {
+                    host.mirror(index, handle, false);
+                }
             }
         }
     }
@@ -1564,9 +1570,10 @@ const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
 /// A view of placed memory without its address: whether it is unordered
-/// access, the resource description, and the view's words but the two that
-/// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
+/// access, whether its address is a mip handle (`crate::mips::HANDLE`), the
+/// resource description, and the view's words but the two that hold the
+/// address (10 and 11).
+type Shape = (bool, bool, [u32; 14], [u32; 14]);
 
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
@@ -1617,15 +1624,16 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// A placed view's shape and its address.
+/// A placed view's shape and its address (with `mips::HANDLE` stripped when
+/// `is_handle` is set so mip handles inline alongside title addresses).
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
-    (
-        (unordered, *resource, rest),
-        u64::from(desc[10]) | u64::from(desc[11]) << 32,
-    )
+    let raw = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let is_handle = crate::mips::is_handle(raw);
+    let address = if is_handle { raw & !crate::mips::HANDLE } else { raw };
+    ((unordered, is_handle, *resource, rest), address)
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -1653,8 +1661,9 @@ impl Views {
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        let low = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+        let &(unordered, is_handle, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        let address = if is_handle { low | crate::mips::HANDLE } else { low };
         let mut desc = [0u32; 16];
         desc[..10].copy_from_slice(&rest[..10]);
         (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -1872,19 +1881,42 @@ pub(crate) fn texture_made(resource: usize) {
 /// The slot at `handle` was written with a view of texture `resource`,
 /// which has no host copy: it waits for one.
 #[cfg(windows)]
-fn wait_for(resource: usize, handle: u64) {
-    /// A texture with more slots waiting than this is in use for all we
-    /// know (its views are being copied about): its host copy is made.
+fn remember_waiting(waiting: &mut std::collections::BTreeMap<usize, Vec<u64>>, resource: usize, handle: u64) -> usize {
+    let slots = waiting.entry(resource).or_default();
+    if !slots.contains(&handle) {
+        slots.push(handle);
+    }
+    slots.len()
+}
+
+#[cfg(all(test, windows))]
+mod lazy_waiting_recovery_tests {
+    use super::remember_waiting;
+
+    #[test]
+    fn failed_draw_registration_remembers_each_slot_once_for_later_creation() {
+        let mut waiting = std::collections::BTreeMap::new();
+        let texture = 0x100_001usize;
+        assert_eq!(remember_waiting(&mut waiting, texture, 0x200_000), 1);
+        assert_eq!(remember_waiting(&mut waiting, texture, 0x200_000), 1);
+        assert_eq!(remember_waiting(&mut waiting, texture, 0x200_020), 2);
+        assert_eq!(remember_waiting(&mut waiting, texture + 1, 0x200_000), 1);
+        assert_eq!(waiting.remove(&texture), Some(vec![0x200_000, 0x200_020]));
+        assert_eq!(waiting.get(&(texture + 1)), Some(&vec![0x200_000]));
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_inner(resource: usize, handle: u64, eager: bool) {
+    // Ordinary waiting slots retain the existing eager threshold. A draw
+    // whose host allocation just failed must NOT try that allocation again
+    // from this registration: it waits for a separate successful creation.
     const MOST: usize = 64;
     let many = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        let slots = waiting.entry(resource).or_default();
-        if !slots.contains(&handle) {
-            slots.push(handle);
-        }
-        slots.len() > MOST
+        remember_waiting(&mut waiting, resource, handle) > MOST
     };
-    if many {
+    if eager && many {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
@@ -1892,6 +1924,19 @@ fn wait_for(resource: usize, handle: u64) {
         // may have been taken by `make_waiting` before this slot was noted.
         texture_made(resource);
     }
+}
+
+#[cfg(windows)]
+fn wait_for(resource: usize, handle: u64) {
+    wait_for_inner(resource, handle, true);
+}
+
+/// A draw tried a host view before the host could allocate its texture.
+/// Remember the slot, but never force another allocation on this path.
+/// `texture_made` will announce the next successful creation.
+#[cfg(windows)]
+fn wait_after_failed_draw(resource: usize, handle: u64) {
+    wait_for_inner(resource, handle, false);
 }
 
 /// Makes the host slots that waited for a texture's host copy, for the
@@ -1926,7 +1971,7 @@ pub(crate) fn make_waiting() {
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                host.mirror_texture_created(index, handle);
             }
         }
     }
@@ -1945,6 +1990,11 @@ fn record(handle: u64, view: View) {
         View::Constant(address, size) if crate::draw::native::on() => Some((address, size)),
         _ => None,
     };
+    // Placed views have no resource identity in their record: when the
+    // title explicitly creates another at the same address and shape, the
+    // identical key may otherwise leave the previous host resource bound.
+    #[cfg(windows)]
+    let placed_created = matches!(view, View::Placed(..));
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
@@ -1955,7 +2005,7 @@ fn record(handle: u64, view: View) {
         unsafe { ((handle + 12) as *mut [u32; 5]).write_unaligned(words) };
     }
     #[cfg(windows)]
-    mirror(handle);
+    mirror(handle, placed_created);
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -2136,7 +2186,7 @@ fn clear_record(handle: u64) {
     // `record`).
     unsafe { (handle as *mut [u32; 3]).write_unaligned([0; 3]) };
     #[cfg(windows)]
-    mirror(handle);
+    mirror(handle, false);
 }
 
 /// Device method.
@@ -2309,7 +2359,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe { copy_slots(count, dst, src, step) };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+            mirror(dst + i * step, false);
         }
     }
 }
@@ -2877,7 +2927,7 @@ mod tests {
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.2 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2908,6 +2958,29 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// Mip-handle views (`mips::HANDLE`, bit 62) must inline as `PLACED`
+    /// records rather than entering `Views::ownerless`, where FIFO eviction
+    /// after ~1M views would make persistent texture/resolve slots go stale.
+    #[test]
+    fn mip_handle_views_inline_without_ownerless_eviction() {
+        if !inline() {
+            return;
+        }
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        let resource: [u32; 14] = std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x61a0_0000 + k as u32 });
+        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x82b0_0000 + k as u32);
+        let mine = |v: &View| matches!(v, View::Placed(_, r, _) if *r == resource);
+        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
+        for n in 0..1_000u64 {
+            let handle = crate::mips::HANDLE | (1u64 << 24) | (0x10_0000 + n);
+            (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
+            write_mip_view(at, View::Placed(false, resource, desc));
+            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        }
+        assert_eq!(entries(), 0, "mip-handle views must inline, not enter ownerless table");
     }
 
     /// A released resource's views go stale; the same view of a new

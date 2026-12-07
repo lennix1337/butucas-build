@@ -9,6 +9,21 @@ if not "%~1"=="" if /i not "%~1"=="pareto-residency" if not defined diag (
 )
 rem local.cmd (not in Git): this PC's own paths, for example: if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=D:\somewhere"
 if exist "%~dp0local.cmd" call "%~dp0local.cmd"
+if not defined VICTORY_DATA_DIR if exist "%~dp0target\release\PREBUILT" set "VICTORY_DATA_DIR=%LOCALAPPDATA%\victory\data"
+if not defined VICTORY_DATA_DIR set "VICTORY_DATA_DIR=D:\VIctory-data\data"
+rem Keep one writer for this session, including preload and preflight.
+set "run_log=%VICTORY_LOG_FILE%"
+if not defined run_log set "run_log=%VICTORY_DATA_DIR%\last-play.log"
+if defined diag set "run_log=%VICTORY_DATA_DIR%\last-diag.log"
+if "%VICTORY_PRELOAD_ONLY%"=="1" set "run_log=%VICTORY_DATA_DIR%\last-preload.log"
+for %%i in ("%run_log%") do if not exist "%%~dpi." mkdir "%%~dpi."
+> "%run_log%" echo VIctory launcher started. || exit /b 2
+if "%VICTORY_LOG_WINDOW%"=="1" start "VIctory log" powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\tail-log.ps1" -Path "%run_log%"
+set "VICTORY_LOG_FILE="
+call :play >> "%run_log%" 2>&1
+exit /b %errorlevel%
+
+:play
 if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0game"
 set "game_exe=%VICTORY_GAME_DIR%\game_scarlett_master.exe"
 if not exist "%game_exe%" set "game_exe=%VICTORY_GAME_DIR%\gta6.exe"
@@ -36,14 +51,14 @@ if not exist "%~dp0apps\victory\play-defaults.txt" (
   exit /b 2
 )
 for /f "usebackq eol=# tokens=1* delims==" %%a in ("%~dp0apps\victory\play-defaults.txt") do if not defined %%a set "%%a=%%b"
+if not defined VICTORY_CACHE_DIR if exist "%~dp0target\release\PREBUILT" set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\victory\cache"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=D:\VIctory-data\cache-pareto"
-if not defined VICTORY_DATA_DIR set "VICTORY_DATA_DIR=D:\VIctory-data\data"
-rem Without the title folder the world never loads: every read of a compressed texture fails, and the title's own watchdog ends the run.
-set "title_dir=%VICTORY_TITLE_DIR%"
-if not defined title_dir set "title_dir=%VICTORY_DATA_DIR%\title"
-if not exist "%title_dir%\bcpack-tables.bin" (
-  echo No title folder at "%title_dir%": see "Playing" in README.md. 1>&2
-  exit /b 2
+rem Optional local override; the executable contains both compatibility inputs by default.
+if not defined VICTORY_TITLE_DIR for %%d in ("%VICTORY_DATA_DIR%\title" "%VICTORY_GAME_DIR%\title" "%VICTORY_GAME_DIR%") do if not defined VICTORY_TITLE_DIR if exist "%%~d\title.toml" if not exist "%%~d\title.toml\" if exist "%%~d\bcpack-tables.bin" if not exist "%%~d\bcpack-tables.bin\" set "VICTORY_TITLE_DIR=%%~d"
+if not defined VICTORY_TITLE_DIR set "VICTORY_TITLE_DIR=%VICTORY_DATA_DIR%\title"
+if exist "%~dp0target\release\PREBUILT" (
+  "%runner%" check-title "%VICTORY_TITLE_DIR%" "%game_exe%"
+  if errorlevel 1 exit /b 2
 )
 rem The builder's memory switches only with the builder: with it off they cost the frame 7 ms (bis-bvhoff 40.0 ms against 47.0, RT off).
 if "%VICTORY_BVH_BUILDER%"=="1" if not defined VICTORY_BVH_ONE_ARENA set "VICTORY_BVH_ONE_ARENA=1"
@@ -69,12 +84,7 @@ if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 rem VICTORY_PRELOAD_ONLY=1: translate every shader and build the known pipelines with this start's
 rem settings (they are part of the translations' key), then stop without starting the game.
 rem capture.sh does it before a run whose exe or switches were not preloaded yet.
-if "%VICTORY_PRELOAD_ONLY%"=="1" (
-  rem the output goes to a file; a window of its own shows it as it comes (VICTORY_LOG_WINDOW=0: none)
-  if not "%VICTORY_LOG_WINDOW%"=="0" start "VIctory log" powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\tail-log.ps1" -Path "%VICTORY_DATA_DIR%\last-preload.log"
-  "%runner%" preload "%VICTORY_GAME_DIR%" > "%VICTORY_DATA_DIR%\last-preload.log" 2>&1
-  exit /b
-)
+if "%VICTORY_PRELOAD_ONLY%"=="1" goto preload_only
 rem A start whose translator, switches, driver or exe path were not preloaded yet preloads first, in this window, and
 rem then starts the game (victory preload --if-needed; the key is in the cache's pipelines\preloaded.txt). A cold start
 rem after a translator change made its pipelines while it loaded, and the title's own hang watchdog ended it 59 s in
@@ -91,18 +101,9 @@ rem working sets trimmed, the modified list written, the low-priority standby pu
 rem an elevated shell). A run that started right after a preload paged hard (base-a-1128-1329, p95 60.5 ms).
 rem VICTORY_CLEAN_MEMORY=0 leaves memory alone.
 if not "%VICTORY_CLEAN_MEMORY%"=="0" powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\clean-memory.ps1" -Runner "%runner%"
-if defined diag (
-  echo Log: %VICTORY_DATA_DIR%\last-diag.log
-  if not "%VICTORY_LOG_WINDOW%"=="0" start "VIctory log" powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\tail-log.ps1" -Path "%VICTORY_DATA_DIR%\last-diag.log"
-  "%runner%" run "%game_exe%" --console %VICTORY_CONSOLE% --execute 2> "%VICTORY_DATA_DIR%\last-diag.log"
-) else (
-  if defined VICTORY_LOG_FILE (
-    if not "%VICTORY_LOG_WINDOW%"=="0" start "VIctory log" powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\tail-log.ps1" -Path "%VICTORY_LOG_FILE%"
-    rem (read before this block ran; the game would open the file this shell already writes, be refused 20 times and say so)
-    set "VICTORY_LOG_FILE="
-    "%runner%" run "%game_exe%" --console %VICTORY_CONSOLE% --execute 2> "%VICTORY_LOG_FILE%"
-  ) else (
-    "%runner%" run "%game_exe%" --console %VICTORY_CONSOLE% --execute
-  )
-)
+"%runner%" run "%game_exe%" --console %VICTORY_CONSOLE% --execute
+exit /b %errorlevel%
+
+:preload_only
+"%runner%" preload "%VICTORY_GAME_DIR%"
 exit /b %errorlevel%

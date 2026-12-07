@@ -104,7 +104,7 @@ jobs:
 
           **Começar:** descompacte e dê dois cliques em `COMECE-AQUI.cmd`. Ele abre o launcher; é por ele que você joga depois.
 
-          No game, and no NVIDIA file, is in this zip. Read [LEGAL.md](https://github.com/${{ github.repository }}/blob/main/LEGAL.md). Not affiliated with any publisher, console or graphics card maker.
+          The two approved compatibility inputs are embedded; no separate title folder is required. No playable game or NVIDIA file is in this zip. Read [LEGAL.md](https://github.com/${{ github.repository }}/blob/main/LEGAL.md). Not affiliated with any publisher, console or graphics card maker.
 
           More: [README](https://github.com/${{ github.repository }}#readme). SHA-256 is in the `.sha256` file.
           EOF

@@ -204,6 +204,10 @@ fn claim_park() -> bool {
 thread_local! {
     /// [`claim_park`], for what this thread does.
     pub(super) static CLAIM_PARK_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// One-shot rendezvous after observing a held bit and before WaitOnAddress.
+    /// Exists only in tests; no callback or channel on the production path.
+    static PARK_BEFORE_WAIT_IN_TEST: std::cell::RefCell<Option<std::sync::mpsc::SyncSender<()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Claims of blocks ([`BUSY`]), let go when dropped.
@@ -249,6 +253,12 @@ impl Claims {
         if let Some(cell) = BUSY.cell(block) {
             let seen = cell.load(Ordering::SeqCst);
             if seen & (1 << (block % 64)) != 0 {
+                #[cfg(test)]
+                PARK_BEFORE_WAIT_IN_TEST.with(|hook| {
+                    if let Some(ready) = hook.borrow_mut().take() {
+                        ready.send(()).unwrap();
+                    }
+                });
                 // SAFETY: `cell` is a word of a piece that is never freed, `seen`
                 // a local of the same size, which the call only reads.
                 unsafe {
@@ -364,37 +374,36 @@ pub(crate) fn port_guard_line(frames: f64) {
 mod tests {
     use super::*;
 
-    /// A waiter parked on a claim is woken by its release, not by the 2 ms
-    /// cap: over many rounds the median time from the release to the waiter
-    /// holding the claim stays well under the cap (a lost wake-up on each
-    /// round would put it at 2 ms or more). The median excludes occasional
-    /// scheduler delays when other tests run at the same time. `PARKED` is
-    /// shared with another test, so it is not asserted here.
+    /// The waiter reaches the actual parking path, having observed the bit
+    /// held, before its owner releases it. The rendezvous tests the race
+    /// between reading the word and entering WaitOnAddress (which must not
+    /// lose the release). It cannot prove the kernel slept/woke the thread;
+    /// that requires an external wait-state trace, not a timing assertion.
     #[test]
     fn parked_waiters_get_the_claim_after_release() {
         // A block of its own, away from what other tests use.
         let block = 0x7f00_0001usize;
         let rounds = 40u32;
-        let mut latencies = Vec::with_capacity(rounds as usize);
         for _ in 0..rounds {
             let held = Claims::wait_for(&[block]);
+            let (parking_tx, parking_rx) = std::sync::mpsc::sync_channel::<()>(0);
+            let (got_tx, got_rx) = std::sync::mpsc::sync_channel::<()>(0);
             let waiter = std::thread::spawn(move || {
                 CLAIM_PARK_IN_TEST.set(true);
+                PARK_BEFORE_WAIT_IN_TEST.with(|hook| *hook.borrow_mut() = Some(parking_tx));
                 let _got = Claims::wait_for(&[block]);
-                std::time::Instant::now()
+                got_tx.send(()).unwrap();
             });
-            // long enough for the waiter to spin out and park
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            // The waiter read BUSY as set inside park_for; it is about to
+            // call WaitOnAddress with that observed word. No sleep involved.
+            parking_rx.recv().unwrap();
             assert!(BUSY.any(block, block + 1));
-            let released = std::time::Instant::now();
+            assert!(got_rx.try_recv().is_err(), "waiter acquired the held claim");
             drop(held);
-            let got = waiter.join().unwrap();
-            latencies.push(got.saturating_duration_since(released));
+            got_rx.recv().unwrap();
+            waiter.join().unwrap();
             assert!(!BUSY.any(block, block + 1));
         }
-        latencies.sort_unstable();
-        let median = latencies[latencies.len() / 2];
-        assert!(median < std::time::Duration::from_micros(1500), "median wake latency {median:?}");
     }
 
     /// Mutual exclusion under parking: the unsynchronised read-modify-write

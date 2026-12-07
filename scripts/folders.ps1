@@ -37,8 +37,8 @@ function Local-Set([string]$name, [string]$value) {
 $script:Folders = @(
     @{ key = 'VICTORY_GAME_DIR'; kind = 'game'; label = (T 'Pasta do jogo' 'Game folder')
        what = (T 'A pasta da SUA cópia do jogo, a que tem o executável dele.' 'The folder of YOUR own copy of the game, the one with its executable.') }
-    @{ key = 'VICTORY_TITLE_DIR'; kind = 'title'; label = (T 'Pasta do título' 'Title folder')
-       what = (T 'Uma pasta com os arquivos title.toml e bcpack-tables.bin, feita a partir da sua cópia. Este projeto não a fornece nem ajuda a conseguir.' 'A folder with the files title.toml and bcpack-tables.bin, made from your own copy. This project does not provide it or help get it.') }
+    @{ key = 'VICTORY_TITLE_DIR'; kind = 'title'; label = (T 'Dados de compatibilidade (opcional)' 'Compatibility data (optional)')
+       what = (T 'Os dados padrão já estão incorporados. Uma pasta local com ambos os arquivos pode substituí-los.' 'Default data is embedded. A local folder containing both files may override it.') }
     @{ key = 'VICTORY_DATA_DIR'; kind = 'data'; label = (T 'Pasta de dados' 'Data folder')
        what = (T 'Onde ficam os seus saves e os dados do jogo.' 'Where your saves and the game''s data go.') }
     @{ key = 'VICTORY_CACHE_DIR'; kind = 'cache'; label = (T 'Pasta de cache' 'Cache folder')
@@ -46,13 +46,24 @@ $script:Folders = @(
 )
 
 function Game-There([string]$d) { [bool]($d -and ((Test-Path -LiteralPath "$d\game_scarlett_master.exe") -or (Test-Path -LiteralPath "$d\gta6.exe"))) }
+function Title-There([string]$d) {
+    [bool]($d -and (Test-Path -LiteralPath (Join-Path $d 'title.toml') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $d 'bcpack-tables.bin') -PathType Leaf))
+}
 
 # Where a folder points when nothing is set. A release package keeps data and cache under the player's profile; a
 # source checkout keeps the launcher's own default (Play-VIctory.cmd).
 function Folder-Default([hashtable]$f) {
     $prebuilt = Test-Path (Join-Path $root 'target\release\PREBUILT')
     switch ($f.kind) {
-        'title' { $d = Local-Get 'VICTORY_DATA_DIR'; if (-not $d) { $d = if ($prebuilt) { Join-Path $script:VHome 'data' } else { 'D:\VIctory-data\data' } }; return (Join-Path $d 'title') }
+        'title' {
+            $d = Local-Get 'VICTORY_DATA_DIR'; if (-not $d) { $d = if ($prebuilt) { Join-Path $script:VHome 'data' } else { 'D:\VIctory-data\data' } }
+            $default = Join-Path $d 'title'
+            $game = Local-Get 'VICTORY_GAME_DIR'
+            foreach ($candidate in @($default; if ($game) { Join-Path $game 'title'; $game })) {
+                if (Title-There $candidate) { return $candidate }
+            }
+            return $default
+        }
         'data'  { return $(if ($prebuilt) { Join-Path $script:VHome 'data' } else { 'D:\VIctory-data\data' }) }
         'cache' { return $(if ($prebuilt) { Join-Path $script:VHome 'cache' } else { 'D:\VIctory-data\cache-pareto' }) }
         default { return $null }
@@ -66,6 +77,7 @@ function Folder-Value([hashtable]$f) {
 }
 # Looks at a folder: ok or not, and one sentence of what to do.
 function Folder-Check([hashtable]$f, [string]$path) {
+    if ($f.kind -eq 'title' -and -not (Title-There $path)) { return @{ ok = $true; msg = (T 'Dados padrão incorporados.' 'Default data embedded.') } }
     if (-not $path) { return @{ ok = $false; msg = (T 'Não definida. Aperte Trocar e escolha a pasta.' 'Not set. Press Change and pick the folder.') } }
     if (-not (Test-Path -LiteralPath $path -PathType Container)) {
         if ($f.kind -in 'data', 'cache') { return @{ ok = $true; msg = (T 'Ainda não existe; o launcher cria quando precisar.' 'Does not exist yet; the launcher makes it when needed.') } }
@@ -75,7 +87,7 @@ function Folder-Check([hashtable]$f, [string]$path) {
             if (-not (Game-There $path)) { return @{ ok = $false; msg = (T 'Não achei o executável do jogo nesta pasta. Escolha a pasta onde ele está.' 'The game''s executable is not in this folder. Pick the folder where it is.') } }
         }
         'title' {
-            $miss = @('title.toml', 'bcpack-tables.bin' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $path $_)) })
+            $miss = @('title.toml', 'bcpack-tables.bin' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $path $_) -PathType Leaf) })
             if ($miss) { return @{ ok = $false; msg = ((T 'Faltam nesta pasta: ' 'Missing in this folder: ') + ($miss -join ', ') + (T '. O projeto não fornece esses arquivos.' '. This project does not provide these files.')) } }
         }
     }
@@ -109,6 +121,7 @@ function Get-FactsGap {
     $tf = Join-Path $PSScriptRoot 'title-facts.txt'
     $folder = $script:Folders | Where-Object { $_.kind -eq 'title' } | Select-Object -First 1
     $toml = if ($folder) { Join-Path (Folder-Value $folder) 'title.toml' }
+    if (-not $folder -or -not (Title-There (Folder-Value $folder))) { $toml = Join-Path $root 'title.toml' }
     if (-not (Test-Path -LiteralPath $tf) -or -not $toml -or -not (Test-Path -LiteralPath $toml)) { return @() }
     $have = @{}
     foreach ($l in [IO.File]::ReadLines($toml)) { if ($l -match '^\s*"?([A-Za-z0-9_.]+)"?\s*=') { $have[$Matches[1]] = $true } }

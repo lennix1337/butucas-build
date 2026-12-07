@@ -355,15 +355,11 @@ fn offer_dlss() {
     }
 }
 
-/// The title's folder (`title.toml`, `bcpack-tables.bin`): the one `VICTORY_TITLE_DIR` names, else `title` beside
-/// this program, else `title` in the package (this program is in its `target\release`), else `title` in the
-/// data folder (`VICTORY_DATA_DIR`, or `%LOCALAPPDATA%\victory\data`). The title's own facts are the player's,
-/// never in the package; without them the world never loads and the title's watchdog ends the run.
-fn title_dir(here: &Path, named: Option<PathBuf>) -> Result<PathBuf> {
+/// Optional local compatibility input override and auxiliary files. The executable contains a default pair.
+fn title_dir(here: &Path, game: Option<&Path>, named: Option<PathBuf>) -> Result<PathBuf> {
     let named = named.or_else(|| std::env::var_os("VICTORY_TITLE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
-    let has = |d: &Path| d.join("bcpack-tables.bin").is_file();
+    let has = |d: &Path| d.join("title.toml").is_file() && d.join("bcpack-tables.bin").is_file();
     if let Some(dir) = named {
-        anyhow::ensure!(has(&dir), "no bcpack-tables.bin in the title folder {} (VICTORY_TITLE_DIR)", dir.display());
         return Ok(dir);
     }
     let data = std::env::var_os("VICTORY_DATA_DIR")
@@ -371,15 +367,8 @@ fn title_dir(here: &Path, named: Option<PathBuf>) -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| victory_core::Config::load().ok().map(|c| c.data_dir));
     let package = here.ends_with("target/release").then(|| here.ancestors().nth(2)).flatten();
-    let places: Vec<PathBuf> = [Some(here), package, data.as_deref()].into_iter().flatten().map(|d| d.join("title")).collect();
-    places.iter().find(|d| has(d)).cloned().with_context(|| {
-        let list: Vec<String> = places.iter().map(|d| d.display().to_string()).collect();
-        format!(
-            "no title folder (the files title.toml and bcpack-tables.bin of your own copy): put it in {}, \
-             or set VICTORY_TITLE_DIR to it; see \"Playing\" in README.md",
-            list.join(" or ")
-        )
-    })
+    let places: Vec<PathBuf> = [data.map(|d| d.join("title")), game.map(|d| d.join("title")), game.map(Path::to_path_buf), Some(here.join("title")), package.map(|d| d.join("title"))].into_iter().flatten().collect();
+    Ok(places.iter().find(|d| has(d)).cloned().or_else(|| places.first().cloned()).unwrap_or_else(|| here.join("title")))
 }
 
 /// What a start needs once its settings are in the environment.
@@ -424,7 +413,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
-    let title = title_dir(&here, s.get("VICTORY_TITLE_DIR").map(PathBuf::from))?;
+    let title = title_dir(&here, exe.parent(), s.get("VICTORY_TITLE_DIR").map(PathBuf::from))?;
     s.insert("VICTORY_TITLE_DIR".to_owned(), title.to_string_lossy().into_owned());
     if o.dry_run {
         for (k, v) in &s {
@@ -432,6 +421,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
         std::process::exit(0);
     }
+    crate::title_check::run(&title, &exe)?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
@@ -513,6 +503,20 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("60")));
+    }
+
+    #[test]
+    fn dlss_without_framegen_keeps_streamline_presents_and_allows_an_override() {
+        let mut options = options();
+        options.no_framegen_ready = true;
+        let (s, _) = settings(&options, &[], Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN"));
+        assert_eq!(s.get("VICTORY_STREAMLINE_PRESENT").map(String::as_str), Some("1"));
+
+        options.more.push("VICTORY_STREAMLINE_PRESENT=0".to_owned());
+        let (s, _) = settings(&options, &[], Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_STREAMLINE_PRESENT").map(String::as_str), Some("0"));
     }
 
     #[test]

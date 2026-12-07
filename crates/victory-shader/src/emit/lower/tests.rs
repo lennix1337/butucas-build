@@ -7,6 +7,13 @@ use crate::{io, ir, resource, structure};
 const S_ENDPGM: u32 = 0xBF81_0000;
 
 #[test]
+fn counted_literal_loops_are_enabled_by_default_with_an_escape_hatch() {
+    assert!(super::counted_loops_enabled(None));
+    assert!(super::counted_loops_enabled(Some("1")));
+    assert!(!super::counted_loops_enabled(Some("0")));
+}
+
+#[test]
 fn packed_pixel_inputs_find_their_second_row() {
     use super::super::container::SigElement;
     use super::half_input_partners;

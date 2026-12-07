@@ -961,13 +961,19 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let builder = of_builder(&shaders);
+    #[cfg(windows)]
+    let host = {
+        let mut pending = make::Pending::new(shaders.clone(), graphics);
+        if builder {
+            pending.exclude_disabled_builder(make::builder_asked());
+        }
+        Arc::new(pending)
+    };
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
     make::early(&host);
-    #[cfg(windows)]
-    let builder = of_builder(&shaders);
     #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
@@ -1117,7 +1123,7 @@ pub(crate) extern "system" fn create_derived_graphics(
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
-/// type then its data, padded to 8 bytes.
+/// type then its data, padded to 8 bytes before the next subobject.
 #[repr(C)]
 pub(crate) struct StreamDesc {
     size: usize,
@@ -1152,6 +1158,27 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// The last blend or sample description may omit its four alignment bytes.
+/// Every earlier subobject must still occupy its full padded size.
+fn subobject_data_size(kind: u32, padded: usize) -> usize {
+    match kind {
+        // The console's ABI leaves four alignment bytes after these structures.
+        8 => 332,
+        17 => 12,
+        _ => padded,
+    }
+}
+
+fn subobject_end(at: usize, padded: usize, data: usize, total: usize) -> Option<usize> {
+    let data_end = at.checked_add(data)?;
+    let padded_end = at.checked_add(padded)?;
+    if padded_end <= total {
+        Some(padded_end)
+    } else {
+        (data_end == total).then_some(data_end)
+    }
+}
+
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -1164,14 +1191,17 @@ pub(crate) extern "system" fn create_stream(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    if desc.stream.is_null() {
+    if desc.stream.is_null() || desc.size > isize::MAX as usize {
         return E_INVALIDARG;
     }
     let mut shaders = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while at < desc.size {
+        if desc.size - at < 8 {
+            return E_INVALIDARG;
+        }
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -1179,21 +1209,27 @@ pub(crate) extern "system" fn create_stream(
                 kind,
                 at,
                 id = "E-GPU-PIPELINE-PIPELINE-SUBOBJECT-UNKNOWN-SIZE",
-                "pipeline subobject of unknown size; the rest is ignored"
+                "pipeline subobject of unknown size; the description is rejected"
             );
-            break;
+            return E_INVALIDARG;
+        };
+        let data_size = subobject_data_size(kind, size);
+        let Some(end) = subobject_end(at, size, data_size, desc.size) else {
+            tracing::warn!(kind, at, size, data_size, total = desc.size,
+                "pipeline subobject: truncated, the description is rejected");
+            return E_INVALIDARG;
         };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
+            // SAFETY: the checked subobject includes its bytecode at +8.
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
+        // SAFETY: the checked data contains every byte `graphics.read` uses.
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
-        at += size;
+        at = end;
     }
     hand_out(
         shaders,
@@ -1410,6 +1446,60 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    /// Exercise `create_stream` itself: an absent final alignment tail is
+    /// valid, but partial tails, incomplete bodies and unknown kinds are not.
+    #[test]
+    fn stream_final_padding_bounds_and_recovery() {
+        fn checked(stream: &[u8], expected: HRESULT) {
+            let desc = StreamDesc { size: stream.len(), stream: stream.as_ptr() };
+            let mut out = std::ptr::null();
+            let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out);
+            assert_eq!(hr, expected, "stream length {}", stream.len());
+            if hr == S_OK {
+                assert!(!out.is_null());
+                assert_eq!(slot::<extern "system" fn(This) -> u32>(out, 0x10)(out), 0);
+            } else {
+                assert!(out.is_null(), "invalid stream published a pipeline");
+            }
+        }
+
+        fn words(kind: u32, len: usize) -> Vec<u8> {
+            let mut bytes = vec![0; len];
+            bytes[..4].copy_from_slice(&kind.to_le_bytes());
+            bytes
+        }
+
+        for (kind, body, padded) in [(8, 332, 336), (17, 12, 16)] {
+            checked(&words(kind, body), S_OK);
+            checked(&words(kind, padded), S_OK);
+            for len in body - 1..padded {
+                if len != body {
+                    checked(&words(kind, len), E_INVALIDARG);
+                }
+            }
+            // A complete earlier object needs its padding before the next.
+            let mut full = words(kind, padded);
+            full.extend(words(9, 8));
+            checked(&full, S_OK);
+            let mut missing = words(kind, body);
+            missing.extend(words(9, 8));
+            checked(&missing, E_INVALIDARG);
+            // Reusing the entrypoint after rejection must remain successful.
+            checked(&full, S_OK);
+        }
+        for len in 0..8 {
+            if len > 0 {
+                checked(&vec![0; len], E_INVALIDARG);
+            }
+        }
+        checked(&words(9, 7), E_INVALIDARG);
+        checked(&words(0xffff, 8), E_INVALIDARG);
+        checked(&words(10, 47), E_INVALIDARG);
+        checked(&words(9, 8), S_OK);
+        assert_eq!(subobject_end(usize::MAX, 16, 12, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 16, 12, usize::MAX), None);
     }
 
     /// a container made from pieces whose metadata ends in a 0x43 record holding `digest`

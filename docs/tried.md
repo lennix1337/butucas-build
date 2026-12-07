@@ -11,6 +11,29 @@ Add a line here for every switch measured, also for what failed. Branches whose
 worktrees were removed, with what each tried and its verdict, are in
 [archived-branches.md](archived-branches.md).
 
+## Offline-only changes and candidates, 5/12 (no title run after these changes)
+
+**Runner post-0918 bytecode leak fixed:** `python -I report.py` wrote untracked `scripts/capture/__pycache__/preset_audit.*.pyc`, temporarily failing the 604-file asset gate. Moved that specific bytecode intact into the private capture folder and changed four runner Python calls to `python -B -I`; added a regression of the real shell invocation. 19/19 capture tests, Bash syntax, policy and `git diff --check` pass. No second game session and no private bytecode added to Git.
+
+**Functional integration smoke 0918 (quick build 233867F6..., not an A/B performance verdict):** one exclusive PANEL Series X/1440p/DLSS Performance E/LOD0.3/FG2x/Reflex Boost world run, `GAME_MAX_S=170`, 4,539 median draws, 2,215 QPC base intervals, p50 27.1ms, p95 34.8ms, p99 38.7ms, 2,178 above 16.667ms. No crash/device loss/250ms freeze; existing Streamline out-of-order warnings remain, daylight screenshot alone cannot validate nighttime. Relative to 0305 p95 33.2ms, startup/memory/instrument changes prevent a matched A/B regression or gain claim. GPU/display busy remains unmeasured; 0MiB reclaim proven; 60 native FPS p95 target still IN_PROGRESS. Details in `docs/findings.md` and `docs/larp-parity-2026-12-05.md`.
+
+**Follow-up 7/12 after qualified 0305 (one 0918 quick gameplay confirmation completed):** LARP real `bd86052` final pipeline-subobject parser is ported: only missing final BLEND/SAMPLE_DESC alignment padding is accepted while unknown/truncated parts fail before host reads; production-entrypoint negative/recovery test passed. The after-0305 XMA packet-bit/frame parser has two passing differential tests; `fread` TLS scratch chunks now hold a single CRT `FILE*` lock throughout each logical call (three real CRT/Win32 large/error/concurrent tests passed), restoring same-stream contiguous-read semantics without a kernel-write guard during CRT calls. **Not measured p95 wins.** Independent 0305 QPC-anchored at-5 list-translation wall-union p95 was 25.026ms for 192 matched frames; parallel CPU-work sum p95 103.186ms is **not frame time**, exclusive causal savings unproven. Eight large VADs and mip COM holders still give 0MiB proven OS reclaim; no speculative decommit, synchronization or quality changes.
+
+**Follow-up 7/12, qualified gameplay run 0305 (source and data in `docs/findings.md`):** `VICTORY_TEXTURE_AT_CACHE=1` is a new LARP `1b3a83d` per-thread cache port (default OFF, 16,384 bounded entries, canonical successful lookups only); its unit and WARP identity tests passed but p95 benefit has **no matched A/B**. `VICTORY_MIPS_UNSENT_REAP=1` is a new fence-checked, 64-slot-per-submission upload COM-holder retirement path (default OFF); unit tests and one live run passed, 14,550 cumulative holder references retired but **0 MiB physical memory reclaim measured**. The default compute/scene Pending wait now reuses the existing extra-worker starvation signal after 100ms; concurrency/recovery tests passed and one 60s live world capture had no 10s compute-wait warning, but **causality for the previous watchdog is unproven**. The live 0305 base p95 **33.2ms** remains above 16.667ms; unlike an equivalent A/B this number cannot be attributed to any one of the three changes. Do not repeat the already-ported DirectStorage HoL fairness `a9a94f5`, 3D addrlib conflicting mip layout or the texture-cache experiment without new evidence.
+
+- Guest masked GPU waits (second LARP review, not yet tried in game): the original `wait_value` callback treated the title's 32-bit `reference,mask,flags` as one `reference:u64`, ignoring the mask; `wait_value64` also lacked the flags argument. Corrected both direct/thin ABI signatures and 32-bit comparison with the guest mask, while preserving 64-bit compare. Static/synthetic regressions require the final GPU gate; wrong mask semantics may affect cross-queue ordering and picture, but no FPS gain is claimed.
+- One-time scene pipeline protection (5/12, pending live verification): the upstream report of black skin after a short PSO wait identified six first-scene lighting LUT programs not covered by this PC's private `pipeline.scene_input` facts. The two decoration blend variants were already covered by private `draw.bake_pixel`. The six were added only to the local title facts outside Git, so all eight now get first-scene priority and screen workers. `VICTORY_SCENE_PIPELINE_WAIT=1` (code off, player launcher on) makes confirmed scene producers wait for workers with one shared 10 s per-frame deadline, even when an unrelated screen draw reserves its screen budget or graphics backlog is high. The six LUTs must not go into `draw.bake_pixel`: that list also enables synchronous decoration texture uploads. The change is a correctness fix candidate, not a demonstrated FPS/visual win. A failed or >10 s cold build can still leave a LUT missing; the player has not run it after this change.
+- LARP finite pixel-loop recovery (5/12, default on in translator, offline tests only): `VICTORY_COUNTED_LOOPS=0` restores the previous limit. `Counted::passes` now exempts only loops with a proven scalar literal counter/exit bounded by 4,096 passes from the 128-pass pixel hang guard; the identified BRDF LUT integrators legitimately need 256/512. Dynamically bounded and excessive loops keep the guard. Focused synthetic tests for 256, 512, 1024, multistep, variable and too-long loops passed within `victory-shader` (437 passed, 8 ignored); source/settings fingerprint changes shader cache keys. The 5/12 seven-switch combined run with `COUNTED_LOOPS` among them **regressed p99 and freezes**, but cannot attribute causation to this switch. No isolated live confirmation of this default; check pixels and device losses before claiming the black-skin issue resolved.
+- LARP staging growth out of the pool mutex (5/12, rejected on paper, no retained change): first texture staging creation still holds `texture::STAGING.write` over the call. The entire staging phase was 1.16 ms summed CPU/frame on the slow trace; the measured slope of <=0.06 ms frame p95 per ms list CPU puts even complete elimination below 0.07 ms p95. The proposed change only removes a fraction and can add an 8 MiB allocation in flight. A temporary opt-in prototype and synthetic tests were removed, and no switch was enabled.
+- LARP `copy_runs` fast path (5/12, ported, tests only): disjoint title buffer copies now bypass the HashMap/BTreeMap overlap planner and overlapping ranges reuse one scratch vector, preserving the original order, number and bytes of GPU copy commands. A differential oracle with 2,000 generated sequences passed. This changes CPU planning only; the GPU stream is identical. No capture contains a trustworthy copy count per present for this path, so neither p99 nor >=0.3 ms WALL improvement is claimed.
+- LARP DirectStorage destination index (5/12, ported, tests only): keep a refcounted index of all queued, submitted and running address ranges until completion/cancellation instead of scanning each queue. It makes the pager's `destination_in_flight` check bounded by active interval classes and exact overlaps; duplicate and overlap tests and lifecycle tests passed in the 224-test HLE suite (3 ignored). No real p99 gain demonstrated. The LARP DSP gain ramp and DualSense USB/Bluetooth rumble packets were also adapted with synthetic tests; physical pad and in-game audio remain untested.
+- `VICTORY_POOL_READY_SCAN=1` (off by default): a `ONLY_REST` piece from failed placement/creation may sit first in the allocator's FIFO and block later pieces whose GPU submissions are already buried. During a periodic sweep, release each later piece only after its own fence, or the `ONLY_REST` timer; ordinary reuse is fence-strict in this mode. A deterministic synthetic case at the two-spare-block pressure cap retains 19 blocks with FIFO versus 3 with the scan (16 x 64 MiB = 1,024 MiB of **logical block capacity**, not an actual 1 GiB allocation or measured RAM reclamation). These failure/release paths exist, but the frequency of this pattern in the title is unknown. No measured paging or FPS improvement; strict fencing can also retain more memory. Do not enable by default before measuring the actual ordering, pressure and rendering safety.
+- `VICTORY_POOL_FENCED_SWEEP=1` (6/12, off, offline regression only): at the same once-per-second sweep, retire later queued pieces whose GPU fence is already buried, or whose `ONLY_REST` timer expired, while leaving the existing ordinary FIFO/rest behavior unchanged. Unlike `POOL_READY_SCAN` it does not make all ordinary allocations fence-strict and never bypasses an unburied fence merely because the timer expired. The deterministic regression verifies the latter, including a front `ONLY_REST` blocker. `VICTORY_POOL_RETIRE_AUDIT=1` counts eligible bytes behind that head and complete blocks actually released (distinguishing logical capacity from system memory). The existing 1 GiB synthetic upper-bound example does **not** establish any real reclaim, paging reduction or p95 gain: inspect the audit in a gameplay capture before deciding to enable it.
+- `frame::tick_after` / frame wait test: extract the unchanged tick computation for deterministic testing. A descheduled test can miss ticks, so a real wait must advance monotonically rather than necessarily by exactly one. No pacing optimization or FPS improvement is claimed.
+- Staged descriptor-record walk (design-list-translation.md, part A): 5/12 offline recheck of `examples/miss_chain_bench.rs` with 20,000 identical seeded 12-record tables, fixed stack storage and equal serial/staged checksums; six 64 MiB cache thrashers. At 64/256 MiB random working sets the synthetic independent chains show 3.23–5.58x serial/staged (original baseline) and 3.27–4.18x (corrected harness). These are **not A/B gains in the real translator**, and the corrected harness itself is approximately flat against the original when the workload is matched. `State::tables` already reads/hashes words first (`TABLE_WORDS_REUSE`), while the subsequent `listed`, `readable`, epoch and texture-mirror operations have ordered side effects. Neither a representative >=2x gate nor equivalence of a reordered real pass has been proven; no runtime switch or frame-time gain is claimed.
+- Additional critical-path screening on 5/12 (no runtime change): scoped submit/card-step and shadow-refresh rewrites did not establish a safe >=0.3 ms frame reduction; second submission checks protect late title writes, and a moved refresh/lookup does not remove it. For texture prep, the prior 96-frame CPU account puts `unchanged` at 280/96 = 2.92 ms/frame and staging at 298/96 = 3.10 ms/frame **summed list CPU**, not critical-wall time. Even removing either entire phase would model about 0.18/0.19 ms p95 at the documented 0.05–0.06 ms frame per ms list CPU, and would break unchanged-upload or texel/remap rules. No local hash/detile shortcut was built. `STAGED` logical bytes do not identify driver-committed pool blocks; no safe residency cap change or >512 MiB reclaim was demonstrated. These are analytical ceilings, not a live A/B of this commit.
+- Texture upload-ahead concurrency fix (5/12, not run in the title): `texture/ahead.rs` now publishes `PENDING` and its registry reservation atomically under the same mutex. Before, a second claimant could see `PENDING` before `ON_THEIR_WAY.push` and miss the job, or `listed`/`drain` could leave their bounded wait while its GPU upload or callbacks had not completed. The new waiters cannot allow another upload or bake merely because 1/2 seconds elapsed; they log an overdue wait instead. Failed staging or panic cancels the reservation and wakes waiters, and `drain` cannot mistake an in-flight counter update for an empty registry. Deterministic interleaving tests cover reservation visibility, second claim and cancellation; six focused tests passed. **This is a visual-ordering and safety correction, not a measured FPS gain**. Prolonged device/worker failure can now yield a prolonged wait rather than corrupting resource order; live verification requires authorization.
+
 ## Built, off, not run in the game (5/12, ported from the fork CNF-Larp)
 
 - `VICTORY_COPYBACK=1`: textures the card writes and the title's CPU reads come from read-back buffers (`victory_gpu/src/copyback.rs`; places in the title folder, `copyback.*`); `VICTORY_TEXTURE_BACK` is then off. Line "copy-back".
@@ -730,3 +753,56 @@ did not echo every effective setting, so this is **not** a matched performance A
   with `--test-threads=4`, including that test and the new fail-safe tests. Clippy with and without all-features and
   `cargo xtask policy` passed again after the fail-safe change. Neither switch has a demonstrated frame gain; both
   remain opt-in.
+
+## 05/12: current launcher FG2 / displayed p99 diagnosis, no title run
+
+The saved player configuration is Series X, 1440p, DLSS Performance preset E,
+LOD 0.75, FG 2x and Reflex off. The previous spin capture
+`saved-seriesx-fg2-spin-1205-0124` used LOD 1 and Reflex boost, so its
+1,798 native base intervals (p50/p95/p99 32.0/55.4/69.7 ms,
+819 above 33.33 ms) **are not the current preset's performance**.
+The capture reported 1 SDK-presented frame per base while FG2 was asked;
+focus was not logged. A separate `victory upscaler-check --device --present`
+on the RTX 4070 SUPER produced 180 SDK-presented frames in 180 base presents
+without foreground focus, and **360 in 180 with focus confirmed**, status 0.
+This proves FG2 works in the focused stand-in, not that the title displays
+60 fps or that its generated frame intervals are regular. The SDK's frame
+count has no scanout timestamps.
+
+The previous native spin had 411 MiB minimum available RAM and 1,180 system
+page-ins/s on average, but no per-frame attribution. Offline list spans were
+45.4 s of **parallel thread time** over 606 frame waits (not a 75 ms serial
+critical path). Measured GPU queue-kind sums can overlap and are not
+equivalent to per-frame displayed GPU busy. Current audits found no safe
+change of at least 0.3 ms/frame in the list worker path, or a proven new
+1 GiB reclaim in texture/pool paths. The spare staging pool upper bound is
+160 MiB before pressure, 80 MiB under pressure. No speculative fence,
+descriptor or texture-lifetime shortcut was enabled.
+
+`scripts/capture/report.py` now reports both base 16.67 ms misses and, when
+the process confirms FG2, base 33.33 ms misses, while explicitly marking
+**displayed p99 as unmeasured**. To test the player's target, a separately
+authorized focused game capture at the exact saved settings needs per-frame
+QPC, a display-present/scanout trace and fault/queue evidence. Until then,
+do not claim p99 <=16.67 ms of displayed frames or absence of stutter.
+
+Offline changes integrated after this audit: `streamline.rs` now accounts
+for successful `slDLSSGGetState` queries made while changing FG multipliers,
+because each query resets the SDK's count. `VICTORY_FG_INTERVALS=1` records
+base/SDK counts, query failures and sampled foreground status on the existing
+frame-rate line; it does not time DXGI scanout. `VICTORY_TEXTURE_RAM_AUDIT=1`
+reports the live `UploadMem` slice count/bytes beside logical `STAGED` bytes
+in the existing sweep, to avoid calling released upload slices retained RAM;
+pooled slices still do not equal committed driver blocks. Both audits are off
+by default and change neither the preset nor image semantics.
+
+Validation without the title: `cargo build --profile quick --locked -p victory`
+and `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`
+(also `--all-features`) succeeded; the capture script's 30 Python tests and
+`cargo xtask policy` succeeded. The workspace suite passed with
+`--test-threads=1` (949 GPU tests plus other crates). An earlier unconstrained
+run failed two scheduler-sensitive tests and a four-thread run failed one;
+both failing tests passed alone, and the full serial suite passed. The new
+quick executable's focused `upscaler-check` again produced 360 SDK-reported
+frames from 180 base presents, code 0, clean shutdown. **No in-title capture,
+displayed p99, frame-time gain or stutter improvement was measured.**

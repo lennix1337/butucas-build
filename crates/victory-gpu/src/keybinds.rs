@@ -122,7 +122,7 @@ pub struct Saved {
 /// Reads a controls file's text.
 pub fn read_file_text(text: &str) -> Saved {
     let mut out = Saved::default();
-    for line in text.lines() {
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let Some((var, value)) = line.split_once('=') else { continue };
         let (var, value) = (var.trim(), value.trim());
         if let Some(i) = BINDS.iter().position(|b| b.var == var) {
@@ -133,6 +133,22 @@ pub fn read_file_text(text: &str) -> Saved {
         }
     }
     out
+}
+
+/// The player's controls file may have been saved by a Unicode Windows text
+/// editor as UTF-16. Recover ASCII variable/value pairs without discarding
+/// every binding when an unrelated comment contains non-UTF-8 codepage bytes.
+fn decode_file(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], order: fn([u8; 2]) -> u16| {
+        char::decode_utf16(rest.chunks_exact(2).map(|pair| order([pair[0], pair[1]])))
+            .map(|ch| ch.unwrap_or('\u{fffd}'))
+            .collect()
+    };
+    match bytes {
+        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 /// The text of a controls file: a line for each key that is not its default and for each
@@ -155,7 +171,7 @@ pub fn file_text(keys: impl Fn(usize) -> u8, settings: impl Fn(usize) -> Option<
 /// The file's content as read at the first use.
 fn saved() -> &'static Saved {
     static SAVED: OnceLock<Saved> = OnceLock::new();
-    SAVED.get_or_init(|| file_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| read_file_text(&t)).unwrap_or_default())
+    SAVED.get_or_init(|| file_path().and_then(|p| std::fs::read(p).ok()).map(|bytes| read_file_text(&decode_file(&bytes))).unwrap_or_default())
 }
 
 /// The values of [`SETTINGS`] the player chose (file, then the F1 menu); `None`: not chosen.
@@ -420,6 +436,26 @@ pub fn name(vk: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_file_encodings_keep_ascii_bindings() {
+        let content = "VICTORY_KEY_A=P\nVICTORY_MOUSE=0\n";
+        let expected = read_file_text(content);
+        let utf16 = |little: bool| {
+            let mut bytes = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+            for word in content.encode_utf16() {
+                bytes.extend_from_slice(&if little { word.to_le_bytes() } else { word.to_be_bytes() });
+            }
+            bytes
+        };
+        for bytes in [utf16(true), utf16(false), [b"\xef\xbb\xbf".as_slice(), content.as_bytes()].concat()] {
+            assert_eq!(read_file_text(&decode_file(&bytes)), expected);
+        }
+        let ansi_comment = b"# Coment\xe1rio\nVICTORY_KEY_A=P\nVICTORY_MOUSE=0\n";
+        assert_eq!(read_file_text(&decode_file(ansi_comment)), expected);
+        assert_eq!(read_file_text(&decode_file(content.as_bytes())), expected);
+        assert_eq!(read_file_text(&decode_file(b"")), Saved::default());
+    }
 
     #[test]
     fn values_read_back() {

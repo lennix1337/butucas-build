@@ -3,6 +3,50 @@
 
 use super::*;
 
+/// Both Streamline callers must accept OFF before old swap-chain buffers go.
+fn resize_allowed(fg_off: bool, streamline_off: bool) -> bool {
+    fg_off && streamline_off
+}
+
+/// A swap chain cannot display frames after its HWND has been destroyed.
+fn window_alive(hwnd: HWND) -> bool {
+    // SAFETY: IsWindow only inspects the supplied handle.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
+}
+
+/// Record a failed Present with its frame and calling route. Returns whether
+/// the call succeeded; device-removal diagnostics stay on existing paths
+/// because callers hold host locks.
+pub(super) fn note_present_result(frame: u64, route: &'static str, result: windows::core::HRESULT) -> bool {
+    let Some(hresult) = present_failure_code(result) else { return true };
+    tracing::error!(
+        id = "E-GPU-HOST-PRESENT-FAILED",
+        frame,
+        route,
+        hresult = format_args!("{hresult:#010x}"),
+        category = present_error_category(hresult),
+        "swap chain Present failed"
+    );
+    false
+}
+
+fn present_failure_code(result: windows::core::HRESULT) -> Option<u32> {
+    // IDXGISwapChain3::Present returns the raw HRESULT in windows 0.62,
+    // not Result<()>. The high bit is set for a failed HRESULT.
+    let code = result.0 as u32;
+    (code & 0x8000_0000 != 0).then_some(code)
+}
+
+fn present_error_category(hresult: u32) -> &'static str {
+    match hresult {
+        0x887a0005 => "device_removed",
+        0x887a0006 => "device_hung",
+        0x887a0007 => "device_reset",
+        0x887a0020 => "driver_internal_error",
+        _ => "other",
+    }
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
@@ -105,6 +149,26 @@ impl Host {
         let picture = (desc.Width as u32, desc.Height);
         let (width, height) = screen.unwrap_or(picture);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = presenter.as_ref()
+            && !window_alive(p.hwnd)
+        {
+            // The title may destroy its first window and create another.
+            // Retire in-flight Presents and turn both FG paths off before
+            // releasing the old window's swap chain and back buffers.
+            let fg_off = crate::fg::resizing();
+            settle_now(WHY_SYNC);
+            send_thread::wait_presented();
+            let streamline_off = crate::streamline::resizing();
+            if !resize_allowed(fg_off, streamline_off) {
+                return None;
+            }
+            tracing::warn!(
+                frame,
+                hwnd = format_args!("{:p}", p.hwnd.0),
+                "swap chain's window was destroyed; creating one for the current title window"
+            );
+            *presenter = None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -130,12 +194,15 @@ impl Host {
         }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Frame generation is off while the buffers are made again.
-            crate::fg::resizing();
+            let fg_off = crate::fg::resizing();
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // (And a Present queued on the send thread, which settling does not wait for.)
             send_thread::wait_presented();
-            crate::streamline::resizing();
+            let streamline_off = crate::streamline::resizing();
+            if !resize_allowed(fg_off, streamline_off) {
+                return None;
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -445,18 +512,25 @@ impl Host {
                 && presenting.is_none()
                 && !crate::fg::wanted()
                 && send_thread::present_behind()
-                && send_thread::queue_present(p.swap_chain.clone());
-            if !behind {
+                && send_thread::queue_present(p.swap_chain.clone(), frame);
+            // An async Present has no result here; only a failed direct call
+            // can make this frame's return value None.
+            let (direct_present_ok, presented) = if !behind {
                 send_thread::wait_idle();
                 let called = crate::streamline::present_called(&presenting);
-                {
+                let (ok, presented) = {
                     let _call = crate::freeze::call("Present", 0);
                     crate::frame::hold_present(crate::frame::present_deadline(), None);
-                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
-                }
+                    let result = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                    // A status such as DXGI_STATUS_OCCLUDED may not present a new frame.
+                    (note_present_result(frame, "direct", result), result.0 == 0)
+                };
                 crate::streamline::present_returned(called);
-            }
-            crate::streamline::present_ends(presenting);
+                (ok, presented)
+            } else {
+                (true, false)
+            };
+            crate::streamline::present_ends(presenting, presented);
             crate::fg::present_end(frame);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
@@ -464,9 +538,9 @@ impl Host {
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            return direct_present_ok.then(|| probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
-            Some(false)
+            direct_present_ok.then_some(false)
         }
     }
 
@@ -558,5 +632,47 @@ impl Host {
                 menu: menu::Menu::new(),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod present_result_tests {
+    use super::*;
+
+    #[test]
+    fn present_errors_keep_distinct_device_loss_reasons() {
+        use windows::core::HRESULT;
+        assert_eq!(present_failure_code(HRESULT(0)), None);
+        assert_eq!(present_failure_code(HRESULT(1)), None);
+        assert_eq!(present_failure_code(HRESULT(0x887a0005u32 as i32)), Some(0x887a0005));
+        assert_eq!(present_failure_code(HRESULT(0x887a0020u32 as i32)), Some(0x887a0020));
+        assert_eq!(present_error_category(0x887a0005), "device_removed");
+        assert_eq!(present_error_category(0x887a0006), "device_hung");
+        assert_eq!(present_error_category(0x887a0007), "device_reset");
+        assert_eq!(present_error_category(0x887a0020), "driver_internal_error");
+        assert_eq!(present_error_category(0x887a0001), "other");
+    }
+
+    #[test]
+    fn direct_present_hresult_gates_returned_frame() {
+        use windows::core::HRESULT;
+        // The direct production path uses this same result to gate Option
+        // only after Streamline, FG and frame-meter cleanup has run.
+        assert_eq!(note_present_result(1, "direct", HRESULT(0)).then_some(false), Some(false));
+        assert_eq!(note_present_result(2, "direct", HRESULT(1)).then_some(false), Some(false));
+        assert_eq!(note_present_result(3, "direct", HRESULT(0x887a0005u32 as i32)).then_some(false), None);
+    }
+}
+
+#[cfg(test)]
+mod resize_gate_tests {
+    use super::resize_allowed;
+
+    #[test]
+    fn resize_requires_both_off_paths_to_succeed() {
+        assert!(resize_allowed(true, true));
+        assert!(!resize_allowed(false, true));
+        assert!(!resize_allowed(true, false));
+        assert!(!resize_allowed(false, false));
     }
 }

@@ -39,6 +39,14 @@ fn pool_spares_lean() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SPARES_LEAN").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_POOL_RETIRE_AUDIT=1` (off by default): once at the pool's
+/// periodic sweep, count fence-retired pieces hidden behind a FIFO head.
+/// Counts are logical bytes, not released OS heap memory.
+fn retire_audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_RETIRE_AUDIT").is_some_and(|v| v == "1"))
+}
+
 fn staging_spares_for(pressure: bool, critical: bool, texture_limit: usize) -> usize {
     if critical {
         0
@@ -89,14 +97,23 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     let buried = crate::host::buried();
+    let audit = retire_audit();
+    let mut blocked = [(0, 0); 6];
+    let mut released = [0u64; 6];
     if let Ok(mut pool) = TEXTURES.try_lock() {
+        if audit { blocked[0] = pool.fenced_behind_front(tick, buried); }
+        let before = if audit { pool.blocks() as u64 * pool.size() } else { 0 };
         pool.reclaim(tick, buried, limit, true);
+        if audit { released[0] = before.saturating_sub(pool.blocks() as u64 * pool.size()); }
     }
     let critical = crate::residency::critical_commit();
     let staging_limit = staging_spares_for(pressure, critical, limit);
-    for staging in [&*STAGING, &*STAGING_LASTING] {
+    for (i, staging) in [&*STAGING, &*STAGING_LASTING].into_iter().enumerate() {
         if let Ok(mut pool) = staging.try_lock() {
+            if audit { blocked[i + 1] = pool.fenced_behind_front(tick, buried); }
+            let before = if audit { pool.blocks() as u64 * pool.size() } else { 0 };
             pool.reclaim(tick, buried, staging_limit, true);
+            if audit { released[i + 1] = before.saturating_sub(pool.blocks() as u64 * pool.size()); }
         }
     }
     let mapped_limit = if pool_spares_lean() {
@@ -111,13 +128,37 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         staging_limit * scale_of(copy_block())
     };
     if let Ok(mut pool) = MAPPED.try_lock() {
+        if audit { blocked[3] = pool.fenced_behind_front(tick, buried); }
+        let before = if audit { pool.blocks() as u64 * pool.size() } else { 0 };
         pool.reclaim(tick, buried, mapped_limit, true);
+        if audit { released[3] = before.saturating_sub(pool.blocks() as u64 * pool.size()); }
     }
     if let Ok(mut pool) = CARD.try_lock() {
+        if audit { blocked[4] = pool.fenced_behind_front(tick, buried); }
+        let before = if audit { pool.blocks() as u64 * pool.size() } else { 0 };
         pool.reclaim(tick, buried, SPARE, true);
+        if audit { released[4] = before.saturating_sub(pool.blocks() as u64 * pool.size()); }
     }
     if let Ok(mut pool) = BAR.try_lock() {
+        if audit { blocked[5] = pool.fenced_behind_front(tick, buried); }
+        let before = if audit { pool.blocks() as u64 * pool.size() } else { 0 };
         pool.reclaim(tick, buried, SPARE * scale_of(bar_block()), true);
+        if audit { released[5] = before.saturating_sub(pool.blocks() as u64 * pool.size()); }
+    }
+    if audit {
+        tracing::info!(
+            frame = crate::frame::current(),
+            pieces_ready_behind_fifo = blocked.iter().map(|x| x.0).sum::<u64>(),
+            logical_ready_mib = blocked.iter().map(|x| x.1).sum::<u64>() >> 20,
+            textures_ready_mib = blocked[0].1 >> 20,
+            staging_ready_mib = (blocked[1].1 + blocked[2].1) >> 20,
+            mapped_ready_mib = blocked[3].1 >> 20,
+            card_ready_mib = blocked[4].1 >> 20,
+            bar_ready_mib = blocked[5].1 >> 20,
+            released_whole_blocks_mib = released.iter().sum::<u64>() >> 20,
+            released_pc_blocks_mib = (released[1] + released[2] + released[3]) >> 20,
+            "pool retired behind the FIFO head; logical candidates, not OS heap reclamation"
+        );
     }
 }
 

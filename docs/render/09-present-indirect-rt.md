@@ -83,8 +83,10 @@ Upscaling and frame generation:
   `apps/victory/src/run.rs` before the game starts), `streamline.rs::device_made`, `streamline.rs::upscale`,
   `streamline.rs::present_begins` / `present_called` / `present_returned` / `present_ends`,
   `streamline.rs::input_sampling`, `streamline.rs::frame_begins`, `streamline/reflex.rs`,
-  `streamline.rs::before_target_draw` (the colour without the interface, Series X). The title's calls are served by
-  `victory-hle/src/modules/fidelityfx.rs`.
+  `streamline.rs::before_target_draw` (the colour without the interface, Series X). The two copy slots stay busy
+  through command-list recording and submission. The host fence covers the copy; the completion fence from
+  `slDLSSGGetState` after Present covers Streamline's reads. If neither slot is free, that frame gets no HUDless tag.
+  The title's calls are served by `victory-hle/src/modules/fidelityfx.rs`.
 - The patch that makes the title render at a DLSS mode's size: `apps/victory/src/upscale.rs` (reads
   `VICTORY_DLSS_MODE` at start).
 

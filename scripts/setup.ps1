@@ -148,15 +148,9 @@ else {
     if (-not (Folder-Check $gameF (Folder-Value $gameF)).ok) { $stop += (T 'pasta do jogo' 'game folder') }
 }
 
-# The title folder: facts about the player's own copy. It is made from that copy, is not in this tree and is not handed
-# out, and the tree has no tool that makes it. Without it the title does not get into the world.
+# Default compatibility data is compiled into the executable; a local override is optional.
 $c = Folder-Check $titleF (Folder-Value $titleF)
-if ($c.ok) { Ok ($titleF.label + ': ' + (Folder-Value $titleF)) }
-else {
-    Miss (T 'Falta a pasta do titulo: uma pasta com dois arquivos, title.toml e bcpack-tables.bin, feita a partir da sua propria copia. Este projeto nao fornece essa pasta, nao ajuda a conseguir e nao tem ferramenta que a gere. Sem ela o jogo nao entra no mundo.' 'The title folder is missing: a folder with two files, title.toml and bcpack-tables.bin, made from your own copy. This project does not provide that folder, does not help get it and has no tool that makes it. Without it the title does not get into the world.')
-    if (-not $Check) { [void](Ask-Folder $titleF (T 'Se voce ja tem essa pasta, cole o caminho (Enter para escolher numa janela; feche a janela para pular)' 'If you already have that folder, paste its path (Enter to pick it in a window; close the window to skip)')) }
-    if (-not (Folder-Check $titleF (Folder-Value $titleF)).ok) { $stop += (T 'pasta do titulo' 'title folder') }
-}
+Ok ($titleF.label + ': ' + $c.msg)
 
 # A run with everything set can still change a folder: one question, No by default.
 if (-not $Check -and $stop.Count -eq 0 -and (AskNo (T 'Quer trocar alguma pasta (jogo, titulo, dados ou cache)?' 'Do you want to change a folder (game, title, data or cache)?'))) {
@@ -197,6 +191,18 @@ else {
     & cargo build --release --locked -p victory
     if ($LASTEXITCODE -ne 0) { Say (T 'A compilacao falhou: leia o erro acima.' 'The build failed: read the error above.') 'Red'; $stop += (T 'compilacao' 'build') }
     else { Ok (T 'Compilado.' 'Built.') }
+}
+
+# Check the actual local inputs with the production TOML and BCPack parsers before opening the launcher.
+if ($stop.Count -eq 0 -and -not (Build-Stale)) {
+    $game = Folder-Value $gameF
+    $gameExe = Join-Path $game 'game_scarlett_master.exe'
+    if (-not (Test-Path -LiteralPath $gameExe -PathType Leaf)) { $gameExe = Join-Path $game 'gta6.exe' }
+    & $exe check-title (Folder-Value $titleF) $gameExe
+    if ($LASTEXITCODE -ne 0) {
+        Miss (T 'Os arquivos locais do titulo nao passaram na verificacao. Confira se pertencem a sua copia.' 'The local title files failed validation. Check that they belong to your copy.')
+        $stop += (T 'arquivos do titulo' 'title files')
+    }
 }
 
 # 8b. Memory: the shared check (scripts/memcheck.ps1, also used by the panel). Warns only.

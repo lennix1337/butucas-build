@@ -1066,6 +1066,13 @@ pub(crate) unsafe fn queue_wait(
     }
 }
 
+impl Host {
+    pub(crate) fn hudless_copy_completed(&self) -> u64 {
+        // SAFETY: this is the live direct-queue submission fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -1432,6 +1439,13 @@ pub(crate) struct HostList {
     marked: std::sync::atomic::AtomicBool,
 }
 
+impl Drop for HostList {
+    fn drop(&mut self) {
+        crate::streamline::hudless_discarded(*self.hudless.get_mut());
+    }
+}
+
+
 /// An allocator and a closed list of its own.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
@@ -1785,8 +1799,22 @@ fn record_plane_pass(
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
         return;
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
-        for mip in 0..u32::from(of.MipLevels) {
+    let slices = u32::from(of.DepthOrArraySize);
+    let mips = u32::from(of.MipLevels);
+    if slices == 0 || mips == 0 {
+        return;
+    }
+    // No draw in this pass changes the bound heap, root signature, PSO or
+    // topology, so bind them once rather than once per subresource.
+    // SAFETY: this list is open and the pass owns the objects for its lifetime.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+    }
+    for slice in 0..slices {
+        for mip in 0..mips {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -1827,9 +1855,6 @@ fn record_plane_pass(
             unsafe {
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -1846,9 +1871,6 @@ fn record_plane_pass(
                     right: width as i32,
                     bottom: height as i32,
                 }]);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
@@ -8116,11 +8138,15 @@ impl Host {
             if id != 0 {
                 crate::streamline::submitted(id);
             }
-            let id = run.take_hudless();
-            if id != 0 {
-                crate::streamline::hudless_submitted(id);
-            }
         }
+        let hudless_submissions = |fence| {
+            for (order, run) in runs.iter().enumerate() {
+                let id = run.take_hudless();
+                if id != 0 {
+                    crate::streamline::hudless_submitted(id, fence, order);
+                }
+            }
+        };
         let was_working = working(true);
         submitting(1, runs.len());
         // The round of the heaps' records asked for when the title submitted
@@ -8281,18 +8307,31 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let gather_probe = crate::flight::gather_probe_on();
+        let gather_started = if gather_probe { crate::flight::span_begin() } else { 0 };
+        crate::flight::gather_clock_anchor(gather_probe);
         // The ranges shaders write are counted for it (with the relay).
-        crate::shadow::preparing(this_submission);
+        crate::flight::gather_phase(gather_probe, this_submission, "gather: shadow preparing", || {
+            crate::shadow::preparing(this_submission);
+        });
         // `VICTORY_PIECES`: the mappings and the pieces' bytes ahead of everything of this submission.
-        let pieces_at = pieces_queue::send(self, this_submission);
+        let pieces_at = crate::flight::gather_phase(gather_probe, this_submission, "gather: pieces send", || {
+            pieces_queue::send(self, this_submission)
+        });
         // `VICTORY_STREAM_PAGER`: the mip handles' copies, first among this submission's lists.
-        let mips_list = mips_queue::send(self, this_submission);
+        let mips_list = crate::flight::gather_phase(gather_probe, this_submission, "gather: mips send", || {
+            mips_queue::send(self, this_submission)
+        });
         // With more than one worker (`prep`): this preparing's number and
         // snapshots are its own, and its asking of the write watch stands
         // beside the others'. Still one thread at a time here (the
         // dispatcher is not written), so the answers are the serial run's.
-        let _prep = beside.then(|| crate::shadow::Prep::new(this_submission).enter());
-        let _asking = beside.then(crate::watch::alongside);
+        let _prep = crate::flight::gather_phase(gather_probe, this_submission, "gather: prep guard", || {
+            beside.then(|| crate::shadow::Prep::new(this_submission).enter())
+        });
+        let _asking = crate::flight::gather_phase(gather_probe, this_submission, "gather: watch guard", || {
+            beside.then(crate::watch::alongside)
+        });
         let started = std::time::Instant::now();
         ahead.part(14);
         prep::cut(&mut model, prep::SEC_HEAD);
@@ -8303,7 +8342,7 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::reused();
+        let mut batch = crate::flight::gather_phase(gather_probe, this_submission, "gather: batch reuse", Batch::reused);
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -8315,16 +8354,25 @@ impl Host {
         let mut beside = None;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
-        if crate::watch::once() {
-            batch.copy_spans(runs);
+        let ask_once = crate::watch::once();
+        // Without ask-once, there is no copy-range planning in this phase.
+        // Close the opt-in gather span before the unrelated stale-flight test.
+        if !ask_once {
+            crate::flight::span_end_with_arg("gather: total", gather_started, this_submission);
+        }
+        if ask_once {
+            crate::flight::gather_phase(gather_probe, this_submission, "gather: copy spans", || batch.copy_spans(runs));
             // `VICTORY_MARKS`: the pass's stamp, before anything is asked.
             if crate::fresh::on() && late && relay() {
-                batch.marks = (crate::fresh::mark(), crate::fresh::stamp());
-                crate::fresh::pass(batch.marks.0, batch.marks.1);
+                crate::flight::gather_phase(gather_probe, this_submission, "gather: fresh marks", || {
+                    batch.marks = (crate::fresh::mark(), crate::fresh::stamp());
+                    crate::fresh::pass(batch.marks.0, batch.marks.1);
+                });
             }
-            batch.plan_front(runs, &parts);
-            batch.gather_ranges();
+            crate::flight::gather_phase(gather_probe, this_submission, "gather: plan front", || batch.plan_front(runs, &parts));
+            crate::flight::gather_phase(gather_probe, this_submission, "gather: gather ranges", || batch.gather_ranges());
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
+            crate::flight::span_end_with_arg("gather: total", gather_started, this_submission);
             stage.next("submit: asking the write watch");
             // `VICTORY_ASK_LINE`: answered by an asking made for this and the lists behind it
             // in the line, if every list of this was in the line when it began (host/ask_line.rs).
@@ -8645,6 +8693,7 @@ impl Host {
         let sending = crate::flight::now();
         if late {
             *submitted += 1;
+            hudless_submissions(*submitted);
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
@@ -8869,6 +8918,7 @@ impl Host {
             }
             let _ = (i, started);
         }
+        hudless_submissions(*submitted);
         let _ = &firsts;
         FINISHED.fetch_max(this_submission, Ordering::AcqRel);
         bury(this_submission);
@@ -9503,7 +9553,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         self.upscale.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
+        crate::streamline::hudless_discarded(self.take_hudless());
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         for seen in &self.bound_seen {
@@ -10531,25 +10581,7 @@ impl HostList {
         let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
         let mut deferred = self.deferred();
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
-        // A copy that goes on where the one recorded just before it ended,
-        // source and destination both: with `join_copies` the two are one
-        // step.
-        if let Some(Step::Copy(d, s, n)) = deferred.copies.last_mut()
-            && continues((*d, *s, *n), (dst as usize, src as usize, len))
-        {
-            COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
-            if join_copies() {
-                *n += len;
-                deferred.unforward(dst as usize, dst as usize + len);
-                deferred.written.push((dst as usize, dst as usize + len));
-                return;
-            }
-        }
-        deferred
-            .copies
-            .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.unforward(dst as usize, dst as usize + len);
-        deferred.title_written(dst as usize, dst as usize + len);
+        deferred.record_copy(dst as usize, src as usize, len, join_copies());
         self.changed_something();
     }
 
@@ -13953,3 +13985,5 @@ mod batch;  // Batch::texture_due lives here; `mod tests` is already taken at th
 
 #[cfg(test)]
 mod sparse_tests;
+
+mod deferred_copy;

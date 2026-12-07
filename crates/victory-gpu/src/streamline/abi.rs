@@ -670,6 +670,8 @@ pub struct DlssgState {
     pub estimated_vram_usage_in_bytes: u64,
     pub status: u32,
     pub min_width_or_height: u32,
+    /// Frames since the previous GetState call (base plus any generated frames),
+    /// not timestamps of frames displayed by DXGI.
     pub num_frames_actually_presented: u32,
     pub num_frames_to_generate_max: u32,
     pub reserved4: u8,

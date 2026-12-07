@@ -19,6 +19,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use super::xasync::E_INVALIDARG;
@@ -73,10 +74,13 @@ pub struct StreamDesc {
 /// The status block a stream's owner polls.
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
+    // Same 4-byte fields/offsets as the title's status. A release *store* of
+    // completed (not a fence before a volatile store) publishes the output
+    // and result to a reader that observes the completed ticket.
+    submitted: AtomicU32,
+    completed: AtomicU32,
     reserved: u32,
-    result: HRESULT,
+    result: AtomicI32,
 }
 
 pub struct Stream {
@@ -202,10 +206,10 @@ pub extern "system" fn XDspActivate(
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
             reserved: 0,
-            result: S_OK,
+            result: AtomicI32::new(S_OK),
         }),
         convolver,
     });
@@ -243,23 +247,39 @@ pub extern "system" fn XDspSubmitCommand(
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;
     if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = stream.convolver.as_mut() {
-        // SAFETY: the title's input and output buffers each hold one block of the stream.
-        let (input, output) = unsafe {
-            (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
-        };
-        convolver.process(input, output, command.gains[0] * gain());
+        let gains = [command.gains[0] * gain(), command.gains[1] * gain()];
+        let bytes = samples * std::mem::size_of::<f32>();
+        let (input_at, output_at) = (command.input as usize, command.output as usize);
+        let overlap = (input_at as u128) < output_at as u128 + bytes as u128
+            && (output_at as u128) < input_at as u128 + bytes as u128;
+        if overlap {
+            // Input and output may be the same title buffer (or partly
+            // overlap). Do not manufacture simultaneous shared and mutable
+            // Rust slices of the same bytes. The DSP consumes all input
+            // samples before publishing the first output sample.
+            let mut input = [0f32; 1024];
+            // SAFETY: the title supplies a readable, aligned mono 1024-f32
+            // block, and the private array never aliases its memory.
+            unsafe { std::ptr::copy_nonoverlapping(command.input, input.as_mut_ptr(), samples) };
+            // SAFETY: the title supplies a writable 1024-f32 output block;
+            // all guest reads have finished and only this output slice uses it.
+            let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
+            convolver.process(&input, output, gains);
+        } else {
+            // SAFETY: the title supplies two valid nonoverlapping blocks.
+            let (input, output) = unsafe {
+                (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
+            };
+            convolver.process(input, output, gains);
+        }
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
     }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    let status = &*stream.status;
+    let next = status.submitted.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    status.result.store(S_OK, Ordering::Relaxed);
+    status.completed.store(next, Ordering::Release);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
@@ -323,7 +343,9 @@ mod tests {
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         // SAFETY: the stream's status block.
-        let (completed, result) = unsafe { ((*status).completed, (*status).result) };
+        let (completed, result) = unsafe {
+            ((*status).completed.load(Ordering::Acquire), (*status).result.load(Ordering::Relaxed))
+        };
         assert_eq!((completed, result), (ticket, S_OK));
         assert!(output.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
@@ -380,6 +402,95 @@ mod tests {
             assert!((output[n] - want).abs() < 1e-4, "sample {n}: {} vs {want}", output[n]);
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn status_is_abi_compatible_and_completion_publishes_output_to_another_thread() {
+        assert_eq!(std::mem::size_of::<Status>(), 16);
+        assert_eq!(std::mem::align_of::<Status>(), 4);
+        assert_eq!(std::mem::offset_of!(Status, completed), 4);
+        assert_eq!(std::mem::offset_of!(Status, result), 12);
+
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(
+            base.as_mut_ptr().cast(), 0x10_0000, 24, 0x80, 1, &mut dsp
+        ), S_OK);
+        let ir = convolve::layout(&[1.0]);
+        let desc = StreamDesc { kind: CONVOLUTION, options: 0, frames: 1024, channels: 1,
+            ir_floats: ir.len() as u32, ir: ir.as_ptr() };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let input = [1f32; 1024];
+        let mut output = vec![f32::NAN; 1024];
+        let command = Command {
+            gains: [1.0, 1.0], input: input.as_ptr(), output: output.as_mut_ptr(), reserved: 0,
+        };
+        let status_at = status as usize;
+        let output_at = output.as_ptr() as usize;
+        let reader = std::thread::spawn(move || {
+            // SAFETY: the creator keeps the stream/status and output alive
+            // until this thread joins, and the aligned status uses atomics.
+            let status = unsafe { &*(status_at as *const Status) };
+            let started = std::time::Instant::now();
+            while status.completed.load(Ordering::Acquire) == 0 {
+                if started.elapsed() > std::time::Duration::from_secs(2) {
+                    return None;
+                }
+                std::thread::yield_now();
+            }
+            // SAFETY: the release/acquire completed ticket publishes every
+            // output sample before this read, and the writer is done.
+            let sample = unsafe { (output_at as *const f32).read() };
+            Some((status.completed.load(Ordering::Acquire), status.result.load(Ordering::Relaxed), sample))
+        });
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        let seen = reader.join().unwrap().expect("completed ticket was not published");
+        assert_eq!(seen.0, ticket);
+        assert_eq!(seen.1, S_OK);
+        assert!((seen.2 - gain()).abs() < 1e-4);
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn mono_dsp_accepts_identical_and_partially_overlapping_input_and_output() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(
+            base.as_mut_ptr().cast(), 0x10_0000, 24, 0x80, 3, &mut dsp
+        ), E_INVALIDARG); // the console supports at most two channels
+        assert_eq!(XDspConnectWithMaximumStreamLimit(
+            base.as_mut_ptr().cast(), 0x10_0000, 24, 0x80, 1, &mut dsp
+        ), S_OK);
+        let ir = convolve::layout(&[0.5, -0.125, 0.0625]);
+        let desc = StreamDesc { kind: CONVOLUTION, options: 0, frames: 1024, channels: 1,
+            ir_floats: ir.len() as u32, ir: ir.as_ptr() };
+        let input: Vec<f32> = (0..1024).map(|i| (i % 13) as f32 / 13.0).collect();
+        let mut expected = [0.0f32; 1024];
+        let mut inplace = input.clone();
+        let mut partial = vec![0.0f32; 1025];
+        partial[..1024].copy_from_slice(&input);
+        for (source, dest) in [
+            (input.as_ptr(), expected.as_mut_ptr()),
+            (inplace.as_ptr(), inplace.as_mut_ptr()),
+            (partial.as_ptr(), {
+                // SAFETY: the output is 1024 floats starting at index one.
+                unsafe { partial.as_mut_ptr().add(1) }
+            }),
+        ] {
+            let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+            assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+            let command = Command { gains: [0.25, 0.75], input: source, output: dest, reserved: 0 };
+            assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+        for (i, &value) in expected.iter().enumerate() {
+            assert!((inplace[i] - value).abs() < 1e-4, "in-place index {i}");
+            assert!((partial[i + 1] - value).abs() < 1e-4, "overlap index {i}");
+        }
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

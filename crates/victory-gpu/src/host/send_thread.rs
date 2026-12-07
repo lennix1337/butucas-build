@@ -556,8 +556,8 @@ impl Job {
 /// (`present_planes_with`, `drop_presenter`); (4) the title is not let go
 /// earlier than before: the line's count of presents in the air stays up until
 /// the call has run (`crate::queue::hold_present`), so `VICTORY_SUBMIT_FRAMES`
-/// still bounds the frames in flight. Present's result was ignored before and
-/// still is. Not with frame generation or Reflex marks (the caller checks).
+/// still bounds the frames in flight. Present failures are logged with their
+/// frame and route. Not with frame generation or Reflex marks (the caller checks).
 pub(super) fn present_behind() -> bool {
     on() && crate::toggled_off!("VICTORY_PRESENT_BEHIND")
 }
@@ -572,7 +572,7 @@ static PRESENT_WAIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// the line's present job the line's count of presents stays up until the call
 /// has run. `false` when it could not be queued (nothing was changed: the
 /// caller presents itself).
-pub(super) fn queue_present(swap_chain: IDXGISwapChain3) -> bool {
+pub(super) fn queue_present(swap_chain: IDXGISwapChain3, frame: u64) -> bool {
     let held = crate::queue::hold_present();
     let deadline = crate::frame::present_deadline();
     PRESENT_QUEUED.fetch_add(1, Ordering::AcqRel);
@@ -597,7 +597,7 @@ pub(super) fn queue_present(swap_chain: IDXGISwapChain3) -> bool {
         // SAFETY: our swap chain, held by this clone; only this thread calls Present
         // while the submitting thread waits for it in `wait_presented` before it
         // touches the buffers, and its copy is on the queue before this call.
-        let _ = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+        super::present::note_present_result(frame, "send_thread", unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) });
     });
     if !queued {
         PRESENT_QUEUED.fetch_sub(1, Ordering::AcqRel);

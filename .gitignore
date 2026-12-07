@@ -30,6 +30,8 @@
 /dump/
 /dumps/
 /extracted/
+/title/
+title.toml
 /cache/
 /out/
 
@@ -75,6 +77,10 @@
 *.zip
 *.7z
 *.rar
+
+# The two explicitly licensed compatibility inputs at the repository root only.
+!/title.toml
+!/bcpack-tables.bin
 
 # Editor / OS noise
 .vs/

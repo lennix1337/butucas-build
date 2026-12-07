@@ -267,8 +267,11 @@ class FrameDiagnoseTests(unittest.TestCase):
         self.assertIn("source: QPC UTC estimate for 4 frames, batch fallback for 0", output)
         self.assertIn("p99 700.0 ms", output)
         self.assertIn("frames above 40 ms: 4 of 4 (100.0%)", output)
+        self.assertIn("base intervals above 16.67 ms (native 60 fps budget): 4 of 4 (100.0%)", output)
+        self.assertIn("base intervals above 33.33 ms (60 displayed fps with ideal FG 2x): 4 of 4 (100.0%)", output)
         self.assertIn("| VICTORY_LOD_SCALE | not set by panel | 1 |", output)
         self.assertIn("10 base presents; 12 SDK-reported presented frames; 1.20 shown per base", output)
+        self.assertIn("**Displayed-frame p99:** not measured by this capture", output)
         self.assertIn("sm 85.0", output)
         self.assertIn("rxpci 7500.0", output)
         self.assertIn("samples 2 (full-run dmon; not per-frame GPU busy)", output)
@@ -284,6 +287,8 @@ class FrameDiagnoseTests(unittest.TestCase):
         self.assertIn("over 8 frames", output)
         self.assertIn("frames above 40 ms: 4 of 8 (50.0%)", output)
         self.assertIn("source: legacy batch emission log window", output)
+        self.assertNotIn("base intervals above 33.33 ms", output)
+        self.assertIn("**Displayed-frame p99:** not measured by this capture", output)
 
     def test_invalid_qpc_anchor_keeps_legacy_batch_selection_without_forged_utc(self) -> None:
         start, end = self.start, self.end

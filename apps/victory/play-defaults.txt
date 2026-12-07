@@ -356,6 +356,10 @@ VICTORY_HELPER_PRIORITY=1
 # The loading set of the Kemerd fork (its PLAY.cmd 'fast'), on: frames over 250 ms in the first 120 s 32 -> 11 and over 100 ms 72 -> 49,
 # time spent in frames over 100 ms 25.5 -> 16.6 s, worst 3.3 s -> 3.0 / 5.0 s (runs s-base, s-fast, s-mine; one run each, a build beside each).
 # Not isolated one by one. VICTORY_DSTORAGE_PRIORITY=-1 (readers below normal) showed no effect of its own and stays off.
+# One-time lighting tables and decoration bakes need their first pipeline:
+# a missing producer leaves its target dark until the scene is rebuilt.
+# All these draws share a 10 s deadline for their workers.
+VICTORY_SCENE_PIPELINE_WAIT=1
 VICTORY_PIPELINE_WAIT_ONCE=1
 VICTORY_PIPELINE_WAIT_BACKLOG=64
 VICTORY_PIPELINE_SLOW_WORKERS=8
@@ -397,6 +401,9 @@ VICTORY_INPUT_READY_CACHE=1
 VICTORY_POOL_SPARES_LEAN=1
 # DLSS second generation transformer (M): the picture over card time (E measured some -2.3 ms, sxopt1-1204-1612; a player's choice in the panel).
 VICTORY_DLSS_PRESET=m
+# Streamline needs to observe every Present to retire DLSS resources, including
+# DLSS without frame generation. Its own factory proxy handles FG when ready.
+VICTORY_STREAMLINE_PRESENT=1
 VICTORY_SWEEP_SLOT_BUFFERS=1
 VICTORY_STAGING_DROP_UPLOAD=1
 # Reduce >50 ms frame tail while spinning on Series X (spin60-tailfix4-1205-0118 vs spin60-native-1205-0014, quick 60 s controlled spin: >50 ms 114/1,799 -> 15/2,016 [-86.8%], p50 32.2 -> 29.4 ms, p95 51.7 -> 41.3 ms, p99 61.8 -> 48.4 ms, p99.9 88.1 -> 55.5 ms, 0 crashes).

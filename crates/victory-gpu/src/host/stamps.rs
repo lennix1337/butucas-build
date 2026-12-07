@@ -51,6 +51,138 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 static GIVEN: AtomicU64 = AtomicU64::new(0);
 static READ: AtomicU64 = AtomicU64::new(0);
 static KIND: [AtomicU8; MOST] = [const { AtomicU8::new(0) }; MOST];
+static SLOT_FRAME: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
+
+/// `VICTORY_GPU_PASS_TRACE=1` (off by default): emit QPC-projected GPU
+/// timestamps from the flight recorder's existing sampled pass probes and
+/// submission stamps. The log is sampled again at one frame in sixteen so
+/// printing does not become a per-draw cost. The GPU query stream is unchanged.
+pub(crate) fn pass_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_PASS_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_GPU_PASS_TRACE_START=1` (also needs GPU_PASS_TRACE): bracket each
+/// already-sampled direct-queue submission with the flight recorder's existing
+/// ahead/behind timestamp lists. Off by default: there is no extra list or
+/// fence on the normal path. Diagnostic timings are deliberately intrusive
+/// and must not be used as an uninstrumented p95 performance comparison.
+fn pass_trace_start() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    pass_trace()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_PASS_TRACE_START").is_some_and(|v| v == "1"))
+}
+
+fn needs_start_stamp(timeline: bool, trace_start: bool) -> bool {
+    timeline || trace_start
+}
+
+const PASS_TRACE_EVERY: u64 = 16;
+
+/// The flight recorder samples from its own PRESENTS counter, while these
+/// QPC labels refer to FRAME. Their modulo-4 phases can differ. Requiring
+/// frame % 16 == 0 can therefore suppress *all* GPU pass records. Keep a
+/// complete card-sample-width window per sixteen title frames instead.
+fn trace_sampled_frame(frame: u64, card_every: u64) -> bool {
+    frame != 0 && frame % PASS_TRACE_EVERY < card_every.clamp(1, PASS_TRACE_EVERY)
+}
+
+fn trace_frame(frame: u64) -> bool {
+    pass_trace() && trace_sampled_frame(frame, crate::flight::card_every())
+}
+
+/// Project a GPU timestamp onto QPC using two queue clock calibrations.
+/// `fallback` is (QPC Hz, GPU Hz), used if the second calibration has not
+/// advanced. QPC remains an estimate: queue clock drift is not bounded here.
+pub(super) fn gpu_qpc(tick: u64, first: (u64, u64), last: (u64, u64), fallback: (u64, u64)) -> Option<u64> {
+    let (num, den) = if last.0 > first.0 && last.1 >= first.1 {
+        (last.1 - first.1, last.0 - first.0)
+    } else {
+        fallback
+    };
+    if den == 0 || num == 0 {
+        return None;
+    }
+    let difference = i128::from(tick) - i128::from(first.0);
+    let projected = i128::from(first.1).checked_add(difference.checked_mul(i128::from(num))? / i128::from(den))?;
+    u64::try_from(projected).ok()
+}
+
+pub(crate) fn qpc_hz() -> u64 {
+    static HZ: OnceLock<u64> = OnceLock::new();
+    *HZ.get_or_init(|| {
+        let mut hz = 0i64;
+        // SAFETY: a valid out pointer to the operating system's QPC frequency.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut hz) };
+        hz.max(1) as u64
+    })
+}
+
+#[cfg(test)]
+mod pass_trace_tests {
+    use super::*;
+
+    #[test]
+    fn trace_sampling_handles_every_card_phase_not_only_zero_mod_sixteen() {
+        for every in [1u64, 2, 3, 4, 5, 8, 16] {
+            for phase in 0..every {
+                let sampled = (1..=64 * every)
+                    .filter(|frame| frame % every == phase)
+                    .filter(|&frame| trace_sampled_frame(frame, every))
+                    .count();
+                assert!(sampled > 0, "card_every={every} phase={phase} has no GPU-pass trace");
+            }
+        }
+        assert!(!trace_sampled_frame(0, 4));
+        assert_eq!((1..=64).filter(|&frame| trace_sampled_frame(frame, 4) && frame % 4 == 1).count(), 4);
+        assert_eq!((1..=64).filter(|&frame| trace_sampled_frame(frame, 1)).count(), 4);
+    }
+
+    #[test]
+    fn release_submission_start_requires_explicit_trace_opt_in() {
+        assert!(!needs_start_stamp(false, false));
+        assert!(needs_start_stamp(false, true));
+        assert!(needs_start_stamp(true, false));
+        assert!(needs_start_stamp(true, true));
+    }
+
+    #[test]
+    fn card_ticks_project_to_the_qpc_calibration() {
+        assert_eq!(gpu_qpc(120, (100, 1_000), (200, 1_200), (10, 1)), Some(1_040));
+        assert_eq!(gpu_qpc(90, (100, 1_000), (200, 1_200), (10, 1)), Some(980));
+    }
+
+    #[test]
+    fn projection_fallback_and_out_of_range_are_explicit() {
+        assert_eq!(gpu_qpc(120, (100, 1_000), (100, 1_000), (10, 1)), Some(1_200));
+        assert_eq!(gpu_qpc(120, (100, 1_000), (100, 1_000), (0, 1)), None);
+        assert_eq!(gpu_qpc(0, (100, 1_000), (200, 1_200), (10, 1)), Some(800));
+        assert_eq!(gpu_qpc(0, (100, 100), (200, 300), (10, 1)), None);
+    }
+}
+
+fn pass_label(label: u8) -> &'static str {
+    match label {
+        crate::flight::P_DLSS => "dlss",
+        crate::flight::P_SEND_COPIES => "send_copies",
+        crate::flight::P_SEND_PASSES => "send_passes",
+        crate::flight::P_SEND_HASHES => "send_hashes",
+        crate::flight::P_PRESENT_COMPOSE => "present_compose",
+        crate::flight::P_PRESENT_REST => "present_rest",
+        _ => "unknown",
+    }
+}
+
+fn submission_label(kind: u8) -> &'static str {
+    match kind {
+        crate::flight::K_TITLE => "title_direct",
+        crate::flight::K_COMPUTE => "title_compute_kind",
+        crate::flight::K_OWN => "layer",
+        crate::flight::K_SENDS => "send",
+        crate::flight::K_FETCH => "fetch",
+        _ => "unknown",
+    }
+}
 
 /// Whether the host GPU exists (it is made on first use: this does not make it).
 pub(crate) fn host_ready() -> bool {
@@ -97,6 +229,9 @@ pub(super) fn take(kind: u8) -> Option<usize> {
     }
     let at = given as usize % MOST;
     KIND[at].store(kind, Ordering::Relaxed);
+    if pass_trace() {
+        SLOT_FRAME[at].store(crate::frame::current(), Ordering::Relaxed);
+    }
     crate::flight::slot_given(at);
     Some(at)
 }
@@ -120,8 +255,11 @@ fn other(kind: u8) -> Option<(Option<ID3D12CommandList>, ID3D12CommandList)> {
     }
     let at = take(kind)?;
     crate::flight::note_sent(at);
-    let (_, behind) = lists(at)?;
-    let ahead = if kind == crate::flight::K_SENDS && send_start_stamp() {
+    let (sampled_ahead, behind) = lists(at)?;
+    // Use only one start list even if both diagnostic flags were requested.
+    let ahead = if sampled_ahead.is_some() {
+        sampled_ahead
+    } else if kind == crate::flight::K_SENDS && send_start_stamp() {
         Some(STAMPS.get()?.as_ref()?.lists[at].clone())
     } else {
         None
@@ -183,12 +321,13 @@ unsafe fn execute(queue: &ID3D12CommandQueue, kind: u8, lists: &[Option<ID3D12Co
 }
 
 /// The list that goes ahead of the submission at `at`, and the one behind.
-/// The list that goes ahead of the submission at `at` (only while the timeline records: the flight
-/// recorder takes the start from the send time and the end of the one before, which saves a list of about
-/// 7 to 15 us of CPU a submission), and the one behind.
+/// Start timestamp lists are used by the detailed timeline or by explicit
+/// opt-in GPU pass profiling. Otherwise flight recording takes its start from
+/// the send time and the previous submission's end, avoiding an extra 7-15 us
+/// of CPU work per sampled submission; the trailing timestamp is unchanged.
 pub(super) fn lists(at: usize) -> Option<(Option<ID3D12CommandList>, ID3D12CommandList)> {
     let stamps = STAMPS.get()?.as_ref()?;
-    let ahead = crate::timeline::on().then(|| stamps.lists[at].clone());
+    let ahead = needs_start_stamp(crate::timeline::on(), pass_trace_start()).then(|| stamps.lists[at].clone());
     Some((ahead, stamps.lists[MOST + at].clone()))
 }
 
@@ -261,6 +400,7 @@ static BLOCK_NEXT: AtomicUsize = AtomicUsize::new(0);
 /// Marks made in a block (0: free), and the label of each.
 static BLOCK_USED: [AtomicU8; BLOCKS] = [const { AtomicU8::new(0) }; BLOCKS];
 static BLOCK_LABEL: [[AtomicU8; MARKS]; BLOCKS] = [const { [const { AtomicU8::new(0) }; MARKS] }; BLOCKS];
+static BLOCK_FRAME: [AtomicU64; BLOCKS] = [const { AtomicU64::new(0) }; BLOCKS];
 
 /// The first mark, at the start of `list` (open).
 pub(crate) fn probe(list: &ID3D12GraphicsCommandList) -> Option<Probe> {
@@ -271,8 +411,13 @@ pub(crate) fn probe(list: &ID3D12GraphicsCommandList) -> Option<Probe> {
         return None;
     }
     let block = BLOCK_NEXT.fetch_add(1, Ordering::Relaxed) % BLOCKS;
-    if BLOCK_USED[block].load(Acquire) != 0 {
+    // Reserve immediately; another recording thread can wrap BLOCK_NEXT
+    // before this probe reaches Probe::end and publishes its count.
+    if BLOCK_USED[block].compare_exchange(0, u8::MAX, Ordering::AcqRel, Acquire).is_err() {
         return None;
+    }
+    if pass_trace() {
+        BLOCK_FRAME[block].store(crate::frame::current(), Ordering::Relaxed);
     }
     // (A block holds nothing the card has not written when it is free: `resolve` clears it once read.)
     // SAFETY: an open list; the heap holds the block.
@@ -331,12 +476,29 @@ pub(crate) fn resolve() {
     let (Some(Some(stamps)), Some(host)) = (STAMPS.get(), host()) else {
         return;
     };
+    let trace = pass_trace();
+    // Most presents contain no trace-selected probe. Keep the extra driver
+    // calibration call off those presents; the flight ring already takes its
+    // own calibration below when there are submissions to resolve.
+    let trace_probe_ready = trace && BLOCK_USED.iter().enumerate().any(|(block, used)| {
+        let used = usize::from(used.load(Acquire));
+        (2..=MARKS).contains(&used) && trace_frame(BLOCK_FRAME[block].load(Ordering::Relaxed))
+    });
+    let calibration = if trace_probe_ready {
+        let (mut card, mut pc) = (0, 0);
+        // SAFETY: reading the running direct queue's GPU and QPC clocks.
+        unsafe { host.queue.GetClockCalibration(&mut card, &mut pc) }.ok().map(|()| (card, pc))
+    } else {
+        None
+    };
     // The probes' blocks: the last mark written means the list has run; the time between marks is
     // the label of the later one. Then the block is cleared and free.
     let back = stamps.back as *mut u64;
     for block in 0..BLOCKS {
         let used = usize::from(BLOCK_USED[block].load(Acquire));
-        if used < 2 {
+        // u8::MAX means the recording thread reserved this block but has
+        // not yet published its query count.
+        if used == 0 || used > MARKS {
             continue;
         }
         let first = 2 * MOST + block * MARKS;
@@ -345,10 +507,30 @@ pub(crate) fn resolve() {
         if at(used - 1) == 0 {
             continue;
         }
+        // A probe that made no labelled interval still has one resolved
+        // timestamp. Reclaim its block after that timestamp reaches memory.
+        if used == 1 {
+            // SAFETY: the sole resolved timestamp of this completed probe.
+            unsafe { back.add(first).write_volatile(0) };
+            BLOCK_USED[block].store(0, Release);
+            continue;
+        }
         for k in 1..used {
             let (from, to) = (at(k - 1), at(k));
             if from != 0 && to >= from && stamps.frequency != 0 {
                 crate::flight::part(BLOCK_LABEL[block][k].load(Ordering::Relaxed), ((to - from) as f64 * 1e9 / stamps.frequency as f64) as u64);
+                let frame = BLOCK_FRAME[block].load(Ordering::Relaxed);
+                if trace_frame(frame)
+                    && let Some(now) = calibration
+                    && let (Some(first_qpc), Some(last_qpc)) = (
+                        gpu_qpc(from, stamps.calibrated, now, (qpc_hz(), stamps.frequency)),
+                        gpu_qpc(to, stamps.calibrated, now, (qpc_hz(), stamps.frequency)),
+                    )
+                {
+                    tracing::info!(target: "victory_gpu::gpu_pass",
+                        "gpu pass v1 kind=part queue=direct frame_hint={frame} label={} start_qpc={first_qpc} end_qpc={last_qpc} qpc_hz={} gpu_ticks={} block={block}",
+                        pass_label(BLOCK_LABEL[block][k].load(Ordering::Relaxed)), qpc_hz(), to - from);
+                }
             }
         }
         for k in 0..used {
@@ -362,10 +544,9 @@ pub(crate) fn resolve() {
     if at == given {
         return;
     }
-    let (mut card, mut pc) = (0, 0);
-    // SAFETY: a plain query of a live queue.
-    let calibrated = unsafe { host.queue.GetClockCalibration(&mut card, &mut pc) };
-    if calibrated.is_err() || stamps.frequency == 0 {
+    let (mut card, mut pc) = calibration.unwrap_or((0, 0));
+    // SAFETY: a plain query of a live queue, if one wasn't taken for the pass probes.
+    if calibration.is_none() && unsafe { host.queue.GetClockCalibration(&mut card, &mut pc) }.is_err() || stamps.frequency == 0 {
         return;
     }
     let (card0, pc0) = stamps.calibrated;
@@ -410,6 +591,12 @@ pub(crate) fn resolve() {
     }
     ran.sort_by_key(|r| r.0);
     for (to, from, kind, slot) in ran {
+        let frame = SLOT_FRAME[slot as usize % MOST].load(Ordering::Relaxed);
+        if trace_frame(frame) {
+            tracing::info!(target: "victory_gpu::gpu_pass",
+                "gpu pass v1 kind=send queue=direct frame_hint={frame} label={} start_qpc={} end_qpc={to} qpc_hz={} block={slot}",
+                submission_label(kind), from.unwrap_or(0), qpc_hz());
+        }
         crate::flight::card(kind, from, to, slot);
     }
     READ.store(at, Release);

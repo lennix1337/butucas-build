@@ -67,6 +67,9 @@ pub struct Inputs<'a> {
     pub render: [u32; 2],
     /// The history is not to be used (a cut).
     pub reset: bool,
+    /// Title dispatch and present counters sampled before host recording.
+    pub dispatch: u64,
+    pub presents: u64,
     pub pre_exposure: f32,
     pub frame_ms: f32,
 }
@@ -175,12 +178,13 @@ pub(crate) enum ActiveModel {
     Cnn,
 }
 
-/// Tracks the previous frame's active model so switching between default and CNN
-/// forces `Reset = 1` for that single frame without corrupting temporal history.
+/// Tracks the previous evaluation and model: a missing evaluation or a model
+/// switch invalidates the history.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(not(dlss), allow(dead_code))]
 pub(crate) struct ModelTracker {
     last: Option<ActiveModel>,
+    last_evaluation: Option<(u64, u64, bool)>,
 }
 
 #[cfg_attr(not(dlss), allow(dead_code))]
@@ -189,6 +193,19 @@ impl ModelTracker {
         let switched = self.last.is_some_and(|prev| prev != next);
         self.last = Some(next);
         caller_reset || switched
+    }
+
+    fn reset_for(&mut self, model: ActiveModel, cut: bool, dispatch: u64, presents: u64) -> bool {
+        // The motion vectors span only one frame. A present gap also catches
+        // a frame for which the title never called the dispatch entry point.
+        let lost = self.last_evaluation.map_or(dispatch != 0, |(last_dispatch, last_present, ok)| {
+            !ok || dispatch != last_dispatch.wrapping_add(1) || presents.wrapping_sub(last_present) > 1
+        });
+        self.step(model, cut) || lost
+    }
+
+    fn evaluated(&mut self, dispatch: u64, presents: u64, success: bool) {
+        self.last_evaluation = Some((dispatch, presents, success));
     }
 }
 
@@ -540,7 +557,7 @@ mod sdk {
                 (true, CnnState::Ready(cnn)) => (ActiveModel::Cnn, *cnn),
                 _ => (ActiveModel::Default, state.default),
             };
-            let reset = state.tracker.step(model, inputs.reset);
+            let reset = state.tracker.reset_for(model, inputs.reset, inputs.dispatch, inputs.presents);
             let parameters = instance.parameters as *mut c_void;
             // SAFETY: the chosen instance's handle and parameters are owned by `state`
             // under this lock, live textures are held by `list`, and names are NUL-terminated.
@@ -581,6 +598,7 @@ mod sdk {
                 crate::host::stamps::finish(timed, list);
                 code
             };
+            state.tracker.evaluated(inputs.dispatch, inputs.presents, code == SUCCESS);
             drop(state);
             if code == SUCCESS { Ok(()) } else { Err(format!("DLSS evaluation failed (code {code:#x})")) }
         }
@@ -671,5 +689,39 @@ mod tests {
         let mut cold_cnn = ModelTracker::default();
         assert!(!cold_cnn.step(ActiveModel::Cnn, false));
         assert!(cold_cnn.step(ActiveModel::Default, false));
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::{ActiveModel, ModelTracker};
+
+    fn evaluate(history: &mut ModelTracker, dispatch: u64, presents: u64, cut: bool, ok: bool) -> bool {
+        let reset = history.reset_for(ActiveModel::Default, cut, dispatch, presents);
+        history.evaluated(dispatch, presents, ok);
+        reset
+    }
+
+    #[test]
+    fn a_missed_dispatch_resets_the_next_evaluation_only() {
+        let mut history = ModelTracker::default();
+        let mut run = |dispatch, presents| evaluate(&mut history, dispatch, presents, false, true);
+        assert!(!run(0, 0));
+        assert!(!run(1, 1));
+        assert!(run(3, 2)); // Dispatch 2 did not make it to NGX.
+        assert!(!run(4, 3));
+        assert!(run(5, 5)); // The title skipped the dispatch altogether.
+        assert!(!run(6, 6));
+    }
+
+    #[test]
+    fn a_failed_evaluation_retries_the_reset_until_success() {
+        let mut history = ModelTracker::default();
+        let mut run = |dispatch, cut, ok| evaluate(&mut history, dispatch, dispatch, cut, ok);
+        assert!(!run(0, false, true));
+        assert!(run(1, true, false));
+        assert!(run(2, false, false));
+        assert!(run(3, false, true));
+        assert!(!run(4, false, true));
     }
 }

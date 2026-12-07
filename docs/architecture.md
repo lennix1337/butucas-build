@@ -27,8 +27,8 @@ Shaders are translated when the title creates a pipeline, from the bytes it
 passes, wherever it loaded them from (executable, archive, memory).
 Converting them ahead of time from files is only a warm-up.
 
-The facts of the title (offsets, signatures, program lists, tables) live in its title folder, `title.toml` under
-`VICTORY_TITLE_DIR` or `title` in the data folder, read through `victory_core::title`; without it those features are off.
+The approved default compatibility inputs are embedded through `victory_core::title`. A complete local pair under
+`VICTORY_TITLE_DIR` or `title` in the data folder overrides the defaults together.
 
 ## Crates
 

@@ -1605,6 +1605,50 @@ macro_rules! once {
     }};
 }
 
+/// `VICTORY_MISSING_VIEW_DETAILS=1`: diagnose which *shader* requested a
+/// descriptor that could not be resolved. The ordinary WARN below remains
+/// visible without the switch; this bounded, opt-in second line supplies the
+/// pipeline/slot identity needed to investigate black materials without
+/// guessing that an arbitrary missing root-table slot belongs to skin.
+fn missing_view_details_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MISSING_VIEW_DETAILS").is_some_and(|v| v == "1"))
+}
+
+const MISSING_VIEW_DETAIL_CAP: usize = 256;
+
+/// Keep one occurrence per (pipeline, root slot, descriptor offset), rather
+/// than log thousands of copies of the same missing view every frame. Never
+/// evict earlier entries: later duplicates remain suppressed at the cap.
+fn first_missing_view_detail(seen: &mut Vec<(usize, u8, u32)>, identity: (usize, u8, u32)) -> bool {
+    if seen.len() >= MISSING_VIEW_DETAIL_CAP || seen.contains(&identity) {
+        return false;
+    }
+    seen.push(identity);
+    true
+}
+
+#[cfg(test)]
+mod missing_view_detail_tests {
+    use super::*;
+
+    #[test]
+    fn missing_view_details_are_unique_bounded_and_keep_pipeline_identity() {
+        let mut seen = Vec::new();
+        assert!(first_missing_view_detail(&mut seen, (0x1234, 0, 0)));
+        assert!(!first_missing_view_detail(&mut seen, (0x1234, 0, 0)));
+        assert!(first_missing_view_detail(&mut seen, (0x5678, 0, 0)));
+        assert!(first_missing_view_detail(&mut seen, (0x1234, 1, 0)));
+        for i in seen.len()..MISSING_VIEW_DETAIL_CAP {
+            assert!(first_missing_view_detail(&mut seen, (0x7777, 2, i as u32)));
+        }
+        assert_eq!(seen.len(), MISSING_VIEW_DETAIL_CAP);
+        assert!(!first_missing_view_detail(&mut seen, (0xbeef, 2, 0)));
+        assert!(!first_missing_view_detail(&mut seen, (0x1234, 0, 0)));
+        assert_eq!(seen.len(), MISSING_VIEW_DETAIL_CAP);
+    }
+}
+
 pub(crate) mod native;
 #[path = "draw/native_kept.rs"]
 mod native_kept;
@@ -7233,6 +7277,36 @@ impl State {
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, id = "E-GPU-DRAW-TABLE-ENTRY-WITHOUT-VIEW", "a table entry without a view");
+                            if missing_view_details_on() {
+                                static SEEN: std::sync::Mutex<Vec<(usize, u8, u32)>> = std::sync::Mutex::new(Vec::new());
+                                let first = {
+                                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                                    first_missing_view_detail(&mut seen, (self.pipeline, slot, k))
+                                };
+                                if first {
+                                    let shaders = crate::pipeline::host_pipeline(self.pipeline as This)
+                                        .map(|p| {
+                                            p.stages
+                                                .iter()
+                                                .map(|s| format!("{}:{}", s.shader.stage, s.shader.hash))
+                                                .collect::<Vec<_>>()
+                                                .join(",")
+                                        })
+                                        .unwrap_or_else(|| "host pipeline unavailable".to_owned());
+                                    tracing::warn!(
+                                        id = "E-GPU-DRAW-MISSING-VIEW-DETAILS",
+                                        frame = crate::frame::current(),
+                                        pipeline = format_args!("{:#x}", self.pipeline),
+                                        root_slot = slot,
+                                        descriptor_offset = k,
+                                        table = format_args!("{table:#x}"),
+                                        source = if cached.is_some() { "cached words" } else { "title descriptor" },
+                                        kind = ?used.map(|u| u.kind),
+                                        shaders = %shaders,
+                                        "a shader-declared descriptor was unresolved (host null view retained); diagnostic identity, not proof of a black-skin cause"
+                                    );
+                                }
+                            }
                         }
                     }
                 }

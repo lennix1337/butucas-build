@@ -282,7 +282,11 @@ once the title has submitted it (VICTORY_THIN_VERIFY, section 5.2 steps 6a to 6c
 11. Waits and writes: `wait_value`/`wait_value64` -> `wait_for`: with `queue::cuts()` (default
     on) the list is cut (`cut`): the host list so far is closed into a Part, a new
     host list takes over, the State is replayed on it (`State::replay`) and the
-    wait stands before it. A wait before any work joins the gate. `write32/write64`
+    wait stands before it. The console's 32-bit wait takes its own `mask`
+    and `flags` words: `ValueWait::holds_for` applies the mask to the guest
+    value before comparing with the unmodified reference. The 64-bit wait
+    compares its whole value and takes `flags` only. The same typed calls
+    pass through the thin recorder. A wait before any work joins the gate. `write32/write64`
     defer the store until the list has run; VICTORY_CUT_WRITES=1 also cuts after
     such a write (off). `sync` ends clamp batches and records a shader wait.
 12. `close`: `HostList::close` -> `close_bookkeeping` (flush held indirect execution, twins to

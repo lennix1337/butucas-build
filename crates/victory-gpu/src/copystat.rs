@@ -1221,7 +1221,9 @@ static PRESENTED_AT: AtomicU64 = AtomicU64::new(0);
 /// The time from each present to the next since the last line, in
 /// microseconds: their percentiles over a stretch of play are the frame
 /// pacing (`scripts/capture/report.py`).
-static FRAME_TIMES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Microseconds between CPU presents and, with GPU_PASS_TRACE on, their exact
+/// QPC end ticks. Both are appended under one lock so each batch lines up.
+static FRAME_TIMES: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
 static SUBMITTED_AT: AtomicU64 = AtomicU64::new(0);
 static RECORDED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static SUBMITTED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1396,7 +1398,21 @@ pub(crate) fn presented() {
     let now = now_us();
     let before = PRESENTED_AT.swap(now, Relaxed);
     if before > 0 {
-        FRAME_TIMES.lock().unwrap_or_else(|e| e.into_inner()).push(now.saturating_sub(before));
+        // The diagnostic build has no frames.rs QPC batches. Record them
+        // here only when a GPU pass trace needs the same clock boundary.
+        let qpc = if crate::host::stamps::pass_trace() {
+            let mut ticks = 0i64;
+            // SAFETY: a valid out pointer to the PC performance counter.
+            unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut ticks) };
+            Some(ticks.max(0) as u64)
+        } else {
+            None
+        };
+        let mut frames = FRAME_TIMES.lock().unwrap_or_else(|e| e.into_inner());
+        frames.0.push(now.saturating_sub(before));
+        if let Some(qpc) = qpc {
+            frames.1.push(qpc);
+        }
     }
     RECORDED_SINCE.store(false, Relaxed);
     SUBMITTED_SINCE.store(false, Relaxed);
@@ -1424,10 +1440,14 @@ fn page_faults() -> u64 {
 pub(crate) fn log(frames: f64) {
     let counted = taken(C::Frames as usize);
     let frames = if counted > 0 { counted as f64 } else { frames };
-    let times = std::mem::take(&mut *FRAME_TIMES.lock().unwrap_or_else(|e| e.into_inner()));
+    let (times, qpc) = std::mem::take(&mut *FRAME_TIMES.lock().unwrap_or_else(|e| e.into_inner()));
     if !times.is_empty() {
         let ms: Vec<String> = times.iter().map(|&us| format!("{:.1}", us as f64 / 1e3)).collect();
         tracing::info!("frame times, ms: {}", ms.join(" "));
+        if qpc.len() == times.len() && qpc.windows(2).all(|pair| pair[0] < pair[1]) {
+            let ticks = qpc.iter().map(u64::to_string).collect::<Vec<_>>();
+            tracing::info!(target: "victory_gpu::frames", "frame ends, qpc hz={}: {}", crate::host::stamps::qpc_hz(), ticks.join(" "));
+        }
     }
     static FAULTS: AtomicU64 = AtomicU64::new(0);
     let faults = page_faults();

@@ -39,6 +39,67 @@ fn heap_probe() -> String {
     )
 }
 
+/// Only tests whether mimalloc registered the page of an arbitrary address; no live-block or
+/// whole-reservation ownership is implied. The probe is used only with `VICTORY_MEM_CENSUS=1`.
+#[cfg(all(feature = "mimalloc", not(feature = "diagnostics"), windows))]
+fn mimalloc_page_probe(address: usize) -> bool {
+    // mimalloc v3 exports this with its static C allocator; the Rust `extended` feature is not enabled.
+    unsafe extern "C" {
+        fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+    }
+    // SAFETY: mimalloc v3 checks its own page map and accepts an arbitrary address without reading it.
+    unsafe { mi_is_in_heap_region(address as *const std::ffi::c_void) }
+}
+
+#[cfg(all(test, windows, feature = "mimalloc", not(feature = "diagnostics")))]
+mod mimalloc_page_probe_tests {
+    use super::mimalloc_page_probe;
+    use std::ffi::c_void;
+
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_READWRITE: u32 = 4;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(address: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+        fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32;
+    }
+
+    struct Reservation(*mut c_void);
+
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            // SAFETY: this is the base of the one reservation made by VirtualAlloc below.
+            let _ = unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn live_mimalloc_vec_and_external_private_reservation_are_distinct() {
+        let live = vec![7u8; 2 << 20];
+        assert!(mimalloc_page_probe(live.as_ptr() as usize));
+
+        // Reserve 1 GiB of virtual addresses, but commit only 1 MiB.
+        // SAFETY: the OS chooses an address; no memory is accessed until MEM_COMMIT succeeds.
+        let address = unsafe { VirtualAlloc(std::ptr::null_mut(), 1 << 30, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!address.is_null(), "VirtualAlloc reserve failed: {}", std::io::Error::last_os_error());
+        let _reservation = Reservation(address);
+        // SAFETY: commit within the reservation just made.
+        let committed = unsafe { VirtualAlloc(address, 1 << 20, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(committed, address, "VirtualAlloc commit failed: {}", std::io::Error::last_os_error());
+        // SAFETY: the first and last bytes lie within the 1 MiB committed region.
+        unsafe {
+            *(committed as *mut u8) = 1;
+            *((committed as *mut u8).add((1 << 20) - 1)) = 2;
+        }
+        assert!(!mimalloc_page_probe(committed as usize));
+        assert!(!mimalloc_page_probe((committed as usize) + (1 << 20) - 1));
+        std::hint::black_box(live);
+    }
+}
+
 #[cfg(all(windows, target_env = "msvc", feature = "agility"))]
 mod agility;
 mod census;
@@ -57,6 +118,7 @@ mod run;
 #[cfg(windows)]
 mod subrender;
 mod shader;
+mod title_check;
 #[cfg(windows)]
 mod smooth_motion;
 mod translate;
@@ -245,6 +307,11 @@ enum Command {
     Replay(Box<replay::Replay>),
     /// Show the resolved configuration and check it.
     Config,
+    /// Check the local title facts, compression tables and executable without starting the title.
+    CheckTitle {
+        folder: PathBuf,
+        exe: PathBuf,
+    },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -296,6 +363,7 @@ fn main() -> Result<()> {
     {
         victory_hle::memcensus::start();
         victory_hle::memcensus::set_heap_probe(heap_probe);
+        victory_hle::memcensus::set_heap_region_probe(mimalloc_page_probe);
     }
     #[cfg(feature = "pgo")]
     write_profile();
@@ -362,7 +430,7 @@ fn main() -> Result<()> {
             warm,
         } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.trim().parse().ok()) {
                 victory_shader::emit::set_view_heap_limit(n);
             }
             // `VICTORY_INDEX_TABLES=<heap slot>`: translate tables as `VICTORY_NATIVE_DRAW` does
@@ -424,6 +492,7 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
+        Command::CheckTitle { folder, exe } => title_check::run(&folder, &exe),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output

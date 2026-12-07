@@ -2525,20 +2525,21 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
-/// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// the word at `address` compares as asked with `reference`. The title's
+/// 32-bit interface masks the observed word, but the 64-bit one does not.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
-    wide: bool,
+    mask: Option<u32>,
 }
 
 impl ValueWait {
     /// An equality wait over constructed bytes for the queue's tests.
     #[cfg(all(test, windows))]
     pub(crate) fn test_equal(address: u64, reference: u64, wide: bool) -> Self {
-        Self { address, comparison: 3, reference, wide }
+        Self { address, comparison: 3, reference, mask: (!wide).then_some(u32::MAX) }
     }
 
     /// Whether the memory holds what is waited for now.
@@ -2572,7 +2573,7 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
-        let bytes = if self.wide { 8 } else { 4 };
+        let (_, bytes) = self.place();
         if self.address == 0 {
             return true;
         }
@@ -2592,7 +2593,7 @@ impl ValueWait {
 
     /// What it waits for and what memory holds now, for the line that says where a queue stands.
     pub(crate) fn describe(&self) -> String {
-        let bytes = if self.wide { 8 } else { 4 };
+        let (_, bytes) = self.place();
         let mut raw = [0u8; 8];
         let now = if self.address != 0 && crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
             format!("{:#x}", u64::from_le_bytes(raw))
@@ -2600,25 +2601,21 @@ impl ValueWait {
             "unreadable".into()
         };
         format!(
-            "a memory value at {:#x} (comparison {}, reference {:#x}, {bytes} bytes, holds {now})",
-            self.address, self.comparison, self.reference
+            "a memory value at {:#x} (comparison {}, reference {:#x}, mask {:?}, {bytes} bytes, holds {now})",
+            self.address, self.comparison, self.reference, self.mask
         )
     }
 
     /// Where the value waited for is: address and bytes.
-    #[cfg(windows)]
     pub(crate) fn place(&self) -> (usize, usize) {
-        (self.address as usize, if self.wide { 8 } else { 4 })
+        (self.address as usize, if self.mask.is_some() { 4 } else { 8 })
     }
 
-    /// Whether the wait is met with `value` at its address (its low half
-    /// for a 32-bit wait).
+    /// Whether the wait is met with `value` at its address. A 32-bit
+    /// wait applies its guest mask to the observed value before comparing.
     pub(crate) fn holds_for(&self, value: u64) -> bool {
-        let (value, reference) = if self.wide {
-            (value, self.reference)
-        } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
-        };
+        let value = self.mask.map_or(value, |mask| u64::from(value as u32 & mask));
+        let reference = self.reference;
         match self.comparison {
             1 => false,
             2 => value < reference,
@@ -2676,14 +2673,14 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
     #[cfg(all(windows, feature = "diagnostics"))]
-    crate::announce::value_waited(address as usize, if wide { 8 } else { 4 });
+    crate::announce::value_waited(address as usize, if mask.is_some() { 4 } else { 8 });
     let wait = ValueWait {
         address,
         comparison,
         reference,
-        wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -2691,7 +2688,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             address = format_args!("{address:#x}"),
             comparison,
             reference,
-            wide,
+            ?mask,
             met = wait.met(),
             "a list waits for a memory value"
         );
@@ -2700,7 +2697,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:#x?} met {}",
                 wait.met()
             )
         });
@@ -2716,11 +2713,42 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u32, mask: u32, _flags: u32) {
+    wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
-extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64, _flags: u32) {
+    wait_for(this, address, comparison, reference, None);
+}
+
+#[cfg(all(test, windows))]
+mod value_wait_mask_tests {
+    use super::*;
+
+    #[test]
+    fn the_32_bit_guest_wait_applies_its_mask_before_comparing() {
+        let wait = ValueWait { address: 1, comparison: 3, reference: 0x34, mask: Some(0xFF) };
+        assert_eq!(wait.place().1, 4);
+        assert!(wait.holds_for(0x1234));
+        assert!(wait.holds_for(0xFFFF_FF34));
+        assert!(!wait.holds_for(0x1335));
+        // The reference is an unmasked guest argument; mask only the
+        // observed value, as the console comparison does.
+        let not_masked_reference = ValueWait { reference: 0x1234, ..wait };
+        assert!(!not_masked_reference.holds_for(0x1234));
+        let less = ValueWait { comparison: 2, reference: 0x20, ..wait };
+        assert!(less.holds_for(0x1111));
+        assert!(!less.holds_for(0x1144));
+    }
+
+    #[test]
+    fn the_64_bit_wait_is_not_masked_and_both_entry_points_match_guest_abi() {
+        let wait = ValueWait { address: 1, comparison: 3, reference: 0x1_0000_0001, mask: None };
+        assert_eq!(wait.place().1, 8);
+        assert!(wait.holds_for(0x1_0000_0001));
+        assert!(!wait.holds_for(1));
+        let _: extern "system" fn(This, u64, u32, u32, u32, u32) = wait_value;
+        let _: extern "system" fn(This, u64, u32, u64, u32) = wait_value64;
+    }
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and

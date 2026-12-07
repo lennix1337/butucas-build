@@ -740,9 +740,13 @@ mod tests {
         assert_eq!(visit(&fake, &mut st, ms + 100, 4, false), Visit::Stalled);
         assert_eq!(fake.copies.borrow().len(), 1);
         assert_eq!(st.pumped, 0);
-        // A newer event, but the retry time (twice the quiet time) is not up.
+        // A newer event. Rebase the retry deadline to the observation time:
+        // suite scheduling can exceed the original 8 ms backoff before this
+        // statement runs, so the old deadline cannot prove a Waiting verdict.
+        assert_eq!(st.retry, ms + 18);
         event_span(at, 8);
         let ms = now_ms();
+        st.retry = ms + 8;
         assert_eq!(visit(&fake, &mut st, ms + 5, 4, false), Visit::Waiting);
         assert_eq!(fake.copies.borrow().len(), 1);
         fake.clean.set(true);

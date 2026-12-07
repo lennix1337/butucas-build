@@ -2,6 +2,9 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+# Preserve the exact approved input bytes on all platforms.
+/title.toml -text
+/bcpack-tables.bin -text
 # Left out of what is published.
 AGENTS.private.md export-ignore
 plans export-ignore

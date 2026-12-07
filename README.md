@@ -6,7 +6,7 @@ Runs an Xbox Series X|S title's own code natively on Windows, on an **NVIDIA RTX
 maps the title's x86-64 image, console calls (the GDK runtime, `xgameruntime`) are answered by Windows ones, console D3D12.X
 (`d3d12_xs`) goes to the host's D3D12, and console RDNA2 wave64 shaders are recompiled to DXIL for wave32. Written in Rust.
 
-> **No game is in this repository, nor any part of one.** It is of use only with a copy you obtained lawfully. It offers, links to
+> **No playable game is in this repository.** Only the two approved compatibility inputs are bundled; a lawfully obtained copy is still required. It offers, links to
 > and helps with no other, and does not endorse piracy. Not affiliated with or endorsed by any game developer, publisher,
 > console or graphics card maker. Read [LEGAL.md](LEGAL.md) and [docs/asset-policy.md](docs/asset-policy.md).
 
@@ -24,9 +24,9 @@ You need: Windows 11, an **NVIDIA RTX** card with a current driver, and **your o
 
 To build the exe yourself instead, see [Building the exe](#building-the-exe): `START-HERE.cmd` also does that in a source checkout.
 
-One step is yours alone: the **title folder** (`VICTORY_TITLE_DIR`), a folder of facts about your copy (`title.toml`,
-`bcpack-tables.bin`). It is made from your own copy, it is not in this repository and it is not handed out, and this repository has no
-tool that makes it. Without it the title does not get into the world and the launcher stops with a message.
+The approved compatibility inputs (`title.toml`, `bcpack-tables.bin`) are embedded in the executable. No separate title folder is needed.
+An optional local folder with a complete pair overrides both together; otherwise the bundled pair is used. Setup checks TOML syntax,
+BCPack table structure and the executable build identifier when supplied, without starting the title.
 
 ## Começo rápido
 
@@ -42,9 +42,9 @@ Você precisa de: Windows 11, uma placa **NVIDIA RTX** com driver atual e a **su
 
 Para compilar você mesmo, veja [Building the exe](#building-the-exe): num checkout do código-fonte, o `COMECE-AQUI.cmd` também faz isso.
 
-Um passo é só seu: a **pasta do título** (`VICTORY_TITLE_DIR`), uma pasta de fatos sobre a sua cópia (`title.toml`,
-`bcpack-tables.bin`). Ela é feita a partir da sua própria cópia, não está neste repositório, não é distribuída, e este repositório
-não tem ferramenta que a gere. Sem ela o jogo não entra no mundo e o launcher para com um aviso.
+Os dados de compatibilidade aprovados (`title.toml`, `bcpack-tables.bin`) já estão incorporados no executável. Não é necessário configurar
+uma pasta de título separada. Uma pasta local opcional com os dois arquivos substitui o par incorporado; sem ela, vale o padrão.
+O instalador verifica a sintaxe TOML, a estrutura das tabelas BCPack e a identidade da versão do executável, quando informada, sem iniciar o jogo.
 
 ## Where it stands (4 December 2026)
 
@@ -110,7 +110,7 @@ light stands in. Some 150 draws a frame are left out (passes known to be slow or
    beside the launcher: `if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=<folder>"`. `local.cmd` is not in Git.
 2. Build (below).
 3. Start [`Launcher.cmd`](Launcher.cmd): a panel with tabs for picture, performance, controls, experimental and diagnostics (presets, a dot on each default,
-   the last choices kept), which starts `Play-VIctory.cmd` with what you picked (amber notes mark what is not proven). Or start
+   the last choices kept), which starts `Play-VIctory.cmd` with what you picked (amber notes mark what is not proven). The **Engine** choice on the first tab can also install and launch [Larp](https://github.com/gamingwithhomie/larp) (`scripts/larp.ps1`, see [HELP.md](HELP.md) / [AJUDA.md](AJUDA.md)) without touching VIctory's settings. Or start
    [`Play-VIctory.cmd`](Play-VIctory.cmd) itself. It sets every default, preloads shaders only if the translator, its settings,
    the driver or the exe's path changed, and runs `target\release\victory.exe`.
 

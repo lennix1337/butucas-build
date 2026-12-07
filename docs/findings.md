@@ -1,476 +1,6 @@
-# What was learned on the RX 7900 XTX (2026-11-23 to 2026-11-25)
+# VIctory performance findings
 
-One PC: i9-12900K (8 fast cores, 8 slow ones, 24 threads), 64 GB, Radeon RX 7900 XTX
-24 GB, Windows 11, 1440p, Series X profile. Figures are of diagnostics builds with a
-screenshot a second. Scenes are not the same from run to run, so read differences
-under about 5 % as nothing. What a switch does is in the comment where it is read.
-
-## Where a frame goes
-
-Median of whole runs, same part of the prologue: 280 ms, then 124, 103, 75, now 46-65.
-On the water (first boat mission) 46-53 ms.
-
-The title needs 33 ms. Of a 55 ms frame on the water:
-
-- **The thread that prepares submissions: 48 ms.** It is the wall. Steps of the lists
-  18 (refreshes of host copies 10), steps done on the card 7, waiting for descriptor
-  records 6, asking the write watch 5, copies in the card's memory 4, the title's bytes
-  under shader writes 4.
-- **The card: about 41 ms busy**, the next wall.
-- **List calls: 36,000 a frame, 230 ms of work** spread over eight threads. In a street
-  chase 67,000 calls and 430 ms.
-- Descriptor records copied as plain bytes: 400,000 slots looked at, 40,000 mirrored a
-  frame, most of them empty.
-- Landing what shaders wrote: 16 MB a frame put as dwords, on a thread of its own.
-
-## The one idea behind most of it
-
-On the console the CPU and the graphics processor share memory. Here they do not, so
-everything one writes and the other reads must be noticed and moved. Every large cost
-is one of four: **noticing** writes of the title (write watch, guards), **noticing**
-writes of shaders (hashes on the card, compares on the CPU), **moving** them, and
-**waiting** until an order is safe. Gains came from making each of them narrower
-(dwords, not pages), wider (threads, AVX2) or later (on the card, behind the frame),
-in that order of size:
-
-| What | Frame before | after |
-|---|---|---|
-| Descriptor records of draws' tables left to the draws | 280 ms | about 124 |
-| Our hash passes over card copies, 64 threads a piece | card 79 ms | 66 |
-| Preparing on a thread of its own, refreshes and records spread | 103 | 75 |
-| List calls written down and translated by eight threads (`VICTORY_THIN`) | 75 | 68 |
-| Submissions joined, card steps, textures sent ahead | 68 | about 63 |
-| Title bytes under shader writes compared with AVX2 on six threads | 14 ms of it | 4-7 |
-| Stores into guarded memory looked at first, fewer guards reset | 69 ms of threads' time | about 6 |
-
-(Each figure is from the run in which it was measured; they overlap and do not add up.)
-
-## Faults found, and what they were
-
-- **Boats sank, the sea plane went under.** The ocean's height and displacement maps are
-  textures that compute passes write and the title's physics sample on the CPU. They were
-  never brought back to title memory. Fixed by Geckomacabre's read-back as merged in
-  fxceless/victory-fork f5c03f3b; on by default here (`VICTORY_TEXTURE_BACK=0`: off).
-  With it the boat stays up through a whole run; without it sank in every one.
-- **A device loss about every 16 minutes**: a page fault inside a texture made in the same
-  tenth of a second. A slot showed it before its upload had run.
-  `VICTORY_SHOW_AFTER=1`; none in the sessions since (likely fixed, not proven).
-- **A rare lost write** (6 of 200 runs of a stress test): a view was mapped between our
-  look at its guards and our lock, and views were opened one after another. None in 603
-  runs after.
-- **Blocky patches**: indirect dispatches cut at 65,535 groups.
-- **Square holes and dashed edges in shadows**: pixel shaders that read their quad's
-  neighbours with wave reads; on AMD helper lanes take no part in them.
-- **Cube reflections too blurred, wrong materials**: DXIL's `Log` is base 2, and
-  normalized buffer codes were one step off.
-- **Every ray missed**: the dispatch flag that says counts are threads, not groups.
-
-## Measured and not worth it
-
-- Merging adjacent one-record `ExecuteIndirect` calls into one with a count (`VICTORY_EI_MERGE`, not built): a diagnostics capture (60 s, ~4,000 single executions and ~7,500 host commands a frame) classified each execution against the one before it. The same pipeline, root signature, buffer and every root argument: 0. Only root constants, views or vertex/index buffers differ: ~800 (20%), all of them close together in the scratch buffer. Anything else (another pipeline, or a descriptor table that differs, which a command signature cannot carry): ~3,030 (76%). Runs of one: ~3,120 a frame; runs of two or more: ~83 a frame holding ~870 executions (2: 25, 3-4: 14, 5-8: 19, 9-16: 11, over 16: 14). The mean run is 1.25 executions. Under the 30% bar, so no merge was built. The counters stay behind `diagnostics` (`draw/ei_stat.rs`).
-- Unordered early pipelines for everything (AMD's compiler crashed).
-- Series S profile, smaller textures, a second drawing queue, `ASYNC_SUBMIT` off.
-- Mapping pages on sixteen threads: no more pages mapped, frames longer.
-- Scalar buffer loads four dwords a call (`VICTORY_SHADER_OPT=127`): no gain on this card.
-- Wave sizes, fused multiply-adds, fast reciprocals, raw picked buffers, leaving out
-  barriers: nothing to 0.1 ms each. Exact RDNA float rules (`VICTORY_RDNA_FLOAT`): 0.8 ms.
-- Running the console's shader code natively on the card: the Windows driver takes no raw
-  code, the two generations differ, and a Vulkan host layer ends at the same compiler. What
-  is left to gain from shader code was guessed at under 1 ms.
-- Giving back command allocators' memory (RTX 4070 SUPER, 2026-11-26): an allocator
-  keeps what its largest recording took (16 MiB for 400,000 buffer copies) through any
-  number of resets, and one released is given back only when the next is made. The idle
-  lists' caps by host RAM and pressure (`list::idle_list_budget`) already bound it;
-  nothing more is worth doing before a run's memory map says lists still weigh much.
-  Then an allocator made anew at a reset once a recording needed under a quarter of its
-  largest (a trial switch, dropped): at 20,000 calls it fired once; at 2,000 it made
-  5,104 allocators and the 1 GiB reservations they lie in grew (2,123 MB against
-  1,579-1,850 MB), p50 38.1 ms against 37.2-39.1 ms. The write-combined part of a
-  released allocator is reused by the next ones, never given back.
-- An on-screen panel of numbers (`VICTORY_PANEL`): it helps finding where a frame goes but
-  costs some, so it is off and F3 shows it.
-- RTX 4070 SUPER, 2026-11-26, in-run A/B (`VICTORY_AB=2,<switch>`, phases paired after
-  80 s), each within noise:
-  - worker threads spinning before they sleep (`VICTORY_WIDE_SPIN_ON`): faster in 15 of
-    29 pairs;
-  - refreshes known to copy nothing checked on the submitting thread, not spread
-    (a trial switch, dropped): 2.4 ms slower a frame, slower in 10 of 13 pairs;
-  - fills' reads of the same host copy joined into one card copy when 256 bytes apart
-    (dropped): 1,200-1,700 of 5,400 joined a frame, -0.3 ms;
-  - texture barrier groups of several barriers read one by one at D3D12's 64-byte
-    stride instead of a wait (dropped; the console's stride is not confirmed): +0.1 ms.
-- The title's barrier groups held back until work that needs them (RTX 4070 SUPER,
-  2026-11-27, run elide-on, uncapped with `VICTORY_FRAME_INTERVAL_US=8333`; a trial
-  switch `VICTORY_BARRIER_ELIDE`, dropped before the A/B). A wait for earlier shader
-  writes the title asks for was kept in a list's state and recorded in front of the first
-  draw or dispatch that reads what a shader may have written, or that may write what was
-  read (stores to buffers and images told from the console code; every other use of the
-  list counted as a write; groups naming copies, indirect arguments, depth or present
-  waited at once). Of 624 waits a frame with work before them, 188 were recorded at
-  once, 403 held and then needed (86 of them by a use of the list that did not say what
-  it was) and only 33 left out (5%, by merging into a wait held already). Even with all
-  86 resolved the share is 19%, so the 5.3 ms of waits stays. No A/B was run. The
-  ported patch is `<data dir>/patches/barrier-elide-ported-main-9b2031d.patch`.
-- RTX 4070 SUPER, 2026-11-26, one factorial in-run A/B of four switches (run ab4, 71
-  phases of 2 s after 80 s; the submitting thread's own times, since most phases sit at
-  the title's 30 fps cap and their frame times cannot tell the switches apart):
-  - a submission finished on a thread of its own while the next is prepared
-    (`VICTORY_SUBMIT_PIPELINE`, branch dropped twice): 2.0 ms prepared beside one being
-    finished, but the preparing thread waited 3.5 ms for it;
-  - card steps' writers joined once per host copy and fill slots without reference
-    counts (`VICTORY_STEPS_HOLDERS`, `VICTORY_SLOT_OURS`, dropped): planning on the card
-    0.1-0.3 ms slower, not faster;
-  - kept: the write watch asks near ranges only (`VICTORY_ASK_TIGHT_KB=512`, on in
-    `Play-VIctory.cmd`): asking 2.9 to 2.4 ms a frame.
-- Cutting the copy-back (RTX 4070 SUPER, 2026-11-26, uncapped with
-  `VICTORY_FRAME_INTERVAL_US=8333`, 36 ms a frame). The frame line's "copying back"
-  (10.7 ms, 23 MB) is the time of the relay's landing thread, which runs beside the
-  submitting thread. The landing thread waits 16-18 ms a frame for the card with nothing to
-  land. The submitting thread waits 0.1 ms for flights, never settles, and works 34-37 ms
-  of the 36 ms frame, so it is the frame. Tests:
-  - in-run A/B, each landing made 0.9 ms longer (+10 ms a frame on the landing thread; a
-    trial switch, dropped): frame medians 41.8 against 41.0 ms, paired +0.5 ms over 10
-    pairs, noise ±2.5 ms;
-  - `VICTORY_LAZY_BACK=1`, one run: 18 MB stays on the card, fetches drop 38 to 30 MB and
-    writes 23 to 20 MB a frame, and no fault lands anything. Landing stays 10.6-10.8 ms and
-    the frame stays 36 ms. The screenshot shows dark square blocks on a character's hair
-    that the base run does not have; not traced, so the switch stays off.
-  The copy-back does nothing for the frame until the submitting thread works less than the
-  landing thread's ~20 ms. The landing adds 1.5 ms to the 42-48 ms that the title's fence
-  signals take.
-- RTX 4070 SUPER, 2026-11-26, in-run A/B (run ab-under-send), both dropped:
-  - the title's bytes put under flights' writes only in the 4 KiB parts the kernel
-    says were written: no gain, the pages are written whole;
-  - the sends to copies in the card's memory spread wider over the threads: 0.1-0.2 ms,
-    bound by the memory way, not the threads.
-- Sharing one host root signature per serialized layout (RTX 4070 SUPER, 2026-11-27, run
-  rsdedup, 60 s, `VICTORY_FRAME_INTERVAL_US=8333`; counted with a diagnostics counter, then
-  removed): 2,591 host root signatures were asked for, and only 287 layouts among them are
-  distinct (the cache would save 2,300 `CreateRootSignature` calls, at pipeline creation
-  only). A frame sets 4,800-5,300 root signatures for 4,420 draws, but only 4.8% of the
-  sets (232-258 a frame) follow a pipeline of the same layout; the draws go from one layout
-  to another, so a shared object would skip 1 set in 21. Under the 20% bar: no cache built.
-  A draw order that groups pipelines by layout is where a gain would have to come from.
-- Renderer port 5 alone (`VICTORY_PORT_CBV=1`, run cbv1): no fault, 27.9 fps, but 0
-  constant buffers read in place a frame; some 9,800 were "not in place", in host
-  copies in the card's memory. `VICTORY_PORT_CBV_CARD` (on with port 5) views those
-  in the card side; built and unit-tested, not yet measured in game.
-- Two things done beside each other on the submitting thread (RTX 4070 SUPER, 2026-11-27,
-  run cardab, 300 s, `VICTORY_FRAME_INTERVAL_US=8333`, in-run A/B of two switches, then
-  removed). The parts first: the breakdown line has 5.2 ms of copies in the card's memory
-  (taking the bytes out of the CPU sides 1.76: 24 MB in 729 runs and 306,000 pairs; the
-  list that sends 2.11; the compare's list 0.69) and 3.0 ms of steps on the card (list of
-  copies 0.62, slots 0.85); the title's bytes under flights' writes (3.0) are 246 pages
-  and 70,000 runs a frame, already compared with AVX2 and put in fused. Both pairs are
-  independent of each other, so two switches ran them side by side:
-  - the compare's list recorded on the submitting thread while a thread of the wide
-    pool takes the bytes out (`VICTORY_CARD_OVERLAP`): on-off -0.16 ms, median +0.10,
-    14 of 34 pairs better, noise sd 2.2 ms;
-  - the steps' copies recorded by one of the threads that make the slots
-    (`VICTORY_STEPS_BESIDE`): -0.41 ms, median 0.00, 15 of 34 better.
-  Frame 31.2 ms, no 0x887A0006. The thread's own parts did not shrink either (card copies
-  5.5, steps 3.1 in a mixed on/off line): the taking costs more with another thread
-  beside it (pairs 0.36 to 0.49, runs copied 1.25 to 1.35) and the wake of a pool thread
-  takes what the overlap saves. Under the 1 ms bar. What is left in those parts is bytes
-  through write-combined memory (24 MB at ~19 GB/s) and 10 `ExecuteCommandLists` a frame
-  (0.4 ms closing and sending); a gain would have to send fewer, bigger submissions of
-  these, or send less (24 MB of the title's ring a frame).
-
-## Sections of 26 and 27 November
-
-The in-run A/Bs, queue calls, heap-view pass, submitting thread, memory by owner, frame generation, button prompts and cold-start pipelines of those days are in [findings-1127.md](findings-1127.md).
-
-## What is next
-
-1. The preparing thread: splitting a submission's end onto a second thread (and handing
-   over two deep) gains nothing, see "The end of a submission on a thread of its own, again":
-   the waits for declared writes and refreshes were not real hazards and went (see "declared
-   writes per submission"), but the frame did not gain: what is left is the reads of title
-   memory inside the heaps declared written whole. Left: those ranges known to the byte, and a
-   write watch asked for the next submission while this one is sent (its journal is one for the
-   process); view the card's own buffers where fills copy them now.
-2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
-   after fxceless c36971b2; not measured here yet), and the passes that run for nothing
-   without rays.
-3. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
-   pipelines were made. A cold start's world is now drawn after 28-40 s of drops, not 57 s (see
-   "A cold start's pipelines"); left: the 1,000 early ones still waiting at 100 s, which a first
-   minute of prewarm from the book in the order draws asked for them (the early list is a set,
-   in no order) would make before the world shows, and `victory warm` before the first launch.
-   The release build's hitches of 100-1,837 ms in `capture.sh` `RELEASE=1` runs were
-   the measuring, not the build: both builds have the world's loading hitches (one of
-   4.7-5.8 s, one of 1.8-2.1 s some 10-20 s later, runs of 100-500 ms frames between).
-   The diagnostics build writes its frame-rate line every 5 s, the release build wrote
-   one a second, and capture.sh measures after three lines agree: release windows began
-   at 59-81 s, inside that loading, diagnostics ones at 86-90 s, after it. With the
-   release line every 5 s too (RTX 4070 SUPER, 2026-11-26, two runs each way, same
-   hour): windows at 81-140 s, after the 2 s hitch; p95 40.3/51.7 ms, p99 54.2/58.6 ms,
-   max 62.0/77.1 ms, no frame over 100 ms, against p95 138.5/57.2 ms, p99 330.5/97.4 ms,
-   max 2,059.7/2,009.0 ms and 57/10 frames over 100 ms in the base's windows.
-   The loading hitches themselves are the first copies of title memory: some 3,500
-   title buffers (`shadow::lookup`), then some 3,500 windows of 256 KiB
-   (`shadow::loose`), each one or two committed buffers made resident and waited for
-   until mapped under the lock of all copies, inside `draw.rs`'s heap buffer pass
-   (4.9 s of it in the first hitch; 11,000 residency waits, 2.4 s). `VICTORY_BUFFER_POOL=1`
-   cuts them from 64 MiB blocks instead (`pool::copy_buffer`, `pool::card_buffer`):
-   diagnostics build, one run each, heap buffer pass 4,940 -> 1,606 ms, most a loading
-   frame took 6,071 -> 3,140 ms, frames over 100 ms 85 -> 46. One release run with the
-   PC paging had a 10.4 s frame 112 s in, not placed: off by default until an A/B.
-   What is left of the hitch: texture and big-buffer residency waits while the card's
-   budget drops, and host lists' buffers (about 400 residency waits a second, steady).
-4. Outdoor flicker: suspected to be one bad indirect record that uses up its list's
-   budget, so that every later draw of it is empty. The log's frame line counts them;
-   `VICTORY_INDIRECT_REST=0` is the experiment.
-5. Memory for a PC of 16 GB and a card of 8 GB. Now 22-24 GB committed, 15-17.5 GB in memory,
-   9.2-9.7 GB on the card (the older 40-46 GB private was before the pools; the map by owner
-   is in *Memory by owner*). Ours to shrink: the windows' blocks (1.3 GB of holes in 3.1 GB),
-   the allocators (680 lists alive at most), the card's blocks of textures (1.5-2.0 GB of
-   holes). Not ours: 8-9 GB of the title's and the driver's. Open: a frame test of
-   `VICTORY_COPY_POOL_APART` / `VICTORY_COPY_POOL_MB` on a quiet PC, and what holds 212 lists
-   in the title's hands at once.
-
-## Memory ways on the RTX 4070 SUPER (2026-11-26)
-
-32 GB PC, Resizable BAR on (BAR1 16 GiB: the CPU maps all 12 GB of the card).
-Measured with 256 MiB copies:
-
-| Way | GB/s |
-|---|---|
-| CPU writes the card's memory through the BAR | 22 |
-| CPU writes shared system memory | 25 |
-| CPU reads the card's memory through the BAR | 0.1 |
-| Card reads system memory over PCIe | 27 |
-| Card copies inside its own memory | 212 |
-
-So: the CPU may write the card's memory directly at about the speed it writes its
-own, but must never read it; the card reads PC memory eight times slower than its own,
-so whatever it reads more than once a frame belongs in the card. The driver maps the
-BAR above 1 TiB (0x2326cec0000), out of reach of the title's graphics memory (40-bit
-addresses): the title's own view stays in PC memory, and we write what changed into
-the card. Windows can go there with `VICTORY_WINDOWS_BAR_MB`; `Play-VIctory.cmd`
-keeps it at 0, since on a card of 12 GB every MB there is one less for textures.
-
-The card's memory is the limit, not its speed. At 3 frames a second in a diag session
-(`--console series-s`) the card stood at 10.5 GB of a 10.7 GB budget, busy at low
-power, with residency waits: paging. The blocks of textures held 7.4 GB for 4.3 GB of
-textures, so 3.1 GB were holes. A texture let go from a full block frees nothing, and
-a block goes back to the system only once it is empty. Eviction counted those holes as
-free and let textures go in age order, from any block. Now it counts the holes as used
-and lets textures go from the emptiest blocks first, and past the eviction line no
-empty blocks are kept in reserve.
-
-## Who writes the title's memory (2026-11-26)
-
-Read from `base-1126-1256` (8.9 fps, 105 ms median frame) and the code:
-
-| Memory | Who writes | Where it is now | What it costs |
-|---|---|---|---|
-| Windows outside buffers (vertex, index, constants of the title's own allocator): 4,350 alive, 1,961 MB | the CPU only (0 MB compared in 0 ranges: no shader write was ever declared) | copies in the PC's memory; 225 of ~9,900 asks in place (116 MB), 9,717 turned down as view memory | write watch 1,357 MB asked a frame, 10 ms waiting for guards, 4.7 ms changing protections (all threads), refreshes 11.2 ms in the lists' steps; the card reads the copies over the bus |
-| Title buffers' copies in the card's memory: 3,688, 840 MB | CPU and shaders | card (VRAM) with a CPU side in the PC's memory | 129 MB a frame sent up in 1,266 ranges, 8,488 pieces compared on the card, 66 MB fetched back (~15 ms on the critical chain in a non-relay capture, see the lazy-copyback notes) |
-| Textures, render targets | the card | VRAM | untracked already |
-
-What the title says about its memory (`note_protection`): of the sizes asked for,
-16 GB reservations are CPU-only (flags 0x21); a 4 GB and a 1.8 GB reservation
-(flags 0x23, protection 0x2004) are the page pool every window lies in, mapped by
-`XMemMapPhysicalPages`; 1.3 GB is write-combined (protection 0x2404, flags 0x283).
-
-**CPU-visible VRAM the title writes into directly is not reachable here.** The
-driver maps the BAR at an address of its choice (0x2326cec0000, over 1 TiB); the
-title's addresses are 40 bits (descriptors carry 40 bits; the BVH builder refuses
-more) and the title gets its pointers from `XMemVirtualAlloc`, which cannot hand
-out a driver's mapping at an address below 1 TiB. Windows in the BAR
-(`VICTORY_WINDOWS_BAR_MB`) are therefore still filled by the CPU from title memory,
-with the write watch and compare that goes with it: 3 of 29 ms of the card, none
-of the CPU's. Not tried, and not verifiable without the game: reserving the address
-space so that the only hole the driver can map into lies below 1 TiB, and handing
-the title that pointer for memory it declares write-combined (the title does not
-read what it declares write-combined; a CPU read through the BAR is 0.1 GB/s).
-
-**What is done instead: use the title's own pages in place.** Windows are
-CPU-write, GPU-read, so a window that the card reads in the title's own pages
-needs no copy and no tracking at all. `inplace` did that for private memory;
-`port` for the 32-bit heap. `VICTORY_PORT_POOL=1` does it for the page pool
-(view memory above 4 GiB) wherever the views show one run of a section:
-
-- a view of ours of the cell (8 MiB, else 1 MiB, else the ask) around the window,
-  opened as a heap, the window a buffer placed in it; windows around it share it;
-- a budget of its own: `VICTORY_PORT_POOL_MB` (default 1024) of pages held by
-  regions at once, 256 regions at most since the start; past either, a window is a
-  copy as before; regions over pages the title maps anew are forgotten and
-  their bytes counted down;
-- windows only. A title buffer's copy stays in the card (skinning list: 50.5 ms in
-  the PC's memory, 4.5 ms on the card);
-- off by default: not run (no test runs before integration). The frame-rate line
-  says what refused the rest: `the pool's windows in place (VICTORY_PORT_POOL=1)`:
-  asked, placed, regions, MB held, and views that hold a part / are of more than
-  one place / are private memory / over the room / not committed or refused. If
-  "of more than one place" is large, the next step is `xmem::arrange` for the pool
-  (as for the 32-bit heap), so that the pages the title maps come out as one run.
-
-VRAM: this adds none (the pages are the title's, in the PC's memory, and the copies
-they replace go). The BAR windows keep a budget: `VICTORY_WINDOWS_BAR_MB`, 0 by
-default, and a fifth of the card's budget must stay free (`shadow::mapped_room`).
-
-## Who holds the private memory (RTX 4070 SUPER, 2026-11-26)
-
-`VICTORY_MEMORY_MAP=1`, run fix2-1126-2156 (21.1 GB committed, 9.8 GB private in memory):
-
-| Holder | Committed | In memory |
-|---|---|---|
-| The title's heaps (console addresses) | 3.1 GB | 1.9 GB |
-| Write-combined blocks of 64 MiB (command allocators' memory, reused, never given back) | 6.7 GB | little |
-| Shared buffers, 32 MiB blocks (host copies' CPU sides, windows, list budgets) | 2.3 GB | nearly all |
-| 1 GiB reservations (command allocators' other memory) | 1.8 GB | nearly all |
-| Upload buffers of lists' scratch (`host.rs`, `upload_buffer`) | 1.6 GB | 0.8 GB |
-| Texture staging (`pool::staging`) | 1.1 GB | 0.5 GB |
-| Process heap segments | 1.0 GB | 1.0 GB |
-
-The driver keeps freed upload allocations committed: what the map tags is a high-water
-mark, far over what is alive (lists' scratch in run s64-1126-2118: 140 MB alive in 2.7 GB). Texture staging
-kept by its texture now goes to blocks of 8 MiB of its own (`pool::staging_apart`).
-
-## The other repositories, compared
-
-Read up to 2026-11-25: Marvisak/VIctory, fxceless/victory-fork, DexNom/VIctory,
-Belobug/VIctory-Belobug-AMD, FQY55kai/ZJOU-VICTORY. What was taken is in the history,
-each commit naming its source. In short:
-
-- Marvisak's commits hardly apply any more; nearly all of what they fix is here, often
-  another way. Taken: nearest normalized codes, d16 views, shader model flags.
-- fxceless: the base. Newest taken: texture read-back, small buffers on the card, hashes
-  over a buffer's own bytes.
-- DexNom: thread counts of ray dispatches, cube gradients, joined sparse ranges.
-- Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
-  constant buffer bookkeeping (romainhedouin).
-- ZJOU: render targets not set again; some shader corrections are being looked at.
-
-## Long frames in loading and area changes (2026-11-27)
-
-Runs `s-base`, `s-fast`, `s-mine` (quick-diag, a build of another session beside each, one run
-each; the first 120 s of the log). Frames over 100 ms / 250 ms / worst / time in frames over
-100 ms: base 72 / 32 / 3.3 s / 25.5 s; the fork's loading set 49 / 11 / 5.0 s / 16.6 s; the
-set plus `VICTORY_DSTORAGE_PRIORITY=-1` 49 / 11 / 3.0 s / 15.7 s. Steady (60-120 s) p50 / p95
-42.7 / 79.5 ms base, 40.5 / 72.1 ms with the set. The set is on in `Play-VIctory.cmd`; its
-switches were not isolated one by one.
-
-What the freezes wait on (the present stands behind the submissions, `queue/behind.rs`):
-1. The first pass over the heap's buffer views, at the world's first draw: 56-58k views, 7.3k
-   host copies, 1.3 GB, 1.0-2.1 s in every run on record (the pass's log line, now with
-   `looked_ms`), the worst freeze of each run (2.7-5.0 s with the `MakeResident` of the new
-   blocks behind it). Its time is the slots made and the copies found by the four view
-   threads (spans `heap views: a slot made`, `heap views: the host copy of a view found`),
-   not the creation of the copies.
-2. Loading at 50-58 s (base only): 17 freezes of 350-700 ms with 6-8 `dstorage` workers in
-   'streaming: a request' and no list thread named. The title asks 10,000 requests a second
-   of ~60 KB (54k in 5 s, 3.4 workers of 16 busy); with the fork's set that cluster is gone.
-3. `MakeResident` of new memory (lists, submit, views threads) 0.4-2.7 s in a freeze when the
-   PC has 1.4-5 GiB free; the title's own `XMemMapPhysicalPages` / `CopyPageMappings`
-   100-600 ms (streaming threads, not the presenting one).
-
-Measured and not worth it: making the copies of title buffers ahead, by a thread at below
-normal priority, from the views written while the title loads (3,771 copies, 933 MB made in
-547 ms, a switch `VICTORY_HEAP_WARM`, removed): the first pass still took 1.4 s (1.56 s
-before), the worst freeze 3.0 s (3.3 s): copy creation is 0.15 ms each and not the pass's cost.
-Next step if this is taken up again: the slot make itself (68k `mirror` makes, ~20 us each),
-spread over the loading time or over more threads, not the copies.
-Added: `VICTORY_DSTORAGE_PRIORITY=<-2..0>` (off): no effect of its own seen with the set on.
-
-## Making the title's ray tracing fast on NVIDIA RTX (RTX 4070 SUPER, 2026-11-27)
-
-Starting point with `VICTORY_BVH_BUILDER=1` on `main` (RTX 4070 SUPER 12 GB, driver 621.24):
-- `rt-base` (`diag`, `TIMING=1`): frame p50 85.8 ms (11.7 fps), GPU card time 66-74 ms/frame
-  (~48-50 ms RT: `RaytraceVBuffer` 33.0-41.7 ms, `ScreenProbes_TraceRays` 4.9-6.3 ms,
-  `CopyForBVHUpdate` 0.64 ms, `ConstructBVH4` 0.25 ms), `GetWriteWatch` 10.5 ms, submitting
-  thread 58.1 ms, 37 same-frame dynamic BVH overlaps in `bvh trace`.
-- `rt-off2` (RT off + `ambient.rs` stand-in, `diag`): frame p50 33.4 ms (29.9 fps); `rt-base-shot`
-  (RT on without `TIMING=1`, `diag`): p50 42.3 ms (23.6 fps).
-- The 5 shadow-mask trace programs that do not translate were never created by the title in any
-  run (0 translation failures).
-
-Three switches added (all off by default; RT stays off by default):
-
-1. `VICTORY_BVH_ONE_ARENA=1` (+ `VICTORY_BVH_FAULTS_ALL=<n>`, default 2048): backs raw-address
-   pages with one 1,984 MiB `CreateReservedResource` buffer (`copy = 0`) mapped in 64 MiB default
-   heaps via `UpdateTileMappings`, with direct-dirty dword-run uploads (`shadow::by_address_direct`,
-   no `MEM_WRITE_WATCH` overhead on the directory or unified arena). Tested on RTX 4070 SUPER and
-   WARP with the D3D12 debug layer (`memory::tests::unified_reserved_arena_on_gpu`, 0 errors).
-   Cut `GetWriteWatch` from 10.5 to 4.1-4.8 ms and submitting thread work from 58.1 to 26.9-34.9 ms.
-2. `VICTORY_BVH_FAST_MEM=1`: emits a read-only raw-address fast path for trace shaders
-   (`SLOT_ARENA` root SRV `ByteAddressBuffer` for `copy == 0` pages with non-coherent L1/TEX
-   loads, falling back to the existing UAV heap for `copy != 0`), plus a division-free fault hash
-   (`(page * 2654435761) >> 20` instead of `urem 4095`), and `HostList::arena_use`/`arena_common`
-   resource-state transitions (`UNORDERED_ACCESS <-> NON_PIXEL_SHADER_RESOURCE <-> COMMON`) for
-   L1/TEX coherency across `VICTORY_JOIN_PARTS`. Verified bit for bit over all 311 ray/node cases
-   on both RTX 4070 SUPER and WARP with `VICTORY_D3D12_DEBUG=1`
-   (`emit::intersect_tests::fast_memory_bvh_matches_reference_on_gpu`).
-   Measured in `rt-p3` (`diag`, `TIMING=1`, `ONE_ARENA=1`, `FAST_MEM=1`, `SIZES_SYNC=1`,
-   `FAULTS_ALL=16384`):
-   - `RaytraceVBuffer`: 33.0-41.7 ms -> **1.97 ms** (~19x faster)
-   - `ScreenProbes_TraceRays`: 4.9-6.3 ms -> **1.09 ms** (~5x faster)
-   - `GatherAlphaVBuffer` 0.30 ms, `Primary_GatherVBuffer` 0.22 ms, `IrradianceCache_GatherVBuffer`
-     0.21 ms, `ConstructBVH4` 0.20 ms, `CopyForBVHUpdate` 0.19 ms
-   - Total RT GPU cost: ~48-50 ms -> **~4.2 ms/frame** (>11x faster; total card **27.7 ms/frame**,
-     `rt-p4` **28.4 ms/frame**), well below the 10 ms RT GPU target.
-3. `VICTORY_BVH_SIZES_SYNC=1`: submit-time drain + GPU settle (with cross-queue deferred settle at
-   `present`) when a submission contains `GetBVHCompactedSize` (`mode == 1`) streaming bursts
-   (`>= 8` queries or any zero slot), skipping small steady-state per-frame dynamic BLAS queries
-   (`<= 7` populated slots).
-   - Initial streaming overlaps dropped from 37 (`rt-base`) to 9 (`rt-p3`) and 0/233 in frames
-     1275-1631 (`rt-p4`), and steady-state page faults dropped to 45-59/frame (`rt-p4`..`rt-p6`).
-   - Still open: some later streaming bursts still overlap because the title's main/streaming CPU
-     thread can read the compacted-size slot before calling `list_reset` while the submit thread is
-     settling the prior frame.
-   - Measured dead-ends (removed):
-     - Permanently blackholing pages after `refused_counts >= 3` broke unstreamed pages during
-       loading (pitch-black walls in `rt-p2b`).
-     - Doubling dynamic descriptor slots (`MEMORY_SRV_OFFSET`) wasted 4,096 slots and hit UAV/SRV
-       hazards on builder buffers; falling back to the existing UAV heap fixed both.
-     - Tracking per-structure stability via a shared-slot `pending` check (`rt-p5`) reset stability
-       whenever rotating dynamic meshes shared one slot (15.7 ms/frame steady-state
-       settle stall).
-     - Blocking recording threads in `list_reset`/`set_pipeline` (`rt-p6`) did not catch CPU reads
-       that happen before `list_reset`.
-   - In-run A/B (`rt-ab`, `VICTORY_AB=2,VICTORY_BVH_SIZES_SYNC`): median `-3.20 ms` (`on-off -1.50 ms`,
-     sd 4.60, 5 pairs), with `+144 ms` p90 spikes when steady-state frames synced; running with
-     `SIZES_SYNC` off during loading increased steady-state faults (176.7 vs 45-59) and saturated
-     the GPU (`sm 98.8%`, 66.9 ms `title memory read` settles), confirming streaming-burst sync is
-     needed while steady-state sync must stay skipped.
-
-Final release run (`rt-rel`, `RELEASE=1`, `MEASURE=45`, `ONE_ARENA=1`, `FAST_MEM=1`, `SIZES_SYNC=1`,
-`FAULTS_ALL=16384`): frame p50 **55.7 ms** (18.0 fps), p95 76.1 ms, p99 88.6 ms, max 189.7 ms over
-868 frames, 0 crashes / 0 TDRs. Under heavy PC memory pressure (872 MB RAM free, 54.5 GB commit)
-and 10.3 GB dedicated VRAM (+5.9 GB shared), WDDM paged ~10.4 GB/s over PCIe (`rxpci 5992`,
-`txpci 4393` MB/s, `sm 99.0%`). Visual proof at identical frame 2048 (cell scene):
-`<data dir>\issues\rt-before.png` (RT off + ambient stand-in) vs
-`<data dir>\issues\rt-after.png` (RT on: warm golden bounced GI on walls and bunk bed, warm
-fill/rim light on character, smooth specular on metal rail, crisp wire-mesh glass, ambient stand-in
-cleanly off).
-
-## Ported from maren-halv/VIctory-Fast (RTX 4070 SUPER, 2026-11-27)
-
-VIctory-Fast (GPL-3.0, a VIctory derivative on RDNA 4, no common Git base) was read commit by
-commit for work on the submitting thread. Most of its watch, shadow and descriptor work is in
-this tree already (same upstream, our own memo, lists and refresh code); not ported: the
-allocator-pool caps by private commit (`allocator_pool_caps`, the 22 GiB thrash: we have no such
-threshold, `idle_list_budget` is by RAM and pressure), the seqlock over the longest range copied
-(`Shadow::memo` and `nothing_new_since` answer that without the lock), the lock-free
-`GPU_ONLY_WATCHED` list (no gpu-only copies here), batch heap mirrors and journal scans (too
-large for the diverged code). Ported, each off by its own switch, in one in-run A/B
-(`VICTORY_AB=2`, four switches, 2 s phases, `VICTORY_FRAME_INTERVAL_US=8333`, diagnostics
-quick build, run fastport, 28 pairs after 96 s; frames 35-40 ms, noise sd 1-3 ms):
-
-| Switch | Median | Mean | Pairs better | Now |
-|---|---|---|---|---|
-| `VICTORY_FOUND_KEEP` (threads' remembered buffer finds dropped only on overlap, release or let-go; a `dead` flag on released copies; no bump when a copy is made) | -0.55 ms | -0.57 | 16 of 24 | on |
-| `VICTORY_HEAP_QUIET` (heap pass does not queue the slots it made; slots sorted and deduped) | -0.10 ms | -0.20 | 14 of 28 | off |
-| `VICTORY_COMING_LATE` (wait for the heap pass's refreshes at the submission, not at the title's close) | +0.15 ms | +0.33 | 11 of 28 | off |
-| `VICTORY_NOTES_MAX` (journal parts with no note above the taken asking skipped, `Notes::all_below`) | +0.20 ms | +0.90 | 10 of 28 | off |
-
-Only `VICTORY_FOUND_KEEP` is under the 1 ms bar and still shows a gain; it is on in
-`Play-VIctory.cmd`. The screenshot of the run shows no new artifact. Fixed without a switch:
-`xmem` placeholder holes are a `BTreeMap` and every map, unmap and joining takes out the holes
-that overlap it (VIctory-Fast 63c4b64): a view of several pages left one-page holes inside it,
-which a later map took for placeholders of its own. Not traced to a failure in a run here.
+Measurements from 23-27 November 2026 are in [archived findings](findings-2026-11-23-27.md).
 
 ## What holds the card's memory, and the line held lower (RTX 4070 SUPER, 2026-11-27)
 
@@ -3608,3 +3138,400 @@ The subsequent 04/12 QUICK/PGO 60 s comparison was **not controlled**:
 the player reported gameplay during the PGO window (weapon wheel visible),
 and builds/scenes differed. No FPS gain or regression is proven; see
 [native-frame-followup-2026-12-04.md](native-frame-followup-2026-12-04.md).
+
+See [the exact-preset FG2 measurement](native-fg2-baseline-2026-12-05.md) for the authorized 5/12 capture, limits, and follow-up gates.
+
+## Series X full-detail native-frame capture (2026-12-06; no frame generation)
+
+The player authorized a launcher run to test the current overnight fixes and
+asked for **60 native FPS at p95 <=16.667 ms without stutter**, keeping Series X
+and full visual fidelity. This is a **new baseline, not a verified
+optimization**. A release/PGO build with DLSS SDK was installed with the
+preceding binary/PDB backed up outside Git. The process log confirms Series X,
+1440p output, DLSS Performance/preset M, LOD scale 1, frame generation OFF,
+16.667 ms target, and the temporary allocator checker OFF. The WPF player's
+stored settings were not modified. The window was foreground at measurement
+start, but continuous foreground focus was not proved.
+
+**Methodological fault found after capture:** unlike the WPF panel, the
+standalone test launcher originally failed to request
+`VICTORY_STREAMLINE_PRESENT=1` with Streamline DLSS ON and FG OFF.
+The SDK emitted a real `presentCommon() was not observed` ERROR: its
+present hook therefore did not run for frame bookkeeping/retired-resource
+cleanup. This first run is valuable diagnostic evidence, but it is **not
+a definitive reference for a correctly integrated DLSS-only launch**.
+The private standalone scripts were corrected to set the switch; a
+second native-DLSS capture is documented below.
+
+The one-minute stable-gameplay window passed the gate for consecutive world
+samples (>1,000 draws/frame). **2,172 exact QPC frame intervals** gave p50
+27.3 ms, **p95 37.9 ms**, p99 44.9 ms, p99.9 63.2 ms, and max 248.1 ms.
+2,089/2,172 intervals (96.2%) exceeded 16.667 ms, 61 exceeded 40 ms and
+one exceeded 100 ms. There was no crash or device removal, but native 60 FPS
+at p95 and stutter-free presentation were **not achieved**. Scenes and
+settings differ from the previous FG2/LOD 0.75 measurement: do not interpret
+their numerical p95 difference as a causal performance gain.
+
+An elevated 17.042 s CPU/GPU ETW trace from the final measurement window
+has **zero lost events/buffers**. The title process accumulated 216.48 CPU
+seconds on an 8-core/16-thread PC (~12.7 logical CPUs occupied on average),
+and 2,230 hard faults covering 40.3 MiB. The sampled profile places
+substantial CPU work in the title image, the layer, the NVIDIA driver compiler
+module and the Windows kernel; module attribution is **not** proof that the
+compiler recompiled each frame. Mean system Pages Input/sec was ~4,082,
+peaking ~33,152; minimum available RAM was 420 MiB. NVIDIA SM utilization
+averaged ~90% over untimestamped 1 Hz samples. The post-window snapshot was
+about 21.4 GiB process working set, 12.4 GiB private working set, 25.1 GiB
+commit, 7.9 GiB dedicated GPU and 3.8 GiB shared GPU mapping: these overlap
+and **must not be summed**.
+
+The ETW has 495 DXGI Present API entries in its matching process. Their
+494 intercall intervals had p50 28.25 ms, p95 41.58 ms and p99 55.75 ms;
+the Present API call itself had p95 ~0.42 ms. The separate PresentMon v2
+helper exited 0 but wrote **no CSV**; neither DXGI intercall times nor QPC
+internal frames establish actual scanout/displayed-frame p95. ETW-sampled
+subwindow QPC p95 was ~38.3 ms versus ~38.0 ms before ETW, in slightly
+different scene windows, not a controlled estimate of profiler overhead.
+No GPU per-command timestamps were captured in release, so the 90% SM load
+and flight card spans cannot yet identify a dispensable shader/pass.
+
+The frame's first-scene PSO wait fix was found to be **diagnostically
+incomplete**: a worker finishing with `Some(None)` was called
+`made=yes` and could silently lose the draw without a scene warning.
+`pipeline/make.rs` now categorizes Ready/Refused/Failed/Pending and logs a
+reason when a scene/compute producer remains unavailable; a synthetic
+regression passed. This is a correctness-of-reporting fix, **0 ms/FPS gain
+demonstrated**. The visual screenshot in this particular scene shows skin
+with colour but does not reproduce the player's reported nocturnal black
+skin. Its pixel producer is still unknown without a diagnostic frame/replay.
+
+The offline flight recorder is **not** an exact GPU occupancy measurement.
+In the stable 240–265 s window (~866 frames), it attributes roughly 30.90
+ms/frame to direct-queue title lists/layer work and 1.61 ms to title compute
+(`VICTORY_ASYNC_COMPUTE=off` put compute on DIRECT). But these are sampled
+GPU-stamp **windows**, not proven serialized execution: in one segment
+their sum plus alleged idle time was *larger* than wall time between
+presents. The flight samples one in four frames, resolves stamps later and
+starts some windows at estimated CPU times. In particular, the ~5.45
+ms/frame labelled layer sends can include queue waits because
+`VICTORY_FLIGHT_SEND_START=1` was absent. ETW DMA timestamps covered only
+the paging/auxiliary engine, not 3D execution. Therefore **32.5 ms is not
+a legitimate GPU-busy lower bound**, and there is no valid identical-scene
+per-pass GPU timing or candidate with a demonstrated 15+ ms improvement
+while preserving all pixels.
+
+An older separately recorded frame was replayed offline with three detailed
+GPU timing loops under the current diagnostic executable, giving median
+17.79 ms on the card and the **same rendered picture bytes** as its recorded
+frame. It is not the above full-quality scene or an in-game performance
+comparison: detailed per-command timestamps add overhead, the recorded
+submissions omit another queue, and this older image has different work.
+Measured command categories there were 4.76 ms dispatches, 2.87 ms indirect
+mesh, 2.83 ms indirect dispatches, 1.95 ms draws, 0.39 ms layer argument
+clamps, 0.37 ms layer hash/compare passes, and 0.44 ms barriers. This
+provides no evidence for a safe 15+ ms removal. Loading 1,282 captured
+pipelines before the replay took ~93.9 s offline; that initial setup is
+**not** measured per-gameplay-frame pipeline creation.
+
+The performance re-review rejected speculative ports: upstream GPU-owned
+heapfeed/WC-ring paths require producer write and lifetime hooks not present
+here (17 coordinated event hooks in upstream), and prior GPU/CPU memory
+shortcuts caused missing geometry, black interiors or stutters. Existing
+pools already trim whole empty blocks only after safe retirement under
+memory pressure; the current trace did not prove >=1 GiB reclaimable.
+No hotpath optimization or p95 reduction is claimed by this run. The next
+actionable investigation is to correlate a **full-quality recorded GPU frame
+with per-pass timestamps** and owner-attributed hard-fault stacks, then
+implement a fence-safe reduction with an identical-scene A/B and a visual
+check. Never trade away scene passes or textures to make the number.
+
+## Corrected Streamline DLSS-only capture (2026-12-06; full-detail native p95)
+
+The first controlled launcher had accidentally omitted
+`VICTORY_STREAMLINE_PRESENT=1` after overriding the saved panel's FG2
+setting to FG0. The WPF panel already sets this flag for DLSS alone; the
+separate capture/player scripts now do too. Without the swap-chain proxy,
+the Streamline SDK logged `presentCommon() was not observed` and warned
+that per-frame bookkeeping and retired-resource cleanup do not run. A
+second real run used the **same PGO executable** and requested Series X,
+1440p output, DLSS Performance/preset M, LOD 1.0, FG0, native frame cap
+16.667 ms and Streamline present proxy. Its log had **zero ERRORs**, with
+only the expected unused Frame Generation plugin warning; crash/device
+removal: none.
+
+**2,700 bracketed QPC frame intervals** in verified world gameplay:
+**p50 21.5 ms**, **p95 32.5 ms**, p99 40.4 ms, p99.9 46.5 ms,
+max 136.6 ms; 2,348/2,700 (87.0%) exceed 16.667 ms, 29 exceed 40 ms,
+one exceeds 50 ms and one exceeds 100 ms. The 12 five-second samples
+have median 46.5 FPS (36.0–51.1). No >250 ms completed-frame freeze or
+device removal, but **the native p95 remains 15.83 ms above the goal**.
+
+NVIDIA SM utilization averaged 95.7% in untimestamped 1 Hz full-run
+samples; this cannot identify card-pass cost. Mean Pages Input/sec was
+1,767, and minimum available RAM was 573 MiB. A subsequent snapshot
+showed ~21.6 GiB working set, 12.2 GiB private, 24.7 GiB commit,
+7.8 GiB dedicated GPU and 3.9 GiB shared GPU mapping (overlapping,
+not additive).
+
+The 17.081 s elevated ETW trace again had **zero lost events/buffers**.
+The title process used 192.82 CPU-seconds (~11.29 logical cores on a
+16-thread PC) and incurred 1,038 hard faults covering ~15.54 MiB. The
+NVIDIA driver compiler module had 0.40 CPU-seconds in this second
+trace versus 36.57 in the previous trace (0.15% versus 13.41% of
+machine-profile samples). This large difference is consistent with
+shader/driver-cache warming or asynchronous work completing between
+runs. **It is not evidence that the Streamline present hook saved
+36 seconds of CPU or 5.4 ms/frame**: the scene, warmed state and hook
+differed; there was no controlled in-run A/B.
+
+The second ETW has 714 DXGI Present API starts (713 intercall intervals)
+over 15.487 s: p50 21.62 ms, p95 28.56 ms, p99 31.32 ms; Present
+call p95 ~0.35 ms. The separate PresentMon process again returned
+`NO_CSV`, so actual monitor-scanout/displayed-frame p95 remains
+**unmeasured**. Neither DXGI API cadence nor the layer's QPC measure
+is silently relabelled scanout. No live black-skin pixel was recorded
+in this new camera path, so the player's visual issue also remains open.
+
+**Verdict:** this is the correctly configured native-DLSS baseline,
+not a successful 60-FPS optimization. The first-to-second raw QPC p95
+decrease (37.9 to 32.5 ms) is **not causally attributable** to one
+change. New performance patches require actual GPU-engine/pass timing
+(`VICTORY_FLIGHT_SEND_START=1` and per-stage flight INFO or
+`VICTORY_GPU_TIMING_LITE` on a separate diagnostic run), owner-attributed
+RAM/fault lifetimes, and an identical-scene quality and no-TDR check.
+
+## Streamline present proxy across launchers (2026-12-06; offline correctness fix)
+
+The corrected native-DLSS capture required `VICTORY_STREAMLINE_PRESENT=1` so
+Streamline could observe Present and release retired DLSS resources. The WPF
+panel already supplied it, but the shared `play-defaults.txt` launch paths did
+not. The shared defaults now supply it for `Play-VIctory.cmd`, `victory play`
+and `play-foxhound.ps1`. The separate `play.ps1` supplies it when `-More`
+enables Streamline DLSS, unless the caller explicitly sets the flag. In the
+runtime, this path is used only when DLSS is ready and the Frame Generation
+factory has not already proxied the swap chain. A synthetic launcher test
+proves DLSS with FG unprepared defaults to the present hook and accepts `=0`.
+The installed PGO release's `upscaler-check --present` on the RTX 4070 SUPER,
+2560x1440, DLSS Performance preset M, verified **120** stand-in DLSS calls and
+presents through Streamline's swap-chain proxy, with a clean device and
+`slShutdown: ok (0)`. This is an SDK stand-in, not title gameplay or a frame
+benchmark. The change has no measured FPS improvement or live visual confirmation.
+
+## Queue suspend and stale pipeline-front correction (2026-12-07 follow-up)
+
+LARP `e428eb9` queue suspend/resume ABI was ported into `queue.rs`, using
+existing `host::settle_for_present()` for GPU completion; synthetic
+old/new vtable tests passed. This fixes a missing method at suspension,
+not a measured frame-time win. Separately, `pipeline/make.rs` excludes
+already completed queued pipelines from the optional `WAIT_ONCE` front
+backlog age and refreshes the hint after synchronous completion. Before,
+a stale completed head could cause an unrelated newly requested material
+draw to skip its first wait. A production failure/recovery test passed.
+No default queue scheduling, fence or compute wait timeout changed.
+
+The prior 0233 game capture terminated at the known title watchdog before
+qualified gameplay, so it does not supply a new base p95. Four compute
+pipeline waits reached the 10-second cap with `Pending` status, which
+does not prove that the worker was compiling, nor that the fatal title
+thread depended on it. DirectStorage measured retained-call p95 of
+0/23/17 us for lock/submit/wake, with 145 lost events in another batch;
+no material exclusive p95 cost or lock-change GO was established.
+
+Static gates passed: workspace Clippy `-D warnings`, policy (604 files),
+diff check and quick build. Parallel workspace Rust tests remain **not
+green** (GPU 1,023 passed, 3 failed, 50 ignored in this follow-up), but
+each failure passed alone and the bounded serial GPU suite passed
+1,026 / 0 / 50 ignored. Test shared-state interference is consistent
+with the evidence but not yet proven as the sole cause. The two prior
+intermittent test oracles were made scheduler-independent without changing
+production claims/dirty tracking semantics.
+
+The eight native private 1-GiB reservations still lack proven allocator
+ownership and GPU-reader/fence lifetimes. Bounded pager, send, staging
+and upload triage found **0 MiB safely reclaimable**, not a 10-GiB saving.
+Latest qualified base p95 stays 47.9 ms in capture 0214, versus the
+16.667-ms target; displayed scanout remains unmeasured. **IN_PROGRESS.**
+The next high-impact causal priority is per-Pending worker lifecycle,
+queue-to-build handoff and title heartbeat correlation before another
+potentially crashing controlled run.
+
+## Qualified native-base gameplay and integrated opt-in ports (2026-12-07, 0305)
+
+The latest integrated quick build adds three production changes without
+modifying renderer fidelity, GPU fences, watchdog thresholds or protected
+player binaries. `pipeline/make.rs:1019-1053` now invokes the existing
+extra-worker starvation notification for still-Pending scene/compute
+requests after 100ms. The LARP `1b3a83d` `texture_at` per-thread cache
+was adapted in `resource.rs:4195-4320` as `VICTORY_TEXTURE_AT_CACHE=1`
+(default OFF; 16,384 successful canonical lookups per thread, no cached
+failure, identical registry and diagnostics fallback). Finally,
+`mips.rs:1626-1713,2723-2763` introduces opt-in
+`VICTORY_MIPS_UNSENT_REAP=1` (default OFF) to retire completed upload
+COM holders after the exact existing submission-fence predicate, with
+the COM object deferred outside the MIPS mutex. A CPU `level_image`
+reader still uses the upload until its GPU submission finishes, then
+switches to the card copy. The retirement scans are bounded at 64 slots
+per submission. None of these patches proves an exclusive frame-time
+win or returns physical memory merely by releasing a reference.
+
+Current targeted tests (compute two-waiter refusal/recovery, placed
+texture fast-path and real WARP identity, MIPS fence/idempotence,
+failure/CPU fallback, COM-drop lock and handle generation) passed.
+`cargo test --workspace --locked` completed green, including
+**1,032/0/50 GPU** passed/failed/ignored and **248/0/3 HLE**;
+the previously observed three parallel journal/watch failures did not
+recur in this single run, and their inter-test interference remains a
+bounded concern. Clippy workspace `-D warnings`, asset policy
+(604 files), diff-check and quick build passed. This includes a test-
+only Clippy cleanup in `resource.rs`.
+
+One new authorized, exclusive, draw-gated quick-run confirmation,
+`native60-integ-reap-cache-1207-1207-0305`, used the *saved panel*
+Series X, 2560x1440, DLSS Performance E, LOD 0.3, FG 2x ON,
+Reflex Boost, ambient 1.5, frame interval 16.667ms and windowed.
+AT=90, MEASURE=60, GAME_MAX_S=175; the gameplay window had a median
+4,714 draws/frame. Of **2,363 QPC base-frame intervals** (no batch
+fallback), p50 **25.4ms**, p95 **33.2ms**, p99 **37.7ms**, p99.9
+**44.2ms**, max **45.9ms**, and **2,274 (96.2%) exceeded 16.667ms**.
+0 crash, 0 freezes, no device removal. FG overlay around 79fps is
+an SDK count, **not measured displayed/scanout cadence**. A single
+daylight screenshot showed no obvious missing geometry, but cannot
+verify nighttime skin/fog or full visual fidelity. GPU engine busy
+and displayed-frame p95/p99 remain **UNMEASURED**.
+
+The post-window snapshot was working set **16.93GiB**, private
+**11.06GiB**, process commit **23.07GiB**, dedicated GPU **8.23GiB**,
+shared GPU/PC **2.31GiB** (overlapping measures). In the *same* run,
+eight 1-GiB private reservations persisted across two census walks:
+**5,749MB committed/5,027MB valid** and one minute later
+**5,773MB committed/4,972MB valid**, with **52/128** positive mimalloc
+page probes in both. mimalloc v3's possible 1-GiB arena default
+does not identify the origin of each reserve, their CPU/GPU readers
+or safe decommit. **OS RAM reclaimed = 0MiB demonstrated**.
+
+MIPS eager retirement logged **14,550 cumulative holder references**
+retired by the later sample; an early scan counted 410 holders in only
+four unique 32-MiB COM buffers. Reference totals and unique identities
+within a partial scan **are not physical allocations returned**.
+Without matching OFF/ON memory, last-holder and driver-heap receipts,
+no ≥512MiB reclaim or paging win is claimed.
+
+This game's startup included a separate paging-heavy 32-42s warning
+(1,010 process hard faults; longest interval 1,677ms outside the accepted
+window). Its 42-102s warning identified sustained *aggregate*
+list-translation work with no pipeline waited for in that warning;
+two Streamline out-of-order-frame warnings and one queued memory-wait
+warning remain open. Three flight dumps permitted anchor-checked
+`flight_qpc_join.py` joins of 10,182 / 7,571 / 10,011 same-frame
+submit spans, with 3,624 / 5,954 / 3,706 unanchored/censored spans.
+Retained `submit: refreshes ahead of writes` spans had p95
+2.43 / 2.49 / 2.35ms and write-watch asks 0.86 / 0.86 / 0.82ms.
+These are **per-thread spans**, neither cross-thread additive nor
+exclusive base-frame critical-path cost; card GPU busy was not measured.
+
+Although the new **33.2ms p95** is numerically below 0214's 47.9ms
+and 0145's 40.6ms, scenes, windows, start state and opt-in overhead
+were not matched: **NO causal A/B improvement is established**.
+Highest-priority next work is a bounded causal list translation/submit
+refresh and GPU-busy attribution using the existing qualified window,
+then an in-run controlled OFF/ON equivalent if a material safe change
+is proven. 60 native FPS at base p95 <=16.667ms remains
+**IN_PROGRESS**, with no displayed scanout acceptance.
+
+## Anchored 0305 wall union and independent functional ports (2026-12-07 follow-up)
+
+Four genuine QPC/TSC Present marks from the retained 0305 flight at-5
+permit strict same-frame joins for selected phases in 192 accepted
+base-frame intervals. `translating a list's calls` had 60,733 fully
+contained spans, 338 crossing frame boundaries, and 59,295 unanchored
+in the censored ring tail. **Cross-thread union wall time** (no
+double-counting overlaps) was p50 18.638ms / p95 25.026ms; **summed
+parallel CPU activity** was p50 76.004ms / p95 103.186ms. Neither
+is proven exclusive, reducible frame latency. The same bounded frame
+intervals show `submit: refreshes ahead of writes` union p50 5.397ms /
+p95 8.281ms (1,087 spans) and `submit: asking the write watch` union
+p50 1.813ms / p95 2.471ms (1,093 spans). They overlap other work and
+must not be added or used to justify speculative guard/fence removal.
+GPU engine busy and displayed scanout remain UNMEASURED. Startup-only
+DirectStorage phase samples from 0233 had no qualified frame window;
+no serial mutex culprit or title-watchdog causality was proven.
+For the same 192 frames with all four selected phase categories,
+Pearson r of each phase's wall union with base-frame interval is
+0.741 (list translation), 0.564 (submit refresh), 0.559 (write-watch),
+and 0.681 (landing card-memory copies). Shared scene load, pipeline
+overlap and retained-tail selection can explain correlation without
+exclusive causality; do not infer a millisecond savings from r.
+
+Real LARP upstream commit `bd86052` was adapted into
+`victory-gpu/src/pipeline.rs::create_stream`: final BLEND and
+SAMPLE_DESC subobjects can omit exactly four trailing alignment bytes,
+but truncated data, missing internal padding, unknown kinds and offset
+overflow are rejected before reading host graphics or shader fields.
+A production-entrypoint test passed including error-to-recovery.
+
+Two earlier after-0305 changes were reviewed: the XMA packet-bit and
+frame-walker fast reads passed two bitwise differential tests, including
+malformed/short EOF; the `fread` path stages at most 1MiB in TLS scratch,
+then notifies and copies only actual bytes into title memory. The
+initial chunking lost the CRT's same-`FILE*` per-call ordering: another
+thread could interleave its own read or seek between chunks. One
+`_lock_file` now covers all chunks with `_fread_nolock` inside and
+RAII `_unlock_file`, without holding a GPU kernel-write guard during
+the CRT read. Three real CRT/Win32 tests passed for large reads/EOF,
+error-to-recovery and two same-stream concurrent 3MiB reads. These
+are functional correctness/compatibility changes with no p95 gain yet
+measured, and new global gates/quick and any game validation follow.
+
+An explicitly ignored local debug-build XMA microbenchmark using
+300,000 identical 15-bit synthetic reads matched checksums and measured
+56.8778ms (bit-by-bit) versus 4.6637ms (packed) on this machine.
+Do not substitute this parser-only throughput for title/game FPS.
+
+The eight 1GiB VADs persisted in 0305 (per-base 5,749 -> 5,773MiB
+committed, 5,027 -> 4,972MiB sampled valid); mimalloc page probes,
+14,550 mip COM reference retirements, and virtual-address slack do not
+identify last owner/alias/GPU readers/fence or OS decommit. **Proven
+recoverable memory remains 0MiB**. Native base p95 target <=16.667ms
+remains **IN_PROGRESS**; 0305 p95 33.2ms is not an A/B speedup.
+
+### Integrated verification and one draw-gated quick smoke: 0918
+
+The follow-up finished `cargo test --workspace --locked`, Clippy
+`--workspace --all-targets --locked -- -D warnings`, `cargo xtask policy`
+(604 files), and `git diff --check`, each exit 0. The dedicated new
+tests passed: real pipeline stream parser 1, XMA bit/next-frame 2,
+Win32/CRT fread large/error/concurrent 3, Python QPC join 4 and capture
+runner 18. An isolated quick executable was built successfully with
+SHA-256 `233867f610a333fce3fca67aa4db5b290445d9f63524aefd620eb68748fafd70`.
+
+The one subsequent permitted functional game run, private profile
+`native60-larp-pipeline-fread-1207-1207-0918` and identical quick
+hash, honored PANEL's saved Series X 1440p DLSS Performance E,
+LOD0.3, FG2x, Reflex Boost, ambient1.5 and windowed settings.
+`GAME_MAX_S=170` with exclusive PID/path/ticks runner and recent
+world-draw gate passed (median 4,539 draws/frame). The 60-second
+qualified window contained 2,215 QPC base intervals: p50 27.1ms,
+p95 34.8ms, p99 38.7ms, max 44.5ms; 2,178 exceeded 16.667ms.
+No crash, device loss or 250ms freeze was recorded. Two startup/steady
+perf drops included paging and list translation; two Streamline
+out-of-order-frame warnings persist, with no new error kinds. The
+daylight QA view had no obvious missing geometry or black character
+skin, but is not nighttime or full image-parity proof. GPU busy,
+scanout p95/p99 and DirectStorage exclusive serial cost are unmeasured.
+
+Post-window process WS 18.52GiB, private 12.64GiB, commit 23.86GiB,
+dedicated VRAM 7.40GiB and shared GPU 3.54GiB overlap and cannot be
+added. The higher numerical p95 than 0305 (33.2ms) is **not** an
+A/B regression: new scene/startup state, opt-in instrumentation and
+memory conditions were not controlled equivalently. Physical reclaim
+demonstrated remains 0MiB; title watchdog unchanged. Native base p95
+<=16.667ms remains **IN_PROGRESS**.
+
+After 0918, the Python report helper left one untracked
+`preset_audit.cpython-314.pyc` in the source tree. It was preserved
+outside Git in this capture's private folder. All four capture.sh
+Python calls now use `-B -I`, and an additional static runner
+regression checks this invariant. Final confirmation after the patch:
+19 capture tests passed; Git Bash syntax passed; policy 604 files
+passed; `git diff --check` passed. No further game was run, and
+the isolated quick executable hash is unchanged.

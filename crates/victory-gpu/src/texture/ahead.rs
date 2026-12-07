@@ -79,10 +79,108 @@ pub(crate) enum Taken {
 
 static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
 /// Those on their way, by host copy ([`HostTexture::serial`]).
-static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
+// `None` is a reservation: PENDING is published only while holding this
+// mutex, with a matching entry already in the vector before it is unlocked.
+// `listed` and a second `claim` must never mistake construction for completion.
+static ON_THEIR_WAY: Mutex<Vec<(u64, Option<Arc<Job>>)>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn reserve_pending<T>(
+    state: &AtomicU8,
+    serial: u64,
+    way: &Mutex<Vec<(u64, Option<T>)>>,
+    count: &AtomicUsize,
+    before_insert: impl FnOnce(),
+) -> bool {
+    let mut way = way.lock().unwrap_or_else(|e| e.into_inner());
+    if state.compare_exchange(NONE, PENDING, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_err() {
+        return false;
+    }
+    // Only used by the deterministic interleaving test. The empty production
+    // closure compiles away. A reader of PENDING must take this same mutex.
+    before_insert();
+    way.push((serial, None));
+    count.store(way.len(), std::sync::atomic::Ordering::Release);
+    true
+}
+
+fn known_pending<T: Clone>(
+    serial: u64,
+    way: &Mutex<Vec<(u64, Option<T>)>>,
+    wake: &Condvar,
+    on_wait: impl FnOnce(),
+) -> Option<T> {
+    let mut way = way.lock().unwrap_or_else(|e| e.into_inner());
+    let start = std::time::Instant::now();
+    let mut warned = false;
+    let mut on_wait = Some(on_wait);
+    loop {
+        match way.iter().find(|(id, _)| *id == serial) {
+            Some((_, Some(job))) => return Some(job.clone()),
+            Some((_, None)) => {
+                if let Some(on_wait) = on_wait.take() {
+                    on_wait();
+                }
+                if !warned && start.elapsed().as_millis() >= 1000 {
+                    warned = true;
+                    tracing::warn!(serial, "waiting for a pending texture upload to be registered");
+                }
+                // Falling back to the list while a reservation exists would
+                // allow a late copy-queue upload to overwrite the list's.
+                way = wake.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn publish_pending<T>(serial: u64, job: T, way: &Mutex<Vec<(u64, Option<T>)>>, wake: &Condvar) {
+    let mut way = way.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, pending) = way.iter_mut().find(|(id, _)| *id == serial).expect("a reserved upload must still be registered");
+    *pending = Some(job);
+    wake.notify_all();
+}
+
+fn cancel_pending<T>(
+    state: &AtomicU8,
+    serial: u64,
+    way: &Mutex<Vec<(u64, Option<T>)>>,
+    count: &AtomicUsize,
+    wake: &Condvar,
+) {
+    let mut way = way.lock().unwrap_or_else(|e| e.into_inner());
+    // A failed construction never dispatches any GPU work. Make the list's
+    // path own the upload before letting the waiters proceed.
+    state.store(LISTED, std::sync::atomic::Ordering::Release);
+    way.retain(|(id, _)| *id != serial);
+    count.store(way.len(), std::sync::atomic::Ordering::Release);
+    wake.notify_all();
+}
+
+/// Cancel on failed staging, including unwinding. Once published, the worker
+/// owns the job and removes it only after its fence and callbacks have run.
+struct Reservation<'a> {
+    copy: &'a HostTexture,
+    published: bool,
+}
+
+struct PickingGuard;
+
+impl Drop for PickingGuard {
+    fn drop(&mut self) {
+        super::PICKING.set(None);
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            cancel_pending(&self.copy.ahead, self.copy.serial, &ON_THEIR_WAY, &IN_FLIGHT, &LANDED);
+        }
+    }
+}
 
 /// Uploads on their way on the copy queue now (zero unless `VICTORY_UPLOAD_AHEAD`
 /// is on), for the lines under the frame rate (`crate::loading`).
@@ -108,8 +206,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     };
     let copy = crate::resource::host_copy(resource)?;
     if copy.ahead.load(Relaxed) == PENDING {
-        let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        return known_pending(copy.serial, &ON_THEIR_WAY, &LANDED, || {}).map(Taken::Known);
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
@@ -125,28 +222,27 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
-    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
+    if !reserve_pending(&copy.ahead, copy.serial, &ON_THEIR_WAY, &IN_FLIGHT, || {}) {
         return turned_down();
     }
-    super::PICKING.set(Some(there));
-    let staging = super::staging(resource, &copy, first);
-    super::PICKING.set(None);
+    let mut reservation = Reservation { copy: &copy, published: false };
+    let staging = {
+        super::PICKING.set(Some(there));
+        let _picking = PickingGuard;
+        super::staging(resource, &copy, first)
+    };
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job { staging, copy: copy.clone(), asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
-    {
-        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.push((job.copy.serial, job.clone()));
-        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
-    }
+    publish_pending(job.copy.serial, job.clone(), &ON_THEIR_WAY, &LANDED);
+    reservation.published = true;
     Some(Taken::New(job))
 }
 
@@ -160,13 +256,19 @@ pub(crate) fn send(job: &Arc<Job>) {
 /// and run its completion callbacks (queuing slot flips into `FLIPS`).
 /// Returns how many jobs were waited for.
 pub(crate) fn drain() -> usize {
-    if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return 0;
-    }
+    // A reservation can be between publishing PENDING and updating IN_FLIGHT;
+    // the same mutex used to publish it is the only safe empty check here.
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = way.len();
     let started = std::time::Instant::now();
-    while !way.is_empty() && started.elapsed().as_millis() < 2000 {
+    let mut warned = false;
+    while !way.is_empty() {
+        if !warned && started.elapsed().as_millis() >= 2000 {
+            warned = true;
+            tracing::warn!(waiting = way.len(), "waiting for texture uploads ahead before a bake");
+        }
+        // A bake cannot safely sample until the copy queue and callbacks
+        // finish. A timed return would allow a late upload to change pixels.
         way = LANDED
             .wait_timeout(way, std::time::Duration::from_millis(50))
             .unwrap_or_else(|e| e.into_inner())
@@ -184,7 +286,15 @@ pub(crate) fn listed(copy: &HostTexture) {
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    let mut warned = false;
+    while way.iter().any(|(serial, _)| *serial == copy.serial) {
+        if !warned && started.elapsed().as_millis() >= 1000 {
+            warned = true;
+            tracing::warn!(serial = copy.serial, "waiting for an upload ahead to finish before recording the list's copy");
+        }
+        // Do not record a competing upload after a timeout: this job could
+        // still run later on another queue. `finish` signals after its fence
+        // and the slot-flip callbacks; failed construction cancels and wakes.
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
@@ -493,6 +603,91 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The registrant is paused between publishing PENDING and inserting the
+    /// reservation. Both consumers must still find the reservation, because
+    /// it is inserted under the same mutex that they acquire after PENDING.
+    #[test]
+    fn pending_state_cannot_be_seen_without_its_registered_reservation() {
+        use std::sync::Barrier;
+        let state = Arc::new(AtomicU8::new(NONE));
+        let way: Arc<Mutex<Vec<(u64, Option<u32>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let at_cas = Arc::new(Barrier::new(2));
+        let continue_publish = Arc::new(Barrier::new(2));
+        let producer = {
+            let (state, way, count, at_cas, continue_publish) =
+                (state.clone(), way.clone(), count.clone(), at_cas.clone(), continue_publish.clone());
+            std::thread::spawn(move || {
+                reserve_pending(&state, 17, &way, &count, || {
+                    at_cas.wait();
+                    continue_publish.wait();
+                })
+            })
+        };
+        at_cas.wait();
+        assert_eq!(state.load(std::sync::atomic::Ordering::Acquire), PENDING);
+        let listed = {
+            let (state, way) = (state.clone(), way.clone());
+            std::thread::spawn(move || {
+                assert_eq!(state.compare_exchange(NONE, LISTED, Relaxed, Relaxed), Err(PENDING));
+                let way = way.lock().unwrap_or_else(|e| e.into_inner());
+                way.iter().any(|(serial, job)| *serial == 17 && job.is_none())
+            })
+        };
+        continue_publish.wait();
+        assert!(producer.join().unwrap());
+        assert!(listed.join().unwrap(), "listed must wait for a registered placeholder, not an empty list");
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        let wake = Arc::new(Condvar::new());
+        let known = {
+            let (way, wake) = (way.clone(), wake.clone());
+            std::thread::spawn(move || known_pending(17, &way, &wake, || {}))
+        };
+        publish_pending(17, 42, &way, &wake);
+        assert_eq!(known.join().unwrap(), Some(42), "second claim must see the published job");
+    }
+
+    #[test]
+    fn failed_registration_releases_waiters_and_leaves_upload_to_the_list() {
+        let state = AtomicU8::new(NONE);
+        let way: Mutex<Vec<(u64, Option<u32>)>> = Mutex::new(Vec::new());
+        let count = AtomicUsize::new(0);
+        let wake = Condvar::new();
+        assert!(reserve_pending(&state, 99, &way, &count, || {}));
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 1);
+        cancel_pending(&state, 99, &way, &count, &wake);
+        assert_eq!(state.load(std::sync::atomic::Ordering::Acquire), LISTED);
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(way.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert_eq!(known_pending(99, &way, &wake, || {}), None);
+    }
+
+    /// The second caller must stay blocked through an arbitrary construction
+    /// delay, not fall through to a competing list upload before publication.
+    #[test]
+    fn a_second_claim_cannot_skip_an_unpublished_upload() {
+        let state = AtomicU8::new(NONE);
+        let way: Arc<Mutex<Vec<(u64, Option<u32>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let count = AtomicUsize::new(0);
+        let wake = Arc::new(Condvar::new());
+        assert!(reserve_pending(&state, 34, &way, &count, || {}));
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = {
+            let (way, wake) = (way.clone(), wake.clone());
+            std::thread::spawn(move || {
+                let job = known_pending(34, &way, &wake, || waiting_tx.send(()).unwrap());
+                done_tx.send(job).unwrap();
+            })
+        };
+        waiting_rx.recv().expect("the second claim observed an unpublished reservation");
+        assert!(done_rx.try_recv().is_err(), "claim must not fall through while reservation is pending");
+        publish_pending(34, 7, &way, &wake);
+        assert_eq!(done_rx.recv().unwrap(), Some(7));
+        worker.join().unwrap();
+    }
 
     /// The queue for reads ahead holds at most its bytes; a buffer past
     /// them is left to its submission.

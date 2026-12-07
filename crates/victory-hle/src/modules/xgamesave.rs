@@ -202,17 +202,19 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     Ok(Some((name, display, blobs)))
 }
 
-/// The container's newest readable committed version, if any. Removes what
+/// The container's newest complete committed version, if any. Removes what
 /// a crash left: unfinished versions, and versions older than that one.
-/// An unreadable newer folder (a stray, or a broken manifest) is neither
-/// taken nor removed, and never costs the version below it.
+/// A readable manifest is not enough: its name must belong to this slot and
+/// every blob it names must exist. Otherwise pruning older versions here
+/// would delete the last intact save in the absence of a cloud copy.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)?.flatten() {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if file.ends_with(".new") {
+        if file.strip_suffix(".new").and_then(version_number).is_some() {
             // As far as it goes: an unfinished version is never read, and a
             // file another program holds (a virus scanner, a backup) must
             // not make the container unreadable.
@@ -221,7 +223,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             }
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if entry.file_type()?.is_dir() {
                 committed.push(n);
             }
         }
@@ -235,6 +237,25 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // The slot's path includes a stable hash of its exact container name.
+        // A newer manifest with a different name must not retire that slot's
+        // valid older save, even if the manifest parses successfully.
+        let expected = container_dir(Path::new(""), &name);
+        if !dir.file_name().zip(expected.file_name())
+            .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+        {
+            continue;
+        }
+        let complete = (0..blobs.len()).try_fold(true, |complete, index| -> std::io::Result<bool> {
+            match std::fs::metadata(version.join(index.to_string())) {
+                Ok(metadata) => Ok(complete && metadata.is_file()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        })?;
+        if !complete {
+            continue;
+        }
         // Older versions go as far as they can. The newest readable one is
         // the container whatever is left below it, and a file another
         // program holds without letting it be deleted fails the removal:
@@ -1531,6 +1552,66 @@ mod tests {
             // Read again: the new version stays the container.
             assert_eq!(state(root), after, "{what}: second read");
         }
+    }
+
+    /// A manifest that parses is not proof of a committed save. Missing
+    /// blobs or a manifest for a different slot must not delete v1, even if
+    /// they are presented under the higher committed version number v2.
+    #[test]
+    fn newer_incomplete_or_wrong_slot_versions_keep_the_last_complete_save() {
+        for damage in ["missing blob", "blob is a folder", "wrong slot name"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+            let slot = container_dir(root, "Slot");
+            let newer = slot.join("v2");
+            std::fs::create_dir(&newer).unwrap();
+            let name = if damage == "wrong slot name" { "DifferentSlot" } else { "Slot" };
+            std::fs::write(newer.join(MANIFEST), manifest(name, "corrupt", &["a", "b"])).unwrap();
+            std::fs::write(newer.join("0"), b"new a").unwrap();
+            match damage {
+                "blob is a folder" => std::fs::create_dir(newer.join("1")).unwrap(),
+                "wrong slot name" => std::fs::write(newer.join("1"), b"new b").unwrap(),
+                _ => {}
+            }
+            assert_eq!(state(root), old_state(), "{damage}: fallback to v1");
+            assert!(slot.join("v1").is_dir(), "{damage}: v1 was pruned");
+            assert!(slot.join("v2").exists(), "{damage}: keep invalid v2 for recovery");
+            assert_eq!(update(root, "three", &[("a", Some("third a"))]), S_OK, "{damage}");
+            assert!(slot.join("v3").is_dir(), "{damage}: the next commit must skip v2");
+            assert_eq!(
+                state(root),
+                Some(("three".into(), vec![("a".into(), "third a".into()), ("b".into(), "old b".into())])),
+                "{damage}: update must keep unchanged blobs from v1"
+            );
+        }
+    }
+
+    #[test]
+    fn a_valid_manifest_with_no_complete_version_keeps_all_files_and_refuses_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        std::fs::remove_file(slot.join("v1").join("0")).unwrap();
+        assert_eq!(current(&slot).err().map(|e| e.kind()), Some(std::io::ErrorKind::InvalidData));
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
+        assert!(slot.join("v1").join(MANIFEST).is_file());
+        assert!(slot.join("v1").join("1").is_file());
+        assert!(!slot.join("v2").exists());
+    }
+
+    #[test]
+    fn unrelated_dot_new_directory_is_not_deleted_as_a_staged_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        let unrelated = slot.join("other.new");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("user-data"), b"keep").unwrap();
+        assert!(current(&slot).unwrap().is_some());
+        assert_eq!(std::fs::read(unrelated.join("user-data")).unwrap(), b"keep");
     }
 
     /// With no readable version at all, reads and updates fail and nothing

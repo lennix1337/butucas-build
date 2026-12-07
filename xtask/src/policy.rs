@@ -35,6 +35,9 @@ const ALLOWED_NAMES: &[&str] = &[
 const HEX_CHECKED: &[&str] = &["rs", "ps1", "cmd", "toml"];
 /// Quoted hex strings that are fine: placeholders and public test vectors, by exact value.
 const HEX_ALLOWED: &[&str] = &["0123456789abcdef", "fedcba9876543210", "0011223344556677",
+    // Digests of the two approved compatibility inputs, not executable identities.
+    "28e0f581934120795c206995899d3a847e04e40c014bb08e43519c4d193d4094",
+    "4945f5c501dd4b9524f980a1568c2bfce26ebd30748dc0225160f68ec346ae05",
     // rpcrt4.rs: a made-up GUID of a test; PLAY.cmd: the checksum of Microsoft's Agility SDK package
     "1234abcd00ef4a5b80123456789abcde",
     "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0", "900150983cd24fb0d6963f7d28e17f72"];
@@ -147,6 +150,19 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
 
 /// All problems with one file. Pure, for testing.
 pub fn check(path: &str, content: &[u8]) -> Vec<String> {
+    // Exact root paths and exact content: no exemption for arbitrary files, names or updated blobs.
+    let approved = match path {
+        "title.toml" => Some(HEX_ALLOWED[3]),
+        "bcpack-tables.bin" => Some(HEX_ALLOWED[4]),
+        _ => None,
+    };
+    if let Some(digest) = approved {
+        return if blake3::hash(content).to_hex().as_str() == digest {
+            Vec::new()
+        } else {
+            vec!["compatibility input differs from the approved digest".to_owned()]
+        };
+    }
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
@@ -277,6 +293,18 @@ mod tests {
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
             "too big"
         );
+    }
+
+    #[test]
+    fn only_exact_approved_inputs_are_exempt() {
+        let facts = include_bytes!("../../title.toml");
+        let tables = include_bytes!("../../bcpack-tables.bin");
+        assert!(check("title.toml", facts).is_empty());
+        assert!(check("bcpack-tables.bin", tables).is_empty());
+        assert!(!check("title.toml", b"other").is_empty());
+        assert!(!check("bcpack-tables.bin", b"other").is_empty());
+        assert!(!check("other/bcpack-tables.bin", tables).is_empty());
+        assert!(!check("other/title.toml", facts).is_empty());
     }
 
     #[test]

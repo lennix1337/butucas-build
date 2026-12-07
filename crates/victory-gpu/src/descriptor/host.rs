@@ -4006,7 +4006,7 @@ impl HostHeap {
         }
         let (published, stale) = {
             let _made = self.made.lock_as(6, index);
-            if self.made.get(index) == Some(key) {
+            if self.bake_slot_published(index, key) {
                 return false;
             }
             if record_key(handle) != key {
@@ -5197,6 +5197,13 @@ impl HostHeap {
         self.kept.get(index as usize).is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
+    /// A record key alone can name a null descriptor after host texture
+    /// creation failed. A bake only skips publication when the slot also
+    /// holds the host resource whose descriptor was made.
+    fn bake_slot_published(&self, index: u32, key: u64) -> bool {
+        bake_slot_published_state(self.made.get(index), key, || self.kept_present(index))
+    }
+
     /// What slot `index` views (diagnostics and the sweep's checks; the
     /// recording path asks [`Self::kept_present`]).
     #[cfg(feature = "diagnostics")]
@@ -5730,6 +5737,34 @@ impl HostHeap {
         self.mirror_inner(index, handle, for_draw, true)
     }
 
+    /// `descriptor::make_waiting` called because the host texture actually
+    /// came into existence. A previous draw may have recorded this record's
+    /// key even though creating its host SRV/UAV failed and the slot was
+    /// left null. Re-arm *only* that null slot; changing its generation or
+    /// re-making an already retained view could violate in-flight lists.
+    fn rearm_missing_for_created_texture(&self, index: u32, handle: u64) {
+        if index >= self.count {
+            return;
+        }
+        if let Some(key) = Self::record_key(handle) {
+            let _made = self.made.lock_as(1, index);
+            if self.made.get(index) == Some(key) && !self.kept_present(index) {
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+            }
+        }
+    }
+
+    pub(crate) fn mirror_texture_created(&self, index: u32, handle: u64) {
+        if index >= self.count {
+            return;
+        }
+        self.rearm_missing_for_created_texture(index, handle);
+        // A different generation is resolved from its current title record;
+        // no stale descriptor from the notification is ever installed.
+        self.mirror(index, handle, true);
+    }
+
     /// The key `mirror` names a record by (its entry and generation), if the
     /// words at `handle` are a view's.
     pub(crate) fn record_key(handle: u64) -> Option<u64> {
@@ -5937,6 +5972,13 @@ impl HostHeap {
             } else {
                 crate::slowmake::timed(crate::slowmake::MAKE, || make_twinned(&view, self.at(index), self.twin(index), false))
             };
+            if for_draw && kept.is_none() && let Some(texture) = view.waiting_texture() {
+                // This draw had no host copy to view, but records the key
+                // below so later draws take the cheap cache hit. Without a
+                // waiting entry, creating the texture elsewhere would never
+                // repair its null descriptor. No allocation is forced here.
+                super::wait_after_failed_draw(texture, handle);
+            }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -7948,9 +7990,61 @@ fn slot_needs_clear(made: Option<u64>, buffered: bool, spanned: bool) -> bool {
     made.is_some_and(|k| k != 0) || buffered || spanned
 }
 
+/// The production bake-publication guard, separated from the descriptor heap
+/// so its null-slot case can be exercised even without a D3D12 device.
+/// The kept-resource query runs only when the record key matches.
+fn bake_slot_published_state(made: Option<u64>, key: u64, resource_present: impl FnOnce() -> bool) -> bool {
+    made == Some(key) && resource_present()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_host_texture_rearms_only_its_missing_view() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let index = 1;
+        let key = (3u64 << 32) | 7;
+        heap.made.set(index, key);
+        heap.quick_is(index, key);
+
+        // This is the state left by mirror_inner when make_twinned failed:
+        // the key was published, but there is no retained texture.
+        assert!(!heap.kept_present(index));
+        let title_words = [VIEW_TAG, key as u32, (key >> 32) as u32, 0];
+        let handle = title_words.as_ptr() as u64;
+        // A made texture must clear the negative cache before the real
+        // mirror, otherwise the quick key prevents any new host view.
+        heap.rearm_missing_for_created_texture(index, handle);
+        assert_eq!(heap.made.get(index), Some(0));
+        assert_eq!(heap.quick[index as usize].load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // A live view is not replaced, nor is a different generation.
+        let Some(keep) = neutral().cloned() else { return };
+        heap.keep(index, Some(keep));
+        heap.made.set(index, key);
+        heap.quick_is(index, key);
+        heap.rearm_missing_for_created_texture(index, handle);
+        assert_eq!(heap.made.get(index), Some(key));
+        heap.keep(index, None);
+        let old_words = [VIEW_TAG, 9u32, 3u32, 0];
+        heap.rearm_missing_for_created_texture(index, old_words.as_ptr() as u64);
+        assert_eq!(heap.made.get(index), Some(key));
+    }
+
+    #[test]
+    fn a_bake_publishes_again_when_the_same_record_has_no_host_resource() {
+        let key = (3u64 << 32) | 11;
+        // A failed make may leave a generation key with a null descriptor:
+        // publication must not be skipped when the upload later succeeds.
+        assert!(!bake_slot_published_state(Some(key), key, || false));
+        assert!(bake_slot_published_state(Some(key), key, || true));
+        assert!(!bake_slot_published_state(None, key, || panic!("no resource query without a key")));
+        assert!(!bake_slot_published_state(Some(key + 1), key, || panic!("no resource query for a new generation")));
+    }
 
     #[test]
     fn view_heap_limit_never_probes_above_the_reported_cap() {
@@ -7999,6 +8093,30 @@ mod tests {
         assert!(slot_needs_clear(made.get(2), buffers.has(2), spanned.has(2)));
         spanned.put(3);
         assert!(slot_needs_clear(made.get(3), buffers.has(3), spanned.has(3)));
+    }
+
+    #[test]
+    fn bake_publish_retries_a_null_slot_even_if_its_record_key_matches() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let index = 1;
+        let key = (1u64 << 32) | 7;
+        assert!(!heap.bake_slot_published(index, key));
+
+        // mirror_inner may record this key even when make_twinned failed.
+        heap.made.set(index, key);
+        assert!(!heap.bake_slot_published(index, key));
+
+        let Some(texture) = neutral().cloned() else {
+            return; // no host texture
+        };
+        heap.keep(index, Some(texture));
+        assert!(heap.bake_slot_published(index, key));
+        assert!(!heap.bake_slot_published(index, key + 1));
+
+        heap.keep(index, None);
+        assert!(!heap.bake_slot_published(index, key));
     }
 
     #[test]

@@ -1454,6 +1454,17 @@ extern "system" fn copy_page_mappings(
     S_OK
 }
 
+/// A suspended queue has settled its submitted work before returning.
+extern "system" fn suspend(_: This) -> HRESULT {
+    crate::host::settle_for_present();
+    S_OK
+}
+
+/// Suspend does not stop future submissions, so resume can return directly.
+extern "system" fn resume(_: This) -> HRESULT {
+    S_OK
+}
+
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -1464,7 +1475,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1475,6 +1486,8 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend as *const ()),              // 0xa8 (newer 0xb8)
+    (22, resume as *const ()),               // 0xb0 (newer 0xc0)
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
@@ -1577,6 +1590,16 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+    }
+
+    #[test]
+    fn suspend_and_resume_have_their_slots_in_both_queue_tables() {
+        let (old, newer) = (queue_table(false), queue_table(true));
+        assert_eq!(old[0xa8 / 8], suspend as *const ());
+        assert_eq!(old[0xb0 / 8], resume as *const ());
+        assert_eq!(newer[0xb8 / 8], suspend as *const ());
+        assert_eq!(newer[0xc0 / 8], resume as *const ());
+        assert_eq!(resume(std::ptr::null()), S_OK);
     }
 
     #[test]

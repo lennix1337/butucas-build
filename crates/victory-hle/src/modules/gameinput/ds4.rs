@@ -11,11 +11,12 @@
 //! the short report 0x01 instead (no triggers' analog range worth trusting,
 //! no rumble), so the feature report is read once at the open. The
 //! title's vibration reaches the pad as output report 0x05 (USB) or 0x11
-//! with a CRC-32 (Bluetooth), see [`Reader::rumble`].
+//! with a CRC-32 (Bluetooth); the DualSense uses 0x02 or 0x31,
+//! see [`Reader::rumble`].
 //!
-//! shortcut: no light bar (the title never sets a colour: the pad keeps its
-//! own). The DualSense is decoded from the layout Sony's reports are
-//! documented with and has not been tried on a pad here: its Bluetooth
+//! shortcut: no light bar or adaptive triggers (the title's effects are
+//! not available here). The DualSense is decoded from the layout Sony's
+//! reports are documented with and has not been tried on a pad here: its Bluetooth
 //! report 0x31 is read, and its short Bluetooth report 0x01 as the DualShock
 //! 4's. None of this was tried on a pad: the layouts are Sony's, as the
 //! open drivers for the pad document them.
@@ -151,7 +152,9 @@ pub(super) fn present() -> bool {
 /// buttons in byte 8, the shoulders and sticks in byte 9, the PlayStation and
 /// touchpad buttons in byte 10), 0x31 on Bluetooth (the same one byte on),
 /// and the short 0x01 of Bluetooth as a DualShock 4's.
-pub(super) fn decode_dualsense(report: &[u8]) -> Option<PadState> {
+/// Windows may pad a short Bluetooth 0x01 report to 64 bytes, so its
+/// transport, not the length, distinguishes it from the USB 0x01 layout.
+pub(super) fn decode_dualsense(report: &[u8], bluetooth: bool) -> Option<PadState> {
     const BUTTONS: [(usize, u8, u32); 12] = [
         (0, 0x10, X), // square
         (0, 0x20, A), // cross
@@ -166,10 +169,10 @@ pub(super) fn decode_dualsense(report: &[u8]) -> Option<PadState> {
         (2, 0x02, VIEW), // touchpad click
         (2, 0x01, MENU), // PS button
     ];
-    let body = match (report.first()?, report.len()) {
-        (0x01, 64..) => &report[1..],
-        (0x31, 12..) => &report[2..],
-        (0x01, _) => return decode(report),
+    let body = match (report.first()?, bluetooth, report.len()) {
+        (0x01, false, 64..) => &report[1..],
+        (0x31, true, 12..) => &report[2..],
+        (0x01, true, 10..) => return decode(report),
         _ => return None,
     };
     if body.len() < 10 {
@@ -193,8 +196,8 @@ pub(super) fn decode_dualsense(report: &[u8]) -> Option<PadState> {
 }
 
 /// A Sony pad's report as a console pad: the DualSense by its path.
-fn decode_for(dualsense: bool, report: &[u8]) -> Option<PadState> {
-    if dualsense { decode_dualsense(report) } else { decode(report) }
+fn decode_for(dualsense: bool, bluetooth: bool, report: &[u8]) -> Option<PadState> {
+    if dualsense { decode_dualsense(report, bluetooth) } else { decode(report) }
 }
 
 /// CRC-32 (the zip one) of `parts` one after another: what the DualShock 4
@@ -210,32 +213,42 @@ fn crc32(parts: &[&[u8]]) -> u32 {
     !crc
 }
 
-/// The output report that sets the DualShock 4's two motors, `low` the big
-/// one on the left and `high` the small one on the right (the title's
-/// levels, 0 to 65535). Only the rumble flag is set: the light bar and the
-/// rest of the pad are left as they are. Layout as the open drivers for the
-/// pad have it: 0x05 of 32 bytes on USB (flags in byte 1, motors in 4 and
-/// 5); 0x11 of 78 bytes on Bluetooth (flags in 3, motors in 6 and 7, the
-/// CRC-32 of 0xA2 and the first 74 bytes in the last four).
-fn output_report(bluetooth: bool, low: u16, high: u16) -> Vec<u8> {
+/// An output report for either Sony pad. A DualSense uses 0x02 on USB and
+/// 0x31 on Bluetooth; the DualShock 4 uses 0x05 or 0x11. The HID driver's
+/// declared output length may exceed the 78-byte Bluetooth packet: its CRC
+/// stays at byte 74, followed by the padding Windows expects.
+fn output_report(dualsense: bool, bluetooth: bool, length: usize, low: u16, high: u16) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    if !bluetooth {
-        let mut report = vec![0u8; 32];
-        report[0] = 0x05;
-        report[1] = 0x01;
-        report[4] = high;
-        report[5] = low;
-        return report;
+    let mut report = vec![0u8; if bluetooth { length.max(78) } else { length.max(32) }];
+    let common = match (dualsense, bluetooth) {
+        (true, false) => {
+            report[0] = 0x02;
+            1
+        }
+        (true, true) => {
+            report[0] = 0x31;
+            report[2] = 0x10;
+            3
+        }
+        (false, false) => {
+            report[0] = 0x05;
+            1
+        }
+        (false, true) => {
+            report[0] = 0x11;
+            report[1] = 0xC0;
+            // Audio control is unrelated to the motors; leave it unset.
+            3
+        }
+    };
+    report[common] = if dualsense { 0x03 } else { 0x01 };
+    let motors = common + if dualsense { 2 } else { 3 };
+    report[motors] = high;
+    report[motors + 1] = low;
+    if bluetooth {
+        let crc = crc32(&[&[0xA2], &report[..74]]);
+        report[74..78].copy_from_slice(&crc.to_le_bytes());
     }
-    let mut report = vec![0u8; 78];
-    report[0] = 0x11;
-    report[1] = 0xC0; // HID report, with a CRC
-    report[2] = 0xA0;
-    report[3] = 0x01;
-    report[6] = high;
-    report[7] = low;
-    let crc = crc32(&[&[0xA2], &report[..74]]);
-    report[74..].copy_from_slice(&crc.to_le_bytes());
     report
 }
 
@@ -244,6 +257,8 @@ fn output_report(bluetooth: bool, low: u16, high: u16) -> Vec<u8> {
 struct Output {
     path: String,
     bluetooth: bool,
+    dualsense: bool,
+    length: usize,
 }
 
 /// The latest state of a connected DualShock 4, kept by its thread.
@@ -272,9 +287,14 @@ impl Reader {
                         let dualsense = is_dualsense(&path);
                         let bluetooth = is_bluetooth(&path);
                         tracing::info!(%path, dualsense, bluetooth, "Sony pad connected");
-                        *lock(&current) = (!dualsense).then(|| Output { path: path.clone(), bluetooth });
+                        *lock(&current) = Some(Output {
+                            length: windows::output_length(&path).unwrap_or(if bluetooth { 78 } else { 32 }),
+                            path: path.clone(),
+                            bluetooth,
+                            dualsense,
+                        });
                         let opened = windows::read(&path, bluetooth && !dualsense, failed != path, |report| {
-                            if let Some(pad) = decode_for(dualsense, report) {
+                            if let Some(pad) = decode_for(dualsense, bluetooth, report) {
                                 *lock(&shared) = Some(pad);
                             }
                             true
@@ -305,7 +325,10 @@ impl Reader {
                     }
                     let out = lock(&output).clone();
                     if let Some(out) = out {
-                        windows::write(&out.path, &output_report(out.bluetooth, levels_now.0, levels_now.1));
+                        windows::write(
+                            &out.path,
+                            &output_report(out.dualsense, out.bluetooth, out.length, levels_now.0, levels_now.1),
+                        );
                     }
                     // At most about a hundred reports a second to the pad.
                     std::thread::sleep(Duration::from_millis(10));
@@ -322,7 +345,7 @@ impl Reader {
         *lock(&self.latest)
     }
 
-    /// Sets the motors of a connected DualShock 4 (a DualSense has none here):
+    /// Sets the motors of a connected DualShock 4 or DualSense:
     /// `low` the big one, `high` the small one. Sent only when a level
     /// changed at the pad's 8 bits; the pad keeps it until the next report.
     pub(super) fn rumble(&self, low: u16, high: u16) {
@@ -413,7 +436,7 @@ mod windows {
 
     /// The input and feature report sizes the device declares (a read must
     /// be at least as long as its input report: 78 or more over Bluetooth).
-    fn sizes(handle: HANDLE) -> Option<(usize, usize)> {
+    fn sizes(handle: HANDLE) -> Option<(usize, usize, usize)> {
         let mut preparsed = 0isize;
         // SAFETY: an open HID handle and room for the preparsed data, freed below.
         if !unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } {
@@ -424,7 +447,21 @@ mod windows {
         let ok = unsafe { HidP_GetCaps(preparsed, &mut caps) } == HIDP_STATUS_SUCCESS;
         // SAFETY: ours, got above.
         unsafe { HidD_FreePreparsedData(preparsed) };
-        ok.then_some((usize::from(caps.InputReportByteLength), usize::from(caps.FeatureReportByteLength)))
+        ok.then_some((
+            usize::from(caps.InputReportByteLength),
+            usize::from(caps.FeatureReportByteLength),
+            usize::from(caps.OutputReportByteLength),
+        ))
+    }
+
+    /// Windows expects a full HID output report even when the Bluetooth CRC
+    /// ends at byte 78. This is consulted only on connecting a pad.
+    pub(super) fn output_length(path: &str) -> Option<usize> {
+        let handle = open(path, 0)?;
+        let length = sizes(handle).map(|(_, _, output)| output.clamp(32, 1024));
+        // SAFETY: opened by us.
+        unsafe { CloseHandle(handle) };
+        length
     }
 
     /// Reads input reports from the interface at `path` while `each` says
@@ -439,7 +476,7 @@ mod windows {
             }
             return false;
         };
-        let (input, feature) = sizes(handle).unwrap_or((REPORT_LEN, 0));
+        let (input, feature, _) = sizes(handle).unwrap_or((REPORT_LEN, 0, 0));
         if wake {
             // The report is 37 bytes; a stack may ask for the longest feature report.
             let mut report = vec![0u8; feature.clamp(37, 1024)];
@@ -542,7 +579,7 @@ mod tests {
 
     #[test]
     fn a_dualsense_reads_as_the_console_pad() {
-        assert_eq!(decode_dualsense(&idle_dualsense()), Some(PadState::default()));
+        assert_eq!(decode_dualsense(&idle_dualsense(), false), Some(PadState::default()));
         let mut r = idle_dualsense();
         r[5] = 255; // L2
         r[6] = 102; // R2
@@ -551,7 +588,7 @@ mod tests {
         r[10] = 0x02; // touchpad
         r[1] = 0; // left stick left
         r[2] = 0; // left stick up
-        let pad = decode_dualsense(&r).unwrap();
+        let pad = decode_dualsense(&r, false).unwrap();
         assert_eq!(pad.buttons, A | B | RIGHT | LEFT_SHOULDER | RIGHT_SHOULDER | MENU | LEFT_STICK | VIEW);
         assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.4));
         assert_eq!((pad.left_x, pad.left_y), (-1.0, 1.0));
@@ -564,15 +601,27 @@ mod tests {
         bt[0] = 0x31;
         bt[2..2 + 63].copy_from_slice(&usb[1..]);
         bt[2 + 7] = 0x08 | 0x80; // triangle
-        let pad = decode_dualsense(&bt).unwrap();
+        let pad = decode_dualsense(&bt, true).unwrap();
         assert_eq!(pad.buttons, Y);
         // The short report is a DualShock 4's.
         let mut short = [0u8; 10];
         short[0] = 0x01;
         short[1..5].copy_from_slice(&[128; 4]);
         short[5] = 0x08 | 0x10;
-        assert_eq!(decode_dualsense(&short).unwrap().buttons, X);
-        assert_eq!(decode_dualsense(&[0x05, 0, 0]), None);
+        assert_eq!(decode_dualsense(&short, true).unwrap().buttons, X);
+        assert_eq!(decode_dualsense(&[0x05, 0, 0], true), None);
+        assert_eq!(decode_dualsense(&bt, false), None, "Bluetooth full report is not USB");
+    }
+
+    #[test]
+    fn padded_short_dualsense_bluetooth_report_is_not_mistaken_for_usb() {
+        let mut report = [0u8; 64];
+        report[0] = 0x01;
+        report[1..5].fill(128); // centered sticks
+        report[5] = 0x20 | 0x08; // short-BT Cross and neutral hat
+        report[8] = 0; // long-USB version would wrongly report D-pad up
+        assert_eq!(decode_dualsense(&report, true).unwrap().buttons, A);
+        assert_ne!(decode_dualsense(&report, false).unwrap().buttons, A);
     }
 
     #[test]
@@ -602,11 +651,23 @@ mod tests {
     #[test]
     fn output_reports_carry_the_motors_and_a_valid_crc() {
         assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
-        let usb = output_report(false, 0xFF00, 0x4000);
+        let usb = output_report(false, false, 32, 0xFF00, 0x4000);
         assert_eq!((usb.len(), usb[0], usb[4], usb[5]), (32, 0x05, 0x40, 0xFF));
-        let bt = output_report(true, 0xFF00, 0x4000);
+        let bt = output_report(false, true, 78, 0xFF00, 0x4000);
         assert_eq!((bt.len(), bt[0], bt[6], bt[7]), (78, 0x11, 0x40, 0xFF));
-        assert_eq!(bt[74..], crc32(&[&[0xA2], &bt[..74]]).to_le_bytes());
+        assert_eq!((bt[1], bt[2], bt[3]), (0xC0, 0, 0x01), "do not alter DS4 audio controls");
+        assert_eq!(bt[74..78], crc32(&[&[0xA2], &bt[..74]]).to_le_bytes());
+    }
+
+    #[test]
+    fn dualsense_usb_and_bluetooth_rumble_reports_match_the_hid_layout() {
+        let usb = output_report(true, false, 48, 0xE000, 0x4000);
+        assert_eq!((usb.len(), usb[0], usb[1], usb[3], usb[4]), (48, 0x02, 0x03, 0x40, 0xE0));
+        assert!(usb[5..].iter().all(|&v| v == 0));
+        let bt = output_report(true, true, 547, 0xFF00, 0x8000);
+        assert_eq!((bt.len(), bt[0], bt[2], bt[3], bt[5], bt[6]), (547, 0x31, 0x10, 0x03, 0x80, 0xFF));
+        assert_eq!(bt[74..78], crc32(&[&[0xA2], &bt[..74]]).to_le_bytes());
+        assert!(bt[78..].iter().all(|&v| v == 0));
     }
 
     #[test]

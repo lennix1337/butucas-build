@@ -363,15 +363,74 @@ fn count_short() {
 /// The span `name` that began at `began` ends now.
 #[inline(always)]
 pub(crate) fn span_end(name: &'static str, began: u64) {
+    span_end_with_arg(name, began, 0);
+}
+
+/// A named span attributed to one monotonic host submission number. Used
+/// only by the explicitly enabled gather probe; `a` is NOT a frame index,
+/// GPU fence, GPU timestamp slot, or a displayed-frame identifier.
+#[inline(always)]
+pub(crate) fn span_end_with_arg(name: &'static str, began: u64, submission: u64) {
     if began != 0 {
         let t = now();
         let dt = t.wrapping_sub(began);
         if dt >= MIN_TICKS.load(Relaxed) {
-            put(name, began, dt, 0, SPAN);
+            put(name, began, dt, submission, SPAN);
         } else {
             count_short();
         }
     }
+}
+
+/// `VICTORY_SUBMIT_GATHER_FLIGHT=1`: identify the real, serial operations
+/// inside `submit: gathering what to ask about`. No samples, allocation,
+/// logging or extra D3D12 calls when this opt-in is off.
+pub(crate) fn gather_probe_on() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_GATHER_FLIGHT").is_some_and(|v| v == "1")) && on()
+}
+
+/// Records the exact scope, preserving each function's return and operation
+/// order. `submission` is allocated under the existing submit lock.
+#[inline(always)]
+pub(crate) fn gather_phase<T>(enabled: bool, submission: u64, name: &'static str, operation: impl FnOnce() -> T) -> T {
+    let began = if enabled { span_begin() } else { 0 };
+    let answer = operation();
+    span_end_with_arg(name, began, submission);
+    answer
+}
+
+/// Pair QPC and TSC on the submission's own thread, bracketing the QPC
+/// read with two TSC reads. Its midpoint and uncertainty are distinguishable
+/// from true GPU timestamps, display changes, and Present events.
+pub(crate) fn gather_clock_anchor(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    clock_anchor("gather: QPC/TSC anchor");
+}
+
+fn clock_anchor(name: &'static str) {
+    let before = now();
+    let q = qpc();
+    let after = now();
+    if q != 0 {
+        let bracket = after.wrapping_sub(before);
+        put(name, before.wrapping_add(bracket / 2), bracket, q, MARK);
+    }
+}
+
+/// `VICTORY_FLIGHT_QPC_ANCHOR=1`: make a sparse QPC/TSC pair on the
+/// presenting thread. The ordinary flight ring can lose older marks under
+/// heavy translation; periodic anchors remain useful in its surviving tail.
+/// Off by default, so normal Present does not query QPC.
+fn present_qpc_anchor_on() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_FLIGHT_QPC_ANCHOR").is_some_and(|v| v == "1"))
+}
+
+fn should_anchor_present(frame: u64) -> bool {
+    frame == 1 || (frame != 0 && frame.is_multiple_of(64))
 }
 
 /// Lists went to the card: the sending that began at `t0` ([`now`]) ends now, behind them the
@@ -444,7 +503,7 @@ pub(crate) fn title_called() {
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 static SAMPLED: AtomicU64 = AtomicU64::new(0);
 
-fn card_every() -> u64 {
+pub(crate) fn card_every() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_FLIGHT_CARD_EVERY")
@@ -830,7 +889,10 @@ pub(crate) fn presented() {
     if card_sample() {
         SAMPLED.fetch_add(1, Relaxed);
     }
-    PRESENTS.fetch_add(1, Relaxed);
+    let present_number = PRESENTS.fetch_add(1, Relaxed) + 1;
+    if present_qpc_anchor_on() && should_anchor_present(present_number) {
+        clock_anchor("present: QPC/TSC anchor");
+    }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     st.presents += 1;
     st.frames += 1;
@@ -1173,6 +1235,11 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
                     "{{\"ph\":\"i\",\"s\":\"t\",\"pid\":1,\"tid\":{tid},\"ts\":{ts:.1},\"name\":"
                 )?;
                 json(name, &mut w)?;
+                if e.a != 0 {
+                    // Only opt-in QPC/TSC anchor marks currently carry data;
+                    // regular Present marks still carry no invented IDs.
+                    write!(w, ",\"args\":{{\"qpc_tick\":{},\"tsc_bracket_ticks\":{}}}", e.a, u64::from(e.dt) << 4)?;
+                }
                 w.write_all(b"}")?;
             } else {
                 let dur = (u64::from(e.dt) << 4) as f64 / hz * 1e6;
@@ -1201,7 +1268,8 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
     json(reason, &mut w)?;
     write!(
         w,
-        ",\"ticks_per_second\":{hz:.0},\"dumped_at_us\":{:.1},\"switches\":",
+        ",\"ticks_per_second\":{hz:.0},\"qpc_ticks_per_second\":{},\"dumped_at_us\":{:.1},\"switches\":",
+        qpc_frequency(),
         us(now())
     )?;
     json(&switches_text(), &mut w)?;
@@ -1413,6 +1481,36 @@ fn pole(from: u64, to: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gather_probe_off_preserves_call_order_and_return_values() {
+        let mut order = Vec::new();
+        let first = gather_phase(false, 71, "gather: shadow preparing", || {
+            order.push(1);
+            "shadow-result"
+        });
+        let second = gather_phase(false, 71, "gather: pieces send", || {
+            order.push(2);
+            0xfeed_u64
+        });
+        assert_eq!(order, [1, 2]);
+        assert_eq!(first, "shadow-result");
+        assert_eq!(second, 0xfeed_u64);
+    }
+
+    #[test]
+    fn gather_clock_calibration_is_noop_when_disabled() {
+        // No read of the high-resolution counter, no ring allocation,
+        // and no sleep or GPU operation is needed on the normal path.
+        gather_clock_anchor(false);
+    }
+
+    #[test]
+    fn sparse_present_anchors_include_first_and_every_sixty_fourth_frame() {
+        let selected: Vec<u64> = (1..=200).filter(|&n| should_anchor_present(n)).collect();
+        assert_eq!(selected, [1, 64, 128, 192]);
+        assert!(!should_anchor_present(0));
+    }
 
     /// What a write costs, and that the ring keeps the latest events.
     #[test]

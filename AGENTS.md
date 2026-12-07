@@ -35,8 +35,8 @@ runs: a comment in the code that says "off by default" is about the code alone.
 
 ## Repo Invariants
 
-- **Asset policy (Rule #1):** Never commit game files, extracted tables, shaders, dumps, screenshots, or long encoded blobs (see [docs/asset-policy.md](docs/asset-policy.md)). Write derived data outside the repo (`VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR`). Check with `cargo xtask policy`.
-- **Title facts:** facts of the title (image offsets, signatures, program names and hashes, tables) live in the title folder (`victory_core::title`, `VICTORY_TITLE_DIR`), never in the tree. A worktree or a test reads them through `VICTORY_DATA_DIR`.
+- **Asset policy (Rule #1):** Except for the two exact approved root compatibility inputs, never commit game files, extracted tables, shaders, dumps, screenshots, or long encoded blobs (see [docs/asset-policy.md](docs/asset-policy.md)). Write derived data outside the repo (`VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR`). Check with `cargo xtask policy`.
+- **Title facts:** `victory_core::title` embeds the approved root inputs and allows a complete local override through `VICTORY_TITLE_DIR` or the data folder. Other title data remains outside Git.
 - **Map before reading large files:** Use `ripwire` first; `victory-gpu/src/host.rs` (14k lines) and `victory-shader/src/emit/lower.rs` (13k+ lines) are too large for blind reads.
 - **No unmeasured wins & no dead-end repeats:** Check [docs/findings.md](docs/findings.md) (*Measured and not worth it*) and [docs/bug-journal.md](docs/bug-journal.md) before proposing runtime optimizations; gate risky changes behind a `VICTORY_*` switch documented where it is read.
 - **Worktrees & disk:** Set a shared `CARGO_TARGET_DIR` when using worktrees (`[profile.release]` uses `lto = "thin"` and `codegen-units = 1`). `third_party/` (DLSS SDK) is not in Git: in a worktree set `VICTORY_DLSS_SDK=<main checkout>\third_party\dlss` before building, or the title crashes without DLSS.

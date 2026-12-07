@@ -170,16 +170,22 @@ fn work(iterations: u32, mut x: u64) -> u64 {
 /// A table of `n` records, each a chain of `depth` dependent random loads over `mb` MB with `w` iterations of work
 /// after each load. Mean ns a table handled record by record, and handled level by level over all its records.
 fn staged(mb: usize, n: usize, depth: usize, w: u32, thrashing: bool) -> (f64, f64) {
+    assert!(n <= 64);
     let words = mb * 1024 * 1024 / 8;
     let mut rng = Rng(99);
     let data: Vec<u64> = (0..words).map(|_| rng.next() % words as u64).collect();
     with_thrashers(thrashing, || {
-        let tables = 200_000usize;
-        let (mut sum, mut seeds) = (0u64, Rng(4242));
+        let tables = 20_000usize;
+        let mut sum = 0u64;
+        let mut seeds = Rng(4242);
         let started = Instant::now();
         for _ in 0..tables {
-            let starts: Vec<usize> = (0..n).map(|_| (seeds.next() % words as u64) as usize).collect();
-            for mut at in starts {
+            let mut starts = [0usize; 64];
+            for at in &mut starts[..n] {
+                *at = (seeds.next() % words as u64) as usize;
+            }
+            for &start in &starts[..n] {
+                let mut at = start;
                 for _ in 0..depth {
                     at = data[at] as usize;
                     sum = sum.wrapping_add(work(w, at as u64));
@@ -187,18 +193,25 @@ fn staged(mb: usize, n: usize, depth: usize, w: u32, thrashing: bool) -> (f64, f
             }
         }
         let serial = started.elapsed().as_nanos() as f64 / tables as f64;
+        let serial_sum = sum;
+        sum = 0;
+        seeds = Rng(4242);
         let started = Instant::now();
         for _ in 0..tables {
-            let mut at: Vec<usize> = (0..n).map(|_| (seeds.next() % words as u64) as usize).collect();
+            let mut at = [0usize; 64];
+            for a in &mut at[..n] {
+                *a = (seeds.next() % words as u64) as usize;
+            }
             for _ in 0..depth {
-                for a in &mut at {
+                for a in &mut at[..n] {
                     *a = data[*a] as usize;
                 }
-                for a in &at {
+                for a in &at[..n] {
                     sum = sum.wrapping_add(work(w, *a as u64));
                 }
             }
         }
+        assert_eq!(sum, serial_sum, "staging changed the records read");
         std::hint::black_box(sum);
         (serial, started.elapsed().as_nanos() as f64 / tables as f64)
     })

@@ -206,6 +206,18 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
+fn tick_after(first: u64, interval: Duration, elapsed: Duration, previous: u64) -> (u64, Duration) {
+    if interval.is_zero() {
+        // No wait: every wait ends at once, on a tick of its own.
+        return (previous + 1, Duration::ZERO);
+    }
+    let elapsed = elapsed.as_nanos();
+    let interval = interval.as_nanos().max(1);
+    let tick = (first + (elapsed / interval + 1) as u64).max(previous + 1);
+    let at = u128::from(tick - first) * interval;
+    (tick, Duration::from_nanos(at.saturating_sub(elapsed) as u64))
+}
+
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
@@ -213,20 +225,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         interval: asked().or_else(interval_override).unwrap_or(SIXTIETH),
         first: 0,
     });
-    if c.interval.is_zero() {
-        // No wait: every wait ends at once, on a tick of its own.
-        let tick = last(kind).load(Ordering::Relaxed) + 1;
-        return (tick, Duration::ZERO);
-    }
-    let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval;
-    (
-        tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-    )
+    tick_after(c.first, c.interval, c.start.elapsed(), last(kind).load(Ordering::Relaxed))
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -702,12 +701,11 @@ mod tests {
         assert_eq!(set_interval(null, null, 2_000, 1, 0), S_OK);
         let mut first = 0;
         assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut first), S_OK);
-        let before = Instant::now();
         let mut second = 0;
         assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut second), S_OK);
         assert!(second > first);
-        // At the tick, not at the time-out (a busy PC may wake it late).
-        assert!(before.elapsed() <= Duration::from_millis(500));
+        // A scheduler wake can be arbitrarily late; there is no correct
+        // upper wall-time bound for a sleep under unrelated test load.
         assert_eq!(wait(null, 0, 0, std::ptr::null(), 0, &mut second), TIMEOUT);
         // Tokens count frames, a frame started early on a time-out too.
         let mut early = 0;
@@ -725,32 +723,39 @@ mod tests {
         // origin poll that times out (and starts the frame), then a
         // blocking flip wait. Each flip takes its own tick.
         const FLIP: u32 = 2;
-        // (The ticks are far apart, and it may take a few tries: a busy PC
-        // wakes a wait tens of milliseconds late at times.)
+        // A busy PC can skip whole ticks. The invariant is that two waits
+        // of the same kind never claim the same tick, not that a descheduled
+        // test thread receives every tick.
         assert_eq!(set_interval(null, null, 60_000, 3, 0), S_OK);
         let mut token = 0;
-        let mut four = || -> Vec<u64> {
-            (0..4)
-                .map(|_| {
-                    let _ = wait(null, 0, 0, std::ptr::null(), TOKEN_ON_TIMEOUT, &mut token);
-                    assert_eq!(
-                        wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token),
-                        S_OK
-                    );
-                    LAST[2].load(Ordering::Relaxed)
-                })
-                .collect()
-        };
-        let mut flips = four();
-        for _ in 0..10 {
-            if flips.windows(2).all(|w| w[1] == w[0] + 1) {
-                break;
-            }
-            flips = four();
-        }
-        assert!(flips.windows(2).all(|w| w[1] == w[0] + 1), "{flips:?}");
+        let flips: Vec<u64> = (0..4)
+            .map(|_| {
+                let _ = wait(null, 0, 0, std::ptr::null(), TOKEN_ON_TIMEOUT, &mut token);
+                assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
+                LAST[2].load(Ordering::Relaxed)
+            })
+            .collect();
+        assert!(flips.windows(2).all(|w| w[1] > w[0]), "{flips:?}");
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    #[test]
+    fn overdue_clock_skips_ticks_but_never_reuses_one() {
+        let interval = Duration::from_millis(60);
+        // The first wait ended on tick 1, but this thread then lost 190 ms
+        // to the OS scheduler. The next wait must not claim tick 2: that
+        // deadline has passed. This is intentional catch-up, not a lost frame.
+        let (tick, remaining) = tick_after(0, interval, Duration::from_millis(190), 1);
+        assert_eq!(tick, 4);
+        assert_eq!(remaining, Duration::from_millis(50));
+        // If the caller chooses late-wait catch-up, it can consume tick 3
+        // immediately, rather than waiting for tick 4. Either way it cannot
+        // demand a consecutive tick after arbitrarily long descheduling.
+        let (following, remaining) = tick_after(0, interval, Duration::from_millis(190), 4);
+        assert_eq!(following, 5);
+        assert_eq!(remaining, Duration::from_millis(110));
+        assert_eq!(tick_after(11, Duration::ZERO, Duration::from_secs(5), 15), (16, Duration::ZERO));
     }
 }

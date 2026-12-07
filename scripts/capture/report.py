@@ -2,6 +2,10 @@
 layer's threads, the card's time per command, the PC's counters and the CPU
 profile, in report.md beside the files."""
 import csv, datetime, glob, json, os, re, statistics, subprocess, sys
+# capture.sh and its regression suite invoke this script with Python -I.
+# Import only its trusted sibling; never depend on the caller's PYTHONPATH.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from preset_audit import native60_core_status, read_process_switches
 
 D = sys.argv[1]
 NORMAL = (140, 182)   # seconds after the start: plain play (old runs)
@@ -95,11 +99,14 @@ if ft:
     p('frames above 40 ms: %d of %d (%.1f%%)\n' % (
         sum(frame > 40.0 for frame in ft), len(ft),
         100 * sum(frame > 40.0 for frame in ft) / len(ft)))
+    over_native = sum(frame > 1000 / 60 for frame in ft)
+    p('base intervals above 16.67 ms (native 60 fps budget): %d of %d (%.1f%%)\n' % (
+        over_native, len(ft), 100 * over_native / len(ft)))
 # The panel file is the requested configuration; the process says what it
 # inherited after the launcher applied defaults and overrides. Report both
 # instead of assuming a capture used the user's saved preset.
 settings_line = next((l[3] for l in lines if l[3].startswith('switches in this process: ')), '')
-applied = dict(re.findall(r'\b(VICTORY_[A-Z0-9_]+)=([^\s]+)', settings_line))
+applied = read_process_switches(settings_line)
 panel_path = os.path.join(D, 'panel-settings.txt')
 panel = {}
 if os.path.isfile(panel_path):
@@ -120,10 +127,24 @@ if panel or applied:
         p('| %s | %s | %s |' % (key, panel.get(key, 'not set by panel'), applied.get(key, 'unavailable')))
     mismatches = [key for key in keys if key in panel and applied.get(key) != panel[key]]
     if mismatches:
-        p('**Different from saved panel:** ' + ', '.join(mismatches) + '; this is not a matching quality baseline.')
+        p('**Overrides relative to saved panel:** ' + ', '.join(mismatches)
+          + '; compare against the *requested* capture preset; differences from the panel alone do not invalidate a controlled baseline.')
     if panel and not applied:
         p('**Runtime settings not logged:** panel-settings.txt alone cannot certify applied values.')
+    core_status, core_issues = native60_core_status(applied)
+    p('**Native60 core runtime configuration:** ' + core_status
+      + ' (Series X, 1440p, DLSS Performance m, LOD 1, both FG paths off; not proof of image quality, FPS, focus or scanout).')
+    for issue in core_issues:
+        p('- ' + issue)
+    p('**Full Series X fidelity:** NOT CERTIFIED by the core switch line (water/light and scene appearance require separate evidence).')
     p('')
+if ft and applied.get('VICTORY_FRAMEGEN') == '1' and applied.get('VICTORY_FRAMEGEN_X') == '2':
+    # Even with two displayed frames per render, the base stream must keep
+    # below two 60 Hz refresh periods. This is not displayed-frame timing.
+    slow_base = sum(frame > 1000 / 30 for frame in ft)
+    p('base intervals above 33.33 ms (60 displayed fps with ideal FG 2x): '
+      '%d of %d (%.1f%%); SDK FG cannot repair this base cadence\n' % (
+          slow_base, len(ft), 100 * slow_base / len(ft)))
 # FG's reported output and the base presents are different counts. Neither
 # is a DXGI displayed-scanout trace; never multiply the native FPS by FG_X.
 fg_totals = []
@@ -137,6 +158,9 @@ if len(fg_totals) >= 2:
     shown = fg_totals[-1][1] - fg_totals[0][1]
     p('SDK FG sample between first and last frame batches in window: %d base presents; %d SDK-reported presented frames; %.2f shown per base (not DXGI scanout). Native frame-time statistics above count only base intervals.\n' % (
         base, shown, shown / base if base > 0 else 0.0))
+p('**Displayed-frame p99:** not measured by this capture. SDK frame counts '
+  'do not provide scanout timestamps; verify focused-window output using '
+  'DXGI/ETW scanout or an equivalent display-present trace.\n')
 if len(intervals) > 1:
     changes = sorted(abs(after - before) for before, after in zip(intervals, intervals[1:]))
     p('change between consecutive frame intervals: p50 %.1f ms, p95 %.1f ms over %d pairs\n' % (

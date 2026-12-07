@@ -68,7 +68,7 @@ Output, to the submission (05-submission.md):
 | submitting thread (victory-submit) | the `Step::Texture` refresh (alone, or fanned out as wide jobs), `finish_refresh`, `PreludeUpload::record`, the once-a-second sweep, `texback::land_pending` | each `Staging.last` mutex (one refresh per buffer); the title-memory mapping lock (`watch.rs::title_memory_reading`, `..._now`). A refresh may stand there while the runtime remaps title memory (`REFRESH_WAITS`) |
 | wide refresh jobs | `Staging::refresh` through `host/refresh.rs::execute_refresh_batch` | same as above; the caller waits for them |
 | "textures read ahead 0/1" | `ahead.rs::read_worker` -> `Staging::refresh_soon` (`VICTORY_TEXTURE_READ_AHEAD`) | `last` of one buffer; leaves a buffer a submission already tried |
-| "uploads ahead 0/1" | `ahead.rs::Worker::work`: refresh, record, execute on a copy queue, wait the fence, then `finish` | queue and `ON_THEIR_WAY` mutexes, `LANDED` condvar. Lists wait for a job on its way: `ahead::listed` (1 s at most), `ahead::drain` (2 s at most, in `flush_for_bake`) |
+| "uploads ahead 0/1" | `ahead.rs::Worker::work`: refresh, record, execute on a copy queue, wait the fence, then `finish` | queue and `ON_THEIR_WAY` mutexes, `LANDED` condvar. `PENDING` and a reserved entry are published under the same mutex; `claim` waits for job publication/cancel, and `listed` / `drain` wait until the copy fence and callbacks complete. A 1/2 s delay warns but must not allow a competing upload or bake to proceed |
 | "victory-blocks-ahead" | makes empty pool blocks ahead (`pool/mod.rs::nudge_blocks`) | pool mutex per kind, short |
 | landing / relay thread | `texback::land` and `land_pending` after a list ran | `watch::title_memory_reading` (waits for a remap unless `VICTORY_REMAP_LAND_LATER`), `TICKETS` |
 | "victory-bury" | drops what `host.rs::bury` hands over | nothing waits for it |
@@ -94,6 +94,12 @@ landing (A2, 28/11)").
    at in between is not trusted. The decode goes straight to title memory
    (or through one buffer when a destination crosses a section border,
    `VICTORY_SECTION_MB`).
+   `modules/dstorage/destinations.rs` indexes every accepted address-range
+   read, including requests not submitted yet, until the write finishes or
+   the queue cancels an unstarted read. A source that reuses the same range
+   keeps a separate count, so `destination_in_flight` cannot report the
+   memory free while another read may still write it. This lookup happens
+   under the storage scheduler lock and protects the pager's mapping decisions.
 3. Our PC copy: the staging buffer (`texture.rs::Staging`), a mapped upload
    piece cut from an 8 MiB block (`pool/mod.rs::staging`) or a buffer of its
    own (`Host::upload_buffer`). It holds the host texture's subresources
@@ -210,7 +216,20 @@ E_OUTOFMEMORY), `AVAILABLE_COMMIT` (sampled at most every 32 ms).
   10 s / 5 s (< 4 GiB) / 2 s (< 2 GiB). Both also need 4 frames idle.
 - Retirement lag: `host.rs::bury_lag`, 64 submissions (16 on limited RAM).
 
-### 4.3b Card-only mip levels (`mips.rs`, `texevents.rs`), off by default
+### 4.3b Card-only mip levels (`mips.rs`, `texevents.rs`), explicitly gated
+
+The `victory-gpu` module's own switch defaults **off** when no launcher
+configures it. However, since the 5 December player-defaults change
+(`da1d5d26`), `apps/victory/play-defaults.txt` **requests**
+`VICTORY_STREAM_PAGER=1`; `Play-VIctory.cmd` applies that to unset
+variables, while the other launchers can override it. A request does not
+prove activation: `apps/victory/src/run.rs::stream_hooks` validates the
+pager and all required mip hooks/title facts before arming the layer;
+refusal leaves the title's original streaming path intact and warns.
+Do not infer which path ran from a WARN-only log's silence. The reported
+blocky-fog/black-skin incident of 4 December **predates** this 5 December
+default and cannot be attributed to the new default without proof of an
+explicit earlier override or a defective resource writer.
 
 With `VICTORY_STREAM_PAGER=1` (ported from the fork CNF-Larp) the title's mip
 streaming gets handles (bit 62) where it asked the pager for ranges: a read lands in a
@@ -323,6 +342,11 @@ With it off the code in `upload_from` (`on_demand`, `waiting`), `card_writes` an
    written by the host, aliased). New job -> `host.texture_slot_show_ahead` and
    `ahead::send`. The slot shows the texture after the copy ran
    (`ahead::finish` -> `descriptor::host::flip_now`).
+   The claim's `PENDING` state has a matching reservation in `ON_THEIR_WAY`
+   before other threads may observe it; failure to construct staging cancels
+   the reservation and leaves the list responsible. A second claim cannot
+   mistake an unpublished job for a finished one, and `drain` checks the
+   registry under its mutex rather than relying on a possibly stale count.
 6. Else the pass sets `PICKING` and calls `readable` -> `upload_from` as in 5.1, so
    the upload is recorded into the pass's list. A staging made now is
    `once`: after the upload `texture::unstage` removes it from the map; with
@@ -654,3 +678,32 @@ Measured (run names from the code comments; not re-measured today):
 5. `VICTORY_TEXTURE_ROOM_PERCENT` is 80 in the launcher against 90 in the code and
    in the doc comments; `VICTORY_SHOW_AFTER` is on for any value but 0 (set to
    anything), unlike the other switches.
+
+## 11. Hosted mip-handle Texture3D depth (2026-12-06)
+
+`crates/victory-gpu/src/texevents.rs::make_shape` creates the host resource
+description of the levels held by a streamed mip handle. Previously it used
+`resource::placed_desc_from`, which rebases width, height and mip count but
+does **not** rebase `depth_or_array_size`. That lower 16-bit field is depth
+for `TEXTURE_3D`, but an array slice count for `TEXTURE_2D`.
+
+For a 16x8x8 volume with five levels and `base=2`, the previous host shape
+was 4x2x8 with three mips, although mip 2 and the title-side footprint
+are 4x2x2. The fixed `make_shape` now shifts depth by `base` (minimum one)
+**only** for `Dimension::Tex3d`, preserving the upper 16-bit mip count and
+leaving the slice count of 2D arrays untouched. `Hosted::make` and its
+`placed_host_texture` creation path use this same corrected description;
+`mips.rs` computes copyable footprints from it.
+
+The deterministic regression calls the actual `make_shape` production
+function with an uncompressed 3D synthetic description, plus an 8-slice
+2D-array control. The adjacent SRV tests also distinguish the installed
+Windows SDK's `D3D12_SRV_DIMENSION_TEXTURE2DARRAY=5` (clamp word 9) from
+`D3D12_SRV_DIMENSION_TEXTURE3D=8` (clamp word 6); `TEXTURE2D=4` uses word 7.
+Five directed Rust tests and the whole workspace test suite passed on the
+new source. This is a proven descriptor-geometry defect, **not** proof that
+the fragmented fog observed on December 4 used a mip handle with `base>0`;
+the defect and black skin at night both remain open for a real night-frame
+producer/descriptor trace. No shader, effect, barrier, sync or quality cut
+was made. `ResourceDesc::at_level` and `mips::shifted_layout` were not
+modified because a reachable 3D runtime misuse there was not demonstrated.

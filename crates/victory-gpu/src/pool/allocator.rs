@@ -27,6 +27,25 @@ fn fence_strict() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FENCE_STRICT").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_POOL_READY_SCAN=1` (off by default): once per sweep, free
+/// individually retired pieces even when an earlier return is not ready.
+/// Uses the strict fence policy also on ordinary allocations: a returned
+/// resource cannot be reused merely because its rest timer expired.
+/// No GPU allocation or copy is performed by the scan.
+fn ready_scan() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_READY_SCAN").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_POOL_FENCED_SWEEP=1` (off by default): when the FIFO front is
+/// still resting, release later pieces on a periodic sweep only if their GPU
+/// submission has retired. Time-only pieces keep their full REST interval.
+/// Unlike READY_SCAN this does not change the ordinary allocation policy.
+fn fenced_sweep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FENCED_SWEEP").is_some_and(|v| v == "1"))
+}
+
 /// Submissions begun and finished, and how many blocks to make ahead
 /// (`0`: every block is ripe at once).
 #[derive(Clone, Copy)]
@@ -327,13 +346,42 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough (or whose submissions are
     /// buried) free, and lets go of empty blocks past `limit`.
     pub(super) fn reclaim(&mut self, now: u64, buried: u64, limit: usize, sweep: bool) {
-        self.reclaim_with_mode(now, buried, limit, sweep, fence_strict());
+        self.reclaim_with_policy(now, buried, limit, sweep, fence_strict(), ready_scan(), sweep && fenced_sweep());
     }
 
-    fn reclaim_with_mode(&mut self, now: u64, buried: u64, limit: usize, sweep: bool, strict: bool) {
+    /// Counts only pieces blocked behind a non-ready FIFO front that could
+    /// already retire by their GPU fence (or their time-only REST). This is a
+    /// bound on reclaimable pieces, not necessarily on whole OS heap blocks.
+    pub(super) fn fenced_behind_front(&self, now: u64, buried: u64) -> (u64, u64) {
+        let Some(&(at, after, _)) = self.resting.front() else { return (0, 0) };
+        if at <= now || after <= buried {
+            return (0, 0);
+        }
+        self.resting.iter().skip(1).filter(|&&(at, after, _)| {
+            if after == ONLY_REST { at <= now } else { after <= buried }
+        }).fold((0, 0), |(count, bytes), &(_, _, piece)| (count + 1, bytes + piece.len))
+    }
+
+    #[cfg(test)]
+    fn reclaim_with_mode(&mut self, now: u64, buried: u64, limit: usize, sweep: bool, strict: bool, scan: bool) {
+        self.reclaim_with_policy(now, buried, limit, sweep, strict, scan, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reclaim_with_policy(&mut self, now: u64, buried: u64, limit: usize, sweep: bool, strict: bool, scan: bool, fenced: bool) {
+        // Out-of-order reclamation never uses the old time-only fallback for
+        // placed resources. `ONLY_REST` staging pieces still use their timer.
+        let strict = strict || scan;
+        let is_ready = |at: u64, after: u64| {
+            if after == ONLY_REST {
+                at <= now
+            } else {
+                after <= buried || (!strict && at <= now)
+            }
+        };
         let mut any = false;
-        while let Some(&(ready, after, piece)) = self.resting.front()
-            && (after <= buried || (ready <= now && (!strict || after == ONLY_REST)))
+        while let Some(&(at, after, piece)) = self.resting.front()
+            && is_ready(at, after)
         {
             self.resting.pop_front();
             self.resting_bytes -= piece.len;
@@ -341,6 +389,33 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(self.size);
             }
+        }
+        if (scan || fenced) && sweep && !self.resting.is_empty() {
+            // A front piece may be waiting on an older GPU submission while
+            // later pieces are already buried. The sweep runs once a second,
+            // not at each allocation, and releases no unburied GPU piece.
+            let blocks = &mut self.blocks;
+            let resting_bytes = &mut self.resting_bytes;
+            self.resting.retain(|&(at, after, piece)| {
+                // A bypass may never reuse a GPU piece on the old REST-only
+                // fallback: its actual submission must have retired.
+                let eligible = if scan {
+                    is_ready(at, after)
+                } else if after == ONLY_REST {
+                    at <= now
+                } else {
+                    after <= buried
+                };
+                if !eligible {
+                    return true;
+                }
+                *resting_bytes -= piece.len;
+                if let Some(block) = blocks[piece.block].as_mut() {
+                    block.free.give(piece.start, piece.len);
+                    any |= block.free.whole(self.size);
+                }
+                false
+            });
         }
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
@@ -496,9 +571,9 @@ mod tests {
         let mut pool: Pool<u32> = Pool::new(SPARE);
         let piece = pool.take(BLOCK / 2, 65536, 0, 0, SPARE, || Some(1)).unwrap().piece;
         pool.give(piece, 0, 100);
-        pool.reclaim_with_mode(REST, 99, SPARE, false, true);
+        pool.reclaim_with_mode(REST, 99, SPARE, false, true, false);
         assert_eq!(pool.resting.len(), 1, "the piece's submission boundary is not yet buried");
-        pool.reclaim_with_mode(REST + 1, 100, SPARE, false, true);
+        pool.reclaim_with_mode(REST + 1, 100, SPARE, false, true, false);
         assert!(pool.resting.is_empty(), "burial releases the piece");
     }
 
@@ -507,7 +582,7 @@ mod tests {
         let mut pool: Pool<u32> = Pool::new(SPARE);
         let piece = pool.take(BLOCK / 2, 65536, 0, 0, SPARE, || Some(1)).unwrap().piece;
         pool.give(piece, 0, 100);
-        pool.reclaim_with_mode(REST, 99, SPARE, false, false);
+        pool.reclaim_with_mode(REST, 99, SPARE, false, false, false);
         assert!(pool.resting.is_empty(), "the default retains the original timed fallback");
     }
 
@@ -516,15 +591,101 @@ mod tests {
         let mut pool: Pool<u32> = Pool::new(SPARE);
         let piece = pool.take(BLOCK / 2, 65536, 0, 0, SPARE, || Some(1)).unwrap().piece;
         pool.give(piece, 0, ONLY_REST);
-        pool.reclaim_with_mode(REST - 1, 0, SPARE, false, true);
+        pool.reclaim_with_mode(REST - 1, 0, SPARE, false, true, false);
         assert_eq!(pool.resting.len(), 1);
-        pool.reclaim_with_mode(REST, 0, SPARE, false, true);
+        pool.reclaim_with_mode(REST, 0, SPARE, false, true, false);
         assert!(pool.resting.is_empty(), "time releases unfenced pieces");
 
         let piece = pool.take(BLOCK / 2, 65536, REST, 0, SPARE, || None).unwrap().piece;
         pool.give(piece, REST, 100);
-        pool.reclaim_with_mode(REST + 1, 100, SPARE, false, true);
+        pool.reclaim_with_mode(REST + 1, 100, SPARE, false, true, false);
         assert!(pool.resting.is_empty(), "burial does not wait for the rest timer");
+    }
+
+    /// Deterministic 1 GiB scenario at the real two-spare-block pressure cap:
+    /// a failed placement's time-only piece at the front must not prevent
+    /// buried resources in other blocks from releasing their complete heaps.
+    #[test]
+    fn ready_scan_frees_buried_blocks_behind_a_resting_failed_creation() {
+        let fill = || {
+            let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+            let mut next = 0u32;
+            let mut pieces = Vec::new();
+            for _ in 0..38 {
+                let taken = pool
+                    .take(BLOCK / 2, 65536, 0, 0, SPARE, || {
+                        next += 1;
+                        Some(next)
+                    })
+                    .expect("all pieces fit");
+                pieces.push(taken.piece);
+            }
+            assert_eq!(pool.blocks(), 19);
+            pool.give(pieces[0], 0, ONLY_REST);
+            for piece in &pieces[1..] {
+                pool.give(*piece, 0, 1);
+            }
+            pool
+        };
+        let mut old = fill();
+        let mut scanning = fill();
+        // Before REST, the failed creation blocks FIFO even though later
+        // resources are buried. The failed piece itself is not reusable yet.
+        old.reclaim_with_mode(REST - 1, 1, SPARE, true, true, false);
+        scanning.reclaim_with_mode(REST - 1, 1, SPARE, true, false, true);
+        assert_eq!(old.blocks(), 19);
+        assert_eq!(scanning.blocks(), SPARE + 1);
+        assert_eq!((old.blocks() - scanning.blocks()) as u64 * BLOCK, 1024 << 20);
+        assert_eq!(scanning.resting.len(), 1);
+        assert_eq!(scanning.resting_bytes(), BLOCK / 2);
+        // It stays while its timer is pending, regardless of the GPU fence.
+        scanning.reclaim_with_mode(REST - 1, 100, SPARE, true, false, true);
+        assert_eq!(scanning.blocks(), SPARE + 1);
+        scanning.reclaim_with_mode(REST, 100, SPARE, true, false, true);
+        assert_eq!(scanning.blocks(), SPARE);
+    }
+
+    #[test]
+    fn fenced_sweep_reclaims_buried_tail_without_time_only_reuse_of_gpu_pieces() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let a = pool.take(BLOCK / 2, 65536, 0, 0, SPARE, || Some(1)).unwrap().piece;
+        let b = pool.take(BLOCK / 2, 65536, 0, 0, SPARE, || Some(2)).unwrap().piece;
+        let c = pool.take(BLOCK / 2, 65536, 0, 0, SPARE, || Some(3)).unwrap().piece;
+        pool.give(a, REST, ONLY_REST);
+        pool.give(b, 0, 1);
+        pool.give(c, 0, 10);
+        assert_eq!(pool.fenced_behind_front(REST + 1, 1), (1, BLOCK / 2));
+        pool.reclaim_with_policy(REST + 1, 1, SPARE, false, false, false, true);
+        assert_eq!(pool.resting.len(), 3, "only sweeps look behind the head");
+        pool.reclaim_with_policy(REST + 1, 1, SPARE, true, false, false, true);
+        assert_eq!(pool.resting.len(), 2);
+        assert_eq!(pool.resting_bytes(), BLOCK);
+        assert_eq!(pool.fenced_behind_front(REST + 1, 1), (0, 0));
+        // c has already rested longer than REST, but its GPU fence has not
+        // retired. A bypass must not treat that timer as permission to reuse.
+        pool.reclaim_with_policy(REST + 2, 1, SPARE, true, false, false, true);
+        assert_eq!(pool.resting.len(), 2);
+        pool.reclaim_with_policy(REST + 2, 10, SPARE, true, false, false, true);
+        assert_eq!(pool.resting.len(), 1);
+        pool.reclaim_with_policy(2 * REST, 10, SPARE, true, false, false, true);
+        assert!(pool.resting.is_empty());
+    }
+
+    #[test]
+    fn ready_scan_preserves_unsubmitted_staging_rest_and_is_sweep_only() {
+        let mut pool: Pool<u32> = Pool::new(0);
+        let a = pool.take(BLOCK / 2, 65536, 0, 0, 0, || Some(1)).unwrap().piece;
+        let b = pool.take(BLOCK / 2, 65536, 0, 0, 0, || None).unwrap().piece;
+        pool.give(a, 0, 100);
+        pool.give(b, 0, ONLY_REST);
+        pool.reclaim_with_mode(REST + 1, 1, 0, false, false, true);
+        assert_eq!(pool.resting.len(), 2, "no O(n) scan on the allocation path");
+        pool.reclaim_with_mode(REST - 1, 1, 0, true, false, true);
+        assert_eq!(pool.resting.len(), 2, "rest-only piece was not eligible");
+        pool.reclaim_with_mode(REST + 1, 1, 0, true, false, true);
+        assert_eq!(pool.resting.len(), 1, "staging may retire by time alone");
+        assert_eq!(pool.resting_bytes(), BLOCK / 2);
+        assert_eq!(pool.blocks(), 1, "the unburied placed piece keeps its heap");
     }
 
     #[test]

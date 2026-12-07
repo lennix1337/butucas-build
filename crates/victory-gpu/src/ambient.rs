@@ -986,7 +986,16 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
-float luma_at(int2 q) { return dot(unpack(light[q]), LUMA); }
+// The probe resolve can leave saturated violet/magenta memory behind. Apply
+// the same rejection before averaging as `left_at` used without smoothing;
+// otherwise the rejected light leaks into neighbouring pixels' luma.
+float filtered_luma(float3 was) {
+    // The sky keeps green above 0.4x blue; a sunset can have little blue.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    return dot(was, LUMA);
+}
+float luma_at(int2 q) { return filtered_luma(unpack(light[q])); }
 SMOOTHED
 // Into `lumas`, in a pass of its own: `raise` writes the image the taps read.
 [RootSignature(RS)]
@@ -1058,16 +1067,17 @@ float3 estimate(int2 p) {
 // The brightness the title left at a pixel (averaged, when that is on).
 float left_at(int2 p) {
     if (spread > 0.0) return lumas[p.y * width + p.x];
-    float3 was = unpack(light[p]);
-    // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped (seen on an RTX 5080 as a purple-blue glow on a lit sheet
-    // of paper in the prison cell), and the bluer kind of it (blue over 2.5x
-    // green and over red) that the first test leaves as a faint violet. The
-    // sky's light keeps green above 0.4x blue, sunsets keep blue low.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    return dot(was, LUMA);
+    return filtered_luma(unpack(light[p]));
 }
+#ifdef TEST_LEFT_AT
+// A GPU regression can exercise the unsmoothed production reader directly.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void left_at_for_test(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    lumas[at.y * width + at.x] = left_at(int2(at.xy));
+}
+#endif
 
 // How many times the estimate the title's light is in most of the picture:
 // the median of that multiple over a grid of pixels that show something
@@ -2260,6 +2270,207 @@ mod tests {
             back.Map(0, None, Some(&mut data)).unwrap();
             let out = std::slice::from_raw_parts(data.cast::<f32>(), 4 * luma.len());
             Some(out.chunks(4).map(|c| c[0]).collect())
+        }
+    }
+
+    /// The *production* RAISE::smooth_luma over its actual packed R32_UINT
+    /// texture (not the RAISED::smoothed_at test-only float-input kernel).
+    /// The optional entry calls production left_at with spread=0, to verify
+    /// that the filtered and unfiltered readers agree pixel for pixel.
+    fn packed_light_luma_on_card(packed: &[u32], width: u32, height: u32, spread: f32, direct: bool) -> Option<Vec<f32>> {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+
+        assert!(width > 0 && height > 0);
+        assert_eq!(packed.len(), width as usize * height as usize);
+        let host = host()?;
+        let device = &host.device;
+        let row_pitch = (width as usize * 4).div_ceil(256) * 256;
+        let upload_bytes = row_pitch * height as usize;
+        let result_bytes = (packed.len() * 4) as u64;
+        let (up, at) = host.upload_buffer(upload_bytes as u64)?;
+        let lumas = host.uav_buffer(result_bytes)?;
+        let back = host.read_back_buffer(result_bytes)?;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let properties = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+            ..Default::default()
+        };
+        let mut light = None;
+        // SAFETY: the resource has a valid 2D R32_UINT UAV description.
+        unsafe {
+            device.CreateCommittedResource(
+                &properties,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut light,
+            ).unwrap();
+        }
+        let light: ID3D12Resource = light?;
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            }).unwrap()
+        };
+        // SAFETY: the 2D resource is R32_UINT and permits unordered access.
+        unsafe {
+            device.CreateUnorderedAccessView(
+                &light,
+                None::<&ID3D12Resource>,
+                None::<*const D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+                heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+        }
+        let code = crate::host::compile(
+            &format!("#define RAISE\n{}{SOURCE}", if direct { "#define TEST_LEFT_AT\n" } else { "" }),
+            if direct { s!("left_at_for_test") } else { s!("smooth_luma") },
+            s!("cs_5_1"),
+        ).unwrap();
+        // SAFETY: a valid shader, one list with a live texture, upload and
+        // output buffer; the fence completes before the readback is inspected.
+        unsafe {
+            for (y, row) in packed.chunks(width as usize).enumerate() {
+                for (x, &pixel) in row.iter().enumerate() {
+                    std::ptr::write_unaligned(at.add(y * row_pitch + x * 4).cast::<u32>(), pixel.to_le());
+                }
+            }
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let image_at = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&light),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let upload_at = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&up),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R32_UINT,
+                            Width: width,
+                            Height: height,
+                            Depth: 1,
+                            RowPitch: row_pitch as u32,
+                        },
+                    },
+                },
+            };
+            let transition = |resource: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(resource),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+                ..Default::default()
+            };
+            list.CopyTextureRegion(&image_at, 0, 0, 0, &upload_at, None);
+            list.ResourceBarrier(&[
+                transition(&light, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&lumas, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+            let mut constants = [0u32; 16];
+            constants[6] = width;
+            constants[7] = height;
+            constants[11] = spread.to_bits();
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(2, heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRootUnorderedAccessView(3, lumas.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, lumas.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(5, lumas.GetGPUVirtualAddress());
+            list.SetPipelineState(&pso);
+            list.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+            list.ResourceBarrier(&[transition(
+                &lumas,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&back, 0, &lumas, 0, result_bytes);
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue().ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            host.queue().Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            Some(std::slice::from_raw_parts(data.cast::<f32>(), packed.len()).to_vec())
+        }
+    }
+
+    #[test]
+    fn violet_is_rejected_before_smoothing_real_packed_light() {
+        // Same 9-bit mantissas and shared exponent as the RAISE pack/unpack.
+        let pack = |r: u32, g: u32, b: u32, e: u32| r | (g << 9) | (b << 18) | (e << 27);
+        let neutral = pack(256, 256, 256, 14); // (0.25, 0.25, 0.25)
+        let sky = pack(154, 205, 307, 16);     // (~0.602, 0.801, 1.199)
+        let violet = pack(128, 13, 256, 17);   // (1.0, 0.102, 2.0)
+        let magenta = pack(256, 26, 256, 16);  // (1.0, 0.102, 1.0)
+        let blue = pack(13, 26, 256, 16);      // (0.051, 0.102, 1.0)
+        let (w, h) = (32u32, 32u32);
+        let mut image = vec![neutral; (w * h) as usize];
+        let at = |x: u32, y: u32| (y * w + x) as usize;
+        image[at(16, 16)] = violet;
+        image[at(22, 16)] = blue;
+        image[at(16, 22)] = magenta;
+        image[at(10, 16)] = sky;
+        // spread=12 samples a 5x5 box at offsets [-12,-6,0,6,12].
+        // Three invalid-colour samples contribute zero BEFORE averaging;
+        // the valid sky and 21 neutral samples retain their luminance.
+        let Some(smoothed) = packed_light_luma_on_card(&image, w, h, 12.0, false) else {
+            return; // No GPU for this test.
+        };
+        let sky_luma = 0.2126 * (154.0 / 256.0) + 0.7152 * (205.0 / 256.0) + 0.0722 * (307.0 / 256.0);
+        let expected = (21.0 * 0.25 + sky_luma) / 25.0;
+        assert!((smoothed[at(16, 16)] - expected).abs() < 1e-4, "smoothed box included invalid light: {} instead of {expected}", smoothed[at(16, 16)]);
+
+        // Invoke the production left_at with spread=0, not a Rust imitation
+        // of its filter. The production smooth_luma at spread=0 must agree.
+        let direct = packed_light_luma_on_card(&image, w, h, 0.0, true).unwrap();
+        let zero_spread = packed_light_luma_on_card(&image, w, h, 0.0, false).unwrap();
+        for (left, smoothed) in direct.iter().zip(&zero_spread) {
+            assert!((left - smoothed).abs() < 1e-5, "spread=0 must equal the existing left_at filter: {left} vs {smoothed}");
+        }
+        for (x, y) in [(16, 16), (22, 16), (16, 22)] {
+            assert_eq!(direct[at(x, y)], 0.0, "invalid packed colour at ({x},{y})");
+        }
+        assert!((direct[at(10, 16)] - sky_luma).abs() < 1e-4, "valid sky is not rejected");
+        assert!((direct[at(0, 0)] - 0.25).abs() < 1e-5, "valid neutral is not rejected");
+        // An unchanged, uniformly lit sky or room must be unchanged by the
+        // filter and by the 5x5 smoothing pass (interior-lighting protection).
+        for (pixel, want) in [(neutral, 0.25), (sky, sky_luma)] {
+            let flat = vec![pixel; image.len()];
+            let out = packed_light_luma_on_card(&flat, w, h, 12.0, false).unwrap();
+            assert!(out.iter().all(|v| (v - want).abs() < 1e-4), "a valid uniform light changed: expected {want}");
         }
     }
 

@@ -9,7 +9,7 @@ This project does not include the game and does not help get copies. Read [LEGAL
 1. Ask the player for the **diagnostic**: launcher, **Folders** tab, **Copy diagnostic** button, then paste the text. If the panel does not open, run `START-HERE.cmd -Diagnostico` in a Command Prompt opened in the program folder. The text leaves out the Windows user name.
 2. Match it with the problems below, change one thing at a time.
 
-**Never suggest:** downloading, finding or sharing game files, copies, dumps or someone else's title folder (the title folder is made from the player's own copy, is not distributed, and this project has no tool that makes it); sending the title folder, `title.toml`, `bcpack-tables.bin` or `.dmp` files to anyone; turning the antivirus off altogether; editing `Play-VIctory.cmd` or the code; turning on the **Experimental** tab to fix something.
+**Never suggest:** downloading, finding or sharing game files, copies, dumps or someone else's local title override; sending private title data or `.dmp` files to anyone; turning the antivirus off altogether; editing `Play-VIctory.cmd` or the code; turning on the **Experimental** tab to fix something.
 
 ## Where each setting lives
 
@@ -21,9 +21,19 @@ This project does not include the game and does not help get copies. Read [LEGAL
 
 ## The six most common problems
 
-1. **Button says FIX FOLDERS, or a folder is missing.** Folders tab: the orange line says what is missing. Game folder: the one with the game's executable, from the player's own copy. Title folder: must hold `title.toml` and `bcpack-tables.bin`. Use **Change...**.
+1. **Button says FIX FOLDERS, or a folder is missing.** Folders tab: the orange line says what is missing. Game folder: the one with the game's executable, from the player's own copy. Compatibility inputs are embedded; a separate title folder is optional. Use **Change...** to select the game folder.
 2. **Program files missing, `victory.exe` gone.** An antivirus may have quarantined it: restore it, or unzip the package again and check the zip's SHA-256 against the `.sha256` file.
 3. **"No NVIDIA RTX card found" or a driver error.** Only NVIDIA RTX cards work. Install or update the driver at https://www.nvidia.com/drivers and restart. With two cards, pick the NVIDIA one under Performance, Graphics card.
 4. **First start is slow or looks stuck.** The first start (and the first after a program or driver update) prepares shaders and can take several minutes. Do not close it.
 5. **Game closes, freezes, or the picture is dark or wrong.** **Restore defaults**, keep **Experimental** off, close other programs (low free memory makes the PC stall), check the Folders tab is all green, play again, then **Copy diagnostic** and paste it in the chat.
 6. **About 20 fps, or the CPU at 100 %.** Look at the strip over the tabs: "The title folder is incomplete" means some optimizations are off until the title folder is updated (**Copy diagnostic** lists the missing keys). Look at the RAM chip (under 16 GB is slow). Close the browser and other programs. In Task Manager, Performance, Memory, if "Committed" is near its limit, the system pagefile is too small: in Windows settings, Advanced system settings, Performance, Virtual memory, choose Windows-managed size on an SSD with free space, then restart.
+
+## Larp engine (optional)
+
+The launcher has an **Engine** choice on the **Picture** tab: **VIctory** (default) or **Larp** (GPL-3.0 community fork at [github.com/gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)).
+
+- When **Larp** is picked, choose a version (**Latest** or a specific tag) and the **Console** (Series S or Series X). Your VIctory choices stay saved in `panel.json` untouched.
+- Pressing **PLAY** downloads the FULL release zip from GitHub if missing, verifies its SHA-256 digest before extracting, and runs `series-s.cmd` or `series-x.cmd`.
+- Installs live under `%LOCALAPPDATA%\victory\larp` (or `LARP_ROOT` in `local.cmd`). An existing flat install directly in that folder (`bin\larp.exe`) is detected and never deleted or overwritten.
+- Installing a newer version copies `options.ini`, `controls.ini` and `game-dir.txt` from the newest installed version; if `game-dir.txt` is absent, it is written from `VICTORY_GAME_DIR`.
+- When a newer tag than your newest installed version is out, the update card offers to install it. From a shell: `powershell -File scripts\larp.ps1 -List` (or `-Check`, `-Install latest`, `-Play`).

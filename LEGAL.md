@@ -4,10 +4,13 @@
 graphics calls a program makes, so that a program its owner already has can run on other hardware. It is research on
 interoperability, graphics and shader recompilation.
 
-**What is not here.** No game, and no part of one: no executable, code, shader, texture, model, sound, text, save or
-screenshot. No console firmware, keys or development kit files. No vendor SDK or DLL: NVIDIA's files come from NVIDIA, under
-its licences. The released program is built without NVIDIA's SDK and holds no NVIDIA code; the player downloads NVIDIA's files from NVIDIA. The rule and how it is enforced: [docs/asset-policy.md](docs/asset-policy.md). There is no exception: what a title's files
-hold, tables included, stays in a folder of the user's.
+**What is not here.** No playable game: no game executable, code, shader, texture, model, sound, save or
+screenshot. No console firmware or keys. Except for the two approved compatibility inputs described below, no development kit files.
+No vendor SDK or DLL: NVIDIA's files come from NVIDIA, under
+its licences. The released program is built without NVIDIA's SDK and holds no NVIDIA code; the player downloads NVIDIA's files from NVIDIA.
+The maintainer has confirmed redistribution permission for the specific `title.toml` and `bcpack-tables.bin` compatibility inputs bundled with the program.
+The project's GPL applies to its own code; inclusion does not imply relicensing any third-party material. All other title data stays with the user.
+See [docs/asset-policy.md](docs/asset-policy.md) for the exact-file enforcement.
 
 **What you need.** A copy you obtained lawfully, on hardware you own. This project does not offer, host, link to or help to
 find copies of games, and gives no help to get one without paying. Check what the law where you live, and the terms you agreed

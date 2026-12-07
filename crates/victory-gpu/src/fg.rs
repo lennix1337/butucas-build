@@ -483,6 +483,28 @@ fn connected(last: u32, frame: u32) -> bool {
     last != 0 && frame == last.wrapping_add(1)
 }
 
+/// Give the SDK the reset based on the last *accepted* tag, and publish that
+/// history only if token, constants and tags all succeeded. `first_constants`
+/// remains reserved by the caller even on failure: sending that frame's
+/// constants a second time can be rejected as duplicated by Streamline.
+fn record_accepted_tag(
+    frame: u32,
+    render: [u32; 2],
+    last: &AtomicU32,
+    ever: &std::sync::atomic::AtomicBool,
+    size: &std::sync::atomic::AtomicU64,
+    attempt: impl FnOnce(bool) -> Option<(bool, bool)>,
+) -> bool {
+    let reset = !connected(last.load(Ordering::Relaxed), frame);
+    if !attempt(reset).is_some_and(|(constants, tags)| constants && tags) {
+        return false;
+    }
+    last.store(frame, Ordering::Relaxed);
+    size.store(u64::from(render[0]) << 32 | u64::from(render[1]), Ordering::Relaxed);
+    ever.store(true, Ordering::Relaxed);
+    true
+}
+
 /// The constants Streamline is given, in one info line: at the first frame and whenever a number
 /// that is not the camera's jitter or the cut flag changes, so that one run shows what DLSS-G got.
 fn say_constants(k: &sl::Constants) {
@@ -537,36 +559,38 @@ pub fn tag_upscale(at: u64, camera: &Camera, list: &ID3D12GraphicsCommandList, d
     if !tagged().first_constants(frame) {
         return;
     }
-    EVER_TAGGED.store(true, Ordering::Relaxed);
     // The guide's `reset`: the previous frame has no connection to this one. Besides the title's own
     // cut, that is the first tagged frame after presents that had no upscale (a menu, a video, a
     // load): DLSS-G's last pair of inputs is from before them.
-    let cut = !connected(LAST_TAGGED.swap(frame, Ordering::Relaxed), frame);
-    let camera = &Camera { reset: camera.reset || cut, ..*camera };
-    RENDER.store(u64::from(camera.render[0]) << 32 | u64::from(camera.render[1]), Ordering::Relaxed);
-    let constants = constants(camera);
-    say_constants(&constants);
-    let mut depth_res = sl::Resource::texture(depth.as_raw(), NON_PIXEL_SHADER_RESOURCE);
-    let mut motion_res = sl::Resource::texture(motion.as_raw(), NON_PIXEL_SHADER_RESOURCE);
-    let extent = sl::Extent { top: 0, left: 0, width: camera.render[0], height: camera.render[1] };
-    let tags = [
-        sl::ResourceTag::new(&mut depth_res, sl::BUFFER_DEPTH, sl::Lifecycle::OnlyValidNow, extent),
-        sl::ResourceTag::new(&mut motion_res, sl::BUFFER_MOTION_VECTORS, sl::Lifecycle::OnlyValidNow, extent),
-    ];
-    // The token is made and used here and nowhere else (one at a time, see `fg_sl::TOKENS`), so that no
-    // other thread's token is made between its making and the two calls that read it.
-    let Ok(token) = r.sl.new_frame_token(frame) else { return };
-    let set = r.sl.set_constants(&constants, *token);
-    // SAFETY: two live textures, in the state said; `list` is open and is the list that holds them.
-    let tag = unsafe { r.sl.set_tags(*token, &tags, list.as_raw()) };
-    drop(token);
-    if set.is_ok() && tag.is_ok() {
-        tagged().insert(frame);
-    } else {
-        static TOLD: AtomicU32 = AtomicU32::new(0);
-        if TOLD.fetch_add(1, Ordering::Relaxed) < 5 {
-            tracing::warn!(constants = %set, tags = %tag, frame, id = "E-GPU-FG-FRAME-GENERATION-STREAMLINE-REFUSED", "frame generation: Streamline refused the frame's constants or tags");
+    let accepted = record_accepted_tag(frame, camera.render, &LAST_TAGGED, &EVER_TAGGED, &RENDER, |cut| {
+        let camera = &Camera { reset: camera.reset || cut, ..*camera };
+        let constants = constants(camera);
+        let mut depth_res = sl::Resource::texture(depth.as_raw(), NON_PIXEL_SHADER_RESOURCE);
+        let mut motion_res = sl::Resource::texture(motion.as_raw(), NON_PIXEL_SHADER_RESOURCE);
+        let extent = sl::Extent { top: 0, left: 0, width: camera.render[0], height: camera.render[1] };
+        let tags = [
+            sl::ResourceTag::new(&mut depth_res, sl::BUFFER_DEPTH, sl::Lifecycle::OnlyValidNow, extent),
+            sl::ResourceTag::new(&mut motion_res, sl::BUFFER_MOTION_VECTORS, sl::Lifecycle::OnlyValidNow, extent),
+        ];
+        // The token is made and used here and nowhere else (one at a time, see `fg_sl::TOKENS`).
+        let Ok(token) = r.sl.new_frame_token(frame) else { return None };
+        let set = r.sl.set_constants(&constants, *token);
+        // SAFETY: two live textures in their declared states, and the recording list is open.
+        let tag = unsafe { r.sl.set_tags(*token, &tags, list.as_raw()) };
+        drop(token);
+        if set.is_ok() && tag.is_ok() {
+            say_constants(&constants);
         }
+        if !set.is_ok() || !tag.is_ok() {
+            static TOLD: AtomicU32 = AtomicU32::new(0);
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 5 {
+                tracing::warn!(constants = %set, tags = %tag, frame, id = "E-GPU-FG-FRAME-GENERATION-STREAMLINE-REFUSED", "frame generation: Streamline refused the frame's constants or tags");
+            }
+        }
+        Some((set.is_ok(), tag.is_ok()))
+    });
+    if accepted {
+        tagged().insert(frame);
     }
 }
 
@@ -630,19 +654,43 @@ fn plan(tagged: bool, cooldown: u32) -> (bool, u32) {
     (tagged && cooldown == 0, cooldown.saturating_sub(1))
 }
 
+/// A rejected mode change must be retried on the next present.
+fn record_mode_if_accepted(
+    on: &mut bool,
+    told: &mut [u32; 2],
+    told_render: &mut [u32; 2],
+    code: i32,
+    asked: bool,
+    size: [u32; 2],
+    render: [u32; 2],
+) -> bool {
+    if !crate::streamline::fg_options_applied(code) {
+        return false;
+    }
+    (*on, *told, *told_render) = (asked, size, render);
+    true
+}
+
 /// The swap chain's buffers are about to be made again (another size or format): generation is off
 /// for this present and the next two, as the DLSS-G guide asks for any change of the window.
-pub(crate) fn resizing() {
-    let Some(r) = ready() else { return };
+pub(crate) fn resizing() -> bool {
+    let Some(r) = ready() else { return true };
     let mut c = r.control.lock().unwrap_or_else(|e| e.into_inner());
     c.cooldown = 3;
     if c.on {
         let mut o = sl::DlssgOptions::new();
         o.flags = sl::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        let result = r.sl.dlssg_set_options(&o);
+        let mut result = sl::SlResult::OK;
+        if !crate::streamline::disable_for_resize(&mut c.on, || {
+            result = r.sl.dlssg_set_options(&o);
+            result.0
+        }) {
+            tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-RESIZE-OFF-REFUSED", %result, "frame generation: Streamline refused OFF before swap chain resize; resize cancelled");
+            return false;
+        }
         tracing::info!(target: "victory_gpu::frames", %result, "frame generation: off for a resize of the swap chain");
-        c.on = false;
     }
+    true
 }
 
 /// Right before the proxy's `Present` of frame `frame` (a swap chain of `size`, `buffers` buffers):
@@ -691,7 +739,10 @@ pub(crate) fn present_start(frame: u64, size: [u32; 2], buffers: u32) {
         if !result.is_ok() || c.presents < 4 || frame.is_multiple_of(600) {
             tracing::info!(target: "victory_gpu::frames", %result, on, frame, "frame generation: mode set");
         }
-        (c.on, c.told, c.told_render) = (on, size, render);
+        let control = &mut *c;
+        if !record_mode_if_accepted(&mut control.on, &mut control.told, &mut control.told_render, result.0, on, size, render) {
+            tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-MODE-REFUSED", frame, %result, "frame generation: Streamline refused the mode; will retry on the next present");
+        }
     }
     if let Ok(token) = r.sl.new_frame_token(frame) {
         if c.started != Some(frame) {
@@ -930,12 +981,85 @@ mod tests {
     }
 
     #[test]
+    fn only_fully_accepted_sdk_tags_advance_camera_history() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        // These are the production history inputs, kept local so tests do not
+        // share the live process' FG atomics or depend on test ordering.
+        for rejected in [None, Some((false, true)), Some((true, false))] {
+            let (last, ever, render) = (AtomicU32::new(7), AtomicBool::new(true), AtomicU64::new(123));
+            let mut sent = Tagged::default();
+            assert!(sent.first_constants(8));
+            let mut first_reset = None;
+            assert!(!record_accepted_tag(8, [960, 540], &last, &ever, &render, |reset| {
+                first_reset = Some(reset);
+                rejected
+            }));
+            assert_eq!(first_reset, Some(false), "8 follows the last accepted tag 7");
+            assert_eq!(last.load(Ordering::Relaxed), 7);
+            assert!(ever.load(Ordering::Relaxed));
+            assert_eq!(render.load(Ordering::Relaxed), 123);
+            assert!(!sent.first_constants(8), "a failed or partially accepted frame stays reserved");
+
+            assert!(sent.first_constants(9));
+            let mut next_reset = None;
+            assert!(record_accepted_tag(9, [1280, 720], &last, &ever, &render, |reset| {
+                next_reset = Some(reset);
+                Some((true, true))
+            }));
+            assert_eq!(next_reset, Some(true), "the rejected frame must cause a camera cut");
+            assert_eq!(last.load(Ordering::Relaxed), 9);
+            assert_eq!(render.load(Ordering::Relaxed), (1280u64 << 32) | 720);
+        }
+    }
+
+    #[test]
+    fn first_success_publishes_all_history_after_sdk_confirmation() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        let (last, ever, render) = (AtomicU32::new(0), AtomicBool::new(false), AtomicU64::new(0));
+        assert!(!record_accepted_tag(1, [960, 540], &last, &ever, &render, |_| Some((true, false))));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+        assert!(!ever.load(Ordering::Relaxed));
+        assert_eq!(render.load(Ordering::Relaxed), 0);
+
+        let mut first_reset = None;
+        assert!(record_accepted_tag(2, [1920, 1080], &last, &ever, &render, |reset| {
+            first_reset = Some(reset);
+            Some((true, true))
+        }));
+        assert_eq!(first_reset, Some(true));
+        assert_eq!(last.load(Ordering::Relaxed), 2);
+        assert!(ever.load(Ordering::Relaxed));
+        assert_eq!(render.load(Ordering::Relaxed), (1920u64 << 32) | 1080);
+    }
+
+    #[test]
     fn generation_is_on_for_a_tagged_frame_and_pauses_after_a_resize() {
         assert_eq!(plan(true, 0), (true, 0));
         assert_eq!(plan(false, 0), (false, 0), "a menu, a video or a load: nothing to interpolate");
         assert_eq!(plan(true, 3), (false, 2));
         assert_eq!(plan(true, 1), (false, 0));
         assert_eq!(plan(true, 0), (true, 0));
+    }
+
+    #[test]
+    fn a_refused_mode_retains_last_accepted_dimensions_for_retry() {
+        let (mut on, mut told, mut render) = (true, [1920, 1080], [960, 540]);
+        assert!(!record_mode_if_accepted(&mut on, &mut told, &mut render, 5, false, [2560, 1440], [1280, 720]));
+        assert_eq!((on, told, render), (true, [1920, 1080], [960, 540]));
+        assert!(record_mode_if_accepted(&mut on, &mut told, &mut render, 39, false, [2560, 1440], [1280, 720]));
+        assert_eq!((on, told, render), (false, [2560, 1440], [1280, 720]));
+    }
+
+    #[test]
+    fn legacy_framegen_resize_obeys_the_actual_off_decision() {
+        let mut on = true;
+        assert!(!crate::streamline::disable_for_resize(&mut on, || 5));
+        assert!(on);
+        assert!(crate::streamline::disable_for_resize(&mut on, || 0));
+        assert!(!on);
+        assert!(crate::streamline::disable_for_resize(&mut on, || panic!("already off")));
     }
 
     #[test]

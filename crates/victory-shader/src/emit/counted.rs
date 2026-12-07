@@ -13,8 +13,10 @@ use std::collections::HashMap;
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Exit, Inst, Program, Reg, Value};
 
-/// A loop that counts further than this keeps the guard: a mistake here is a hung card.
-const FOLLOWED: u32 = 1 << 16;
+/// A loop that counts further keeps the guard: an unexpectedly large pixel
+/// loop can hold the card for seconds even if it eventually exits. This covers
+/// fixed-count lighting integrations while avoiding the upstream million-pass cap.
+const FOLLOWED: u32 = 1 << 12;
 
 fn immediate(op: Operand) -> Option<u32> {
     match op {
@@ -190,5 +192,79 @@ impl<'a> Counted<'a> {
             c = c.wrapping_add(step);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Counted;
+    use crate::ir;
+
+    fn passes(words: &[u32]) -> Option<u32> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).expect("synthetic scalar loop");
+        let header = p
+            .blocks
+            .iter()
+            .enumerate()
+            .find(|(i, b)| b.preds.contains(i))
+            .map(|(i, _)| i)
+            .expect("single loop header");
+        Counted::new(&p).passes(header, |pred| pred == header)
+    }
+
+    fn sample_loop(samples: u32) -> Vec<u32> {
+        vec![
+            0xBE80_0380, // s_mov_b32 s0, 0
+            0x8000_8100, // s_add_u32 s0, s0, 1
+            0xBF07_FF00, // s_cmp_lg_u32 s0, literal
+            samples,
+            0xBF85_FFFC, // s_cbranch_scc1 back to the add
+            0xBF81_0000, // s_endpgm
+        ]
+    }
+
+    #[test]
+    fn fixed_count_pixel_integrations_can_finish_after_the_old_guard() {
+        assert_eq!(passes(&sample_loop(256)), Some(256));
+        assert_eq!(passes(&sample_loop(512)), Some(512));
+        assert_eq!(passes(&sample_loop(1024)), Some(1024));
+    }
+
+    #[test]
+    fn data_dependent_and_excessive_loops_keep_the_guard() {
+        let mut variable = sample_loop(512);
+        variable[2] = 0xBF07_0100; // s_cmp_lg_u32 s0, s1 (unknown at entry)
+        variable.remove(3); // no literal operand
+        variable[3] = 0xBF85_FFFD; // branch offset after removing the literal
+        assert_eq!(passes(&variable), None);
+        assert_eq!(passes(&sample_loop(4097)), None);
+    }
+
+    #[test]
+    fn several_constant_steps_per_pass_are_counted_together() {
+        let mut words = sample_loop(1024);
+        words.insert(2, 0x8000_8100); // second increment on each pass
+        words[5] = 0xBF85_FFFB; // back to the first increment
+        assert_eq!(passes(&words), Some(512));
+    }
+
+    #[test]
+    fn scalar_counter_can_wrap_32_bits_and_still_terminate() {
+        let mut words = sample_loop(2);
+        // s_mov_b32 s0, literal -2, so four additions reach 2 across 0.
+        words[0] = 0xBE80_03FF;
+        words.insert(1, 0xFFFF_FFFE);
+        assert_eq!(passes(&words), Some(4));
+    }
+
+    #[test]
+    fn unreachable_scalar_comparison_never_loses_its_guard() {
+        // Counter visits only even numbers; an equality test for 1 cannot end.
+        let mut words = sample_loop(1);
+        words[1] = 0x8000_8200; // s_add_u32 s0, s0, 2
+        assert_eq!(passes(&words), None);
+        assert_eq!(passes(&sample_loop(4096)), Some(4096));
+        assert_eq!(passes(&sample_loop(4097)), None);
     }
 }

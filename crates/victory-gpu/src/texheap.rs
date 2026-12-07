@@ -29,6 +29,20 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// The bytes of a block of the pool's.
 pub(crate) const BLOCK: u64 = crate::pool::BLOCK;
 
+/// Pool::take_ripe can make a block for the requested texture and a second
+/// empty block when its ahead count is nonzero and WAIT_RESIDENT=2 is off.
+/// Budget both potential new blocks, not just the one the texture uses.
+fn potential_growth_for(ripe_ahead: bool, ahead_apart: bool) -> u64 {
+    BLOCK * if ripe_ahead && !ahead_apart { 2 } else { 1 }
+}
+
+fn potential_growth() -> u64 {
+    static RIPE_AHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ripe_ahead = *RIPE_AHEAD
+        .get_or_init(|| crate::switch::parsed::<usize>("VICTORY_RIPE_BLOCKS").unwrap_or(12) > 0);
+    potential_growth_for(ripe_ahead, crate::host::resident_for_slots_only())
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, cut from a
 /// block of the pool's, or with memory of its own when the pool does not
 /// cut one so large (module comment: whether a block may be made for it).
@@ -38,7 +52,11 @@ pub(crate) fn texture(
     desc: &D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
-    let grow = crate::cardmem::may_grow(0, BLOCK);
+    // The provisional allowance stays alive until the pool finishes, so
+    // another thread cannot spend the same budget before its blocks appear.
+    // It does not serialize the D3D12 calls or hold the pool's mutex.
+    let allowance = crate::cardmem::may_grow(potential_growth());
+    let grow = allowance.is_some();
     let pooled = |only_holes: bool| {
         let _holes = crate::pool::OnlyHoles;
         crate::pool::only_holes(only_holes);
@@ -59,6 +77,7 @@ pub(crate) fn texture(
         }
         (None, false) => None,
     };
+    drop(allowance);
     let texture = match made {
         Some(t) => t,
         None => {
@@ -73,16 +92,35 @@ pub(crate) fn texture(
 
 /// A texture with memory of its own: one the pool does not cut (larger than
 /// it cuts, or the pool off), or one it could not place.
-fn own(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+fn own(
+    host: &crate::host::Host,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
     let mut texture: Option<ID3D12Resource> = None;
-    let _call = crate::freeze::call("CreateCommittedResource (a mip texture of its own)", desc.Width);
+    let _call = crate::freeze::call(
+        "CreateCommittedResource (a mip texture of its own)",
+        desc.Width,
+    );
     // SAFETY: a whole description; the out pointer is ours.
     let made = unsafe {
-        host.device.CreateCommittedResource(&heap, crate::host::not_resident(), desc, state, None, &mut texture)
+        host.device.CreateCommittedResource(
+            &heap,
+            crate::host::not_resident(),
+            desc,
+            state,
+            None,
+            &mut texture,
+        )
     }
     .and_then(|()| match &texture {
-        Some(t) => crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device)),
+        Some(t) => {
+            crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
+        }
         None => Ok(()),
     });
     if let Err(e) = made {
@@ -104,4 +142,18 @@ fn own(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOUR
 /// a rule, not the card's memory in use.
 pub(crate) fn bytes() -> [u64; 2] {
     crate::pool::texture_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eager_pool_growth_can_create_two_blocks_per_texture() {
+        assert_eq!(BLOCK, 64 << 20);
+        // Worst-case bound of pool::take_ripe: one requested, one ahead.
+        assert_eq!(potential_growth_for(true, false), 128 << 20);
+        assert_eq!(potential_growth_for(false, false), BLOCK);
+        assert_eq!(potential_growth_for(true, true), BLOCK);
+    }
 }

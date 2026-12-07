@@ -4187,8 +4187,55 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `VICTORY_TEXTURE_AT_CACHE=1` (default off) keeps successful lookups in a
+/// bounded thread-local cache. The registry retains resource objects for the
+/// process lifetime; evicting a host texture does not invalidate their address.
+/// Diagnostics keep using the original registry path to count every raw key.
+#[cfg(windows)]
+fn texture_at_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_AT_CACHE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+const TEXTURE_AT_CACHE_MAX: usize = 16_384;
+
+#[cfg(windows)]
+struct TextureAtCache {
+    entries: std::collections::HashMap<(u64, [u32; 14]), usize>,
+    max: usize,
+}
+
+#[cfg(windows)]
+impl TextureAtCache {
+    fn new(max: usize) -> Self {
+        Self { entries: std::collections::HashMap::new(), max }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        address: u64,
+        key: [u32; 14],
+        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
+    ) -> Option<usize> {
+        if let Some(&resource) = self.entries.get(&(address, key)) {
+            return Some(resource);
+        }
+        let resource = lookup(address, &key)?;
+        if self.max == 0 {
+            return Some(resource);
+        }
+        if self.entries.len() >= self.max {
+            self.entries.clear();
+        }
+        self.entries.insert((address, key), resource);
+        Some(resource)
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
-/// description `desc` (as words), made on first use.
+/// description `desc` (as words), made on first use. The optional cache
+/// bypasses the shared registry on repeated successful lookups per thread.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
@@ -4204,34 +4251,56 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[1] = 0;
         key[13] = 0;
     }
-    let desc = &key;
+    if texture_at_cache_on() && !cfg!(feature = "diagnostics") {
+        thread_local! {
+            static CACHE: std::cell::RefCell<TextureAtCache> =
+                std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_CACHE_MAX));
+        }
+        return CACHE.with(|cache| {
+            // Nested resource creation should use the registry, not borrow the
+            // same thread's cache recursively.
+            match cache.try_borrow_mut() {
+                Ok(mut cache) => cache
+                    .get_or_insert_with(address, key, |a, k| texture_at_table(a, k, &raw).map(|p| p as usize))
+                    .map(|resource| resource as This),
+                Err(_) => texture_at_table(address, &key, &raw),
+            }
+        });
+    }
+    texture_at_table(address, &key, &raw)
+}
+
+/// The registry lookup, including diagnostics and first creation; `key` is
+/// already canonicalized according to `VICTORY_PLACED_FILLER`.
+#[cfg(windows)]
+fn texture_at_table(address: u64, key: &[u32; 14], raw: &[u32; 14]) -> Option<This> {
     if !cfg!(feature = "diagnostics")
-        && let Some(&r) = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc))
+        && let Some(&r) = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).get(&(address, *key))
     {
         return Some(r as This);
     }
     let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
-    if cfg!(feature = "diagnostics") && raw != key {
+    if cfg!(feature = "diagnostics") && *raw != *key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
+        if seen.insert((address, *raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
                 let mut blank = *r;
                 blank[1] = 0;
                 blank[13] = 0;
-                blank == key
+                blank == *key
             });
             if others.count() > 1 {
                 PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
-    if let Some(&r) = map.get(&(address, *desc)) {
+    if let Some(&r) = map.get(&(address, *key)) {
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let d = unsafe { key.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
         return None;
     }
@@ -4248,8 +4317,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
-    crate::texture::placed_in_host_written(address, desc);
+    map.insert((address, *key), out as usize);
+    crate::texture::placed_in_host_written(address, key);
     placed_inside_target(address, out);
     resource(out)
         .host
@@ -5828,6 +5897,47 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
     }
 
+    /// Successful lookups are reused by key, misses are never remembered,
+    /// and the thread-local map never grows past its configured bound.
+    #[cfg(windows)]
+    #[test]
+    fn placed_texture_thread_cache_preserves_hits_misses_and_bound() {
+        let mut cache = TextureAtCache::new(2);
+        let mut key = [0u32; 14];
+        key[0] = 3;
+        let same_key = placed_desc_key(&key);
+        let mut other_filler = key;
+        other_filler[1] = 0x1234;
+        other_filler[13] = 0x5678;
+        assert_eq!(same_key, placed_desc_key(&other_filler));
+
+        let calls = std::cell::Cell::new(0);
+        let lookup = |_: u64, _: &[u32; 14]| {
+            calls.set(calls.get() + 1);
+            Some(0x1000usize)
+        };
+        assert_eq!(cache.get_or_insert_with(1, same_key, lookup), Some(0x1000));
+        assert_eq!(cache.get_or_insert_with(1, placed_desc_key(&other_filler), lookup), Some(0x1000));
+        assert_eq!(calls.get(), 1, "canonical repeat must not take the registry lock");
+
+        assert_eq!(cache.get_or_insert_with(2, same_key, |_, _| None), None);
+        assert!(!cache.entries.contains_key(&(2, same_key)), "failed creations cannot be cached");
+        assert_eq!(cache.get_or_insert_with(2, same_key, |_, _| Some(0x2000)), Some(0x2000));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.get_or_insert_with(3, same_key, |_, _| Some(0x3000)), Some(0x3000));
+        assert_eq!(cache.entries.len(), 1, "bounded cache must discard its previous generation");
+        assert_eq!(cache.get_or_insert_with(1, same_key, lookup), Some(0x1000));
+        assert_eq!(calls.get(), 2, "evicted entry must reconsult the registry");
+
+        // The production function must never create or cache a buffer as a
+        // placed texture, irrespective of the feature flag or an active GPU.
+        let mut buffer = [0u32; 14];
+        buffer[0] = BUFFER;
+        assert_eq!(texture_at(0, &buffer), None);
+        assert_eq!(texture_at(0, &buffer), None);
+        assert!(!PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).contains_key(&(0, placed_desc_key(&buffer))));
+    }
+
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]
@@ -5846,6 +5956,13 @@ float4 lit() : SV_Target { return 1.0; }
         // SAFETY: memory of our own that stays.
         let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         let texture = texture_at(at as u64, &desc).unwrap();
+        // The real registry returns the identical resource on a second lookup,
+        // with or without the optional thread-local fast path.
+        assert_eq!(texture_at(at as u64, &desc), Some(texture));
+        assert_eq!(
+            PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).get(&(at as u64, placed_desc_key(&desc))).copied(),
+            Some(texture as usize)
+        );
         want_level(texture, 2);
         let copy = host_copy(texture).unwrap();
         // SAFETY: a live texture.

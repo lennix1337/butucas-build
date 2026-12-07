@@ -12,8 +12,8 @@ Este projeto não inclui o jogo e não ajuda a conseguir cópias. Leia [LEGAL.md
 
 **Nunca sugira:**
 
-- baixar, procurar ou compartilhar arquivos do jogo, cópias, dumps ou "a pasta do título" de outra pessoa. A pasta do título é feita a partir da cópia do próprio jogador, não é distribuída e este projeto não tem ferramenta que a gere. Se o jogador não a tem, a resposta é que o projeto não consegue fornecê-la;
-- enviar a pasta do título, `title.toml`, `bcpack-tables.bin`, arquivos `.dmp` ou o jogo a ninguém, nem em fóruns ou issues;
+- baixar, procurar ou compartilhar arquivos do jogo, cópias, dumps ou dados locais de título de outra pessoa;
+- enviar dados privados de título, arquivos `.dmp` ou o jogo a ninguém, nem em fóruns ou issues;
 - desligar o antivírus ou o Windows Defender por inteiro, ou executar programas de origem desconhecida;
 - editar `Play-VIctory.cmd` ou o código. Tudo o que um jogador precisa mudar está nos lugares abaixo;
 - ligar as opções da aba **Experimental** para "consertar" algo: elas podem piorar a imagem ou fechar o jogo.
@@ -50,12 +50,22 @@ Variáveis `VICTORY_*` que importam a um jogador (o painel já escolhe todas; s�
 
 | Sintoma | Causa e ajuste |
 |---|---|
-| O botão diz **ACERTAR PASTAS**, ou o programa diz que falta uma pasta | Aba **Pastas**: a linha em laranja diz o que falta. **Pasta do jogo**: a pasta com o executável do jogo, da cópia do próprio jogador. **Pasta do título**: deve ter `title.toml` e `bcpack-tables.bin`. Use **Trocar...** e escolha a pasta certa |
+| O botão diz **ACERTAR PASTAS**, ou o programa diz que falta uma pasta | Aba **Pastas**: a linha em laranja diz o que falta. **Pasta do jogo**: a pasta com o executável do jogo, da cópia do próprio jogador. Os dados de compatibilidade já estão incorporados; a pasta de título separada é opcional. Use **Trocar...** para escolher a pasta do jogo |
 | Aviso de que faltam arquivos do programa, ou `victory.exe` sumiu | O antivírus pode ter movido o arquivo para a quarentena. Restaure-o de lá, ou descompacte o zip de novo. Confira o SHA-256 do zip com o arquivo `.sha256` da página de download |
 | "Não achei uma placa NVIDIA RTX" ou erro de driver | O programa só roda em placa NVIDIA RTX. Instale ou atualize o driver em https://www.nvidia.com/drivers e reinicie o PC. Em PC com duas placas, escolha a NVIDIA em **Desempenho**, **Placa de vídeo** |
 | A primeira partida demora ou parece parada | Na primeira vez (e depois de atualizar o programa ou o driver) o programa prepara os shaders, o que pode levar vários minutos. Não feche a janela. As partidas seguintes começam bem mais rápido |
 | O jogo fecha sozinho, trava ou a imagem sai escura ou errada | 1) Painel: **Restaurar padrão** e deixe a aba **Experimental** toda desligada. 2) Feche outros programas: com pouca memória livre o PC engasga. 3) Abra a aba **Pastas** e confira se tudo está em verde. 4) Jogue de novo, depois **Copiar diagnóstico** e cole na conversa |
 | Cerca de 20 FPS, ou a CPU em 100 % | 1) Veja a faixa acima das abas: "A pasta do título está incompleta" quer dizer que algumas otimizações ficam desligadas até a pasta do título ser atualizada (**Copiar diagnóstico** lista as chaves que faltam). 2) Veja o aviso de RAM (menos de 16 GB fica lento). 3) Feche o navegador e outros programas. 4) No Gerenciador de Tarefas, Desempenho, Memória, se "Confirmado" estiver perto do limite, o arquivo de paginação do sistema é pequeno demais: em Configurações avançadas do sistema, Desempenho, Memória virtual, escolha tamanho gerenciado pelo Windows em um SSD com espaço livre e reinicie |
+
+## Motor Larp (opcional)
+
+O launcher traz uma escolha **Motor** na aba **Imagem**: **VIctory** (padrão) ou **Larp** (fork comunitário GPL-3.0, [github.com/gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)).
+
+- Com **Larp** escolhido, você escolhe a versão (**Mais recente** ou uma tag específica) e o **Console** (Series S ou Series X). As opções do VIctory continuam salvas em `panel.json` sem alteração.
+- Ao apertar **JOGAR**, o launcher baixa o pacote FULL do GitHub se a versão ainda não estiver instalada, confere o SHA-256 antes de extrair e executa `series-s.cmd` ou `series-x.cmd`.
+- As versões ficam em `%LOCALAPPDATA%\victory\larp` (ou na pasta definida em `LARP_ROOT` no `local.cmd`). Uma instalação já existente direto nessa pasta (com `bin\larp.exe`) é reconhecida e nunca é apagada ou sobrescrita.
+- Ao instalar uma versão nova, `options.ini`, `controls.ini` e `game-dir.txt` são copiados da versão instalada mais recente; se não houver `game-dir.txt`, o caminho vem de `VICTORY_GAME_DIR`.
+- Quando sai uma versão mais nova que a instalada, o cartão de atualização no launcher oferece instalá-la. Pelo terminal: `powershell -File scripts\larp.ps1 -List` (ou `-Check`, `-Install latest`, `-Play`).
 
 ## Mais
 

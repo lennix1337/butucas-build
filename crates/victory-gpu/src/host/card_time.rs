@@ -56,7 +56,7 @@ use super::{HostList, async_compute, host, two_queues};
 /// `VICTORY_GPU_TIMING_LISTS=1`, or either per-command timing: the stamps
 /// above go into every host list recorded from then on.
 pub(crate) fn on() -> bool {
-    crate::asked_for!("VICTORY_GPU_TIMING_LISTS") || super::timing()
+    crate::asked_for!("VICTORY_GPU_TIMING_LISTS") || super::timing() || super::stamps::pass_trace()
 }
 
 /// The list's start stamp is in its current recording.
@@ -239,6 +239,9 @@ struct Queue {
     /// order read (not the card's order, see the module comment). Some
     /// hundreds a frame, a few tens of thousands of 16 bytes a window.
     spans: Vec<(u64, u64)>,
+    /// Individual lists for the opt-in QPC report; the normal union above
+    /// remains complete even when only the longest lists are printed.
+    trace: Vec<(u64, u64, bool)>,
 }
 
 /// Direct, then compute (`two_queues::Engine as usize`).
@@ -247,7 +250,7 @@ static SUMS: Mutex<[Queue; 2]> = Mutex::new([const { Queue::new() }; 2]);
 impl Queue {
     const fn new() -> Self {
         const NONE: Kind = Kind { count: 0, ticks: 0, longest: 0, longest_what: String::new() };
-        Queue { kinds: [NONE, NONE], spans: Vec::new() }
+        Queue { kinds: [NONE, NONE], spans: Vec::new(), trace: Vec::new() }
     }
 
     /// The union of the spans in ticks (overlapping and back-to-back spans
@@ -312,6 +315,9 @@ fn ran(queue: usize, prelude: bool, start: u64, end: u64, what: impl FnOnce() ->
         k.longest_what = what();
     }
     q.spans.push((start, end));
+    if super::stamps::pass_trace() {
+        q.trace.push((start, end, prelude));
+    }
 }
 
 /// The ticks a second of `queue`'s timestamps (the queues may differ).
@@ -337,7 +343,11 @@ pub(crate) fn line(frames: f64) {
         let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
         // The next window starts with room for as many spans as this one
         // had, so the pushes under the lock rarely grow the vector.
-        let next = sums.each_ref().map(|q| Queue { spans: Vec::with_capacity(q.spans.len()), ..Queue::new() });
+        let next = sums.each_ref().map(|q| Queue {
+            spans: Vec::with_capacity(q.spans.len()),
+            trace: Vec::with_capacity(q.trace.len()),
+            ..Queue::new()
+        });
         std::mem::replace(&mut *sums, next)
     };
     let frames = frames.max(1.0);
@@ -380,6 +390,57 @@ pub(crate) fn line(frames: f64) {
             q.kinds[0].longest_what,
             kind(&q.kinds[1])
         );
+        if super::stamps::pass_trace() {
+            // One calibration every report window; projecting earlier GPU
+            // ticks assumes a stable queue frequency over that window.
+            let mut gpu = 0;
+            let mut pc = 0;
+            let calibrated = if i == two_queues::Engine::Compute as usize {
+                async_compute::state().is_some_and(|s| {
+                    // SAFETY: queries the same compute queue that ran these lists.
+                    unsafe { s.queue.GetClockCalibration(&mut gpu, &mut pc) }.is_ok()
+                })
+            } else {
+                host().is_some_and(|h| {
+                    // SAFETY: queries the same direct queue that ran these lists.
+                    unsafe { h.queue.GetClockCalibration(&mut gpu, &mut pc) }.is_ok()
+                })
+            };
+            if calibrated {
+                let qpc_hz = super::stamps::qpc_hz();
+                q.trace.sort_unstable_by_key(|&(from, to, _)| std::cmp::Reverse(to.saturating_sub(from)));
+                let count = q.trace.len();
+                for &(from, to, prelude) in q.trace.iter().take(32) {
+                    let first = super::stamps::gpu_qpc(from, (gpu, pc), (gpu, pc), (qpc_hz, rate));
+                    let last = super::stamps::gpu_qpc(to, (gpu, pc), (gpu, pc), (qpc_hz, rate));
+                    if let (Some(start_qpc), Some(end_qpc)) = (first, last) {
+                        tracing::info!(target: "victory_gpu::gpu_pass",
+                            "gpu pass v1 kind=list queue={} frame_hint=0 label={} start_qpc={start_qpc} end_qpc={end_qpc} qpc_hz={qpc_hz} selected=longest_32_of_{count}",
+                            if i == 0 { "direct" } else { "compute" }, if prelude { "prelude" } else { "title_list" });
+                    }
+                }
+                // Inter-list gaps can hold other layer GPU work. Report them
+                // as uncovered intervals, never as proven engine idle time.
+                let mut gaps = Vec::new();
+                let mut previous = 0;
+                for &(from, to) in &q.spans {
+                    if previous != 0 && from > previous {
+                        gaps.push((previous, from));
+                    }
+                    previous = previous.max(to);
+                }
+                gaps.sort_unstable_by_key(|&(from, to)| std::cmp::Reverse(to - from));
+                for (from, to) in gaps.into_iter().take(8) {
+                    let first = super::stamps::gpu_qpc(from, (gpu, pc), (gpu, pc), (qpc_hz, rate));
+                    let last = super::stamps::gpu_qpc(to, (gpu, pc), (gpu, pc), (qpc_hz, rate));
+                    if let (Some(start_qpc), Some(end_qpc)) = (first, last) {
+                        tracing::info!(target: "victory_gpu::gpu_pass",
+                            "gpu pass v1 kind=gap queue={} frame_hint=0 label=host_list_uncovered start_qpc={start_qpc} end_qpc={end_qpc} qpc_hz={qpc_hz} selected=longest_8_uncovered",
+                            if i == 0 { "direct" } else { "compute" });
+                    }
+                }
+            }
+        }
     }
     super::card_split::line(frames, direct);
 }

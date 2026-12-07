@@ -110,6 +110,8 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+#[cfg(all(test, windows))]
+mod page_boundary_tests;
 // (No translated program uses it yet: its caller is its test.)
 #[cfg_attr(not(test), allow(dead_code))]
 mod rect;

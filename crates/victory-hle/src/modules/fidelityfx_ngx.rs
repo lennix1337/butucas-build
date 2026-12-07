@@ -501,6 +501,8 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
     let made = unsafe { &*made.cast::<Context>() };
     // SAFETY: an upscaling, by its type.
     let d = unsafe { desc.cast::<DispatchUpscale>().read() };
+    // Count even the dispatches whose list or inputs we could not record.
+    let n = made.dispatches.fetch_add(1, Ordering::Relaxed);
     // Colour, depth, motion vectors and output are needed.
     if [0, 1, 2, 6].iter().any(|&i| d.resources[i].resource.is_null()) || d.list.is_null() {
         once!(warn, "FidelityFX: an upscaling without colour, depth, motion vectors or output; not done");
@@ -508,7 +510,6 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
     }
     let c = made.create;
     let output = if d.upscale_size == [0, 0] { c.max_output } else { d.upscale_size };
-    let n = made.dispatches.fetch_add(1, Ordering::Relaxed);
     static JITTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if d.jitter != [0.0, 0.0] {
         JITTERED.store(true, Ordering::Relaxed);
@@ -566,6 +567,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
             reset: d.reset != 0,
             view: None,
         }),
+        dispatch: n,
         presents: victory_gpu::fg::presents_so_far(),
     };
     // The camera's matrices live in the title's memory, as this frame's recording left them: read them
@@ -595,6 +597,48 @@ fn described(texture: &victory_gpu::external::Texture) -> (i32, u64, u32) {
     (desc.Format.0, desc.Width, desc.Height)
 }
 
+/// Run an upscaling with its temporary host states. On success preserve the
+/// title's original restoration of all non-null resources (including unused
+/// masks); on failure restore only resources actually transitioned. A later
+/// input, feature creation or evaluation can fail after earlier transitions
+/// have been recorded into the title's list, which continues after this job.
+fn with_restored_textures<T, E>(
+    res: [(usize, u32); 7],
+    exposure_needed: bool,
+    mut transition: impl FnMut(usize, u32) -> Result<T, E>,
+    evaluate: impl FnOnce(&T, &T, &T, Option<&T>, &T) -> Result<(), E>,
+    mut restore: impl FnMut(usize, u32),
+) -> Result<(), E> {
+    // At most colour, depth, motion, exposure and output. No allocation in a
+    // frame's DLSS path.
+    let mut touched = [0usize; 5];
+    let mut count = 0;
+    let result = (|| {
+        let mut get = |i: usize, state| {
+            let texture = transition(i, state)?;
+            touched[count] = i;
+            count += 1;
+            Ok(texture)
+        };
+        let color = get(0, NON_PIXEL_SHADER_RESOURCE)?;
+        let depth = get(1, NON_PIXEL_SHADER_RESOURCE)?;
+        let motion = get(2, NON_PIXEL_SHADER_RESOURCE)?;
+        let exposure = if exposure_needed { Some(get(3, NON_PIXEL_SHADER_RESOURCE)?) } else { None };
+        let output = get(6, UNORDERED_ACCESS)?;
+        evaluate(&color, &depth, &motion, exposure.as_ref(), &output)
+    })();
+    let restored: &[usize] = if result.is_ok() { &[0, 1, 2, 3, 4, 5, 6] } else { &touched[..count] };
+    for &i in restored {
+        if res[i].0 == 0 {
+            continue;
+        }
+        if let Some(state) = host_state(res[i].1) {
+            restore(res[i].0, state);
+        }
+    }
+    result
+}
+
 /// What an upscaling passes through to DLSS as it is.
 #[derive(Clone, Copy)]
 struct Values {
@@ -606,6 +650,7 @@ struct Values {
     frame_ms: f32,
     /// The camera, when frame generation is on.
     camera: Option<victory_gpu::fg::Camera>,
+    dispatch: u64,
     /// Presents the title had asked for when it asked for this upscaling.
     presents: u64,
 }
@@ -621,53 +666,55 @@ fn upscale(
     v: &Values,
     res: [(usize, u32); 7],
 ) -> Result<(), String> {
-    let input = |i: usize| {
-        work.texture(res[i].0, NON_PIXEL_SHADER_RESOURCE)
-            .ok_or_else(|| format!("input {i} ({:#x}) has no readable host texture", res[i].0))
-    };
-    let color = input(0)?;
-    let depth = input(1)?;
-    let motion = input(2)?;
-    let exposure = if create.flags.auto_exposure || res[3].0 == 0 { None } else { Some(input(3)?) };
-    let output = work
-        .texture(res[6].0, UNORDERED_ACCESS)
-        .ok_or_else(|| format!("the output ({:#x}) has no host texture with unordered access", res[6].0))?;
-    let mut feature = feature.lock().unwrap_or_else(|e| e.into_inner());
-    if feature.as_ref().is_none_or(|f| f.create() != create) {
-        // (The old feature, if any, is given back behind the card's work.)
-        *feature = Some(dlss::Feature::new(work.list(), create)?);
-    }
-    let Some(f) = feature.as_ref() else { return Err("no feature".into()) };
-    f.evaluate(
-        work.list(),
-        &dlss::Inputs {
-            color: &color,
-            depth: &depth,
-            motion: &motion,
-            exposure: exposure.as_ref(),
-            output: &output,
-            jitter: v.jitter,
-            motion_scale: v.motion_scale,
-            render: v.render,
-            reset: v.reset,
-            pre_exposure: v.pre_exposure,
-            frame_ms: v.frame_ms,
+    with_restored_textures(
+        res,
+        !create.flags.auto_exposure && res[3].0 != 0,
+        |i, state| {
+            work.texture(res[i].0, state).ok_or_else(|| {
+                if i == 6 {
+                    format!("the output ({:#x}) has no host texture with unordered access", res[i].0)
+                } else {
+                    format!("input {i} ({:#x}) has no readable host texture", res[i].0)
+                }
+            })
         },
-    )?;
-    work.written(res[6].0);
-    if let Some(camera) = &v.camera {
-        // Depth and motion vectors are readable now, in this list: frame generation takes its copy here.
-        victory_gpu::fg::tag_upscale(v.presents, camera, work.list(), &depth, &motion);
-    }
-    once!(info, color = ?described(&color), depth = ?described(&depth), motion = ?described(&motion),
-        exposure = ?exposure.as_ref().map(described), output = ?described(&output),
-        "DLSS: the first upscaling recorded, host textures (format, width, height)");
-    for &(resource, state) in res.iter().filter(|r| r.0 != 0) {
-        if let Some(state) = host_state(state) {
-            work.put(resource, state);
-        }
-    }
-    Ok(())
+        |color, depth, motion, exposure, output| {
+            let mut feature = feature.lock().unwrap_or_else(|e| e.into_inner());
+            if feature.as_ref().is_none_or(|f| f.create() != create) {
+                // (The old feature, if any, is given back behind the card's work.)
+                *feature = Some(dlss::Feature::new(work.list(), create)?);
+            }
+            let Some(f) = feature.as_ref() else { return Err("no feature".into()) };
+            f.evaluate(
+                work.list(),
+                &dlss::Inputs {
+                    color,
+                    depth,
+                    motion,
+                    exposure,
+                    output,
+                    jitter: v.jitter,
+                    motion_scale: v.motion_scale,
+                    render: v.render,
+                    reset: v.reset,
+                    dispatch: v.dispatch,
+                    presents: v.presents,
+                    pre_exposure: v.pre_exposure,
+                    frame_ms: v.frame_ms,
+                },
+            )?;
+            work.written(res[6].0);
+            if let Some(camera) = &v.camera {
+                // Depth and motion vectors are readable now, in this list: frame generation takes its copy here.
+                victory_gpu::fg::tag_upscale(v.presents, camera, work.list(), depth, motion);
+            }
+            once!(info, color = ?described(color), depth = ?described(depth), motion = ?described(motion),
+                exposure = ?exposure.map(described), output = ?described(output),
+                "DLSS: the first upscaling recorded, host textures (format, width, height)");
+            Ok(())
+        },
+        |resource, state| work.put(resource, state),
+    )
 }
 
 pub(crate) fn module() -> HleModule {
@@ -705,6 +752,64 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    /// Exercise the same acquisition/evaluation/restoration sequence as the
+    /// NGX job, without a GPU, stopping at each possible failing operation.
+    #[test]
+    fn upscale_restores_only_successful_transitions_on_every_result() {
+        use std::cell::RefCell;
+
+        let res = [
+            (10, 0x4), (20, 0x8), (30, 0xc), (40, 0x10),
+            (50, 0x2), (60, 0x2), (70, 0x2),
+        ];
+        let acquired = [0, 1, 2, 3, 6];
+        for fail in 0..=6 {
+            let events = RefCell::new(Vec::new());
+            let mut reached = 0;
+            let result = with_restored_textures(
+                res,
+                true,
+                |i, state| {
+                    events.borrow_mut().push(("transition", i, state));
+                    let here = reached;
+                    reached += 1;
+                    if here == fail { Err("transition") } else { Ok(i) }
+                },
+                |color, depth, motion, exposure, output| {
+                    assert_eq!((*color, *depth, *motion, exposure.copied(), *output), (0, 1, 2, Some(3), 6));
+                    events.borrow_mut().push(("feature", 0, 0));
+                    if fail == 5 { return Err("feature") }
+                    events.borrow_mut().push(("evaluate", 0, 0));
+                    if fail == 6 { return Err("evaluate") }
+                    Ok(())
+                },
+                |resource, state| events.borrow_mut().push(("restore", resource, state)),
+            );
+            assert!(!result.is_ok());
+            let events = events.into_inner();
+            let restored: Vec<_> = events.iter().filter(|e| e.0 == "restore").copied().collect();
+            let count = fail.min(acquired.len());
+            let expected: Vec<_> = acquired[..count]
+                .iter()
+                .map(|&i| ("restore", res[i].0, host_state(res[i].1).unwrap()))
+                .collect();
+            assert_eq!(restored, expected, "failure at step {fail}");
+            assert!(!restored.iter().any(|e| e.1 == res[4].0 || e.1 == res[5].0));
+        }
+
+        let events = RefCell::new(Vec::new());
+        let success = with_restored_textures(
+            res,
+            false,
+            |i, state| { events.borrow_mut().push(("transition", i, state)); Ok::<_, ()>(i) },
+            |_, _, _, exposure, _| { assert!(exposure.is_none()); Ok(()) },
+            |resource, state| events.borrow_mut().push(("restore", resource, state)),
+        );
+        assert!(success.is_ok());
+        let restored: Vec<_> = events.into_inner().into_iter().filter(|e| e.0 == "restore").collect();
+        assert_eq!(restored, [0, 1, 2, 3, 4, 5, 6].map(|i| ("restore", res[i].0, host_state(res[i].1).unwrap())));
     }
 
     #[test]

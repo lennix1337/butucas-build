@@ -104,6 +104,67 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// `VICTORY_MEM_CENSUS=1`: record only the origin of successful large XMem reservations.
+/// An AllocationBase match says nothing about who owns or may reclaim its committed pages.
+static LARGE_RESERVATIONS: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RESERVATION_TAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn reservation_tag_on() -> bool {
+    #[cfg(test)]
+    if TEST_RESERVATION_TAG.with(std::cell::Cell::get) {
+        return true;
+    }
+    victory_gpu::memcensus::on()
+}
+
+fn note_large_reservation(at: *mut c_void, size: usize, kind: u32, asked_kind: u32, flags: u64, protect: u32) {
+    if size < 1 << 30 || kind & MEM_RESERVE == 0 || at.is_null() || !reservation_tag_on() {
+        return;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the current process and a writable buffer of exactly the queried structure's size.
+    let queried = unsafe { VirtualQueryEx(GetCurrentProcess(), at, &mut info, std::mem::size_of_val(&info)) };
+    if queried == 0 || info.AllocationBase != at || !matches!(info.State, MEM_RESERVE | MEM_COMMIT) {
+        return;
+    }
+    LARGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize, size);
+    let mut frames = [std::ptr::null_mut::<c_void>(); 8];
+    // SAFETY: the stack array holds all eight addresses the API can write.
+    let count = unsafe { RtlCaptureStackBackTrace(2, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    tracing::info!(
+        event = "xmem large reservation created",
+        allocation_base = format_args!("{at:p}"),
+        requested_bytes = size,
+        kind = format_args!("{kind:#x}"),
+        asked_kind = format_args!("{asked_kind:#x}"),
+        flags = format_args!("{flags:#x}"),
+        protection = format_args!("{protect:#x}"),
+        stack = ?&frames[..count.min(frames.len())],
+        "XMem reservation origin (ownership of committed pages unknown)"
+    );
+}
+
+fn note_large_release(at: *mut c_void, kind: u32, success: BOOL) {
+    // MEM_DECOMMIT leaves the reservation alive. Placeholder preserve/coalesce is not a full release.
+    if success == 0 || kind != MEM_RELEASE || !reservation_tag_on() {
+        return;
+    }
+    let bytes = LARGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(at as usize));
+    if let Some(requested_bytes) = bytes {
+        tracing::info!(
+            event = "xmem large reservation released",
+            allocation_base = format_args!("{at:p}"),
+            requested_bytes,
+            "observed successful VirtualFree MEM_RELEASE of a tagged XMem reservation"
+        );
+    }
+}
+
 /// At launch: `VICTORY_NATIVE_R2` makes the card's heap now, before the title has a thread.
 pub fn prepare_card_memory() {
     victory_gpu::native_r2::prepare();
@@ -302,6 +363,7 @@ fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, p
     if !at.is_null() {
         victory_gpu::title_memory_protection(at as usize, size, asked);
     }
+    note_large_reservation(at, size, kind, asked_kind, flags, asked_protect);
     at
 }
 
@@ -491,7 +553,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             // and after.
             let span = victory_gpu::free_span(address as usize, 0);
             victory_gpu::forget_readable(span);
-            VirtualFree(address, 0, MEM_RELEASE);
+            let freed = VirtualFree(address, 0, MEM_RELEASE);
+            note_large_release(address, MEM_RELEASE, freed);
             victory_gpu::forget_readable(span);
             return;
         }
@@ -3686,6 +3749,7 @@ pub(crate) extern "system" fn title_virtual_free(address: *mut c_void, size: usi
         // SAFETY: the title's own arguments.
         let freed = unsafe { VirtualFree(address, size, kind) };
         victory_gpu::forget_readable(span);
+        note_large_release(address, kind, freed);
         return freed;
     }
     // A release that keeps a placeholder still takes the pages away: what
@@ -3827,6 +3891,63 @@ mod tests {
         assert!((p as usize) + (16 << 30) <= 1 << 40, "{p:p}");
         // SAFETY: our own reservation.
         assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn large_reservation_tag_tracks_only_xmem_creation_and_real_release() {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_FREE};
+        let tagged = |at: *mut c_void| LARGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(at as usize));
+        let query_base = |at: *mut c_void| {
+            // SAFETY: VirtualQueryEx only writes the local metadata; any address may be queried.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            assert_ne!(unsafe { VirtualQueryEx(GetCurrentProcess(), at, &mut info, std::mem::size_of_val(&info)) }, 0);
+            info
+        };
+        // The test's thread alone enables the same production instrumentation without changing
+        // process-wide environment variables shared by parallel tests.
+        TEST_RESERVATION_TAG.with(|enabled| enabled.set(true));
+
+        // A raw Win32 reservation must not appear as one made by XMem.
+        // SAFETY: reserve address space only; no pages are committed.
+        let raw = unsafe { VirtualAlloc(std::ptr::null(), 1 << 30, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!raw.is_null());
+        assert!(!tagged(raw));
+        // SAFETY: release exactly the reservation just made.
+        assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 1 << 30, MEM_RESERVE, GRAPHICS, PAGE_READWRITE);
+        assert!(!at.is_null());
+        assert_eq!(query_base(at).AllocationBase, at);
+        assert_eq!(query_base(at).State, MEM_RESERVE);
+        assert!(tagged(at), "the successful XMem reserve is tagged");
+
+        assert_eq!(XMemVirtualAlloc(at, MIB, MEM_COMMIT, GRAPHICS, PAGE_READWRITE), at);
+        assert_eq!(query_base(at).AllocationBase, at);
+        assert_eq!(query_base(at).State, MEM_COMMIT);
+        // SAFETY: both bytes are inside the committed 1 MiB, and no other page is touched.
+        unsafe {
+            at.cast::<u8>().write(1);
+            at.cast::<u8>().add(MIB - 1).write(2);
+        }
+        assert!(tagged(at), "a partial commit must not register a new reservation");
+        assert_ne!(title_virtual_free(at, MIB, MEM_DECOMMIT), 0);
+        assert_eq!(query_base(at).State, MEM_RESERVE);
+        assert_eq!(query_base(at).AllocationBase, at);
+        assert!(tagged(at), "decommit must retain the reservation's origin");
+
+        assert_ne!(title_virtual_free(at, 0, MEM_RELEASE), 0);
+        assert_eq!(query_base(at).State, MEM_FREE);
+        assert!(!tagged(at), "the successful full release removes its tag");
+
+        // XMemFreeDefault's 32-bit branch releases directly through VirtualFree. Exercise that
+        // branch with a small tagged fixture so no 1 GiB allocation needs to be committed.
+        let default = XMemAllocDefault(4096, ALLOC_32BIT);
+        assert!(!default.is_null());
+        assert!(!tagged(default));
+        LARGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(default as usize, 4096);
+        XMemFreeDefault(default, ALLOC_32BIT);
+        assert!(!tagged(default), "the direct successful release removes its tag");
+        TEST_RESERVATION_TAG.with(|enabled| enabled.set(false));
     }
 
     #[test]

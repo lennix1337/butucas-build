@@ -74,11 +74,31 @@ struct UploadMem {
     /// Back in the pool when this upload memory is dropped.
     _piece: Option<crate::pool::StagingPiece>,
     data: *mut u8,
+    /// Bytes accounted only with `VICTORY_TEXTURE_RAM_AUDIT=1`.
+    counted_bytes: Option<u64>,
 }
 
 // SAFETY: `data` points into `buffer`'s persistent mapping and is only written
 // under `Staging::last` (or before `Staging` is shared).
 unsafe impl Send for UploadMem {}
+
+impl UploadMem {
+    fn new(buffer: ID3D12Resource, base: u64, piece: Option<crate::pool::StagingPiece>, data: *mut u8, bytes: u64) -> Self {
+        let counted_bytes = upload_mem_audit().then_some(bytes);
+        if let Some(bytes) = counted_bytes {
+            upload_mem_add(&UPLOAD_MEM_LIVE, bytes);
+        }
+        Self { buffer, base, _piece: piece, data, counted_bytes }
+    }
+}
+
+impl Drop for UploadMem {
+    fn drop(&mut self) {
+        if let Some(bytes) = self.counted_bytes {
+            upload_mem_sub(&UPLOAD_MEM_LIVE, bytes);
+        }
+    }
+}
 
 /// `VICTORY_STAGING_DROP_UPLOAD=1` (off by default, read once): release the
 /// D3D12 upload buffer of already-uploaded, clean, non-on-demand textures
@@ -870,9 +890,75 @@ fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> 
     })
 }
 
-/// Staging buffers alive (also those only a list still holds) and their
-/// bytes.
+/// Staging metadata alive (also that only a list still holds) and its original
+/// upload footprint. This is not the bytes currently held by `UploadMem`.
 static STAGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `VICTORY_TEXTURE_RAM_AUDIT=1` counts live texture upload suballocations;
+/// off by default, with no counter writes or periodic log when disabled.
+/// A pooled slice being dropped does NOT mean its containing OS/driver upload
+/// block was decommitted. Inspect `pool::memory` for whole-block ownership.
+fn upload_mem_audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_RAM_AUDIT").is_some_and(|v| v == "1"))
+}
+
+/// [count, bytes] for live `UploadMem` objects when the audit is enabled.
+static UPLOAD_MEM_LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn upload_mem_add(live: &[std::sync::atomic::AtomicU64; 2], bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    live[0].fetch_add(1, Relaxed);
+    live[1].fetch_add(bytes, Relaxed);
+}
+
+fn upload_mem_sub(live: &[std::sync::atomic::AtomicU64; 2], bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    live[0].fetch_sub(1, Relaxed);
+    live[1].fetch_sub(bytes, Relaxed);
+}
+
+#[cfg(test)]
+mod upload_mem_accounting_tests {
+    use super::{upload_mem_add, upload_mem_sub};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn live_bytes_follow_construction_and_release_independently_of_staging_metadata() {
+        let live = [AtomicU64::new(0), AtomicU64::new(0)];
+        upload_mem_add(&live, 8 << 20);
+        upload_mem_add(&live, 16 << 20);
+        assert_eq!([live[0].load(Relaxed), live[1].load(Relaxed)], [2, 24 << 20]);
+        upload_mem_sub(&live, 8 << 20);
+        assert_eq!([live[0].load(Relaxed), live[1].load(Relaxed)], [1, 16 << 20]);
+        upload_mem_sub(&live, 16 << 20);
+        assert_eq!([live[0].load(Relaxed), live[1].load(Relaxed)], [0, 0]);
+    }
+}
+
+/// Snapshot of live upload suballocations, not resident/committed OS bytes.
+/// Both counters are relaxed: a snapshot during concurrent creation/drop can
+/// see a transiently inconsistent count and total. Zero if audit is disabled.
+pub(crate) fn live_upload_memory() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [UPLOAD_MEM_LIVE[0].load(Relaxed), UPLOAD_MEM_LIVE[1].load(Relaxed)]
+}
+
+/// The existing once-per-second sweep reports only when explicitly requested.
+fn upload_mem_audit_line() {
+    if !upload_mem_audit() {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let [upload_count, upload_bytes] = live_upload_memory();
+    tracing::info!(
+        staged_count = STAGED[0].load(Relaxed),
+        staged_logical_bytes = STAGED[1].load(Relaxed),
+        live_upload_count = upload_count,
+        live_upload_bytes = upload_bytes,
+        "texture upload memory: staging logical footprint vs live UploadMem slices (not OS committed bytes)"
+    );
+}
 
 pub(crate) fn live_staging_bytes() -> u64 {
     STAGED[1].load(std::sync::atomic::Ordering::Relaxed)
@@ -919,6 +1005,7 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    upload_mem_audit_line();
     let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return;
@@ -1406,6 +1493,25 @@ fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::ato
     (!was_uploaded || was_dirty).then_some(!was_uploaded)
 }
 
+/// A clean, already uploaded texture needs no buffer and keeps the cheap skip.
+/// A due upload must have bytes before `claim_upload` clears its dirty flag.
+fn claim_ready_upload(
+    uploaded: &std::sync::atomic::AtomicBool,
+    dirty: &std::sync::atomic::AtomicBool,
+    has_upload: impl FnOnce() -> bool,
+) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if uploaded.load(Relaxed) && !dirty.load(Relaxed) {
+        // Nothing needs a copy. Do not swap the flags here: a refresh may
+        // mark it dirty between the loads, with no upload buffer to claim.
+        return None;
+    }
+    if !has_upload() {
+        return None;
+    }
+    claim_upload(uploaded, dirty)
+}
+
 /// Notes a whole read of a guarded texture: the frame it was read in
 /// ([`look_once`]) and, for a look the guard told no write of (`blind`:
 /// whether it was a second look in its frame), the counts of [`LOOK_ONCE`].
@@ -1449,7 +1555,14 @@ impl PreludeUpload {
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+        let Some(first_upload) = claim_ready_upload(&self.staging.uploaded, &self.staging.dirty, || {
+            let mut last = self.staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            if last.upload.is_none() {
+                on_missing_upload(&mut last, &self.staging.exact);
+                return false;
+            }
+            true
+        }) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
@@ -1786,6 +1899,16 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         step.ran.store(true, std::sync::atomic::Ordering::Relaxed);
         step.on_demand.card_wrote(levels, memory);
     });
+}
+
+/// A missing staging upload has no new bytes to commit. Re-arm the read even
+/// for one-shot textures and when write-watch has seen no newer title write.
+/// Do not change `dirty`/`uploaded`: neither an allocation nor a GPU copy ran.
+fn on_missing_upload(last: &mut Last, exact: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    last.hash = None;
+    last.asked = 0;
+    exact.store(true, Relaxed);
 }
 
 impl Staging {
@@ -2276,10 +2399,10 @@ impl Staging {
         }
         let host = host()?;
         let mem = match crate::pool::staging(host, self.bytes, false, false) {
-            Some((piece, buffer, base, data, _)) => UploadMem { buffer, base, _piece: Some(piece), data },
+            Some((piece, buffer, base, data, _)) => UploadMem::new(buffer, base, Some(piece), data, self.bytes),
             None => {
                 let (buffer, data) = host.upload_buffer(self.bytes)?;
-                UploadMem { buffer, base: 0, _piece: None, data }
+                UploadMem::new(buffer, 0, None, data, self.bytes)
             }
         };
         let data = mem.data;
@@ -2290,6 +2413,7 @@ impl Staging {
 
     fn detile(&self, last: &mut Last, tiled: &[u8]) {
         let Some(data) = self.ensure_upload(last) else {
+            on_missing_upload(last, &self.exact);
             return;
         };
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2998,7 +3122,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         bytes: total,
         memory,
         last: Mutex::new(Last {
-            upload: Some(UploadMem { buffer, base, _piece: piece, data }),
+            upload: Some(UploadMem::new(buffer, base, piece, data, total)),
             ..Default::default()
         }),
         dirty: std::sync::atomic::AtomicBool::new(true),
@@ -3200,8 +3324,57 @@ mod look_once_tests {
 /// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
 #[cfg(test)]
 mod prelude_upload_tests {
-    use super::claim_upload;
-    use std::sync::atomic::{AtomicBool, Ordering::Release};
+    use super::{claim_ready_upload, claim_upload, on_missing_upload, Last};
+    use std::sync::atomic::{AtomicBool, Ordering::{Relaxed, Release}};
+
+    #[test]
+    fn missing_upload_rearms_hash_and_write_watch_without_phantom_claim() {
+        let (uploaded, dirty, exact) = (AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(false));
+        let mut last = Last { hash: Some(super::digest(&[2u8, 3])), asked: 42, ..Last::default() };
+
+        // The title changed A to B, but staging allocation failed after the
+        // new hash was recorded. This is the same helper as `Staging::detile`.
+        on_missing_upload(&mut last, &exact);
+        assert!(last.hash.is_none());
+        assert_eq!(last.asked, 0);
+        assert!(exact.load(Relaxed));
+        assert!(uploaded.load(Relaxed));
+        assert!(dirty.load(Relaxed));
+
+        // `finish_refresh` must not claim a GPU copy without a source buffer.
+        assert_eq!(claim_ready_upload(&uploaded, &dirty, || {
+            on_missing_upload(&mut last, &exact);
+            false
+        }), None);
+        assert!(uploaded.load(Relaxed));
+        assert!(dirty.load(Relaxed));
+
+        // The next exact refresh obtains an upload buffer and detiles B;
+        // the normal dirty/claim path then records precisely one copy.
+        last.hash = Some(super::digest(&[2u8, 3]));
+        dirty.store(true, Release);
+        assert_eq!(claim_ready_upload(&uploaded, &dirty, || true), Some(false));
+        assert!(!dirty.load(Relaxed));
+        assert!(uploaded.load(Relaxed));
+        assert_eq!(claim_ready_upload(&uploaded, &dirty, || panic!("clean skip needs no lock")), None);
+    }
+
+    #[test]
+    fn first_upload_without_bytes_is_not_claimed_then_recovers() {
+        let (uploaded, dirty, exact) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let mut last = Last { hash: Some(super::digest(&[1u8])), asked: 13, ..Last::default() };
+        assert_eq!(claim_ready_upload(&uploaded, &dirty, || {
+            on_missing_upload(&mut last, &exact);
+            false
+        }), None);
+        assert!(!uploaded.load(Relaxed));
+        assert!(!dirty.load(Relaxed));
+        assert!(last.hash.is_none());
+        assert_eq!(last.asked, 0);
+        assert!(exact.load(Relaxed));
+        assert_eq!(claim_ready_upload(&uploaded, &dirty, || true), Some(true));
+        assert!(uploaded.load(Relaxed));
+    }
 
     /// The first upload is claimed, a second list of the submission skips,
     /// an unchanged texture skips, a changed one is claimed in the same

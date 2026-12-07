@@ -224,7 +224,8 @@ def main():
         for source in sources:
             stage = source.stem.split(".")[-1]
             target = out / (source.stem + ".dxil")
-            target.unlink(missing_ok=True)
+            part = target.with_suffix(".dxil.part")
+            part.unlink(missing_ok=True)
             try:
                 text = source.read_text(encoding="utf-8")
                 # an include beside the source is put in place, so that it is adapted with it
@@ -238,11 +239,16 @@ def main():
             adapted.write_text(text, encoding="utf-8")
             run = subprocess.run(
                 [compiler, "-nologo", "-T", STAGES[stage], "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect",
-                 str(adapted), "-Fo", str(target)],
+                 str(adapted), "-Fo", str(part)],
                 capture_output=True, text=True, errors="replace")
             if run.returncode:
+                part.unlink(missing_ok=True)
                 failed.append(f"{source.name}: {run.stderr[:1500]}")
+            elif not part.is_file():
+                failed.append(f"{source.name}: the compiler returned success without an output file")
             else:
+                # Keep the previous usable shader when adaptation or compilation fails.
+                part.replace(target)
                 made += 1
                 # the user data block it declares, for the layer's check
                 block = re.search(r"cbuffer\s+\w+\s*:\s*register\(b0,\s*space0\)\s*\{[^}]*?(?:uint4|float4)\s+\w+\[(\d+)\]", text)

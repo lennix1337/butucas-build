@@ -146,7 +146,16 @@ fn make_shape(key: &[u32; 14], first: u32) -> Option<Shape> {
     let top = |n: u32| (n >> held).max(1);
     let unaligned = block > 1 && (top(layout.desc.width) % block != 0 || top(layout.desc.height) % block != 0);
     let base = if held > 0 && unaligned && !unaligned_blocks() { 0 } else { held };
-    Some(Shape { base, held, levels: mips - base, desc: crate::resource::placed_desc_from(key, base, mips), layout })
+    let mut desc = crate::resource::placed_desc_from(key, base, mips);
+    // The resource's low 16 bits of word 7 are depth for a 3D texture,
+    // but array size for a 1D/2D texture. `placed_desc_from` rebases width,
+    // height and mip count; the first host mip of a volume must also rebase
+    // its depth. Never shrink an array's slice count here.
+    if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d {
+        let depth = (layout.desc.depth >> base).max(1);
+        desc[7] = (desc[7] & 0xffff_0000) | depth;
+    }
+    Some(Shape { base, held, levels: mips - base, desc, layout })
 }
 
 /// A host texture of the registry.
@@ -717,4 +726,132 @@ pub(crate) fn line() -> String {
         c[HANDLE_SENT],
         c[SLOTS_REMADE],
     )
+}
+
+#[cfg(test)]
+mod level_view_tests {
+    use super::{from_level, make_shape};
+
+    #[test]
+    fn streamed_volume_rebases_depth_but_array_keeps_its_slice_count() {
+        // ResourceDesc: dimension word 0, width words 4-5, height word 6,
+        // depth/array size low half of word 7, mip count high half of word 7,
+        // DXGI format word 8, sample count word 9, linear layout word 11.
+        // This uses the actual make_shape -> placed_desc_from path, without
+        // a title image, GPU device, or host allocation.
+        let mut key = [0u32; 14];
+        key[0] = 4; // D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        key[4] = 16;
+        key[6] = 8;
+        key[7] = 8 | (5 << 16); // depth 8, five mips
+        key[8] = 26; // DXGI_FORMAT_R11G11B10_FLOAT (uncompressed)
+        key[9] = 1; // one sample
+        key[11] = 1; // linear layout
+        let volume = make_shape(&key, 2).expect("valid synthetic 3D layout");
+        assert_eq!((volume.base, volume.held, volume.levels), (2, 2, 3));
+        assert_eq!((volume.desc[4], volume.desc[6]), (4, 2));
+        assert_eq!((volume.desc[7] & 0xffff, volume.desc[7] >> 16), (2, 3));
+
+        // A 2D array uses the same low 16 bits as an array count, which
+        // must not be halved when its mip resolution is reduced.
+        key[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        let array = make_shape(&key, 2).expect("valid synthetic 2D-array layout");
+        assert_eq!((array.base, array.held, array.levels), (2, 2, 3));
+        assert_eq!((array.desc[4], array.desc[6]), (4, 2));
+        assert_eq!((array.desc[7] & 0xffff, array.desc[7] >> 16), (8, 3));
+    }
+
+    #[test]
+    fn streamed_2d_view_remaps_level_bounds_and_only_2d_clamp() {
+        // D3D12 SRV dimension 4 (Texture2D): MostDetailedMip=4,
+        // MipLevels=5, ResourceMinLODClamp=7, NOT word 9.
+        let mut view = [0u32; 10];
+        view[1] = 4;
+        view[4] = 0;
+        view[5] = u32::MAX; // all remaining levels stays unbounded
+        view[7] = 0.25f32.to_bits();
+        view[9] = 7.5f32.to_bits(); // sentinel: a 2D-array clamp must not change
+        assert!(from_level(&mut view, 1, 2, 3));
+        assert_eq!(view[4], 1); // max(first, held) - base
+        assert_eq!(view[5], u32::MAX);
+        assert_eq!(f32::from_bits(view[7]), 0.0); // saturates at zero
+        assert_eq!(view[9], 7.5f32.to_bits());
+
+        // Finite ranges cannot cross the host texture's last level.
+        view[4] = 99;
+        view[5] = 99;
+        view[7] = 4.0f32.to_bits();
+        assert!(from_level(&mut view, 1, 2, 3));
+        assert_eq!(view[4], 2);
+        assert_eq!(view[5], 1);
+        assert_eq!(f32::from_bits(view[7]), 3.0);
+    }
+
+    #[test]
+    fn streamed_2d_array_view_remaps_finite_range_and_only_array_clamp() {
+        // D3D12 SRV dimension 5 (Texture2DArray): clamp is word 9;
+        // words 6-8 hold the array's slice/size/plane fields, unchanged.
+        let mut view = [0u32; 10];
+        view[1] = 5;
+        view[4] = 1;
+        view[5] = 5;
+        view[6] = 2; // FirstArraySlice
+        view[7] = 9; // ArraySize
+        view[8] = 1; // PlaneSlice
+        view[9] = 2.5f32.to_bits();
+        assert!(from_level(&mut view, 2, 3, 4));
+        assert_eq!(view[4], 1);
+        assert_eq!(view[5], 3);
+        assert_eq!((view[6], view[7], view[8]), (2, 9, 1));
+        assert_eq!(f32::from_bits(view[9]), 0.5);
+
+        // Zero advertised host levels is treated as one; a zero-sized
+        // guest mip range is clamped to one instead of underflowing.
+        view[4] = 0;
+        view[5] = 0;
+        view[9] = 0.0f32.to_bits();
+        assert!(from_level(&mut view, 4, 7, 0));
+        assert_eq!(view[4], 0);
+        assert_eq!(view[5], 1);
+        assert_eq!(view[9], 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn streamed_3d_view_remaps_mips_and_only_3d_clamp() {
+        // D3D12 SRV dimension 8 (Texture3D): MinLODClamp is word 6;
+        // words 7 and 9 are not fields of its Texture3D SRV description.
+        let mut view = [0u32; 10];
+        view[1] = 8;
+        view[4] = 1;
+        view[5] = 5;
+        view[6] = 2.5f32.to_bits();
+        view[7] = 7.0f32.to_bits();
+        view[9] = 9.0f32.to_bits();
+        assert!(from_level(&mut view, 2, 3, 4));
+        assert_eq!(view[4], 1); // max(1, held=3) - base=2
+        assert_eq!(view[5], 3); // finite guest levels, within host bounds
+        assert_eq!(f32::from_bits(view[6]), 0.5);
+        assert_eq!(view[7], 7.0f32.to_bits());
+        assert_eq!(view[9], 9.0f32.to_bits());
+
+        // Hold only the final available mip: never address past that level.
+        view[4] = 99;
+        view[5] = 4;
+        view[6] = 0.5f32.to_bits();
+        assert!(from_level(&mut view, 2, 3, 4));
+        assert_eq!(view[4], 3);
+        assert_eq!(view[5], 1);
+        assert_eq!(view[6], 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn unsupported_view_dimension_fails_without_mutating_words() {
+        for dimension in [0, 1, 6, 7, 11, u32::MAX] {
+            let mut view = [0xDEAD_BEEFu32; 10];
+            view[1] = dimension;
+            let original = view;
+            assert!(!from_level(&mut view, 2, 3, 4));
+            assert_eq!(view, original, "dimension {dimension}");
+        }
+    }
 }

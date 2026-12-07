@@ -1,15 +1,37 @@
-//! What is known of one title, read from files of the user's that are never in the repository.
+//! Compatibility facts and compression tables: a bundled default pair, with an optional complete local override.
 //!
 //! Places in an image, the bytes expected there, the names of programs that need care and the tables of a compression
-//! format are facts about somebody else's work. They are not written in the source: they lie in a folder of the user's,
-//! `VICTORY_TITLE_DIR`, or `title` in the data folder ([`crate::Config`]). Without it every lookup answers nothing, and
-//! what asks for it is off.
+//! format are kept together. The approved default pair is embedded at compile time. A complete pair in
+//! `VICTORY_TITLE_DIR`, or `title` in the data folder ([`crate::Config`]), overrides both together.
 //!
 //! `title.toml` there is one flat table of quoted keys (`"draw.bake_pixel" = [".."]`): strings, lists of strings, whole
 //! numbers, and bytes as hex in a string. It is read once.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+const BUNDLED_FACTS: &[u8] = include_bytes!("../../../title.toml");
+const BUNDLED_TABLES: &[u8] = include_bytes!("../../../bcpack-tables.bin");
+
+/// The facts and tables are selected together, never mixed across sources.
+pub struct Inputs {
+    pub facts: Vec<u8>,
+    pub tables: Vec<u8>,
+}
+
+pub fn inputs_from(folder: Option<&Path>) -> Inputs {
+    if let Some(folder) = folder
+        && let (Ok(facts), Ok(tables)) = (std::fs::read(folder.join("title.toml")), std::fs::read(folder.join("bcpack-tables.bin")))
+    {
+        return Inputs { facts, tables };
+    }
+    Inputs { facts: BUNDLED_FACTS.to_vec(), tables: BUNDLED_TABLES.to_vec() }
+}
+
+fn inputs() -> &'static Inputs {
+    static INPUTS: OnceLock<Inputs> = OnceLock::new();
+    INPUTS.get_or_init(|| inputs_from(folder().map(PathBuf::as_path)))
+}
 
 /// The folder the title's facts lie in, if there is one.
 pub fn folder() -> Option<&'static PathBuf> {
@@ -24,10 +46,9 @@ pub fn folder() -> Option<&'static PathBuf> {
 fn table() -> &'static toml::Table {
     static TABLE: OnceLock<toml::Table> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let Some(path) = folder().map(|d| d.join("title.toml")) else { return toml::Table::new() };
-        let Ok(text) = std::fs::read_to_string(&path) else { return toml::Table::new() };
+        let Ok(text) = std::str::from_utf8(&inputs().facts) else { return toml::Table::new() };
         text.parse().unwrap_or_else(|e| {
-            eprintln!("{}: not read ({e}); nothing is known of the title", path.display());
+            eprintln!("Title facts could not be parsed ({e}); nothing is known of the title");
             toml::Table::new()
         })
     })
@@ -35,6 +56,11 @@ fn table() -> &'static toml::Table {
 
 /// The contents of a file beside `title.toml`.
 pub fn file(name: &str) -> Option<Vec<u8>> {
+    match name {
+        "title.toml" => return Some(inputs().facts.clone()),
+        "bcpack-tables.bin" => return Some(inputs().tables.clone()),
+        _ => {}
+    }
     std::fs::read(folder()?.join(name)).ok()
 }
 
@@ -80,5 +106,26 @@ pub fn hex(text: &str) -> Option<Vec<u8>> {
 
 /// What tells one set of facts from another, for caches that depend on them.
 pub fn identity() -> Vec<u8> {
-    folder().and_then(|d| std::fs::read(d.join("title.toml")).ok()).unwrap_or_default()
+    inputs().facts.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_pair_survives_missing_and_partial_local_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let actual = inputs_from(Some(dir.path()));
+        assert_eq!(actual.facts, BUNDLED_FACTS);
+        assert_eq!(actual.tables, BUNDLED_TABLES);
+        std::fs::write(dir.path().join("title.toml"), b"synthetic = true").unwrap();
+        let partial = inputs_from(Some(dir.path()));
+        assert_eq!(partial.facts, BUNDLED_FACTS);
+        assert_eq!(partial.tables, BUNDLED_TABLES);
+        std::fs::write(dir.path().join("bcpack-tables.bin"), b"synthetic").unwrap();
+        let local = inputs_from(Some(dir.path()));
+        assert_eq!(local.facts, b"synthetic = true");
+        assert_eq!(local.tables, b"synthetic");
+    }
 }

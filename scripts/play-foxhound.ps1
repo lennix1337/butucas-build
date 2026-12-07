@@ -189,6 +189,8 @@ $settings = @{
     VICTORY_AMBIENT_SETTLE = '250'
     # a compute draw waits its budget for its pipeline instead of being dropped (dg-pipelines); not run in the game yet
     VICTORY_PIPELINE_COMPUTE_WAIT = '1'
+    # one-time scene producers get a shared deadline to preserve their lighting tables
+    VICTORY_SCENE_PIPELINE_WAIT = '1'
     # a refused pipeline is retried in a simpler form (dg-pipelines; the review said Wine/Proton mostly); not run in the game yet
     VICTORY_PIPELINE_RESCUE = '1'
     # wave64 scalar branches on a mask taken wave-wide, with per-lane retry (dg-shader); not run in the game yet
