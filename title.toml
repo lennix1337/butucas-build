@@ -1,0 +1,719 @@
+"image.build" = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
+"descriptors.0.window" = 0x4d9f04f
+"descriptors.0.store" = 10
+"descriptors.0.len" = 5
+"descriptors.0.bytes" = "81e1e07f0000c5fc1000c5fc1104310fb6470b39c5"
+"descriptors.1.window" = 0x4d9f10d
+"descriptors.1.store" = 10
+"descriptors.1.len" = 5
+"descriptors.1.bytes" = "81e1e07f0000c5fc1000c5fc1104310fb6470f4139c5"
+"descriptors.2.window" = 0x4d9f19c
+"descriptors.2.store" = 12
+"descriptors.2.len" = 6
+"descriptors.2.bytes" = "4181e1e07f0000c4c17c1002c4c17c110431440fb64f0d4439c8"
+"descriptors.3.window" = 0x4eec95d
+"descriptors.3.store" = 11
+"descriptors.3.len" = 6
+"descriptors.3.bytes" = "4181e1e07f0000c5fc1000c4817c1104010fb6420b39c5"
+"descriptors.4.window" = 0x4eeca08
+"descriptors.4.store" = 10
+"descriptors.4.len" = 6
+"descriptors.4.bytes" = "81e7e07f0000c5fc1006c4a17c1104070fb6720d39f0"
+"descriptors.5.window" = 0x4eeca82
+"descriptors.5.store" = 11
+"descriptors.5.len" = 6
+"descriptors.5.bytes" = "4181e2e07f0000c5fc1000c4817c1104020fb6420f4139c6"
+"settings.at" = 0x22434a0
+"settings.bytes" = "565755534883ec38c5f82974242089d34889ce84d2"
+"settings.moved" = 14
+"frame.0.at" = 0x1e0fc62
+"frame.0.bytes" = "8b8710020000bae8030000c5fa100d9fa13404b9e80300003de80300000f42d085c00f44d1c5ea2ac2c5f25ec0c4e1fa2cc089051288ae07"
+"frame.1.at" = 0x224359a
+"frame.1.bytes" = "8b8610020000bae8030000c5fa100d6768f103b9e80300003de80300000f42d085c00f44d1b1ffc5ea2ac2c5f25ec0c4e1fa2cc08905d84e6b07"
+"frame.2.at" = 0x2241fdb
+"frame.2.bytes" = "83b810020000007412e8c7a1e0028b8010020000c4e1fa2ac0"
+"frame.2.resume" = 20
+"frame.fps.at" = 0x3eaf5d0
+"frame.fps.bytes" = "8b05d68ea405c5fa100d36a82a02c4e1fa2ac0c5f25ec0c4e1fa2cc0c3"
+"frame.frame_us" = 0x98f84ac
+"frame.limiter_on" = 0x7453ec9
+"frame.timers" = ["0xa943788", "0x856c6b4", "0xabbef40", "0xa958358", "0xa958380", "0x74fa558", "0xa943768"]
+"watchdog.a.rva" = 0x2215c27
+"watchdog.a.expect" = "488b051a07fa04"
+"watchdog.a.new" = "eb189090909090"
+"watchdog.b.rva" = 0x23cf683
+"watchdog.b.expect" = "c704250000000021d48b4d"
+"levers.own_upscaler.rva" = 0x7e9426
+"levers.own_upscaler.expect" = "0f45c1"
+"levers.scale_min.rva" = 0x28f1e7e
+"levers.scale_min.expect" = "abaa2a3f"
+"levers.scale_max.rva" = 0x28f1e87
+"levers.scale_max.expect" = "c5fa5f8690000000"
+"levers.scale_max.new" = "c5fa108690000000"
+"levers.fsr_scales" = ["0.5 0x5fc6edc", "0.4 0x5fc6f90", "0.3333333432674408 0x615a240", "0.75 0x6159b04"]
+"levers.fsr_load.rva" = 0x28ef6b2
+"levers.fsr_load.expect" = "c5fa1005a2e28603"
+"levers.fsr_max.rva" = 0x6300ba8
+"levers.fsr_max.expect" = 0x28ef6f0
+"levers.fsr_max.new" = 0x28ef680
+"display.sdr_mode.rva" = 0x615c100
+"display.sdr_mode.stock" = "000f0000700800003c00000001000000"
+"display.scanout.rva" = 0x247ad4a
+"display.scanout.stock" = "b900000004"
+"display.temporal_scale.rva" = 0x28f1e7e
+"display.temporal_scale.stock" = "abaa2a3f"
+"display.ui_viewport.rva" = 0x58048d4
+"display.ui_viewport.stock" = "c5fb100d10f01305"
+"upscale.pick.rva" = 0x7e9421
+"upscale.pick.stock" = "b8060000000f45c1"
+"upscale.mode.rva" = 0x28ef69a
+"upscale.mode.stock" = "0fb6c04189869000000084c0750a"
+"upscale.native.rva" = 0x28ef6a8
+"upscale.native.stock" = "c5fa100528786d03eb08"
+"upscale.scaled.rva" = 0x28ef6b2
+"upscale.scaled.stock" = "c5fa1005a2e28603"
+"upscale.scale.rva" = 0x615d95c
+"upscale.scale.stock" = "abaa2a3f"
+"upscale.mode_tail.stock" = "41898690000000eb0a"
+"leave_out" = ["02384a60fda6f2d0", "731a39171b568298", "a10179ab7eda0dc3"]
+"draw.bake_pixel" = [
+  "c0a7fe77b1862e10",
+  "0d1575a396dfe513",
+  "b7cfd8dda91ebb6b",
+  "280967ad158cee0b",
+  "fa455c8a3c32577b",
+  "d126bcae5d5d8d26",
+  "fcee612943c008e0",
+]
+"draw.bake_geometry" = [
+  "089d6271be6650ef",
+  "d4111a6e6ea49d91",
+]
+"draw.cull" = [
+  "55679a0547649d0b",
+  "89d08e561897d4e5",
+  "9209777e8face9dd",
+  "17af15c4015cb4b6",
+  "fdd56d97a806bcca",
+  "42f717f1b4d18e94",
+  "1c4b3c0547e3e6fa",
+  "9146291b38ea9ce1",
+  "42683eebec081520",
+]
+"pipeline.water_light" = [
+  "5dc3b25986622949",
+  "6f225b641c5b0708",
+]
+"pipeline.wide_heavy" = [
+  "888af37a584acf98",
+  "2889c21328c69e58",
+  "6871d6e4b3ac9a10",
+  "a10179ab7eda0dc3",
+  "3b02415f67c6b0d8",
+  "1d434307d981352a",
+  "22338086ea4c5364",
+]
+"pipeline.scene_input" = [
+  "970c4fbb3b017c0e",
+  "068c90badc86f1fd",
+  "e4a7e088c7780ce8",
+  "ebe4e53f031f5249",
+  "2cc4c197ee29e291",
+  "369cbe906ea72764",
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+]
+"streamline.interface_composite" = [
+  "0602c2384acbb3b2",
+  "a78d088fa55aa495",
+]
+"emit.wide_kernels" = [
+  "581dab2cd8bcf22e5c964b98e90348d1:64",
+  "2431bbe7dc154ad759d20bc954829c1c:64",
+  "50cf28328b58053da89a8da01aa123c6:128",
+  "24126c14dc7619b082ef571296038890:64",
+  "7099a57fded142613b44f410463d6be6:64",
+  "f1f161e47eefa364691839fd7206ccf6:64",
+  "19db0c8992e7d723cd740956bc3bbc8c:64",
+  "370e87ce062b9a4ded2aa790f9ea6bfd:64",
+  "b30a8c4ee58b40888561d52b15a80ae2:64",
+  "277f659e06f02ba2685aff1d0df03f5e:64",
+  "e491942bdcb501473a9a4a00a0bd5933:64",
+  "02712b985c429f8502b61abdc9b6fc64:64",
+  "522fb6da61fb121d7873c91c0695952c:64",
+  "794035129173e8c898215f25fa0fe1ee:64",
+  "a56f41197e2da0addc516e6fa1f56060:64",
+  "6a1fea4a58b7dfb9b0864d6c91471c0d:64",
+  "61172940e72a47c77ad1e26d9ded0af1:64",
+  "e1f3f45f55adc263422c9d9161f78b9d:64",
+  "5293a9ef184fded4875797d74146edf6:64",
+  "3846e694cde837975100f65b4ca3d8cb:128",
+  "ead53d2b9c04a91a11bed4b81d8aa447:64",
+  "c03eff8906e3e545fb894f4be45491c2:64",
+  "c40bd953096e8825ce6450b553f1235c:64",
+  "4fa58320d761bf558120f92c19d384aa:64",
+  "2cdc63c7d22a4d1e2ac4b3f578d018e4:512",
+  "76892e3e72c32c65002411c553840928:512",
+]
+"pipeline.ray_resolve" = "CS_RaytracingResolve"
+"ambient.resolve" = "CS_ScreenProbes_TemporalResolve"
+"ambient.radiance" = "CS_CacheScreenSpaceRadiance"
+"ambient.air" = "CS_AccumulateLocalLightInscatteringVolume"
+"ambient.march" = "CS_ReconstructRaymarchClassified"
+"ambient.probes" = "CS_GatherAndShadeAlpha"
+"ambient.miss" = "CS_RayMiss_"
+"pipeline.ray_activate" = "CS_ScreenProbes_ActivateRays"
+"menu.leave_out" = "02384a60fda6f2d0,731a39171b568298"
+"launch.exe" = "game_scarlett_master.exe"
+"launch.data_marker" = "shaders.rpf"
+"save.folder" = "7952987A"
+
+"tunables.reader.rva" = 0x501acd8
+"tunables.reader.expect" = "c5fa1044242c"
+"tunables.parser.rva" = 0xfea590
+"tunables.parser.expect" = "565753 4881ec30020000 488d7c2430 4889d6 4889ca"
+"fence_park.rva" = 0x4fb0c22
+"fence_park.expect" = "e869020000"
+"frame_ring.rva" = 0x24747aa
+"frame_ring.expect" = "e8a1c2b302"
+"ring.refill.rva" = 0x4d9f49c
+"ring.refill.expect" = "49898688000000 89da 4189f8 488b442420"
+"ring.refill2.rva" = 0x517a4d3
+"ring.refill2.expect" = "48898388000000 89fa 498b0424 498b0f"
+"ring.refill3.rva" = 0x4e324ba
+"ring.refill3.expect" = "49898688000000 89da 4189f8 498b4500 498b0c24"
+"ring.recycle.rva" = 0x4da9f90
+"ring.recycle.expect" = "48c7424000000000 4c8b8100220100"
+"r2.area_global" = 0x75df1b8
+"r2.records_global" = 0x75df1c0
+"r2.chunk_global" = 0x75df1cc
+"r2.heap_bytes" = 182452224
+
+# the 7 constant block allocations that ask the bump allocator for 16 bytes of alignment (VICTORY_CB_ALIGN256 makes them 256): the window is the `mov r8d, 10h` and the 6 bytes after it; imm is the offset of its immediate
+"cbalign.0.window" = 0x378dd
+"cbalign.0.imm" = 2
+"cbalign.0.bytes" = "41b81000000089f2e8f67ad6"
+"cbalign.1.window" = 0x4f459f
+"cbalign.1.imm" = 2
+"cbalign.1.bytes" = "41b810000000e836ae8a0448"
+"cbalign.2.window" = 0x248d6ed
+"cbalign.2.imm" = 2
+"cbalign.2.bytes" = "41b81000000089fae8e61c91"
+"cbalign.3.window" = 0x4d9f223
+"cbalign.3.imm" = 2
+"cbalign.3.bytes" = "41b8100000004c89f94489f2"
+"cbalign.4.window" = 0x4d9f530
+"cbalign.4.imm" = 2
+"cbalign.4.bytes" = "41b8100000004c89e189dae8"
+"cbalign.5.window" = 0x4e51ac5
+"cbalign.5.imm" = 2
+"cbalign.5.bytes" = "41b8100000004489f2e80dd9"
+"cbalign.6.window" = 0x555e582
+"cbalign.6.imm" = 2
+"cbalign.6.bytes" = "41b8100000004889cee8500e"
+"cbalign.7.window" = 0x4eeccd0
+"cbalign.7.imm" = 2
+"cbalign.7.bytes" = "41b8100000004c89e189f2e8"
+"cbalign.8.window" = 0x4c11d
+"cbalign.8.imm" = 2
+"cbalign.8.bytes" = "41b81000000089f2e8f662de"
+"cbalign.9.window" = 0x248d79d
+"cbalign.9.imm" = 2
+"cbalign.9.bytes" = "41b81000000089fae8764c9a"
+# the allocator's line "dec r8d ; add rax, r11" (VICTORY_CB_ALIGN256=2 gives 256 for a request of 16)
+"cbalign.alloc.window" = 0x4d9d9b7
+"cbalign.alloc.at" = 0
+"cbalign.alloc.bytes" = "41ffc84c01d84c89d24829c2"
+
+# VICTORY_NATIVE_R2=2 (victory_core::r2gap, loader hooks::r2_tables): the table allocation (entry, replaced whole; its callers pass the allocator
+# object, the entry subtracts ctx_offset and calls the generic allocator), the global with a view descriptor's size, the chunk records' count global, the
+# function that builds the chunk records and the call to it in device init.
+"r2.alloc.rva" = 0x4d9f400
+"r2.tables.rva" = 0x2484aa0
+"r2.tables.expect" = "56 4883ec20 4489c0 448b0551251605"
+"r2.tables.inc_global" = 0x75e7000
+"r2.tables.ctx_offset" = 0x12780
+"r2.count_global" = 0x75df1c8
+"r2.init.rva" = 0x247ac20
+"r2.init_call.rva" = 0x247930d
+"r2.init_call.expect" = "e80e190000"
+"r2.tables2.rva" = 0x248ca60
+"r2.tables2.expect" = "56 4883ec20 4489c0 448b0591a51505"
+"r2.tables2.ctx_offset" = 0x12300
+"r2.alloc2.rva" = 0x4e32440
+"r2.sample.from" = 0x32648b0
+"r2.sample.to" = 0x3264b00
+
+# VICTORY_TABLE_FILL=1: the entries of the two descriptor table fillers (graphics, async compute)
+"table_fill.0.rva" = 0x4d9efd0
+"table_fill.0.expect" = "4157 4156 4155 4154 56 57 55 53 4883ec28"
+"table_fill.1.rva" = 0x4eec8e0
+"table_fill.1.expect" = "4157 4156 4155 4154 56 57 55 53 4883ec28"
+
+# VICTORY_NATIVE_R2=2: bytes of R2 (216 chunks); the card holds this, less the gap, padded to 32 MiB; R3 and R4 stay ordinary memory
+"r2.bytes" = 28311552
+
+# per-frame pools (VICTORY_NATIVE_R2 stats line): three tables of six pools: ring of slot bases (24 bytes a pool), slot size (dword), slot count (dword)
+"r2.pools.bases" = 0x77ae1d0
+"r2.pools.sizes" = 0x77ae260
+"r2.pools.counts" = 0x77ae280
+
+# VICTORY_NATIVE_R2_LAYOUT=wide: two mapped heaps (MiB from R2 first byte, in half MiB): the first reaches 73, the second 118 to 169; per-frame pools 1 to 2 (74 to 117.5) and the allocator last blocks stay ordinary
+"r2.wide.a_end_half_mb" = 146
+"r2.wide.b_from_half_mb" = 236
+"r2.wide.b_to_half_mb" = 338
+# Frame generation: the window of the title's memory that holds its camera matrices (image offset, bytes): the camera update's
+# global matrices (0x765a1f0..) and the per-view arrays its scene passes copy into their constants, up to 0x765a540.
+# Found by reading the camera update (0x14162ddb0) and the upscale pass (0x1417bd7f0) of this build; fg_cam.rs proves what it finds.
+"camera.window.rva" = 0x765a1f0
+"camera.window.len" = 0x350
+
+# Private title icon classes. Keep this mapping outside Git.
+"prompts.icon_controls" = ["4:Up", "5:Down", "6:Left", "7:Right", "8:Up,Down,Left,Right", "9:Up,Down,Left,Right", "10:Up,Down", "11:Left,Right", "12:LeftStickUp", "13:LeftStickDown", "14:LeftStickLeft", "15:LeftStickRight", "16:LeftStick", "17:LeftStickUp,LeftStickLeft,LeftStickDown,LeftStickRight", "18:LeftStickUp,LeftStickDown", "19:LeftStickLeft,LeftStickRight", "20:LeftStickUp,LeftStickLeft,LeftStickDown,LeftStickRight", "21:RightStickUp", "22:RightStickDown", "23:RightStickLeft", "24:RightStickRight", "25:RightStick", "26:RightStickUp,RightStickLeft,RightStickDown,RightStickRight", "27:RightStickUp,RightStickDown", "28:RightStickLeft,RightStickRight", "29:RightStickUp,RightStickLeft,RightStickDown,RightStickRight", "30:A", "31:B", "32:X", "33:Y", "34:LeftShoulder", "35:LeftTrigger", "36:RightShoulder", "37:RightTrigger", "38:Menu", "39:View", "58:LeftStickUp,LeftStickLeft,LeftStickDown,LeftStickRight", "59:RightStickUp,RightStickLeft,RightStickDown,RightStickRight"]
+
+"prompts.movie_address_builder_rva" = 0x62f3388
+"prompts.string_assign_rva" = 0xebba60
+
+# VICTORY_POOL_CHECK=1: the range allocator found corrupt at a crash (D:/VIctory-data/rea/crash-pool-1205.md)
+"pool_check.globals" = ["0x908f020", "0x908f01c", "0x908f02e", "0x908f030", "0x908f032"]
+"pool_check.sites" = [
+  "0xbc0571 alloc-front e8ba62a601",
+  "0xbc057f alloc-front e8ac62a601",
+  "0xbc06c8 alloc-back e86362a601",
+  "0xbc0713 alloc-back e81862a601",
+  "0xbc0515 free e8e64bf1ff",
+  "0xbc05fe free e8fd4af1ff",
+  "0xad503d free e8be000000",
+  "0xad504f free e8ac000000",
+]
+
+# VICTORY_SHADER_PATCH=1: code rules (victory_shader::patch): "<code bytes> <fnv> <from> <to> <words>"; the programs below run with it
+"shader.patch" = [
+  "2880 bb0a7864d4805479 cc 5dc bf8cc07f 7d840080 be82246a bf88002b 7e160280 d8d80014 0500000b d8d80010 0a00000b d8d80004 0800000b bf8cc07f 7d840ac1 bf870021 7e120280 e0301000 80020605 bf8c3f70 36180cff 00ffffff 34181904 d76d0007 04323305 36180cff 00fffffe 7d020cc1 bf86000a 7d821881 bf860008 7d823108 bf860005 34181082 4a1818ff 00002024 d83c1000 0007060c 4a101081 4a0a3307 7d881505 bf870005 4a121281 7d8812c0 bf87ffe4 7d823108 bf87ffe1 d8340004 0000080b befe0402 7d8400c0 be82246a bf880026 7e160280 d8d80010 0500000b d8d80014 0a00000b d8d80000 0800000b bf8cc07f 7d840ac1 bf87001c 7e120280 e0301000 80020605 bf8c3f70 36180cff 00ffffff 34181904 4c0e3305 4c0e1907 7d080c80 bf860007 7d823108 bf860004 34181082 4a1818a4 d83c1000 0007060c 4a101081 4c0a3307 7d021505 bf870005 4a121281 7d8812c0 bf87ffe9 7d823108 bf87ffe6 d8340000 0000080b befe0402 bf8200e9",
+  "2880 d18d1f34952702ae cc 5dc bf8cc07f 7d840080 be82246a bf88002b 7e160280 d8d80014 0500000b d8d80010 0a00000b d8d80004 0800000b bf8cc07f 7d840ac1 bf870021 7e120280 e0301000 80020605 bf8c3f70 36180cff 00ffffff 34181904 d76d0007 04323305 36180cff 00fffffe 7d020cc1 bf86000a 7d821881 bf860008 7d823108 bf860005 34181082 4a1818ff 00002024 d83c1000 0007060c 4a101081 4a0a3307 7d881505 bf870005 4a121281 7d8812c0 bf87ffe4 7d823108 bf87ffe1 d8340004 0000080b befe0402 7d8400c0 be82246a bf880026 7e160280 d8d80010 0500000b d8d80014 0a00000b d8d80000 0800000b bf8cc07f 7d840ac1 bf87001c 7e120280 e0301000 80020605 bf8c3f70 36180cff 00ffffff 34181904 4c0e3305 4c0e1907 7d080c80 bf860007 7d823108 bf860004 34181082 4a1818a4 d83c1000 0007060c 4a101081 4c0a3307 7d021505 bf870005 4a121281 7d8812c0 bf87ffe9 7d823108 bf87ffe6 d8340000 0000080b befe0402 bf8200e9",
+  "14528 dd96a4a916a162b7 224 228 bf800000",
+  "22592 8ea43934218a8a8f 238 23c bf800000",
+  "22592 8ea43934218a8a8f 3030 3044 bed80300 bf820002 bed80306",
+  "44800 19f95310bb6c3a94 1c0 1c4 bf800000",
+  "44800 19f95310bb6c3a94 58b8 58bc bf800000",
+  "44032 31678bb596b1579e 1c0 1c4 bf800000",
+  "44032 31678bb596b1579e 5728 572c bf800000",
+]
+"shader.patch_runs" = ["02384a60fda6f2d0", "22338086ea4c5364"]
+
+# claude/larp-races: VICTORY_SLOT_DEFER, VICTORY_RAIN_RANGE, VICTORY_PHASE_WAIT (victory_gpu::title_races)
+"races.slot_free.rva" = 0x4fb0580
+"races.slot_free.expect" = "4889c8482b055e6f6302"
+"races.slot_free.rip" = 6
+"races.rain_prepare.rva" = 0x200e050
+"races.rain_prepare.expect" = "56574883ec38"
+"races.rain_read0.rva" = 0x359defd
+"races.rain_read0.expect" = "e82eb5c0fd"
+"races.rain_read1.rva" = 0x359df10
+"races.rain_read1.expect" = "e81bb5c0fd"
+"races.rain_range_at" = 0xf50
+"races.phases.rva" = 0x1d87ef0
+"races.phases.expect" = "415741565657"
+"races.heartbeat" = 0x71b6338
+"streamed.place.rva" = 0x50f75c0
+"streamed.place.expect" = "488b05f964d204483b050265d204"
+"streamed.release.rva" = 0x4f8eb60
+"streamed.release.expect" = "4881ec980000004589c1488d442428"
+"streamed.release_map.rva" = 0x4f8ea40
+"streamed.release_map.expect" = "415741565657534883ec204889cf"
+"streamed.window_a" = 0x9e1dac0
+"streamed.window_size" = 0x9e1dac8
+"streamed.window_b" = 0x9e1dad0
+
+# VICTORY_TITLE_TABLES / VICTORY_GLOBAL_TABLES (claude/port-desc-full): the two global table binds, the title's byte per
+# block, and its array of persistent table objects
+"tables.global_bind.0.rva" = 0x4d5880
+"tables.global_bind.0.expect" = "4157 4156 4155 4154 56 57 55 53 4883ec28"
+"tables.global_bind.1.rva" = 0x102830
+"tables.global_bind.1.expect" = "4157 4156 4155 4154 56 57 55 53 4883ec28"
+"tables.global_written" = 0x7651190
+"tables.global_blocks" = 62
+"tables.objects" = 0x7650d90
+"tables.count" = 124
+"tables.made" = 0x765118c
+"tables.layout_at" = 8
+"tables.table_at" = 16
+"pager.init.rva" = 0x1e6c110
+"pager.init.expect" = "4157415641554154"
+"pager.alloc_map.rva" = 0x14c640
+"pager.alloc_map.expect" = "4156565753"
+"pager.free_map.rva" = 0x4f8ed40
+"pager.free_map.expect" = "415741564155"
+"pager.span_encode.rva" = 0x4ffd920
+"pager.span_encode.expect" = "4156565753"
+"pager.readback_dest.rva" = 0x9799e0
+"pager.readback_dest.expect" = "4157415656575553"
+"pager.lock" = 0x71bfad8
+"pager.lock_fn" = 0x4b40
+"pager.unlock_fn" = 0x4d9dab0
+"pager.used" = 0x98d26d8
+"pager.budget" = 0x9c3e060
+"pager.starved" = 0x98d26d0
+"pager.peak" = 0x75ddb98
+"pager.categories" = 0x98d26e0
+"pager.window_a" = 0x9e1dac0
+"pager.window_size" = 0x9e1dac8
+"pager.window_b" = 0x9e1dad0
+"pager.prereserved" = 0x71bf970
+"pager.prereserved_size" = 0x71bf980
+"pager.substitute" = 0x2484b20
+"pager.blocks" = 0x5151f10
+"pager.bits" = 0x4d9f3c0
+"pager.getter" = 0x979bc0
+"pager.set_getter" = 0x19c380
+"pager.copy_wanted" = 0x4f668f0
+"pager.new16" = 0x4f97130
+"pager.plain_size" = 0x979820
+"stream_band.rva" = 0x4f50520
+"stream_band.expect" = "4585c0742c"
+
+# VICTORY_COPYBACK: the functions replaced, the call retargeted, and what the replacements call and read
+"copyback.query_item_create.rva" = 0x29260e0
+"copyback.query_item_create.expect" = "5657534883ec30"
+"copyback.view_init.rva" = 0x1fe2e30
+"copyback.view_init.expect" = "5657534883ec20"
+"copyback.views_setup.rva" = 0x4f41850
+"copyback.views_setup.expect" = "4157415656575553"
+"copyback.target_create.rva" = 0x2913410
+"copyback.target_create.expect" = "56574883ec38"
+"copyback.targets_clear.rva" = 0x5ebea10
+"copyback.targets_clear.expect" = "4883ec28486305bd577f01"
+"copyback.copy_from_texture.rva" = 0x979650
+"copyback.copy_from_texture.expect" = "5657534883ec30"
+"copyback.free_copy_dest.rva" = 0x1f79130
+"copyback.free_copy_dest.expect" = "564883ec20"
+"copyback.query_read.rva" = 0x1491356
+"copyback.query_read.expect" = "e8e515b403"
+"copyback.targets_clear.rip" = 7
+"copyback.readback_dest.rva" = 0x9799e0
+"copyback.readback_dest.expect" = "4157415656575553"
+"copyback.bits_per_element" = 0x4d9f3c0
+"copyback.uav_target_create" = 0x29134e0
+"copyback.uav_target_create_square" = 0x29134b0
+"copyback.query_item_buffer" = 0x1fb66c0
+"copyback.free" = 0x4d9c130
+"copyback.cmdlist_begin" = 0x188430
+"copyback.fill0" = 0xb4760
+"copyback.fill1" = 0xb46e0
+"copyback.fill2" = 0xb4670
+"copyback.item_getter" = 0x979bc0
+"copyback.region_map_layout" = 0x7ec8940
+"copyback.query_sampler" = 0x7ec8678
+"copyback.query_scale" = 0xa91d740
+"copyback.context_list" = 0x127c8
+"copyback.context_begin" = 0x12780
+"copyback.view0" = 0x7ed03d0
+"copyback.view1" = 0x7ec8950
+"copyback.view2" = 0x7ed0410
+# VICTORY_VIDEO_PLANES: the video player's write-back of a decoded frame's planes
+"video_planes.writeback.rva" = 0x532f140
+"video_planes.writeback.expect" = "5657534883ec20"
+# VICTORY_CAPACITIES: the write-combined heap and the alias pool
+"capacities.wc_alloc.rva" = 0x221a620
+"capacities.wc_alloc.expect" = "41565657534883ec28"
+"capacities.wc_free.rva" = 0x53ea000
+"capacities.wc_free.expect" = "5657534883ec20"
+"capacities.wc_allocator" = 0x71c2808
+"capacities.wc_size0.rva" = 0x6186268
+"capacities.wc_size0.expect" = "0000d04f00000000"
+"capacities.wc_size1.rva" = 0x61862b8
+"capacities.wc_size1.expect" = "0000708900000000"
+"capacities.alias_pages0.rva" = 0x1d488ac
+"capacities.alias_pages0.expect" = "b890120000"
+"capacities.alias_pages1.rva" = 0x1d488b1
+"capacities.alias_pages1.expect" = "be602c0000"
+"capacities.alias_table" = 0x75eaee0
+"capacities.alias_table_use0.rva" = 0x2473fa1
+"capacities.alias_table_use0.expect" = "4c8d1d386f1705"
+"capacities.alias_table_use1.rva" = 0x2474079
+"capacities.alias_table_use1.expect" = "4c8d1d606e1705"
+"capacities.alias_table_use2.rva" = 0x24740ec
+"capacities.alias_table_use2.expect" = "4c8d1ded6d1705"
+"capacities.alias_table_use3.rva" = 0x5eb278d
+"capacities.alias_table_use3.expect" = "4c8d054c877301"
+"capacities.wc_heap_new" = 0xf0000000
+"capacities.alias_pages_new" = 0x8000
+"capacities.wc_kind" = 0x20003000
+"capacities.wc_flags" = 0x283
+"capacities.wc_protect" = 0x2404
+"pieces.create.rva" = 0x6dc20
+"pieces.create.expect" = "4157415656"
+"pieces.lock.rva" = 0x5121690
+"pieces.lock.expect" = "415741564155"
+"pieces.graphics_root_view.rva" = 0x4f80240
+"pieces.graphics_root_view.expect" = "5657534883ec20"
+"pieces.compute_root_view.rva" = 0x248ff90
+"pieces.compute_root_view.expect" = "4c8b0d29db9807"
+"pieces.bvh_geometry.rva" = 0x4ee0430
+"pieces.bvh_geometry.expect" = "4157415656"
+"pieces.uav_alias.rva" = 0x6eb570
+"pieces.uav_alias.expect" = "4156565753"
+"pieces.buffer_release.rva" = 0x4fafdb0
+"pieces.buffer_release.expect" = "564883ec40"
+"pieces.fill.0.rva" = 0x9b1cc0
+"pieces.fill.0.expect" = "4157415641554154"
+"pieces.fill.1.rva" = 0xf833e0
+"pieces.fill.1.expect" = "4157415641554154"
+"pieces.fill.2.rva" = 0x3361680
+"pieces.fill.2.expect" = "4157415641554154"
+"pieces.load.0.rva" = 0x33ef9
+"pieces.load.0.expect" = "488b5018"
+"pieces.load.0.new" = "488b5038"
+"pieces.load.1.rva" = 0x3433e
+"pieces.load.1.expect" = "498b5118"
+"pieces.load.1.new" = "498b5138"
+"pieces.load.2.rva" = 0x9d3995
+"pieces.load.2.expect" = "488b5018"
+"pieces.load.2.new" = "488b5038"
+"pieces.load.3.rva" = 0xef5f6f
+"pieces.load.3.expect" = "488b5018"
+"pieces.load.3.new" = "488b5038"
+"pieces.load.4.rva" = 0x14201c5
+"pieces.load.4.expect" = "488b5618"
+"pieces.load.4.new" = "488b5638"
+"pieces.load.5.rva" = 0x39db069
+"pieces.load.5.expect" = "498b5718"
+"pieces.load.5.new" = "498b5738"
+"pieces.load.6.rva" = 0x39db2f6
+"pieces.load.6.expect" = "488b5718"
+"pieces.load.6.new" = "488b5738"
+"pieces.load.7.rva" = 0x3a00efc
+"pieces.load.7.expect" = "488b5018"
+"pieces.load.7.new" = "488b5038"
+"pieces.load.8.rva" = 0x43c5937
+"pieces.load.8.expect" = "498b542418"
+"pieces.load.8.new" = "498b542438"
+"pieces.load.9.rva" = 0x4b95c27
+"pieces.load.9.expect" = "488b5718"
+"pieces.load.9.new" = "488b5738"
+"pieces.load.10.rva" = 0x4e96cbb
+"pieces.load.10.expect" = "488b5018"
+"pieces.load.10.new" = "488b5038"
+"pieces.load.11.rva" = 0x4f801c6
+"pieces.load.11.expect" = "488b5018"
+"pieces.load.11.new" = "488b5038"
+"pieces.load.12.rva" = 0x325a33b
+"pieces.load.12.expect" = "488b5018"
+"pieces.load.12.new" = "488b5038"
+"pieces.call.alloc_gpu_memory" = 0x2474690
+"pieces.call.free_gpu_memory" = 0x1086b0
+"pieces.call.wants_d3d_resource" = 0x55ac2b0
+"pieces.call.check_hresult" = 0x4e9b660
+"pieces.call.view_pool_alloc" = 0x6de60
+"pieces.call.transient_page_release" = 0x4da9f50
+"pieces.call.plane_layout" = 0x5121980
+"pieces.call.bits_per_element" = 0x4d9f3c0
+"pieces.call.new_rw" = 0x6ebaa0
+"pieces.call.alias_make_views" = 0x6eb6b0
+"pieces.call.alias_views_release" = 0x1190230
+"pieces.call.buffer_release" = 0x4faf600
+"pieces.global.device" = 0x75df048
+"pieces.global.device_main" = 0x8759d00
+"pieces.global.resource_iid" = 0x63fa690
+"pieces.global.buffer_desc" = 0x615c080
+"pieces.global.window_a" = 0x9e1dac0
+"pieces.global.window_size" = 0x9e1dac8
+"pieces.global.window_b" = 0x9e1dad0
+"pieces.global.placed_vtable" = 0x61e0350
+"pieces.global.vertex_vtable" = 0x65f6fb0
+"pieces.at.graphics_address" = 0xda40
+"pieces.at.graphics_size" = 0xda60
+"pieces.at.graphics_dirty" = 0x24
+"pieces.at.graphics_page" = 0x47a00
+"pieces.at.compute_address" = 0xdac0
+"pieces.at.compute_size" = 0xdae0
+"pieces.at.compute_dirty" = 0x1252c
+
+# claude/port-recorders: VICTORY_REFLEX_TICK and VICTORY_TITLE_SETTINGS_LIVE
+"reflex.tick.rva" = 0x812620
+"reflex.tick.expect" = "56 48 83 ec 30"
+"settings.live.needs_update.rva" = 0x4f6c90
+"settings.live.needs_update.expect" = "8b 91 40 08 00 00 b0 01"
+"settings.live.current_at" = 0x848
+"settings.live.pending_at" = 0x2488
+"settings.live.restart_at" = 0x248b
+"settings.live.set_slot" = 0x40
+"settings.live.block" = 0x6f8
+"rt_host.alloc.rva" = 0x56abf90
+"rt_host.alloc.expect" = "4883ec28b201"
+"rt_host.free.rva" = 0xbfafb0
+"rt_host.free.expect" = "564883ec20"
+"rt_host.arena" = 0x8420808
+# the pager's window A (CPU view base, then its size at +8): xmem_bvh_tlas_srv_init rebases a view address inside it
+"rt_host.window" = 0x9e1dac0
+"rt_host.alloc_fail" = 0x840db20
+"rt_host.pager_free.rva" = 0x4f8ed40
+"rt_host.pager_free.expect" = "415741564155"
+
+# Mip handles (VICTORY_MIPS): the title functions replaced whole, the CPU view fills, the colour ramp's two calls,
+# and the title functions and globals the replacements use. From the fork CNF-Larp's table for this build.
+# readback_hash is a u64 written as big-endian hex text (TOML integers stop at i64).
+"mips.residency_update.rva" = 0x122CE0
+"mips.residency_update.expect" = "41 57 41 56 41 55 41 54"
+"mips.release_levels.rva" = 0x121C70
+"mips.release_levels.expect" = "41 56 56 57 53 48 83 EC 28"
+"mips.release_ready.rva" = 0x4FD2620
+"mips.release_ready.expect" = "56 48 83 EC 20 4C 89 C6"
+"mips.drop_ready.rva" = 0x4FD26E0
+"mips.drop_ready.expect" = "41 57 41 56 56 57 55 53"
+"mips.swap_in.rva" = 0x43C4BF0
+"mips.swap_in.expect" = "56 57 55 53 0F B7 41 06"
+"mips.slot_free_memory.rva" = 0x516B5D0
+"mips.slot_free_memory.expect" = "41 57 41 56 56 57 53"
+"mips.gpu_address.rva" = 0x4ECC8F0
+"mips.gpu_address.expect" = "48 83 EC 28 48 89 C8"
+"mips.write_view.rva" = 0x501F530
+"mips.write_view.expect" = "41 56 56 57 55 53"
+"mips.rewrite_view.rva" = 0x4ECC510
+"mips.rewrite_view.expect" = "41 56 56 57 55 53"
+"mips.readback_once.rva" = 0x123730
+"mips.readback_once.expect" = "41 57 41 56 41 54 56 57 55 53"
+"mips.init_loaded.rva" = 0x325090
+"mips.init_loaded.expect" = "56 57 55 53 48 83 EC 78"
+"mips.release.rva" = 0x4FB0460
+"mips.release.expect" = "56 48 83 EC 40"
+"mips.bc_level0.rva" = 0x56E1990
+"mips.bc_level0.expect" = "56 57 48 83 EC 28"
+"mips.wind_levels.rva" = 0x9782F0
+"mips.wind_levels.expect" = "41 57 41 56 56"
+"mips.rows_from_memory.rva" = 0x404D770
+"mips.rows_from_memory.expect" = "55 41 57 41 56"
+"mips.fill0.rva" = 0xB4670
+"mips.fill0.expect" = "48 83 EC 28 48 83 3D 94 BD E1 07 00"
+"mips.fill0.rip" = 7
+"mips.fill0.view" = 0x7ED0408
+"mips.fill0.global" = 0x7C84470
+"mips.fill0.layout" = 8
+"mips.fill1.rva" = 0xB46E0
+"mips.fill1.expect" = "56 48 83 EC 20"
+"mips.fill1.view" = 0x7EC8948
+"mips.fill1.getter" = 0x5CD6EE0
+"mips.fill1.thrice" = 1
+"mips.fill1.layout" = 0
+"mips.fill2.rva" = 0xB4760
+"mips.fill2.expect" = "56 48 83 EC 20"
+"mips.fill2.view" = 0x7ED03C8
+"mips.fill2.getter" = 0x5043E10
+"mips.fill2.thrice" = 1
+"mips.fill2.layout" = 2
+"mips.fill3.rva" = 0x1F2960
+"mips.fill3.expect" = "56 48 83 EC 20"
+"mips.fill3.view" = 0x7ECEB48
+"mips.fill3.getter" = 0x5043D40
+"mips.fill3.thrice" = 1
+"mips.fill3.layout" = 3
+"mips.fill4.rva" = 0x2DEC90
+"mips.fill4.expect" = "48 83 EC 28 48 83 3D 94 17 BF 07 00"
+"mips.fill4.rip" = 7
+"mips.fill4.view" = 0x7ED0428
+"mips.fill4.global" = 0x7C84480
+"mips.fill4.layout" = 9
+"mips.fill5.rva" = 0x2E78200
+"mips.fill5.expect" = "48 83 EC 28 48 83 3D C4 1F 05 05 00"
+"mips.fill5.rip" = 7
+"mips.fill5.view" = 0x7ECA1C8
+"mips.fill5.getter" = 0x5043D70
+"mips.fill5.thrice" = 0
+"mips.fill5.layout" = 5
+"mips.fill5.layout_height" = 2112
+"mips.fill5.layout_at" = 0
+"mips.fill6.rva" = 0x2E782A0
+"mips.fill6.expect" = "48 83 EC 28 48 83 3D A4 37 05 05 00"
+"mips.fill6.rip" = 7
+"mips.fill6.view" = 0x7ECBA48
+"mips.fill6.getter" = 0x5043CE0
+"mips.fill6.thrice" = 0
+"mips.fill6.layout" = 6
+"mips.fill6.layout_height" = 2112
+"mips.fill6.layout_at" = 1
+"mips.fill7.rva" = 0x2E78340
+"mips.fill7.expect" = "48 83 EC 28 48 83 3D A4 80 05 05 00"
+"mips.fill7.rip" = 7
+"mips.fill7.view" = 0x7ED03E8
+"mips.fill7.getter" = 0x5043D10
+"mips.fill7.thrice" = 0
+"mips.fill7.layout" = 7
+"mips.fill7.layout_height" = 1056
+"mips.fill7.layout_at" = 4
+"mips.ramp_address.rva" = 0x77A75D
+"mips.ramp_address.expect" = "E8 DE 81 85 04"
+"mips.ramp_layout.rva" = 0x77A876
+"mips.ramp_layout.expect" = "E8 45 F3 1F 00"
+"mips.call.pool_release" = 0x221C130
+"mips.call.round_size" = 0x4FD2840
+"mips.call.file_offset" = 0x4ED31E0
+"mips.call.file_object" = 0x55C4FE0
+"mips.call.read" = 0x1941B0
+"mips.call.issued_seq" = 0x1940C0
+"mips.call.create_texture" = 0x5204E60
+"mips.call.name_hash" = 0x50E2130
+"mips.call.take_storage" = 0x5454CA0
+"mips.call.release_ref" = 0x4FB0380
+"mips.call.set_min_mip" = 0x555EB70
+"mips.call.slot_set_min_mip" = 0x4ECC4F0
+"mips.call.level_bytes" = 0x3BDD2C0
+"mips.call.requested_bytes" = 0x43C5080
+"mips.call.push_free" = 0x516B6B0
+"mips.call.d3d_desc" = 0x4ECC7F0
+"mips.call.view_alloc" = 0x6DE60
+"mips.call.create_srv" = 0x164EE0
+"mips.call.view_desc" = 0x4ECC890
+"mips.call.create_placed_srv" = 0x4ECC800
+"mips.call.publish_record" = 0x4ECC830
+"mips.call.dict_ready" = 0x4E3EE00
+"mips.call.texture_by_hash" = 0x2E7220
+"mips.call.readback_item" = 0x5CAC460
+"mips.call.item_free_dest" = 0x1F79130
+"mips.call.item_free" = 0x18EF680
+"mips.call.bits_per_element" = 0x4D9F3C0
+"mips.call.linear_offset" = 0x2484B50
+"mips.call.tls_init" = 0x55DB994
+"mips.call.place_base" = 0x4EC5580
+"mips.call.needs_state_track" = 0x4EC5500
+"mips.call.alloc_state_track" = 0x48D790
+"mips.call.plain_size" = 0x979820
+"mips.call.create_resource" = 0x193DE10
+"mips.call.view_init" = 0x4EC5540
+"mips.call.view_params_clamp" = 0x54DBDA0
+"mips.call.cpu_address_of" = 0x4FD2940
+"mips.call.release_parts" = 0x4FB0540
+"mips.call.readback_sync_level" = 0x979590
+"mips.call.new16" = 0x4F97130
+"mips.call.item_free_source" = 0x979E00
+"mips.call.array_reserve" = 0x5791040
+"mips.call.row_pitch" = 0x16F7250
+"mips.call.slice_pitch" = 0x16F7280
+"mips.call.level_extent" = 0x5151F10
+"mips.call.level_depth" = 0x979900
+"mips.call.archetype_drawable" = 0x4E91330
+"mips.call.alloc_aligned" = 0x4D9C140
+"mips.call.free" = 0x4D9C130
+"mips.global.classes" = 0x9C3E1D0
+"mips.global.slots" = 0x9C3E108
+"mips.global.jobs_pending" = 0x9C3D808
+"mips.global.jobs_reading" = 0x9C3D818
+"mips.global.jobs_reading_tail" = 0x9C3D820
+"mips.global.tracked" = 0xA943AB8
+"mips.global.readback_done" = 0x8D42B44
+"mips.global.readback_dict" = 0x8D42B40
+"mips.global.readback_texture" = 0x8D42B48
+"mips.global.readback_item" = 0x8D42B50
+"mips.global.readback_table" = 0x8D42B60
+"mips.global.readback_hash" = "C4A9C59F29BB24DD"
+"mips.global.tls_index" = 0x6E08B2C
+"mips.global.loaded_vtable" = 0x61E0370
+"mips.global.view_params_all" = 0x615C120
+"mips.global.virtual_free" = 0x6793A70
+"mips.global.view_layouts" = 0x7EC88A0
+"mips.global.layout_vtable" = 0x61ECEF0
+"mips.global.default_view" = 0x999E9E0
+"mips.global.files" = 0x929CF20
