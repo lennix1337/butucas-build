@@ -740,7 +740,7 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
     }
     let cap = total.min(CHUNK);
     let read_into = |beside: &mut Vec<u8>| {
-        beside.resize(cap, 0);
+        grow_read_scratch(beside, cap);
         lock(stream);
         let _unlock = Unlock(stream, unlock);
         let mut done = 0usize;
@@ -771,6 +771,15 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
             Err(_) => read_into(&mut vec![0u8; cap]),
         })
         .unwrap_or_else(|_| read_into(&mut vec![0u8; cap]))
+}
+
+// Keep initialized scratch at its high-water mark (at most one read chunk).
+// The CRT overwrites every byte copied out, so a short read needs no clearing.
+fn grow_read_scratch(beside: &mut Vec<u8>, cap: usize) {
+    if beside.len() < cap {
+        beside.reserve_exact(cap - beside.len());
+        beside.resize(cap, 0);
+    }
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -996,6 +1005,23 @@ mod tests {
         let handle = file.as_raw_handle().cast();
         assert_ne!(ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()), 0);
         assert_eq!((&out, n), (b"0123456789", 10));
+    }
+
+    #[test]
+    fn fread_scratch_reuses_initialized_bytes_across_short_reads() {
+        const CHUNK: usize = 1 << 20;
+        let mut scratch = Vec::new();
+        grow_read_scratch(&mut scratch, CHUNK - 1);
+        scratch.fill(0xa5);
+        let allocation = scratch.as_ptr();
+        grow_read_scratch(&mut scratch, 17);
+        grow_read_scratch(&mut scratch, CHUNK - 1);
+        assert_eq!(scratch.as_ptr(), allocation);
+        assert_eq!(scratch.len(), CHUNK - 1);
+        assert!(scratch.iter().all(|&byte| byte == 0xa5));
+        grow_read_scratch(&mut scratch, CHUNK);
+        assert_eq!(scratch.len(), CHUNK);
+        assert_eq!(scratch[CHUNK - 1], 0);
     }
 
     #[test]

@@ -854,15 +854,43 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Calls `f` with `size` bytes of this thread's read buffer (their
-/// contents are whatever the last texture left).
+/// Calls `f` with `size` bytes of scratch, to be filled by the reader.
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    with_read_policy(size, crate::toggled_off!("VICTORY_TEXTURE_READ_CAP"), f)
+}
+
+/// Cap only retained scratch, not the size of a texture read. Large reads
+/// use a transient exact-size buffer without displacing the small cache.
+const MAX_RETAINED_READ: usize = 2 << 20;
+
+fn with_read_policy<R>(size: usize, cap: bool, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
+        if cap {
+            // A live A/B flip may leave an oversized cache from the old
+            // policy. Never keep it alongside a new large allocation.
+            if read.capacity() > MAX_RETAINED_READ {
+                *read = Vec::new();
+            }
+            if size > MAX_RETAINED_READ {
+                return f(&mut vec![0; size]);
+            }
+            if size > read.capacity() {
+                // Grow geometrically, but never request more than the cap
+                // just because the preceding small read was near it.
+                let capacity = size.max(read.capacity().saturating_mul(2)).min(MAX_RETAINED_READ);
+                let additional = capacity - read.len();
+                read.reserve_exact(additional);
+            }
+        }
         if read.len() < size {
             read.resize(size, 0);
         }
-        f(&mut read[..size])
+        let result = f(&mut read[..size]);
+        if cap && read.capacity() > MAX_RETAINED_READ {
+            *read = Vec::new();
+        }
+        result
     })
 }
 
@@ -3145,6 +3173,56 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    #[test]
+    fn texture_read_cap_releases_only_oversized_scratch_after_full_read() {
+        use super::{MAX_RETAINED_READ, READ, with_read_policy};
+        READ.with(|read| *read.borrow_mut() = Vec::new());
+        let small = vec![0x5a; 64 << 10];
+        let big = vec![0xa5; MAX_RETAINED_READ + 4096];
+        let read = |source: &[u8], cap| {
+            with_read_policy(source.len(), cap, |out| {
+                assert_eq!(out.len(), source.len());
+                assert_eq!(crate::host::read_there(source.as_ptr(), out), source.len());
+                assert_eq!(out, source);
+                super::digest(out)
+            })
+        };
+        assert_eq!(read(&small, true), super::digest(&small));
+        READ.with(|read| assert_eq!(read.borrow().len(), small.len()));
+        assert_eq!(read(&big, false), super::digest(&big));
+        READ.with(|read| assert!(read.borrow().capacity() > MAX_RETAINED_READ));
+        assert_eq!(read(&big, true), super::digest(&big));
+        READ.with(|read| assert_eq!(read.borrow().capacity(), 0));
+        assert_eq!(read(&small, true), super::digest(&small));
+        READ.with(|read| assert!(read.borrow().capacity() <= MAX_RETAINED_READ));
+    }
+
+    #[test]
+    fn texture_read_cap_keeps_small_cache_across_large_reads_and_bounded_growth() {
+        use super::{MAX_RETAINED_READ, READ, with_read_policy};
+        READ.with(|read| *read.borrow_mut() = Vec::new());
+        let near = MAX_RETAINED_READ * 3 / 4;
+        with_read_policy(near, true, |out| out.fill(0x37));
+        let before = READ.with(|read| (read.borrow().as_ptr(), read.borrow().capacity()));
+        let source = vec![0x5a; MAX_RETAINED_READ + 4096];
+        for _ in 0..2 {
+            with_read_policy(source.len(), true, |out| {
+                assert_eq!(crate::host::read_there(source.as_ptr(), out), source.len());
+                assert_eq!(out, source);
+            });
+            READ.with(|read| {
+                let read = read.borrow();
+                assert_eq!((read.as_ptr(), read.capacity()), before);
+                assert!(read.iter().all(|&b| b == 0x37));
+            });
+        }
+        with_read_policy(MAX_RETAINED_READ, true, |out| {
+            assert_eq!(out.len(), MAX_RETAINED_READ);
+            assert!(out[..near].iter().all(|&b| b == 0x37));
+        });
+        READ.with(|read| assert_eq!(read.borrow().capacity(), MAX_RETAINED_READ));
+    }
 
     /// Whether memory is all there is answered by the runtime's views of
     /// physical pages where they lie, and by Windows where none does.

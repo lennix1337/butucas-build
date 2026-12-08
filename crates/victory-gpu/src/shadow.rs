@@ -522,6 +522,26 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_HOST_RAM_FLOOR_MB`: a fixed floor in MiB, or `auto` for one
+/// eighth of installed RAM, clamped to 768–4096 MiB. Unset, invalid and
+/// zero values disable the gate (including both OS queries).
+fn host_ram_floor_from(value: Option<&str>, total: impl FnOnce() -> Option<u64>) -> u64 {
+    match value.map(str::trim) {
+        Some("auto") => total().map_or(768, |bytes| (bytes / (8 << 20)).clamp(768, 4096)),
+        value => value.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(1 << 26),
+    }
+}
+
+fn host_ram_admits(floor_mib: u64, available: impl FnOnce() -> Option<u64>) -> bool {
+    floor_mib == 0 || available().is_none_or(|bytes| bytes >> 20 >= floor_mib)
+}
+
+fn host_ram_floor_ok() -> bool {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let floor = *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("VICTORY_HOST_RAM_FLOOR_MB").ok().as_deref(), crate::residency::total_physical_ram));
+    host_ram_admits(floor, crate::host::available_physical_ram)
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     if !cards() {
@@ -533,6 +553,11 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     }
     let host = host()?;
     if !host.card_ready() {
+        return None;
+    }
+    // Optional card-local copies only: CARD_ALL's two-sided host fallback
+    // and mandatory uploads must not be refused by physical RAM admission.
+    if !host_ram_floor_ok() {
         return None;
     }
     // Only while the card has room: with this copy on it, a fifth of the
@@ -1154,10 +1179,30 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 }
 
 /// Ranges in order, those that overlap or touch as one.
-fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+fn joined(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    join_policy(ranges, crate::asked_for!("VICTORY_JOIN_RANGES_IN_PLACE"))
+}
+
+/// VICTORY_JOIN_RANGES_IN_PLACE=1: reuse the consumed vector after sorting;
+/// no change to the union of ranges or the callers' copy/retirement order.
+fn join_policy(mut ranges: Vec<(usize, usize)>, in_place: bool) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
+    if in_place {
+        let mut write = 0;
+        for read in 0..ranges.len() {
+            let (from, to) = ranges[read];
+            if write != 0 && from <= ranges[write - 1].1 {
+                ranges[write - 1].1 = ranges[write - 1].1.max(to);
+            } else {
+                ranges[write] = (from, to);
+                write += 1;
+            }
+        }
+        ranges.truncate(write);
+        return ranges;
+    }
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (from, to) in ranges {
         match out.last_mut() {
@@ -1237,6 +1282,32 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 mod card_tests {
     use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
 
+    #[test]
+    fn optional_physical_ram_floor_queries_only_when_enabled() {
+        use super::{host_ram_admits, host_ram_floor_from};
+        for value in [None, Some("0"), Some("invalid")] {
+            assert!(host_ram_admits(host_ram_floor_from(value, || panic!("disabled floor queried total RAM")), || panic!("disabled floor queried available RAM")));
+        }
+        let floor = host_ram_floor_from(Some(" 768 "), || panic!("fixed floor queried total RAM"));
+        assert_eq!(floor, 768);
+        assert!(!host_ram_admits(floor, || Some((768 << 20) - 1)));
+        assert!(host_ram_admits(floor, || Some(768 << 20)));
+        assert!(host_ram_admits(floor, || None));
+    }
+
+    #[test]
+    fn adaptive_physical_ram_floor_scales_and_preserves_admission_boundaries() {
+        use super::{host_ram_admits, host_ram_floor_from};
+        for (total, expected) in [(None, 768), (Some(4 << 30), 768), (Some(8 << 30), 1024), (Some(16 << 30), 2048), (Some(32 << 30), 4096), (Some(64 << 30), 4096)] {
+            let floor = host_ram_floor_from(Some(" auto "), || total);
+            assert_eq!(floor, expected);
+            assert!(!host_ram_admits(floor, || Some((floor << 20) - 1)));
+            assert!(host_ram_admits(floor, || Some(floor << 20)));
+            assert!(host_ram_admits(floor, || None));
+        }
+        assert_eq!(host_ram_floor_from(Some("18446744073709551615"), || panic!("fixed floor queried total RAM")), 1 << 26);
+    }
+
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
     fn piece_runs_join_without_losing_or_adding_pieces() {
@@ -1315,6 +1386,19 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn in_place_range_union_matches_reference_and_reuses_allocation() {
+        for input in [vec![], vec![(4, 4)], vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31), (8, 9)], vec![(usize::MAX - 1, usize::MAX), (0, 0)]] {
+            let mut input = input;
+            input.reserve(32);
+            let expected = super::join_policy(input.clone(), false);
+            let ptr = input.as_ptr();
+            let result = super::join_policy(input, true);
+            assert_eq!(result, expected);
+            assert_eq!(result.as_ptr(), ptr);
+        }
     }
 }
 
@@ -1750,12 +1834,25 @@ mod relay_tests {
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
+const SNAPSHOT_PRESSURE_BYTES: usize = 64 << 20;
+
+fn snapshot_pressure_cap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SNAPSHOT_PRESSURE_CAP").is_some_and(|v| v == "1"))
+        && crate::residency::pressured()
+}
+
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
 fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pressure = snapshot_pressure_cap();
+    pooled_from(&POOL, n, if pressure { Some(snapshots_kept()) } else { None })
+}
+
+fn pooled_from(pool: &Mutex<Vec<Vec<u8>>>, n: usize, pressure_limit: Option<usize>) -> Vec<u8> {
+    let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
     let fit = pool
         .iter()
@@ -1763,9 +1860,18 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+    let mut v = match pressure_limit {
+        Some(most) => {
+            let reused = fit.map(|i| pool.swap_remove(i));
+            let gone = trim_snapshot_pool(&mut pool, most, true);
+            drop(pool);
+            drop(gone);
+            reused.unwrap_or_else(|| Vec::with_capacity(n))
+        }
+        None => match fit {
+            Some(i) => pool.swap_remove(i),
+            None => Vec::with_capacity(n),
+        },
     };
     v.clear();
     v
@@ -1789,22 +1895,70 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    give_back_to(&POOL, v, snapshots_kept(), snapshot_pressure_cap());
+}
+
+fn give_back_to(pool: &Mutex<Vec<Vec<u8>>>, v: Vec<u8>, most: usize, pressure: bool) {
+    let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
+    let gone = trim_snapshot_pool(&mut pool, most, pressure);
+    // (Given back to the kernel without the lock: milliseconds.)
+    drop(pool);
+    drop(gone);
+}
+
+/// Selects idle buffers only; the caller drops the returned allocations
+/// after releasing the pool mutex. Normal operation keeps its old rule,
+/// including the largest buffer even if it alone exceeds 512 MiB.
+fn trim_snapshot_pool(pool: &mut Vec<Vec<u8>>, most: usize, pressure: bool) -> Vec<Vec<u8>> {
+    const KEPT: usize = 512 << 20;
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    if pressure {
+        let mut gone = Vec::new();
+        let (mut i, mut total) = (0, 0usize);
+        while i < pool.len() {
+            let bytes = pool[i].capacity();
+            if i < most && bytes != 0 && bytes <= SNAPSHOT_PRESSURE_BYTES - total {
+                total += bytes;
+                i += 1;
+            } else {
+                gone.push(pool.remove(i));
+            }
+        }
+        return gone;
+    }
     let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
+    for v in pool.iter().take(most) {
         total = total.saturating_add(v.capacity());
         if kept > 0 && total > KEPT {
             break;
         }
         kept += 1;
     }
-    // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(pool);
-    drop(gone);
+    pool.split_off(kept)
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_idle_pool_is_bounded_only_under_pressure() {
+    let pool = Mutex::new(Vec::new());
+    give_back_to(&pool, Vec::with_capacity(80 << 20), 8, false);
+    for _ in 0..3 {
+        give_back_to(&pool, Vec::with_capacity(30 << 20), 8, false);
+    }
+    assert_eq!(pool.lock().unwrap().len(), 4);
+    // Taking a matching buffer after pressure starts trims the remaining
+    // idle allocations, but never refuses a required live snapshot.
+    let live = pooled_from(&pool, 30 << 20, Some(8));
+    assert!(live.capacity() >= 30 << 20);
+    assert_eq!(pool.lock().unwrap().iter().map(Vec::capacity).sum::<usize>(), 60 << 20);
+    give_back_to(&pool, Vec::with_capacity(SNAPSHOT_PRESSURE_BYTES + 4096), 8, true);
+    give_back_to(&pool, live, 8, true);
+    assert_eq!(pool.lock().unwrap().iter().map(Vec::capacity).sum::<usize>(), 60 << 20);
+    let oversized = pooled_from(&pool, 80 << 20, Some(8));
+    assert!(oversized.capacity() >= 80 << 20);
+    give_back_to(&pool, oversized, 8, false);
+    assert_eq!(pool.lock().unwrap().len(), 3);
 }
 
 const NOT_WATCHED: u8 = 2;

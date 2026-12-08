@@ -1179,3 +1179,268 @@ policy **604 files OK**, and `git diff --check` all passed after
 this script-only patch. The previous Rust workspace/Clippy receipts
 remain valid because no Rust code changed after them; no second game
 capture was launched.
+
+## Long-session RAM/VRAM policy follow-up (2026-12-07)
+
+Reviewed actual upstream `7c24b49b` and adapted four policies rather than
+replacing the local renderer or reducing the title's streaming budget.
+All new experimental policies are opt-in, with launcher defaults unchanged.
+
+| Upstream | Local adaptation | Enable before launch |
+|---|---|---|
+| `e15cd818` | Optional card-local shadow admission uses available physical RAM; unset, invalid or zero disables the query, unavailable sample allows admission. Mandatory uploads and CARD_ALL fallback unchanged. | `VICTORY_HOST_RAM_FLOOR_MB=768` |
+| `ed3d31d0` | Idle snapshot buffers: at most 64 MiB aggregate capacity while host pressure is active, respecting the existing configured count. On borrow/return, discard excess outside the pool mutex. Active snapshots and normal 512 MiB/largest-buffer policy unchanged. | `VICTORY_SNAPSHOT_PRESSURE_CAP=1` |
+| `e1594294` | Existing opt-in per-keep idle mip LRU ceiling gets an explicit MiB override (0 drains idle entries, invalid falls back to target/24 clamped to 128–512 MiB; no budget keeps none). Existing pressure and fence retirement still apply. | `VICTORY_MIPS_KEPT_CAP=1`, optional `VICTORY_KEPT_MIPS_MB=256` |
+| `6308c71d` | HIGH on committed RT/depth, depth twins, HUDless FG copies and real sparse/card buffer heaps; elevated on committed UAV textures and physical BAR heaps; LOW on physical system-memory buffer heaps; sampled textures retain NORMAL. Existing unified BVH heap HIGH unchanged. | `VICTORY_RESIDENCY_PRIORITY=1` |
+
+The WDDM API is best-effort and applies only to a successful committed
+allocation or explicit physical heap, never an individual placed/reserved
+resource. SDK allocations, diagnostic FG check textures and dedicated
+committed host staging/UAV buffers are not included in this subset. The
+large host module is already close to the asset-size policy cap. A refused
+priority hint is not an allocation failure. Priorities affect eviction
+preference, not the number of allocated bytes.
+
+The snapshot bound is enforced on subsequent pool activity, not by a
+background sweep of an untouched idle pool: the existing sweep can run
+under the submission lock, and dropping large allocations there would add
+unmeasured submission latency. The nominal cap difference is
+448 MiB; neither that difference nor the capacity of discarded vectors is
+measured physical RAM returned to Windows. The physical RAM gate may
+increase PCIe traffic and CPU snapshot/commit costs if it refuses an otherwise
+useful card copy. Mip eviction can lead to later reloads. These tradeoffs
+require matched A/B captures before changing defaults.
+
+No duplicate port of the spare upload pool policy was added: existing
+once-per-second reclaim, sized empty-block bounds and fence retirement
+already cover the local architecture. Per-heap descriptor cleanup, ownerless
+view bounding, mimalloc and DirectStorage worker caps are already present.
+No proven local equivalent of the remaining upstream descriptor padding
+leak, named-object map or draw-owned slab leak was found. A partial heapfeed,
+dynamic PSO eviction, and the title-specific range-allocator lock change are
+not safe without additional coherency, lifetime or title-contract evidence.
+Upstream RAM claims are not matched measurements on this renderer.
+
+Initial GPU suite: 1,059 passed, 50 ignored, zero failures. After adding
+the explicit physical-buffer heap classifier, the seven residency tests
+passed; the hardware test explicitly confirmed all three priority hints
+were accepted by D3D12 for a real heap and committed UAV allocation.
+The Python frame analyzer passed all 27 tests. Final `cargo test --workspace
+--locked -- --test-threads=4`, both workspace Clippy modes (all targets,
+with and without all features, warnings denied), and `cargo xtask policy`
+all exited 0; policy checked 608 files.
+No gameplay, player binary replacement or quality change is part of this
+implementation-only round; native p95 and long-session commit recovery remain
+unverified in live use.
+
+## Exact NVIDIA release v1.2.4 audit (2026-12-07)
+
+The official NVIDIA release points to `00af3db5`, published at 17:31 UTC;
+v1.2.3 points to `eb85fe36`. Both tags were fetched as audit refs. There
+are 207 commits reachable from the new tag but not the old one (including
+merges), and the tag is not an ancestor of the previously audited main
+tip `7c24b49b`. Thus a main-only audit is insufficient. The release notes
+describe 47 reviewed PRs and a functional RTX 3070 Ti run, not a matched
+gameplay FPS A/B. The source changes include a full shader-cache rebuild.
+
+| Change actually in v1.2.4 | Local decision |
+|---|---|
+| `f9ca48bb` | Port: `Lanes::submit` drains pending commands in place, preserving allocation capacity, sequence, status handling and publication. Retains high-water memory by design. |
+| `d30dae38` | Port: monotone cursor over the sparse RT instance table; producer and consumer enumerate the same job vector in ascending order. Linear work rather than a repeated scan; no ownership changes. Host RT is opt-in, so no normal-preset FPS claim. |
+| `dc8fb7bd` | Selective port: tag the existing open-addressed BDD unique slots with high hash bits, preserving node IDs, probe order, equality and memo policy. Differential old-lookup oracle checks numbering and all nodes. The upstream 27–34% translation CPU reduction is for a much larger change set, not this component or gameplay FPS. |
+| `bc0ba8de` | No wholesale port: local texture layouts also support XOR swizzles and distinct validation. A macro-tile path needs separate differential full-buffer tests with these layouts. |
+| `81f6c0ec` | No direct replacement: local clamp already accumulates by group, uses a different budget layout and REST policy; preserve refusal semantics and diagnostics. |
+| `04020574` | Existing upload queues already signal their fences immediately after submission and run during prep; no speculative reordering. |
+| `3bf768cf` | Changed-root-word-span path is not equivalent to the existing full-parameter dedupe; requires complete invalidation audit and measured gain. |
+| `ecbd66eb`, `111bb0da` | Warm manifest/catalog/shared state differ from local cache identity, pipeline lifetime and persistence. No unproven PSO retention or eviction changes. |
+| `ea831c54`, `1045aa35` | Existing disjoint-copy proof partially covers this; further direct streaming allocation removal has all-run planning census p95 2 us, max 74 us (not qualified gameplay). Not a meaningful native-p95 lever. |
+| `fbe7875b`, `0e17413b` | Local range merge already has in-place alternatives; no matching second clock-lock acquisition. |
+| `8d824aba` | Drive-mask bypass would only affect unmounted host drives, not the known mounted title paths; no measured call mix. UNC/verbatim/root-path correctness requires separate tests. |
+| `00779b82` | Wave32 pixel lane fix for wave64 hosts, not a Windows NVIDIA wave32 FPS lever; not merged in this round. |
+
+An additional upstream change, `39909649`, corrects the logged FPS headline
+from a last-second sample to a weighted multi-second aggregate. This is
+telemetry, not improved execution. Local comparisons must use actual QPC
+frame intervals rather than those headlines. The explicit no-budget mip
+override `524087cb` was not adopted: local policy deliberately fails closed
+when the video budget is unavailable. Sample Series X launcher diffs only
+change the displayed fork name; they do not establish identical effective
+runtime settings between builds. No title assets, game logs or private
+addresses are part of this audit.
+
+The three selected ports have focused differential/production-path tests;
+all three passed. The full workspace test command passed, including GPU
+1,061, shader 443 and HLE 253 tests with zero failures. Initial Clippy
+flagged the placement of the new RT test module; it was moved to the end
+of the file without changing production logic, its targeted test passed
+again, and both workspace Clippy modes (all targets, default and all
+features, warnings denied) and asset policy (608 files) exited 0.
+No game or player executable build was authorized for this comparison.
+The full release performance gap remains unmeasured on the local hardware;
+no improvement in native p95, memory or gameplay FPS is claimed.
+
+## Three v1.2.4 hot-path follow-ups (2026-12-07)
+
+Four workers, disjoint file ownership, preserved the previous parity
+patches and added these narrow adaptations:
+
+- `bc0ba8de`: `texture.rs`, `VICTORY_TEXTURE_MACRO_WALK=1` (off).
+  Four adjacent 16-byte rows of a thin non-XOR pattern are one 64-byte
+  tiled line, proved from the existing shared pattern. Copy directly in
+  macro-block order with safe slices, without extra staging. Keep the old
+  walk for XOR, thick/volume, MSAA, mip tails and incompatible edges.
+  The differential test compares complete buffers and errors (all listed
+  swizzles, element sizes, odd pitch, array slices, BC, mip chains,
+  malformed inputs); explicit eligible-case assertion prevents a vacuous
+  fallback comparison. Passed. Release-mode synthetic 8 MiB standard
+  texture benchmark, ABBA, medians of 15 useful samples per block:
+
+  | Macro walk | Detile us | Tile us |
+  |---|---:|---:|
+  | off | 335.2 | 453.1 |
+  | on | 195.5 | 192.8 |
+  | on | 172.8 | 168.0 |
+  | off | 288.8 | 592.3 |
+
+  Mean of the two block medians: detile 312.0 to 184.15 us (-41.0%),
+  tile 522.7 to 180.4 us (-65.5%). This is only a synthetic cache-locality
+  throughput receipt, not streaming critical-wall or frame p95. The
+  actual title's fraction of compatible layouts has not been measured.
+- `81f6c0ec`: `indirect.rs`, `VICTORY_INDIRECT_ALL_FIT=1` (off). Local
+  shader already charges one CAS per group; this port pre-sums with
+  sticky saturation at BUDGET+1 and takes the all-fit path only after
+  successful charge (or all-zero costs). For partial groups the original
+  REST order remains, including refusal and largest-cost words and census.
+  No new barriers, no budget-layout change or clamp bypass. The group
+  competition oracle permits only legal group orderings and checks all
+  16 budget words and full active record strides. The targeted hardware
+  test passed (0.81 s). Extra pre-sum may cost
+  more on partial groups; no GPU time receipt yet.
+- `dc8fb7bd`: `emit/lower.rs` now reuses retry-invariant phi/definition
+  maps, lazy reader/descriptor indices and all-lane block facts per
+  lowering invocation. Immutable lookup-only maps use exactly the old
+  builders; missing-phi retry data stays separate. Fresh-index oracle
+  compares emitted bytes, metadata, error or retry on synthetic inputs.
+  `emit/mod.rs` independently adds `VICTORY_WAVE_DEEP_REUSE=1` (off) for
+  the deep skip form, even its refusal, in the same proof scope when a
+  last-resort retry may reuse it; diagnostics keep old behavior. Tests
+  exercise the production memo helper. These three targeted shader tests
+  passed. Existing reader indexing and tagged BDD are not duplicated;
+  upstream live_edges and first-round widen reuse were not ported because
+  local join propagation and waterfall-proof scopes differ. No change in
+  cache identity rules (source changes require retranslation); no measured
+  local translation speedup or complete corpus comparison.
+
+The full workspace test command passed: GPU 1,062, shader 446, formats
+71, HLE 253 passed, zero failures; both Clippy workspace modes with
+warnings denied and asset policy (608 files) passed. The optimized
+formats-only benchmark did not build or replace the player executable.
+No launcher default, title asset, player or PGO binary change; no game
+run or gameplay claim. Existing p95 goal remains open.
+
+## Integration review before player build (2026-12-07)
+
+Reviewed the day's changes from `6c23ed99` through `cd4769a4` and the
+uncommitted parity follow-ups, with four independent subsystem reviews.
+Two concrete findings were addressed before the next player build:
+
+- `xasync.rs`: a provider reentering its own synchronous cleanup could
+  wait for itself after the call became discoverable during completion.
+  Track the completing thread, return pending for that thread's blocking
+  status query, and reject scheduling or dispatching work already known
+  to be completing. Other threads still await terminal publication. This
+  does not redesign the pre-existing cross-thread provider contract.
+- `pieces.rs`: refuse an unreadable initial upload instead of publishing
+  a piece with incomplete bytes. The normal retirement path removes
+  only that generation and the caller keeps its system address. Failed
+  reservations only debit their own drain epoch. Later fills keep the
+  existing behavior; they need separate recovery semantics.
+
+Review limits: retrying the same requested mip level after a failed
+upgrade is not proved to reload missing levels; the existing old-texture
+fallback is retained. Reflex queue overload, complete shader-corpus
+identity, and live memory/FPS improvements remain unverified. The
+experimental memory, macro-walk, clamp and deep-form switches remain
+off by default. The review did not authorize a game run or public release.
+
+Final offline review gates passed: three initial-upload regressions and
+the reentrant-cleanup regression; full locked workspace tests (GPU 1,064,
+HLE 254, shader 446, formats 71 passed, zero failures); both workspace
+Clippy modes with warnings denied; asset policy (608 files); 54 Python
+regressions and the launcher logging regression. These are correctness
+checks, not a live gameplay performance or long-session memory result.
+
+## LarpCity main and open branches (2026-12-07)
+
+Reviewed against upstream `ec5e99e4` and the existing private checkout.
+The previous crash-recovery work is preserved, not replaced by upstream code.
+
+Adapted ports:
+
+- `d165fd6`: 64-byte resource description 1 ABI, correct allocation-query
+  stride, canonical descriptor keys and preservation of console color formats.
+- `bf9a1d7`: sparse unmaps order after already-submitted pieces copies.
+- `e60de8a`, `11fa6ff`: global-memory UAV barrier classification and checked
+  signature row bounds before allocation (no arbitrary 32-row cap).
+- `5e6f497`, `4869b47`: checked TLS relative calls and XMA end sentinel.
+- `7d92e86`: diagnostic realloc accounting removes the old record before
+  realloc and restores it on failure.
+- `47b5bf7`: optional 2 MiB retained texture scratch cap, not a read limit.
+- `54bf91a`, `5c43fe6`: optional exact fixed-function state deduplication and
+  depth-bounds interface caching; no viewport/scissor or broader state changes.
+
+Not imported wholesale: `dc45c3f` duplicates host descriptor validation and
+could reject console layouts; `709f863` is covered by existing checked CLWB
+arithmetic. `a076d7a` and the other readback scratch path lack corresponding
+idle arenas in this implementation. `dba3c97` is adapted below without its upstream release semantics;
+`f8b7c25` overlaps existing specialized retirement and would change locking.
+`d964563` cannot safely use the local wait-cut predicate to skip lists;
+`5807999` and `16e056f` diverge in submission/worker lifetime and ordering.
+`2502e45` lacks bit-exact proof for the local translator. `7c24b49` needs
+independent verification of title lock/entry facts before any hook.
+The native frame-generation and HDR branches do not directly apply to the
+Streamline proxy. The legacy scaled UI target has neither per-present SDK
+lease ownership nor the required fitted-plane reconstruction. The existing
+optional tag guard remains; no unsafe shared-target handoff was introduced.
+
+The fixed-state deduplication and texture scratch cap remain off in code
+but are now enabled in the shared launcher defaults at the owner's request.
+`VICTORY_HEAP_KEEP_SPARSE=1` is a separate opt-in, fixed at heap creation:
+allocate stable 64-slot ownership pages lazily, using the same per-slot mutex
+or atomic pin as before. The free-slot sweep skips missing pages and the
+prefetch only touches resident pages. The upstream eager release on slot
+return is not imported: a returned slot retains its resource until rewrite
+or the existing two-pass null sweep, with unchanged retirement fences.
+Pages remain until heap destruction; full occupancy adds directory overhead.
+No quality setting, game launch, or player executable replacement is part of
+this source integration. No frame-time, physical-memory or crash-cure claim
+follows from these code changes alone.
+
+Offline gates: locked workspace tests passed (GPU 1,073, HLE 254, shader
+448, formats 72, loader 56, and the remaining suites); diagnostics GPU
+1,172 passed, zero failures. Both workspace Clippy modes with warnings
+denied, asset policy (608 files), and diff whitespace checks passed.
+Test logs are outside the repository in `issues/larpcity-ports-20261207`
+under the local data directory. The original player and isolated crash-fix
+PGO executable hashes were preserved.
+
+Follow-up descriptor validation (2026-12-07): the D3D12 kept-store test
+exercised dense and sparse backing, each with mutex and atomic-pin slots,
+on the host device. It checks actual slot guards, identical-resource
+replacement, bake publication after missing ownership, concurrent pin/write,
+independent neighboring slots, dynamic slot return without dropping the
+resource, two observations before null sweep and subsequent slot reuse.
+For the synthetic heap (128 title slots plus 262,144 dynamic slots), the
+mutex store allocated 4,196,352 bytes dense versus 100,400 bytes sparse
+after touching two pages; the atomic store allocated 2,098,176 versus
+99,376 bytes. These are backing-array sizes, excluding allocator overhead,
+other heap metadata, GPU descriptors and process residency. They are not
+a game memory saving; touched pages persist for the heap's lifetime.
+The diagnostics GPU suite passed 1,174 tests (57 ignored, no failures),
+including the lazy-page, kept-store, fixed-state, depth-bounds and texture
+scratch tests. The locked workspace passed again (GPU 1,075, shader 448,
+HLE 254, launcher 41, and all remaining suites); both Clippy modes with
+warnings denied, asset policy (609 files) and diff checks passed. Logs:
+`issues/larpcity-sparse-kept-20261207` under the local data directory.
+The player and both external PGO executable hashes were unchanged. No
+gameplay or release build was performed in this follow-up.

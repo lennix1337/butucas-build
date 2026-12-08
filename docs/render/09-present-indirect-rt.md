@@ -184,6 +184,11 @@ Key structures:
   `tag_planes` only looks (`contains`).
 - Streamline copies depth and motion in the list that tags them ("valid now"), so what the title does with them next
   does not matter.
+- The optional separate HUDless and UI tags must both match the back-buffer
+  dimensions (DLSS-G programming guide, section 5.1). If either needs scaling,
+  both tags are cleared: an extent crops rather than scales. The actual
+  compositor is unchanged; generated frames may interpolate the interface
+  until a correctly scaled, fence-owned pair can be supplied.
 - A frame is named by the presents asked for before the title recorded its upscale, plus one (`fg::presents_so_far` =
   `queue::presents_asked`). The present's `Shown.frame` is the same counter (`FRAMES.fetch_add(1) + 1` in
   `queue::present`).
@@ -446,6 +451,7 @@ Argument clamp:
 | `VICTORY_INDIRECT_MERGE` | not set | join adjacent one-record executions into one (the counters run with it off) | once |
 | `VICTORY_INDIRECT_WIDE` | not set | on by default; 0 keeps 65,535 groups in x. Only an AMD card gets 2^20 | at pipeline make |
 | `VICTORY_INDIRECT_REST` | not set | 1: a record that does not fit takes the rest of the budget | at pipeline make |
+| `VICTORY_INDIRECT_ALL_FIT` | not set (off) | pre-sum a group's work with sticky saturation and skip the second lane-order walk only if its whole charge fits; original refusal order otherwise | once, at pipeline make |
 | `VICTORY_INDIRECT_CARD_BUDGET` | not set | 0: the budget lives in mapped memory | once |
 | `VICTORY_BARRIER_PRECISE` | not set | a clamp right after a clamp leaves its wait out | see `list::enhanced::precise` |
 | `VICTORY_INDIRECT_TRACE` (+ `_FILTER`, `_FRAMES`, `_SAMPLES`, `_PER_FRAME`, `_RECORDS`) | not set | diagnostics: snapshots of arguments at consumption, armed by a file `go` in the folder | once |
@@ -676,3 +682,27 @@ All on the RTX 4070 SUPER box. A run name is the one findings.md gives.
 - `fg::present_end` sleeps for Reflex with the `Control` lock held, on the thread that presented (inferred:
   `victory-submit` when the line is on).
 - On a card that is not AMD the title's tile lists above 65,535 groups lose their tail (`indirect.rs::widest`).
+
+## Long-session recovery (2026-12-07)
+
+Streamline result 39 is a budget warning after a recorded evaluation, not a
+failed recording. `streamline.rs::record` now recognizes it as success and
+leaves the SDK warning intact. A shared indirect-budget allocation failure is
+remembered for one list recording; `host/budget_retry.rs` allows another try
+after reset, while retaining a successful allocation for the list's lifetime.
+Neither correction changes the ordering of submissions or resolves the FG
+out-of-order and mutex warnings.
+
+The follow-up preserves assigned pending presents in the bounded Reflex
+frame table ahead of abandoned unassigned simulations. The regression case
+otherwise loses an older association and presents a newer index first.
+This is a local ordering defect, not proof of the cause of the historical
+SDK skips. `VICTORY_FG_PRESENT_TRACE=1` (off, read once) annotates the two
+skip messages with latest marker and host Present observations; it does not
+identify the SDK's internal frame, add locks, or change pacing.
+
+With `VICTORY_RESIDENCY_PRIORITY=1` (default off), newly created committed
+HUDless FG copies receive a HIGH WDDM residency hint. SDK-owned allocations
+and synthetic check textures are not tagged by this path. This changes no
+copy, fence, or tag lifetime and does not guarantee that a resource stays
+resident.

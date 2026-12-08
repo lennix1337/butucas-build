@@ -72,12 +72,13 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        patched += patch(code, start, thunks);
+        let patched_here = patch(code, start, thunks);
         // SAFETY: restoring the protection we changed; flushing our own code.
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), start as _, len);
         }
+        patched += patched_here?;
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
@@ -86,8 +87,9 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
-/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
-fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
+/// `call thunks[r]; nop4`. Refuse an unreachable thunk before changing its
+/// call site. Earlier sites remain patched; redirect fails before title entry.
+fn patch(code: &mut [u8], at: usize, thunks: usize) -> Result<usize> {
     let mut count = 0;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
@@ -104,9 +106,12 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             && c[4..] == [0x25, 0x58, 0, 0, 0]
             && reg != 4
         {
-            let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
+            let target = thunks.checked_add(reg * THUNK_SIZE).ok_or_else(|| anyhow::anyhow!("TLS thunk address overflow"))?;
+            let next = at.checked_add(i + 5).ok_or_else(|| anyhow::anyhow!("TLS call address overflow"))?;
+            let rel = i32::try_from(target as i128 - next as i128)
+                .map_err(|_| anyhow::anyhow!("TLS thunk out of rel32 reach"))?;
             code[i] = 0xE8;
-            code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+            code[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
             code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
             count += 1;
             i += LOAD_LEN;
@@ -114,7 +119,7 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             i += 1;
         }
     }
-    count
+    Ok(count)
 }
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
@@ -224,7 +229,7 @@ mod tests {
             // SAFETY: the page is ours and writable.
             let bytes = unsafe { std::slice::from_raw_parts_mut(page, code.len()) };
             bytes.copy_from_slice(&code);
-            assert_eq!(patch(bytes, page as usize, thunks), 1);
+            assert_eq!(patch(bytes, page as usize, thunks).unwrap(), 1);
             let mut old = 0;
             // SAFETY: our page, made executable to run the patched code.
             unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
@@ -233,6 +238,24 @@ mod tests {
             assert_eq!(f(), tls_array() + 3 * 8, "REX {rex:#x} ModRM {modrm:#x}");
             // SAFETY: our page again.
             unsafe { VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) };
+        }
+    }
+
+    #[test]
+    fn patch_rejects_out_of_reach_without_changing_site() {
+        let original = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0];
+        let at = 0x1_0000_0000usize;
+        for distance in [i32::MIN as i64 - 1, i32::MAX as i64 + 1] {
+            let mut code = original;
+            let target = (at as i64 + 5 + distance) as usize;
+            assert!(patch(&mut code, at, target).is_err());
+            assert_eq!(code, original);
+        }
+        for distance in [i32::MIN, i32::MAX] {
+            let mut code = original;
+            let target = (at as i64 + 5 + i64::from(distance)) as usize;
+            assert_eq!(patch(&mut code, at, target).unwrap(), 1);
+            assert_eq!(code[1..5], distance.to_le_bytes());
         }
     }
 }

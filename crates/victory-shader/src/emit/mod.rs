@@ -1346,6 +1346,17 @@ fn emit_forms(
     resource::with_proven(&res.proven, || emit_in_forms(c, native, p, st, io, res))
 }
 
+/// `VICTORY_WAVE_DEEP_REUSE=1`: keep the deep skip form (including refusal)
+/// for the last-resort retry of this same lowering. Off until corpus A/B.
+fn deep_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_DEEP_REUSE").is_some_and(|v| v == "1"))
+}
+
+fn deep_form<T>(cache: &mut Option<Option<T>>, make: impl FnOnce() -> Option<T>) -> &Option<T> {
+    cache.get_or_insert_with(make)
+}
+
 fn emit_in_forms_plain(
     c: &Container,
     native: &NativeProgram,
@@ -1475,6 +1486,10 @@ fn emit_in_forms_plain(
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
+        // Keep it only for a possible second attempt; tracing retains the
+        // original preparation and its diagnostics on both attempts.
+        let reuse_deep = deep_reuse() && !why && wide_last().is_some() && !wide_on;
+        let mut deep_cache = None;
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -1485,8 +1500,11 @@ fn emit_in_forms_plain(
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
-                if let Some((p, st, io, res)) = &deep {
+                let mut temporary = None;
+                let deep = deep_form(if reuse_deep { &mut deep_cache } else { &mut temporary }, || {
+                    if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None }
+                });
+                if let Some((p, st, io, res)) = deep {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
@@ -1563,7 +1581,10 @@ fn emit_in_forms_plain(
             && !wide_on
         {
             let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+            let mut temporary = None;
+            let deep = deep_form(if reuse_deep { &mut deep_cache } else { &mut temporary }, || {
+                if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None }
+            });
             let bases = [
                 deep.as_ref().map(|f| &f.0),
                 forms[1].1.as_ref().map(|f| &f.0),
@@ -1980,6 +2001,12 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
+    // A DXBC signature can pack several semantics into one register. Bound
+    // the element count by the actual part, not by the native register count.
+    count.checked_mul(32)
+        .and_then(|bytes| base.checked_add(bytes))
+        .filter(|&end| end <= part.len())
+        .ok_or(ShaderError::Malformed("signature elements out of bounds"))?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let at = base + 32 * i;
@@ -2079,6 +2106,88 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[test]
+    fn signature_checks_the_row_extent_before_allocating() {
+        let mut part = [0u8; 8];
+        for (count, base) in [(u32::MAX, 8u32), (1, 8), (1, u32::MAX)] {
+            part[..4].copy_from_slice(&count.to_le_bytes());
+            part[4..].copy_from_slice(&base.to_le_bytes());
+            assert!(matches!(super::signature(&part), Err(crate::ShaderError::Malformed("signature elements out of bounds"))));
+        }
+        // 33 distinct scalar semantics can fit in nine four-component registers.
+        let count = 33u32;
+        let name_at = 8 + 32 * count;
+        let mut part = vec![0; name_at as usize];
+        part[..4].copy_from_slice(&count.to_le_bytes());
+        part[4..8].copy_from_slice(&8u32.to_le_bytes());
+        for i in 0..count {
+            let at = 8 + 32 * i as usize;
+            part[at + 4..at + 8].copy_from_slice(&name_at.to_le_bytes());
+            part[at + 8..at + 12].copy_from_slice(&i.to_le_bytes());
+            part[at + 16..at + 20].copy_from_slice(&1u32.to_le_bytes());
+            part[at + 20..at + 24].copy_from_slice(&(i / 4).to_le_bytes());
+            part[at + 24] = 1 << (i % 4);
+        }
+        part.extend_from_slice(b"TEXCOORD\0");
+        let rows = super::signature(&part).unwrap();
+        assert_eq!(rows.len(), 33);
+        assert_eq!((rows[32].name.as_str(), rows[32].index, rows[32].row, rows[32].cols), ("TEXCOORD", 32, Some(8), 1));
+    }
+
+    #[test]
+    fn global_memory_writes_emit_uav_fence_at_console_barrier() {
+        use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+        use crate::{io, ir, resource, structure};
+        use super::lower::TEST_CONSOLE_BARRIER_MODE;
+        for (opcode, writes) in [(0x0cu32, false), (0x1c, true), (0x32, true)] {
+            // Load/store/atomic through a root-constant guest address, then
+            // wait for memory and execute the console's group barrier.
+            let operands = (125 << 16) | if writes { 2 << 8 } else { 3 << 24 };
+            let words = [0x7e00_0200u32, 0x7e02_0201, 0x7e04_0281,
+                0xdc00_8000 | opcode << 18, operands,
+                0xbf8c_0000, 0xbf8a_0000, 0xbf81_0000];
+            let native = NativeProgram {
+                stage: HwStage::Cs, wave64: false, vgprs: 32,
+                layout: vec![RootParam { root: RootType::Constants, table_offset_dwords: 0,
+                    sgprs: 2, base_register: 0, user_data: 0, slot: 0 }], used: vec![],
+                io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [1, 1, 1] }),
+                code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, false, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let container = crate::Container { digest: [0; 16], version: (1, 0), parts: vec![] };
+            TEST_CONSOLE_BARRIER_MODE.set(None);
+            let _shader = super::emit(&container, &native, &p, &st, &io, &res).unwrap();
+            let mode = TEST_CONSOLE_BARRIER_MODE.take().expect("console barrier emitted");
+            assert_eq!(mode & 2 != 0, writes, "opcode {opcode:#x}");
+            assert_ne!(mode & 8, 0, "LDS fence must remain");
+        }
+    }
+
+    #[test]
+    fn deep_skip_retry_reuses_even_a_refused_ir_form() {
+        // A program without a skip cannot produce a deep form. The second
+        // attempt must still see None, without rebuilding it.
+        let p = crate::ir::build(&0xbf81_0000u32.to_le_bytes(), true, 4).unwrap();
+        let mut cache = None;
+        assert!(super::deep_form(&mut cache, || crate::ir::without_skips(&p, true)).is_none());
+        assert!(super::deep_form(&mut cache, || panic!("refused form rebuilt")).is_none());
+        let mut fresh = None;
+        assert!(super::deep_form(&mut fresh, || crate::ir::without_skips(&p, true)).is_none());
+    }
+
+    #[test]
+    fn deep_skip_retry_keeps_the_same_successful_form() {
+        let mut cache = None;
+        let first = super::deep_form(&mut cache, || Some(vec![1u32, 2, 3])).as_ref().unwrap().as_ptr();
+        let second = super::deep_form(&mut cache, || panic!("successful form rebuilt")).as_ref().unwrap();
+        assert_eq!(second.as_ptr(), first);
+        let mut fresh = None;
+        assert_eq!(Some(second), super::deep_form(&mut fresh, || Some(vec![1u32, 2, 3])).as_ref());
+    }
 
     #[test]
     fn a_translation_names_its_shader_and_the_name_is_restored_after() {

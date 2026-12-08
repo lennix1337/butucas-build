@@ -406,7 +406,13 @@ With it off the code in `upload_from` (`on_demand`, `waiting`), `card_writes` an
    With ample room only 8,192 textures are looked at per second.
 5. The piece goes back via `reclaim`: rests 2.5 s or until buried. Empty blocks
    beyond `SPARES` (2, or 64 while the card is under its eviction line,
-   `pool::room`) are let go.
+   `pool::room`) are let go. At a known local or shared video-memory budget
+   limit, or critical host commit pressure, all empty blocks are released
+   and speculative ahead allocations stop. A demand allocation can still
+   reuse a retired piece before trimming. No retirement condition changes.
+   `VICTORY_POOL_MAPPED_PRESSURE_ZERO=1` additionally keeps no wholly empty
+   PC-mapped copy blocks during mild host pressure, both on allocation and
+   sweep. It does not change the staging pool's warm spare or GPU/BAR pools.
 
 ### 5.5 Texback (card writes, title reads)
 
@@ -439,6 +445,7 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
 | VICTORY_TEXTURE_LOOK_ONCE | 1 | a second blind look in a frame returns 0 | once, off unless 1 |
 | VICTORY_TEXTURE_COPY | not set (off) | read through the kernel's copy, not in place | once, off unless 1 |
 | VICTORY_TEXTURE_READ_AHEAD | 1 | two threads read pass-staged buffers before submission | once, off unless 1 |
+| VICTORY_TEXTURE_READ_CAP | 1 (code default off) | retain up to 2 MiB of small read scratch per thread; larger reads use a transient full-size buffer without displacing the small cache | toggled_off! |
 | VICTORY_TEXTURE_ONCE | not set (on) | a pass-staged buffer is filled without asking watch and guards | once, on unless 0 |
 | VICTORY_TEXTURE_SAME | not set (on) | `unchanged` look before uploading | once, on unless 0 |
 | VICTORY_TEXTURE_FAST_SAME | not set (on) | hash in place for `unchanged` / fingerprint | toggled! (live under AB) |
@@ -453,9 +460,12 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
 | VICTORY_TEXTURE_FIRST_UPLOAD | 1 | never-uploaded slots before re-looks while the card has room; rechecks first if full | asked_for! |
 | VICTORY_HELD_LEVELS | not set (on) | read and upload from the first level a view shows | once, on unless 0 (and tiles off) |
 | VICTORY_STAGING_NO_ZERO | 1 | pieces handed out without zero-fill when detiling covers them | once, off unless 1 |
+| VICTORY_TEXTURE_MACRO_WALK | not set (off) | thin non-XOR full-width macro blocks with proven four-row cache-line strips; original walk for other layouts, tails and edges | once, on only at 1 |
 | VICTORY_STAGING_APART | not set (on) | staging that stays with its texture in blocks of its own | toggled! |
 | VICTORY_STAGING_BLOCK_MB | not set (8) | staging block size, power of two 1..64 | once |
 | VICTORY_TEXTURE_POOL | not set (on) | pooled textures and staging; 0 = committed resources | toggled! |
+| VICTORY_MIPS_KEPT_CAP / VICTORY_KEPT_MIPS_MB | 1 / not set (code default off) | cap only idle mip entries at every keep; explicit MiB override or target/24 clamped to 128–512 MiB; zero override drains idle entries | once |
+| VICTORY_RESIDENCY_PRIORITY | not set (off) | WDDM eviction hints on committed textures and physical buffer heaps; sampled textures keep normal priority | once |
 | VICTORY_POOL_SMALL | not set (on) | 4 KiB placement of small textures | once; `ab::pick` |
 | VICTORY_RIPE_BLOCKS | not set (12) | blocks made ahead, capped by SPARES | once |
 | VICTORY_BLOCKS_AHEAD | 2 | worker keeps empty blocks (buffer pools; the texture pool only with WAIT_RESIDENT=2) | once |
@@ -486,6 +496,7 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
 | VICTORY_CONSOLE_FORMATS | not in the launcher; tudo sets 1; code default on | console-only formats in a wider stand-in | once, on unless 0 |
 | VICTORY_FIRST_SEND_AHEAD / _MB | 1 / 1024 | make the first send's upload memory ahead (title buffer sends, not textures) | once |
 | VICTORY_FORCE_PRESSURE | not set | ab builds: act as under pressure | asked_for! |
+| VICTORY_POOL_MAPPED_PRESSURE_ZERO | 1 (code default off) | release completely empty PC-mapped copy blocks during host pressure | asked_for! |
 | VICTORY_DSTORAGE_STAGING_MB / IO / PRIORITY / HALF / LOG / STATS / TRACE | not set | DirectStorage queue size, file reads, worker priority, logs (victory-hle) | once |
 | VICTORY_SECTION_MB | 16 | section border for in-place destination writes | once |
 
@@ -707,3 +718,23 @@ the defect and black skin at night both remain open for a real night-frame
 producer/descriptor trace. No shader, effect, barrier, sync or quality cut
 was made. `ResourceDesc::at_level` and `mips::shifted_layout` were not
 modified because a reachable 3D runtime misuse there was not demonstrated.
+
+## 12. Recovery after allocation and streaming failure (2026-12-07)
+
+`heaps.rs::take` can retry growth after a temporary out-of-memory result;
+existing free pieces are still available during the backoff. The zero-spare
+path of `pool/allocator.rs` chooses a usable retired block before trimming
+other spare blocks. Neither change makes an unfinished allocation reusable.
+Cancelled DirectStorage mip requests finish with failure outside the scheduler
+lock. `mips.rs` counts failed upload allocations, failed detiling and missing
+coverage separately, and keeps a previously complete published texture when
+its replacement is incomplete. This does not guarantee recovery of a first
+load or restore missing bytes under sustained memory exhaustion. See the
+long-session audit in `docs/findings.md`.
+
+The D3D12 resource description 1 ABI uses a 64-byte stride with the mip
+region at offset 52. Allocation queries walk this stride and resource
+creation reads the common fields without importing padding into descriptor
+keys. Console color format numbers remain distinct from host sampler-feedback
+semantics. The optional texture scratch cap limits retained vector capacity,
+not total process commit or GPU memory; repeated large reads may allocate again.

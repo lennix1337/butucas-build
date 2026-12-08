@@ -81,6 +81,9 @@ static const uint GROUPS = 1u << 20;
 // crosses the bus on a card of its own.
 groupshared uint costs[64];
 groupshared uint fits[64];
+#if ALL_FIT
+groupshared uint group_all_fit;
+#endif
 groupshared uint largest_asked;
 groupshared uint all_asked;
 // CENSUS (a diagnostics build with VICTORY_CLAMP_CENSUS=1): what each bound
@@ -202,24 +205,56 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Only the group's own records are walked (one, clamped alone).
         uint before;
         budget.InterlockedOr(0, 0, before);
+#if ALL_FIT
+        // The sum is bounded and sticky: 64 costs of 2^26 must not wrap.
+        // Keep the largest cost even after saturation for budget word 4.
+        uint total_cost = 0;
+        uint biggest = 0;
+        for (uint j = 0; j < n; j++) {
+            uint c = costs[j];
+            biggest = max(biggest, c);
+            if (total_cost <= BUDGET) {
+                total_cost = c > BUDGET - total_cost ? BUDGET + 1u : total_cost + c;
+            }
+        }
+        group_all_fit = total_cost == 0 ? 1u : 0u;
+#endif
         [allow_uav_condition]
         while (before < BUDGET) {
             uint next = before;
+#if ALL_FIT
+            bool all_fit = total_cost <= BUDGET - before;
+            if (all_fit) {
+                next += total_cost;
+            } else
+#endif
+            {
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
                 if (c > 0 && next < BUDGET) {
                     next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
                 }
             }
+            }
             if (next == before) break;
             uint prev;
             budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
+            if (prev == before) {
+#if ALL_FIT
+                // Only the winning CAS establishes that every lane fits.
+                group_all_fit = all_fit ? 1u : 0u;
+#endif
+                break;
+            }
             before = prev;
         }
         uint at = before;
         uint refused = 0;
+#if ALL_FIT
+        if (group_all_fit == 0u) {
+#else
         uint biggest = 0;
+#endif
         for (uint k = 0; k < n; k++) {
             uint c = costs[k];
             uint fit = 1;
@@ -227,10 +262,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
                 at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
                 refused += 1 - fit;
+#if !ALL_FIT
                 biggest = max(biggest, c);
+#endif
             }
             fits[k] = fit;
         }
+#if ALL_FIT
+        }
+#endif
         // Diagnostics: the records that run empty for want of budget, and
         // the largest cost there was (small ones are not told).
         uint told;
@@ -250,7 +290,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
+#if ALL_FIT
+    bool over = false;
+    if (group_all_fit == 0u) {
+        over = fits[gi] == 0;
+    }
+#else
     bool over = fits[gi] == 0;
+#endif
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -340,6 +387,14 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// `VICTORY_INDIRECT_ALL_FIT=1`: pre-sum each group's costs once and skip
+/// the lane-order walk when its CAS charges every record. Off by default;
+/// partial groups still use the original REST rule, and may cost more.
+fn all_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_ALL_FIT").is_some_and(|v| v == "1"))
+}
+
 /// Whether the clamps count what each of their bounds cuts
 /// (`VICTORY_CLAMP_CENSUS=1`, diagnostics builds only; off otherwise, read
 /// once). The counts are in the words 5 to 15 of each list's budget buffer:
@@ -415,7 +470,11 @@ pub(crate) fn census_line(frames: f64, refused: f64) {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n#define CENSUS {}\n{source}", widest(amd(device)), rest(), u32::from(census()));
+    make_configured(device, source, rest(), census(), all_fit())
+}
+
+fn make_configured(device: &ID3D12Device, source: &str, rest: u32, census: bool, all_fit: bool) -> windows::core::Result<Clamp> {
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n#define CENSUS {}\n#define ALL_FIT {}\n{source}", widest(amd(device)), rest, u32::from(census), u32::from(all_fit));
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -2822,6 +2881,117 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             )
         };
         Some((BUDGET_CAP - spent, out))
+    }
+
+    /// The same production shader, compiled explicitly in both REST modes
+    /// with and without the all-fit path. The GPU may choose either order
+    /// of the two groups; lane order within each group is not negotiable.
+    #[test]
+    fn hardware_all_fit_clamp_preserves_budget_and_census() {
+        let Some(mut gpu) = WarpHarness::on(false) else { return };
+        const CAP: u32 = 1 << 27;
+        const BIG: u32 = 1 << 26;
+        // Counts and instances, including an unfilled sentinel, a clipped
+        // instance count, exact budget fit, zero-cost lanes and partial fit.
+        let cases = [
+            (vec![(100, 1), (250, 1), (50, 1), (100, 1)], CAP - 300, 4, false),
+            (vec![(100, 1), (250, 1), (50, 1), (100, 1)], CAP - 500, 4, false),
+            (vec![(1 << 22, u32::MAX); 64], 0, 64, false),
+            (vec![(0, 7); 64], CAP, 64, false),
+            (vec![(3, 5); 128], CAP - 1920, 128, false),
+            (vec![(3, 5); 128], CAP - 60, 4, false),
+            ((0..128).map(|i| match i % 5 {
+                0 => (1 << 22, 16),
+                1 => (1 << 23, 1),
+                2 => (17, 1),
+                3 => (0, 9),
+                _ => (u32::MAX, 1),
+            }).collect(), CAP - BIG - 100, 70, false),
+            (vec![(1 << 22, u32::MAX); 64], 0, 64, true),
+        ];
+        for rest in [false, true] {
+            for (fast, census_on) in [(false, false), (true, false), (false, true), (true, true)] {
+                let clamp = make_configured(&gpu.device, SOURCE, u32::from(rest), census_on, fast).unwrap();
+                for (counts, initial, active, ahead) in &cases {
+                    let bytes = counts.len() * 24;
+                    let (src, src_ptr, _) = gpu.shared_buffer(bytes as u64);
+                    let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+                    let (count, count_ptr, _) = gpu.shared_buffer(4);
+                    let (read, read_ptr, _) = gpu.shared_buffer(bytes as u64);
+                    let dst = gpu.default_uav(bytes as u64);
+                    let input: Vec<[u32; 6]> = counts.iter().enumerate().map(|(i, &(x, y))| {
+                        [x, y, i as u32, 0x8000_0000, 9, 0xCAFE_0000 | i as u32]
+                    }).collect();
+                    let mut seed = [0u32; 16];
+                    seed[0] = *initial;
+                    seed[3] = 3;
+                    seed[4] = 1 << 22;
+                    // SAFETY: these are fresh mapped buffers of the stated sizes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), src_ptr, bytes);
+                        std::ptr::write_bytes(budget_ptr, 0, 256);
+                        std::ptr::copy_nonoverlapping(seed.as_ptr().cast::<u8>(), budget_ptr, 64);
+                        count_ptr.cast::<u32>().write(*active as u32);
+                    }
+                    assert!(record_clamp_as(&clamp, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu,
+                        (&src, 0), Some((&count, 0)), (1, 24, counts.len() as u32), *ahead));
+                    // SAFETY: the production clamp leaves dst in INDIRECT_ARGUMENT;
+                    // all buffers stay alive until the test fence completes.
+                    unsafe {
+                        gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        gpu.list.CopyBufferRegion(&read, 0, &dst, 0, (*active * 24) as u64);
+                    }
+                    gpu.submit_and_wait();
+                    // SAFETY: the GPU has completed; only active records were copied.
+                    let (actual, words) = unsafe {
+                        assert_eq!(std::slice::from_raw_parts(src_ptr.cast::<[u32; 6]>(), input.len()), input.as_slice());
+                        (std::slice::from_raw_parts(read_ptr.cast::<[u32; 6]>(), *active),
+                         std::slice::from_raw_parts(budget_ptr.cast::<u32>(), 16))
+                    };
+                    let matches_order = |reverse: bool| {
+                        let mut expected = input[..*active].to_vec();
+                        let mut expected_budget = seed;
+                        let groups = active.div_ceil(64);
+                        for group in 0..groups {
+                            let group = if reverse { groups - 1 - group } else { group };
+                            for rec in &mut expected[group * 64..((group + 1) * 64).min(*active)] {
+                                let (mut x, mut y) = (rec[0], rec[1]);
+                                if census_on && !*ahead {
+                                    expected_budget[5] += 1;
+                                    expected_budget[15] += u32::from(x == u32::MAX);
+                                    if x >= 1 << 23 {
+                                        expected_budget[6] += 1;
+                                    } else if y > BIG / x.max(1) {
+                                        expected_budget[7] += 1;
+                                    }
+                                }
+                                if (*ahead && (x > 1 << 24 || y > 1 << 24)) || x >= 1 << 23 {
+                                    x = 0;
+                                    y = 0;
+                                }
+                                y = y.min(BIG / x.max(1));
+                                let cost = x * y;
+                                if cost >= 1 << 22 {
+                                    expected_budget[4] = expected_budget[4].max(cost);
+                                }
+                                if cost > CAP - expected_budget[0] {
+                                    expected_budget[3] += 1;
+                                    if rest { expected_budget[0] = CAP; }
+                                    x = 0;
+                                    y = 0;
+                                } else {
+                                    expected_budget[0] += cost;
+                                }
+                                rec[0] = x;
+                                rec[1] = y;
+                            }
+                        }
+                        actual == expected.as_slice() && words == expected_budget.as_slice()
+                    };
+                    assert!(matches_order(false) || matches_order(true), "REST={rest} ALL_FIT={fast} CENSUS={census_on} active={active} initial={initial} ahead={ahead}: budget {words:?}");
+                }
+            }
+        }
     }
 
     /// The list's budget starts empty at each submission, wherever it

@@ -13,6 +13,8 @@ worktrees were removed, with what each tried and its verdict, are in
 
 ## Offline-only changes and candidates, 5/12 (no title run after these changes)
 
+- Follow-up 7/12 (no gameplay): `VICTORY_SEND_IDLE_TRIM`, `VICTORY_POOL_MAPPED_PRESSURE_ZERO`, and `VICTORY_KEPT_MOVE` are opt-in idle-storage and exact COM ownership cuts. See findings for capacity bounds and reallocation tradeoffs; no physical memory or frame-time saving measured. The staging warm spare, fences, and quality are unchanged.
+
 **Runner post-0918 bytecode leak fixed:** `python -I report.py` wrote untracked `scripts/capture/__pycache__/preset_audit.*.pyc`, temporarily failing the 604-file asset gate. Moved that specific bytecode intact into the private capture folder and changed four runner Python calls to `python -B -I`; added a regression of the real shell invocation. 19/19 capture tests, Bash syntax, policy and `git diff --check` pass. No second game session and no private bytecode added to Git.
 
 **Functional integration smoke 0918 (quick build 233867F6..., not an A/B performance verdict):** one exclusive PANEL Series X/1440p/DLSS Performance E/LOD0.3/FG2x/Reflex Boost world run, `GAME_MAX_S=170`, 4,539 median draws, 2,215 QPC base intervals, p50 27.1ms, p95 34.8ms, p99 38.7ms, 2,178 above 16.667ms. No crash/device loss/250ms freeze; existing Streamline out-of-order warnings remain, daylight screenshot alone cannot validate nighttime. Relative to 0305 p95 33.2ms, startup/memory/instrument changes prevent a matched A/B regression or gain claim. GPU/display busy remains unmeasured; 0MiB reclaim proven; 60 native FPS p95 target still IN_PROGRESS. Details in `docs/findings.md` and `docs/larp-parity-2026-12-05.md`.

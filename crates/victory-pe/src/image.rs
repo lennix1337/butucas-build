@@ -158,6 +158,16 @@ impl ImageInfo {
         // Validate section raw-data boundaries before accepting
         // the PE image.
         for section in &sections {
+            // The Windows loader maps the image, not our RVA-to-file reader.
+            // Require both the virtual extent and the raw extent to fit;
+            // raw padding within the image remains valid.
+            let mapped = section.virtual_size.max(section.file_size);
+            if section.rva.checked_add(mapped).is_none_or(|end| end > opt.size_of_image()) {
+                return Err(PeError::Malformed(format!(
+                    "section '{}' exceeds SizeOfImage",
+                    section.name
+                )));
+            }
             if section.file_size == 0 {
                 continue;
             }
@@ -539,6 +549,27 @@ mod tests {
         d.extend_from_slice(body);
         d.resize(0x400, 0);
         d
+    }
+
+    #[test]
+    fn section_mapped_extent_must_fit_image() {
+        let opt = 0x58;
+        let sec = opt + 240;
+        for (rva, virtual_size, valid) in [
+            (0x1000u32, 0x1000u32, true),
+            (0x1000, 0x1001, false),
+            (0x1e00, 0, true),
+            (0x1e01, 0, false),
+            (u32::MAX - 15, 32, false),
+            (0x1e00, 1, true), // raw padding fits inside the image
+            (0x1fff, 1, false), // raw extent would exceed the image
+        ] {
+            let mut data = synthetic_image(&[0; 0x200]);
+            data[opt + 112..opt + 120].fill(0);
+            data[sec + 8..sec + 12].copy_from_slice(&virtual_size.to_le_bytes());
+            data[sec + 12..sec + 16].copy_from_slice(&rva.to_le_bytes());
+            assert_eq!(ImageInfo::parse(&data).is_ok(), valid, "rva={rva:#x}, size={virtual_size:#x}");
+        }
     }
 
     #[test]

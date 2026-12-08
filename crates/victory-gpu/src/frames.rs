@@ -98,6 +98,19 @@ fn switches_once() {
             "VICTORY_FORCE_ANISO",
             "VICTORY_PRESENT_DEADLINE",
             "VICTORY_FENCE_PARK",
+            "VICTORY_FIXED_STATE_DEDUPE",
+            "VICTORY_TEXTURE_READ_CAP",
+            "VICTORY_HEAP_KEEP_SPARSE",
+            "VICTORY_SEND_IDLE_TRIM",
+            "VICTORY_POOL_MAPPED_PRESSURE_ZERO",
+            "VICTORY_KEPT_MOVE",
+            "VICTORY_SNAPSHOT_PRESSURE_CAP",
+            "VICTORY_MIPS_KEPT_CAP",
+            "VICTORY_KEPT_MIPS_MB",
+            "VICTORY_JOIN_RANGES_IN_PLACE",
+            "VICTORY_MEMORY_FAULT_SCRATCH",
+            "VICTORY_VIEW_HASH_INDEX",
+            "VICTORY_VIEW_SHAPE_COMPACT",
         ];
         let set: Vec<String> = names
             .iter()

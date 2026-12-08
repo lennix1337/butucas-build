@@ -455,6 +455,19 @@ fn big_blocks() -> String {
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
 
+/// Remove the old address while the allocator still owns it. After a moving
+/// realloc returns, another thread may already have recorded a block there.
+fn realloc_big(at: *mut u8, old_size: usize, size: usize, realloc: impl FnOnce() -> *mut u8) -> *mut u8 {
+    big(at, old_size, false);
+    let moved = realloc();
+    if moved.is_null() {
+        big(at, old_size, true);
+    } else {
+        big(moved, size, true);
+    }
+    moved
+}
+
 // SAFETY: every call goes to the system's allocator unchanged; only
 // counters are kept beside it.
 unsafe impl std::alloc::GlobalAlloc for Counting {
@@ -486,13 +499,13 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let moved = realloc_big(at, layout.size(), size, || {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { std::alloc::System.realloc(at, layout, size) }
+        });
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
-            big(at, layout.size(), false);
-            big(moved, size, true);
         }
         moved
     }
@@ -525,6 +538,32 @@ mod command_tests {
 mod own_tests {
     use super::{block_class, owned};
     use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn realloc_big_preserves_reused_address_and_failed_allocation() {
+        use super::{BIG, BIG_AT, BIG_BYTES, big, realloc_big};
+        // Unique live stack addresses stand in for allocator addresses. They
+        // are never passed to an allocator or dereferenced by the tracker.
+        let mut tokens = [0u8; 2];
+        let old = &mut tokens[0] as *mut u8;
+        let new = &mut tokens[1] as *mut u8;
+        let listed = |at: *mut u8, size: usize| BIG_AT.iter().zip(&BIG_BYTES)
+            .any(|(p, b)| p.load(Relaxed) == at as usize && b.load(Relaxed) == size as u64);
+        big(old, BIG, true);
+        let failed = realloc_big(old, BIG, BIG * 2, std::ptr::null_mut);
+        assert!(failed.is_null());
+        assert!(listed(old, BIG));
+        let moved = realloc_big(old, BIG, BIG * 2, || {
+            assert!(!listed(old, BIG));
+            big(old, BIG * 3, true);
+            new
+        });
+        assert_eq!(moved, new);
+        assert!(listed(old, BIG * 3));
+        assert!(listed(new, BIG * 2));
+        big(old, BIG * 3, false);
+        big(new, BIG * 2, false);
+    }
 
     #[test]
     fn blocks_count_in_their_size_class() {

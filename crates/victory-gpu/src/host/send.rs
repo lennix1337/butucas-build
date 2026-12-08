@@ -153,6 +153,8 @@ pub(super) struct Memory {
     /// keeps it outside [`kept`] until the load is over or memory is pressured,
     /// so the first world send usually finds it despite later large sends.
     ahead: bool,
+    /// Set on return to the spare pool, never while a submission owns it.
+    idle_since: Option<std::time::Instant>,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -188,12 +190,12 @@ fn kept() -> u64 {
 /// the stats line before: [0] first-send memory not made ahead
 /// (`VICTORY_FIRST_SEND_LEAN`), [1] spare memory let go over the lean cap,
 /// [2] memory made new for a submission (every spare was too small), [3] spare
-/// held after the last give-back. Free RAM is the cause (findings, claude/ram-32).
+/// held now. Free RAM is the cause (findings, claude/ram-32).
 pub(super) static LEAN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The "send memory" stats line when a lean switch is on.
 pub(super) fn lean_line(frames: f64) -> Option<String> {
-    if first_send_lean().is_none() && std::env::var_os("VICTORY_SEND_KEEP_MB").is_none() && !crate::memcensus::on() {
+    if first_send_lean().is_none() && std::env::var_os("VICTORY_SEND_KEEP_MB").is_none() && !idle_trim_on() && !crate::memcensus::on() {
         return None;
     }
     let r = |i: usize| LEAN[i].swap(0, Ordering::Relaxed) as f64;
@@ -242,7 +244,9 @@ fn memory(host: &Host, size: u64) -> Option<(Memory, bool)> {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            let m = spare.swap_remove(i);
+            let mut m = spare.swap_remove(i);
+            m.idle_since = None;
+            LEAN[3].fetch_sub(m.size, Ordering::Relaxed);
             in_flight(m.size as i64);
             return Some((m, false));
         }
@@ -260,7 +264,7 @@ fn memory(host: &Host, size: u64) -> Option<(Memory, bool)> {
 /// what is retained).
 static FLY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 fn in_flight(delta: i64) {
-    // Saturating: memory made ahead is given back without having been taken.
+    // Saturating: keep the diagnostic count bounded even on an error path.
     let now = FLY[0]
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| Some(held.saturating_add_signed(delta)))
         .map_or(0, |before| before.saturating_add_signed(delta));
@@ -280,6 +284,7 @@ fn make(host: &Host, size: u64) -> Option<Memory> {
         data: data as usize,
         size,
         ahead: false,
+        idle_since: None,
     })
 }
 
@@ -380,7 +385,7 @@ pub(crate) fn ahead() {
                 ms = began.elapsed().as_millis() as u64,
                 "first send ahead (VICTORY_FIRST_SEND_AHEAD): memory made and touched, kept for the first send of the world"
             );
-            give_back(memory);
+            return_to_spares(memory);
         });
         if made.is_err() {
             tracing::warn!(id = "E-GPU-SEND-AHEAD-THREAD", "the first send ahead thread could not be started (VICTORY_FIRST_SEND_AHEAD)");
@@ -410,12 +415,53 @@ fn trim_spare<T>(spare: &mut Vec<T>, limit: u64, state: impl Fn(&T) -> (u64, boo
     gone
 }
 
+/// `VICTORY_SEND_IDLE_TRIM=1`: under host pressure, reclaim send buffers
+/// that were not taken for at least five seconds. Keep recent spares for
+/// ordinary submissions; never inspect or release in-flight memory.
+fn idle_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_IDLE_TRIM").is_some_and(|v| v == "1"))
+}
+
+const SEND_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn expired_spares<T>(spare: &mut Vec<T>, now: std::time::Instant, since: impl Fn(&T) -> Option<std::time::Instant>) -> Vec<T> {
+    spare.extract_if(.., |m| since(m).is_some_and(|at| now.saturating_duration_since(at) >= SEND_IDLE)).collect()
+}
+
+/// The pressure sweep can run without another send having finished. Take
+/// only idle buffers out of the same pool that `memory` takes them from.
+pub(super) fn trim_idle() {
+    if !idle_trim_on() || !crate::residency::pressured() {
+        return;
+    }
+    let Ok(mut spare) = SPARE.try_lock() else { return };
+    let gone = expired_spares(&mut spare, std::time::Instant::now(), |m| m.idle_since);
+    if gone.is_empty() {
+        return;
+    }
+    let held = spare.iter().map(|m| m.size).sum::<u64>();
+    LEAN[3].store(held, Ordering::Relaxed);
+    drop(spare);
+    let bytes = gone.iter().map(|m| m.size).sum::<u64>();
+    tracing::info!(released_mib = bytes >> 20, spare_mib = held >> 20, "idle send buffers let go under host pressure (VICTORY_SEND_IDLE_TRIM)");
+    drop_spares(gone);
+}
+
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
     in_flight(-(memory.size as i64));
+    return_to_spares(memory);
+}
+
+/// The prewarm worker also returns an upload here, without an in-flight count.
+fn return_to_spares(mut memory: Memory) {
     let over = LAST_LARGE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() > LOAD_OVER);
     let pressure = crate::residency::pressured();
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle_trim_on() {
+        memory.idle_since = Some(std::time::Instant::now());
+    }
     spare.push(memory);
     if over || pressure {
         // these uploads are idle: their submissions have finished. under
@@ -430,6 +476,10 @@ pub(super) fn give_back(memory: Memory) {
     }
     LEAN[3].store(spare.iter().map(|m| m.size).sum(), Ordering::Relaxed);
     drop(spare);
+    drop_spares(gone);
+}
+
+fn drop_spares(gone: Vec<Memory>) {
     // (Letting go of a block this large takes the kernel long, and this is
     // the landing thread.)
     if gone.iter().any(|m| m.size > LARGE) {
@@ -803,7 +853,26 @@ unsafe fn record<'a>(
 
 #[cfg(test)]
 mod spare_tests {
-    use super::{memory_size, trim_spare};
+    use super::{expired_spares, memory_size, trim_spare};
+
+    #[test]
+    fn pressure_reclaims_only_expired_returned_sends() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut spare = vec![(256, Some(start)), (32, Some(start + second * 4)), (16, Some(start + second)), (8, None)];
+        // A buffer taken by a submission is not in the spare list. A
+        // recently returned one receives a new idle timestamp.
+        let mut in_flight = spare.remove(2);
+        let gone = expired_spares(&mut spare, start + second * 5, |m| m.1);
+        assert_eq!(gone, vec![(256, Some(start))]);
+        assert_eq!(spare, vec![(32, Some(start + second * 4)), (8, None)]);
+        in_flight.1 = Some(start + second * 5);
+        spare.push(in_flight);
+        assert!(expired_spares(&mut spare, start + second * 8, |m| m.1).is_empty());
+        assert_eq!(expired_spares(&mut spare, start + second * 9, |m| m.1), vec![(32, Some(start + second * 4))]);
+        assert_eq!(spare, vec![(8, None), (16, Some(start + second * 5))]);
+    }
 
     #[test]
     fn send_capacity_changes_only_above_the_spare_cap() {

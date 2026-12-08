@@ -241,7 +241,14 @@ impl<B: Clone> Pool<B> {
         if len == 0 || len > ripe.most(self.size) {
             return None;
         }
-        self.reclaim(now, buried, spare_limit, false);
+        // At a zero spare budget, retire before choosing a range but trim
+        // after the cut: a live request can use an already committed block
+        // instead of dropping it and asking the driver for another one.
+        if spare_limit == 0 {
+            self.retire_with_policy(now, buried, false, fence_strict(), ready_scan(), false);
+        } else {
+            self.reclaim(now, buried, spare_limit, false);
+        }
         // The ripe block whose smallest range that fits is smallest, the
         // fullest of those: textures fill the holes and the fullest blocks,
         // and the emptiest ones may empty and go.
@@ -266,6 +273,9 @@ impl<B: Clone> Pool<B> {
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
+        if spare_limit == 0 {
+            self.trim_empty(0, true);
+        }
         // A failed 64 MiB block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
         let (i, start) = match found {
@@ -284,6 +294,7 @@ impl<B: Clone> Pool<B> {
             }
             let empty = self.empty_blocks();
             if grow
+                && spare_limit != 0
                 && !self.ahead_apart
                 && empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
@@ -319,6 +330,18 @@ impl<B: Clone> Pool<B> {
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size), held: 0, used_to: 0, made, since });
         i
+    }
+
+    /// A speculative block was made outside the pool lock. Recheck the
+    /// current target before publishing it: pressure or another allocator
+    /// may have satisfied the target meanwhile. Return unused memory so the
+    /// caller can release it outside the lock.
+    pub(super) fn add_ahead(&mut self, memory: B, made: u64, since: u64, target: usize) -> Option<B> {
+        if self.empty_blocks() >= target {
+            return Some(memory);
+        }
+        self.add(memory, made, since);
+        None
     }
 
     pub(super) fn give(&mut self, piece: Piece, now: u64, after: u64) {
@@ -369,6 +392,11 @@ impl<B: Clone> Pool<B> {
 
     #[allow(clippy::too_many_arguments)]
     fn reclaim_with_policy(&mut self, now: u64, buried: u64, limit: usize, sweep: bool, strict: bool, scan: bool, fenced: bool) {
+        let any = self.retire_with_policy(now, buried, sweep, strict, scan, fenced);
+        self.trim_empty(limit, sweep || any);
+    }
+
+    fn retire_with_policy(&mut self, now: u64, buried: u64, sweep: bool, strict: bool, scan: bool, fenced: bool) -> bool {
         // Out-of-order reclamation never uses the old time-only fallback for
         // placed resources. `ONLY_REST` staging pieces still use their timer.
         let strict = strict || scan;
@@ -417,10 +445,14 @@ impl<B: Clone> Pool<B> {
                 false
             });
         }
+        any
+    }
+
+    fn trim_empty(&mut self, limit: usize, trim: bool) {
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
-        if sweep || any || most < previous {
+        if trim || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(self.size)) {
@@ -741,6 +773,73 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, 0, SPARE, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn zero_spare_budget_reuses_retired_block_before_trimming() {
+        let mut pool = Pool::new(STAGING_KEPT);
+        let a = pool.take(BLOCK / 2, 512, 0, 0, SPARE, || Some(1)).unwrap();
+        let b = pool.take(BLOCK / 2, 512, 0, 0, SPARE, || None).unwrap();
+        pool.give(a.piece, 0, ONLY_REST);
+        pool.give(b.piece, 0, ONLY_REST);
+        let never_grow = || panic!("a free range must not require a new block");
+        assert!(pool.take_ripe(BLOCK / 2, 512, REST - 1, 0, 0, Ripe::ALL, false, never_grow).is_none());
+        assert_eq!(pool.blocks(), 1, "resting block must remain alive");
+        pool.add(2, 0, 0);
+        let reused = pool.take(BLOCK / 2, 512, REST, 0, 0, never_grow).unwrap();
+        assert_eq!(reused.memory, 1);
+        assert!(reused.again);
+        assert_eq!(pool.blocks(), 1, "other empty blocks must still be trimmed");
+        pool.give(reused.piece, REST, ONLY_REST);
+        pool.reclaim(2 * REST, 0, 0, true);
+        assert_eq!(pool.blocks(), 0, "the idle sweep still keeps zero spares");
+    }
+
+    #[test]
+    fn zero_spares_preserves_ripe_large_allocations_without_prefetch() {
+        let mut pool = Pool::new(SPARE);
+        let ripe = Ripe { started: 1, finished: 0, ahead: 2 };
+        let calls = std::cell::Cell::new(0);
+        let make = || {
+            calls.set(calls.get() + 1);
+            Some(calls.get())
+        };
+        // A required allocation larger than half a block still succeeds,
+        // but its normal ahead allocation must not run under pressure.
+        let live = pool.take_ripe(BLOCK, 1, 0, 0, 0, ripe, true, make).unwrap();
+        assert_eq!((live.piece.len, calls.get(), pool.blocks()), (BLOCK, 1, 1));
+        assert!(live.unripe);
+        // Once budget returns, the same production path replenishes spares.
+        let _ = pool.take_ripe(BLOCK, 1, 1, 1, SPARE, ripe, true, make).unwrap();
+        assert_eq!((calls.get(), pool.blocks()), (3, 3));
+    }
+
+    #[test]
+    fn completed_ahead_creation_obeys_current_target_without_touching_live_blocks() {
+        let mut pool = Pool::new(SPARE);
+        let live = pool.take(BLOCK / 2, 1, 0, 0, SPARE, || Some(1)).unwrap();
+        assert_eq!(pool.add_ahead(2, 1, 1, 0), Some(2));
+        assert_eq!(pool.blocks(), 1);
+        assert_eq!(pool.held(live.piece.block), BLOCK / 2);
+        assert_eq!(pool.add_ahead(3, 1, 2, 1), None);
+        assert_eq!(pool.add_ahead(4, 1, 3, 1), Some(4));
+        assert_eq!(pool.empty_blocks(), 1);
+        assert_eq!(pool.blocks(), 2);
+    }
+
+    #[test]
+    fn zero_spare_budget_keeps_unburied_ranges_out_of_the_cut() {
+        let mut pool = Pool::new(SPARE);
+        let a = pool.take(BLOCK / 2, 512, 0, 0, SPARE, || Some(1)).unwrap();
+        let b = pool.take(BLOCK / 2, 512, 0, 0, SPARE, || None).unwrap();
+        pool.give(a.piece, 0, 10);
+        pool.give(b.piece, 0, 10);
+        let never_grow = || panic!("unexpected block creation");
+        assert!(pool.take_ripe(BLOCK / 2, 512, 1, 9, 0, Ripe::ALL, false, never_grow).is_none());
+        assert_eq!(pool.blocks(), 1);
+        let reused = pool.take(BLOCK / 2, 512, 1, 10, 0, never_grow).unwrap();
+        assert_eq!(reused.memory, 1);
+        assert!(reused.again);
     }
 
     #[test]

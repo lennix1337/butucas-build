@@ -418,6 +418,24 @@ pub fn on_placed(sink: fn(&[(usize, usize)])) {
     PLACED_SINK.store(sink as usize, std::sync::atomic::Ordering::Release);
 }
 
+// Small placements need no heap allocation on the title's streaming thread.
+// Preserve the order and all nonempty ranges, including larger placements.
+fn with_placement_chunks(chunks: impl Iterator<Item = (usize, usize)>, sink: impl FnOnce(&[(usize, usize)])) {
+    let mut chunks = chunks.filter(|&(at, len)| at != 0 && len != 0);
+    let mut inline = [(0, 0); 16];
+    let mut count = 0;
+    for chunk in chunks.by_ref().take(inline.len()) {
+        inline[count] = chunk;
+        count += 1;
+    }
+    if let Some(extra) = chunks.next() {
+        let heap: Vec<_> = inline.into_iter().chain(std::iter::once(extra)).chain(chunks).collect();
+        sink(&heap);
+    } else {
+        sink(&inline[..count]);
+    }
+}
+
 /// In place of the title's write-back of a placed resource's chunks (a console cache operation, nothing on
 /// this host): the physical chunks are final, and the sink hears of them. Runs on the title's streaming threads.
 extern "system" fn chunks_placed(map: *const u8) {
@@ -431,10 +449,10 @@ extern "system" fn chunks_placed(map: *const u8) {
     let sink = PLACED_SINK.load(Ordering::Acquire);
     if sink != 0 {
         // SAFETY: the map the title passed.
-        let chunks: Vec<(usize, usize)> = unsafe { physical_chunks(map) }.filter(|&(at, len)| at != 0 && len != 0).collect();
+        let chunks = unsafe { physical_chunks(map) };
         // SAFETY: a `fn(&[(usize, usize)])` stored by `on_placed`.
         let sink: fn(&[(usize, usize)]) = unsafe { std::mem::transmute::<usize, fn(&[(usize, usize)])>(sink) };
-        sink(&chunks);
+        with_placement_chunks(chunks, sink);
     }
 }
 
@@ -597,6 +615,20 @@ unsafe fn apply(base: usize, p: &Patch) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_chunks_preserve_nonempty_ranges_at_inline_boundary() {
+        for count in [0, 1, 15, 16, 17, 255] {
+            let expected: Vec<_> = (1..=count).map(|at| (at, at * 4096)).collect();
+            let input = expected.iter().flat_map(|&chunk| [(0, 4096), chunk, (4096, 0)]);
+            let mut calls = 0;
+            with_placement_chunks(input, |chunks| {
+                calls += 1;
+                assert_eq!(chunks, expected.as_slice());
+            });
+            assert_eq!(calls, 1);
+        }
+    }
 
     #[test]
     fn scales_outside_the_floor_are_refused() {

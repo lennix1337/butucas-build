@@ -72,6 +72,7 @@ Who waits for whom:
 - Sampler heap: `count` title slots plus a tail of `VICTORY_SAMPLER_TAIL` slots for tables of static samplers (`sampler_tail`). `dynamic` stays 0.
 - `made`: per slot the record key (generation in the high word, entry in the low) the slot was made from. `quick` is an atomic copy of it for a lock-free "already made" test (`VICTORY_QUICK_MIRROR`).
 - `kept` / `kept_free`: the host resource each slot shows. Held while the slot shows it, because shaders index the heap directly and a freed resource read there is a GPU page fault.
+  With `VICTORY_HEAP_KEEP_SPARSE=1`, stable 64-slot pages are allocated lazily on a nonempty write or explicit guard. Missing-page reads, clears, sweep and prefetch do not allocate. The existing mutex/atomic-pin and retirement protocols are unchanged; returning a dynamic slot still retains its resource until rewrite or the two-pass null sweep. Pages never shrink until heap destruction. Backing storage is the page directory plus actual allocated slot pages, not GPU descriptor memory; at full occupancy it is larger than dense storage.
 - `copied` (PC memory, `count × step` bytes, made on first use): the records as the last round saw them, to find the changed ones (`Copied::changes`, `changes_in_place`). Inferred size: 32 bytes × title slots, tens of MB.
 - `tabled` (atomic per slot, frame stamps): a draw read this slot through a table in that frame. `waiting`: new records that wait COPIED_GRACE = 4 frames for a draw. `textures`, `buffers`, `placed`: the queue and sets for texture and buffer slots that shaders may pick by index (part 07).
 - `strides`: an upload buffer with the bytes per element of each buffer view, for shaders that pick buffers by a computed index.
@@ -193,6 +194,10 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 | VICTORY_QUEUE_DEFER / _MARKS / _HOST_TEXTURES | not set (off, on, on) | texture queue lock and marks (part 07) | asked_for / once |
 | VICTORY_TABLED_TEXTURES / _TABLED_REREAD | not set (on / off) | slots read through tables leave the queue | once |
 | VICTORY_HEAP_KEEP_FREE | not set (off) | atomic per slot for kept resources; cannot flip live | asked_for, at heap creation |
+| VICTORY_HEAP_KEEP_SPARSE | 1 (code default off) | lazy stable pages for either kept-resource store; cannot flip live | asked_for, at heap creation |
+| VICTORY_KEPT_MOVE | 1 (code default off) | transfer an already-owned COM resource into a changed slot, avoiding the redundant clone and release; same identity, locks and retirement | asked_for! |
+| VICTORY_VIEW_HASH_INDEX | 1 (code default off) | hash to canonical view IDs, compare full keys on hits and collisions, unchanged generations and retirement | at registry creation |
+| VICTORY_VIEW_SHAPE_COMPACT | 1 (code default off) | lossless 52-byte inline shape backing and exact hash index; saturated dictionaries keep a full shape at the same inline ID | at registry creation |
 | VICTORY_LIST_HOLDS | 1 | the list holds each resource once, slots own nothing | toggled_off |
 | VICTORY_LIST_VIEWS | not set (on) | per-thread staging of descriptors | toggled |
 | VICTORY_VIEWS_PERSIST, VICTORY_TABLES_FAST | not set (off) | staging entries outlive their recording | toggled_off |

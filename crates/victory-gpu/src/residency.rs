@@ -1,6 +1,8 @@
 ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const MIB: u64 = 1 << 20;
@@ -8,11 +10,100 @@ const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// WDDM eviction hints for allocations with their own physical storage.
+/// Sampled textures retain NORMAL. Never use MAXIMUM (not guaranteed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Priority {
+    Critical,
+    Elevated,
+    Low,
+}
+
+impl Priority {
+    const fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
+        match self {
+            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
+            Self::Elevated => D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32),
+            Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+        }
+    }
+}
+
+fn priority_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// `VICTORY_RESIDENCY_PRIORITY=1` opts into creation-time WDDM hints.
+/// Default off; read once, since disabling cannot undo existing hints.
+fn priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = priority_requested(std::env::var_os("VICTORY_RESIDENCY_PRIORITY").as_deref());
+        if on {
+            tracing::info!("tiered WDDM residency priorities enabled (VICTORY_RESIDENCY_PRIORITY)");
+        }
+        on
+    })
+}
+
+pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
+    if flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) as u32 != 0 {
+        Some(Priority::Critical)
+    } else if flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32 != 0 {
+        Some(Priority::Elevated)
+    } else {
+        None
+    }
+}
+
+/// A physical buffer pool heap, not a placed resource cut from it.
+pub(crate) fn for_buffer_heap_properties(properties: &D3D12_HEAP_PROPERTIES) -> Option<Priority> {
+    match properties.Type {
+        D3D12_HEAP_TYPE_DEFAULT => Some(Priority::Critical),
+        D3D12_HEAP_TYPE_GPU_UPLOAD => Some(Priority::Elevated),
+        D3D12_HEAP_TYPE_CUSTOM if properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 => Some(Priority::Low),
+        _ => None,
+    }
+}
+
+/// Only call on a resource returned by successful CreateCommittedResource,
+/// never on a reserved resource or one placed in an explicit heap.
+pub(crate) fn set_committed(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
+    set_priority(device, resource, priority);
+}
+
+/// Only call on a newly created physical heap, before its use by the GPU.
+pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
+    set_priority(device, heap, priority);
+}
+
+fn set_priority(device: &ID3D12Device, object: &impl Interface, priority: Priority) {
+    if priority_enabled() && let Err(e) = apply_priority(device, object, priority) {
+        static SAID: OnceLock<()> = OnceLock::new();
+        SAID.get_or_init(|| {
+            tracing::debug!(error = %e, ?priority, "WDDM residency priority hint refused (said once); retaining allocation");
+        });
+    }
+}
+
+fn apply_priority(device: &ID3D12Device, object: &impl Interface, priority: Priority) -> windows::core::Result<()> {
+    let device = device.cast::<ID3D12Device1>()?;
+    let pageable = Some(object.cast::<ID3D12Pageable>()?);
+    let raw = priority.raw();
+    // SAFETY: one live pageable owned by this device (a committed resource
+    // or explicit heap at the call sites), and one matching priority entry.
+    unsafe { device.SetResidencyPriority(1, &raw const pageable, &raw const raw) }
+}
+
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+}
+
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    memory_status().map(|status| status.ullTotalPhys)
 }
 
 // The texture sweep may run for seconds inside a single submitted frame.
@@ -200,6 +291,100 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_is_opt_in_and_render_targets_outrank_uavs() {
+        use std::ffi::OsStr;
+        assert!(!priority_requested(None));
+        for value in ["", "0", "false", "off", "true"] {
+            assert!(!priority_requested(Some(OsStr::new(value))));
+        }
+        assert!(priority_requested(Some(OsStr::new("1"))));
+        for flags in 0..8 {
+            let expected = if flags & 3 != 0 {
+                Some(Priority::Critical)
+            } else if flags & 4 != 0 {
+                Some(Priority::Elevated)
+            } else {
+                None
+            };
+            assert_eq!(for_texture_flags(flags), expected);
+            assert_eq!(for_texture_flags(flags | 8), expected);
+        }
+        assert!(Priority::Elevated.raw().0 as u32 > D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32);
+        assert!((Priority::Elevated.raw().0 as u32) < Priority::Critical.raw().0 as u32);
+        assert_eq!(Priority::Critical.raw(), D3D12_RESIDENCY_PRIORITY_HIGH);
+        assert!((Priority::Low.raw().0 as u32) < D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32);
+    }
+
+    #[test]
+    fn physical_buffer_pool_priorities_preserve_unknown_classes() {
+        let mut properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        assert_eq!(for_buffer_heap_properties(&properties), Some(Priority::Critical));
+        properties.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+        assert_eq!(for_buffer_heap_properties(&properties), Some(Priority::Elevated));
+        properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+        properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        assert_eq!(for_buffer_heap_properties(&properties), Some(Priority::Low));
+        properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L1;
+        assert_eq!(for_buffer_heap_properties(&properties), None);
+        properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+        assert_eq!(for_buffer_heap_properties(&properties), None);
+    }
+
+    #[test]
+    fn hardware_priority_accepts_real_heap_and_committed_resource() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1};
+        let Some(adapter) = crate::host::test_adapter() else { return };
+        let Ok(dxgi) = adapter.cast::<IDXGIAdapter1>() else { return };
+        // SAFETY: plain DXGI queries and creation of test-owned allocations.
+        unsafe {
+            let Ok(desc) = dxgi.GetDesc1() else { return };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                return;
+            }
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let device = device.unwrap();
+            if device.cast::<ID3D12Device1>().is_err() {
+                return;
+            }
+            let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let heap_desc = D3D12_HEAP_DESC {
+                SizeInBytes: 64 << 10,
+                Properties: properties,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                ..Default::default()
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            device.CreateHeap(&heap_desc, &mut heap).unwrap();
+            let heap = heap.unwrap();
+            let resource_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 64 << 10,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut resource: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &resource_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource).unwrap();
+            let resource = resource.unwrap();
+            // Exercise the same API path as the enabled production switch,
+            // without changing process-global environment or OnceLock state.
+            apply_priority(&device, &heap, Priority::Critical).unwrap();
+            apply_priority(&device, &resource, Priority::Elevated).unwrap();
+            apply_priority(&device, &heap, Priority::Low).unwrap();
+            eprintln!("WDDM residency priority API accepted all three hints on physical hardware allocations");
+        }
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

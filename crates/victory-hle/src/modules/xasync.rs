@@ -500,12 +500,18 @@ const OP_GET_RESULT: u32 = 2;
 const OP_CANCEL: u32 = 3;
 const OP_CLEANUP: u32 = 4;
 
+#[derive(Default)]
+struct CallState {
+    completing: Option<std::thread::ThreadId>,
+    done: bool,
+}
+
 /// One call in flight, until its result is taken or it fails.
 struct Call {
     provider: Provider,
     context: usize,
     identity: usize,
-    done: Mutex<bool>,
+    state: Mutex<CallState>,
     finished: Condvar,
 }
 
@@ -590,7 +596,7 @@ pub fn XAsyncBegin(
         // behind never reads zero (it holds the result's size). So this is
         // a new block, and the call left behind ends here. A call in flight
         // keeps its address, and a block still holding a result is in use.
-        let over = *lock(&left.done);
+        let over = lock(&left.state).done;
         if !(over && zeroed(block)) {
             return E_INVALIDARG;
         }
@@ -603,7 +609,7 @@ pub fn XAsyncBegin(
         provider,
         context: context as usize,
         identity: identity as usize,
-        done: Mutex::new(false),
+        state: Mutex::default(),
         finished: Condvar::new(),
     });
     lock(&CALLS).insert(block as usize, call.clone());
@@ -626,7 +632,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     extern "system" fn work(context: *mut c_void, canceled: bool) {
         // SAFETY: boxed in `XAsyncSchedule`; a task runs once.
         let Work { call, block } = *unsafe { Box::from_raw(context.cast::<Work>()) };
-        if !is_current(&call, block) {
+        if !is_current(&call, block) || lock(&call.state).completing.is_some() {
             return;
         }
         let hr = if canceled {
@@ -642,6 +648,9 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     let Some(call) = call(block) else {
         return E_INVALIDARG;
     };
+    if lock(&call.state).completing.is_some() {
+        return E_INVALIDARG;
+    }
     // SAFETY: a block in flight is valid.
     let handle = unsafe { (*block).queue };
     let Some(queue) = queue(handle) else {
@@ -680,23 +689,37 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     if result == E_PENDING {
         return;
     }
-    let mut done = lock(&call.done);
-    if *done {
-        return;
+    {
+        let mut state = lock(&call.state);
+        if state.completing.is_some() {
+            return;
+        }
+        state.completing = Some(std::thread::current().id());
     }
     // Read before publishing: once the status is set, the title may free
     // the block.
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let (status, size) = words(block);
-    if result < 0 || required_size == 0 {
-        release(block);
+    let release_now = result < 0 || required_size == 0;
+    if release_now {
+        // Keep the call discoverable while cleanup runs. The provider may
+        // call back into us, so neither lock is held here.
+        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
-    size.store(required_size, Ordering::Release);
-    status.store(result as u32 as usize, Ordering::Release);
-    *done = true;
-    call.finished.notify_all();
-    drop(done);
+    {
+        // A waiter must not miss the call before its terminal status is
+        // published; remove it before publishing so the block can be reused.
+        let mut calls = lock(&CALLS);
+        let mut state = lock(&call.state);
+        if release_now && calls.get(&(block as usize)).is_some_and(|current| std::ptr::eq(current.as_ref(), call)) {
+            calls.remove(&(block as usize));
+        }
+        size.store(required_size, Ordering::Release);
+        status.store(result as u32 as usize, Ordering::Release);
+        state.done = true;
+        call.finished.notify_all();
+    }
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
         match queue(handle) {
@@ -711,8 +734,14 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
         return E_INVALIDARG;
     }
     if wait && let Some(call) = call(block) {
-        let done = lock(&call.done);
-        drop(call.finished.wait_while(done, |d| !*d));
+        let state = lock(&call.state);
+        // Cleanup runs synchronously on the completing thread. A provider
+        // reentering here cannot wait for itself; other threads still wait
+        // for the terminal status to be published after cleanup.
+        if !state.done && state.completing == Some(std::thread::current().id()) {
+            return E_PENDING;
+        }
+        drop(call.finished.wait_while(state, |s| !s.done));
     }
     status(block)
 }
@@ -735,7 +764,7 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 /// provider completed it first. A completed call is left alone.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
     if let Some(call) = call(block) {
-        if *lock(&call.done) {
+        if lock(&call.state).completing.is_some() {
             return;
         }
         call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
@@ -1770,5 +1799,104 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn cleanup_reentrant_wait_and_schedule_do_not_block_or_run_work() {
+        use std::cell::Cell;
+        struct State {
+            status: Cell<HRESULT>,
+            schedule: Cell<HRESULT>,
+            dispatched: Cell<bool>,
+            work: Cell<u32>,
+        }
+        extern "system" fn reentrant(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the test owns both the block and state on its manual
+            // dispatch thread until completion and queue closure.
+            let data = unsafe { &*data };
+            let state = unsafe { &*data.context.cast::<State>() };
+            match op {
+                OP_CLEANUP => {
+                    state.status.set(XAsyncGetStatus(data.block, true));
+                    state.schedule.set(XAsyncSchedule(data.block, 0));
+                    let queue = unsafe { (*data.block).queue };
+                    state.dispatched.set(XTaskQueueDispatch(queue, WORK, 0));
+                }
+                OP_DO_WORK => state.work.set(state.work.get() + 1),
+                _ => {}
+            }
+            S_OK
+        }
+        let (send, done) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            for terminal in [S_OK, E_ABORT] {
+                let mut queue = std::ptr::null();
+                assert_eq!(XTaskQueueCreate(0, 0, &mut queue), S_OK);
+                let mut state = State {
+                    status: Cell::new(S_OK), schedule: Cell::new(S_OK),
+                    dispatched: Cell::new(false), work: Cell::new(0),
+                };
+                let mut block = AsyncBlock {
+                    queue, context: std::ptr::null_mut(), callback: None, internal: [0; 4],
+                };
+                assert_eq!(XAsyncBegin(&mut block, (&mut state as *mut State).cast(), std::ptr::null(), std::ptr::null(), Some(reentrant)), S_OK);
+                assert_eq!(XAsyncSchedule(&mut block, 0), S_OK);
+                XAsyncComplete(&mut block, terminal, 0);
+                assert_eq!(state.status.get(), E_PENDING);
+                assert_eq!(state.schedule.get(), E_INVALIDARG);
+                assert!(state.dispatched.get(), "the previously queued work must be consumed");
+                assert_eq!(state.work.get(), 0, "no provider work during cleanup");
+                assert_eq!(XAsyncGetStatus(&mut block, true), terminal);
+                assert!(!XTaskQueueDispatch(queue, WORK, 0), "no new work was queued");
+                XTaskQueueCloseHandle(queue);
+            }
+            send.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(2)).expect("same-thread cleanup must not wait for itself");
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn waiting_for_completion_cannot_miss_a_call_during_cleanup() {
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        struct Gate {
+            entered: Sender<()>,
+            release: Mutex<Receiver<()>>,
+        }
+        extern "system" fn gated(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                // SAFETY: the test owns the gate until both threads join.
+                let gate = unsafe { &*(*data).context.cast::<Gate>() };
+                let _ = gate.entered.send(());
+                let _ = lock(&gate.release).recv();
+            }
+            S_OK
+        }
+        for terminal in [S_OK, E_ABORT] {
+            let (entered, in_cleanup) = channel();
+            let (release, gate) = channel();
+            let mut gate = Gate { entered, release: Mutex::new(gate) };
+            let mut block = AsyncBlock {
+                queue: std::ptr::null(), context: std::ptr::null_mut(), callback: None, internal: [0; 4],
+            };
+            assert_eq!(XAsyncBegin(&mut block, (&mut gate as *mut Gate).cast(), std::ptr::null(), std::ptr::null(), Some(gated)), S_OK);
+            let addr = (&mut block as *mut AsyncBlock) as usize;
+            let complete = std::thread::spawn(move || XAsyncComplete(addr as *mut AsyncBlock, terminal, 0));
+            in_cleanup.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (started, start) = channel();
+            let (send, result) = channel();
+            let waiter = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                send.send(XAsyncGetStatus(addr as *mut AsyncBlock, true)).unwrap();
+            });
+            start.recv_timeout(Duration::from_secs(2)).unwrap();
+            let early = result.recv_timeout(Duration::from_millis(100));
+            release.send(()).unwrap();
+            complete.join().unwrap();
+            waiter.join().unwrap();
+            assert!(early.is_err(), "wait=true returned while cleanup was still running");
+            assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), terminal);
+            assert_eq!(XAsyncGetStatus(&mut block, true), terminal);
+        }
     }
 }

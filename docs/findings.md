@@ -3535,3 +3535,137 @@ regression checks this invariant. Final confirmation after the patch:
 19 capture tests passed; Git Bash syntax passed; policy 604 files
 passed; `git diff --check` passed. No further game was run, and
 the isolated quick executable hash is unchanged.
+
+## Long-session warning audit (2026-12-07)
+
+The player's approximately 108-minute session contained 119,163 warnings and
+one error. The warnings include 46,714 Streamline budget warnings and the
+same number of layer messages wrongly treating result 39 as a failed DLSS
+evaluation. Streamline 2.14.16 checks the budget after recording the work;
+the layer now recognizes that result as success without hiding the SDK's
+warning. The 11 out-of-order and five mutex-related FG skips are separate.
+
+The first host out-of-memory allocation was a 32 MiB upload. Available
+system commit fell from 11.7 GiB early in the run to 1.5 GiB before that
+failure and 0.8 GiB near the end, with 0.4 GiB physical memory free. The
+subsequent failures included 13,346 uploads, 11,800 shared buffers, 142 UAV
+buffers and two readbacks. The terminal error was a lazy landing that could
+not fetch the card's authoritative bytes; it is not safe to report those
+bytes as landed. A single unaligned host CBV warning also followed allocation
+failures. The WARN-only log does not establish which owner retained the
+memory, and no physical reclaim or new frame-time result is claimed.
+
+Corrections: a transient sparse-heap OOM backs off instead of disabling
+growth permanently; a zero-spare upload pool reuses a fence-retired fitting
+block before trimming; an indirect budget allocation may retry on the next
+recording. Mip diagnostics distinguish known upload refusal and detile
+failure from missing coverage, and an incomplete replacement does not
+displace a complete previously published texture. The original warning
+conditions remain visible. Actual upstream LARP revision 6410ff7e was
+compared with this tree. Ports include cancelled DirectStorage mip reads
+(21c1c03e), XAsync completion/wait (87e3ce90), bounded sparse span arithmetic
+(555f4531), borrowed whole mip layouts (8c337474), and raw/structured null
+buffer UAVs (eab4d218). The small-buffer slab and mip-cap proposals were
+not duplicated: this tree has its own buffer pool and opt-in idle mip cap.
+No setting that cuts image quality or changes fence order was introduced.
+The long-session memory owner and FG skips remain open; a live session of
+comparable length with memory attribution is needed to test recovery.
+
+Validation: the integrated workspace test suite, Clippy with
+`--workspace --all-targets --locked -- -D warnings`, the asset policy
+(608 files) and `git diff --check` all passed. No game run or player
+executable replacement was performed for this audit.
+
+### Follow-up: recovery, lifetimes and attribution
+
+The previous audit was pushed to the private main as cd4769a4. In the same
+108-minute log, 256 folded performance warnings have system commit samples.
+Free commit reached 0.6 GiB, later recovered to 7.3 GiB, and fell again. This
+does not establish a monotonic leak or attribute the charge to this process.
+The geometry heaps stayed at 1,152 MiB after minute five; the stream pager
+peaked at 2,387 MiB and ended at 2,382 MiB. Neither cumulative upload traffic
+nor the number of allocations ever made is retained memory.
+
+The demand readback keeps at most one completed 1 MiB buffer. If a larger
+allocation fails, the existing buffer and an exact remainder can be used
+in one GPU submission; failure before submission cannot publish any bytes.
+Initial geometry upload refusal now retires only the matching generation and
+returns to the caller's existing original-memory path. A permanent sparse
+heap failure concurrent with an OOM cooldown is no longer ignored.
+The Reflex frame table preserves pending present associations when abandoned
+simulations fill it. Dead weak descriptor span registrations are pruned;
+the opt-in allocator census preserves the original allocation record on
+failed realloc and does not erase a new allocation at a reused address.
+
+The existing paging warning now carries process commit and working set beside
+system commit and limit, with missing samples distinguished from zero.
+`VICTORY_FG_PRESENT_TRACE=1` adds last host marker and Present observations
+to the existing SDK skip warnings, not per-frame logs or proof of SDK frame
+identity. The terminal landing failure now includes requested bytes and range
+count. These changes do not establish a GiB-scale reclaim, a frame-time gain,
+or a cause for the five SDK mutex skips. No picture settings were changed.
+
+Also ported LARP a727d701: a refused target-page protection must not publish
+the detour trampoline or consume its relay slot. The Win32 mapping refusal
+and executable RIP-relative trampoline cases exercise the production path.
+Validation: GPU unit suite 1,054 passed, 50 ignored; workspace tests with
+four test threads passed, Clippy default and all features with warnings
+denied passed, asset policy 608 files passed, and 27 Python analyzer tests
+passed. No title run, release executable replacement or live memory/FPS
+measurement was performed.
+
+### Follow-up: LARP memory policies
+
+The four opt-in adaptations from upstream e15cd818, ed3d31d0, e1594294
+and 6308c71d, their exclusions, hardware API checks and validation status
+are in [the LARP parity notes](larp-parity-2026-12-05.md#long-session-ramvram-policy-follow-up-2026-12-07).
+The launcher defaults and picture settings are unchanged. Logical cache
+capacity and WDDM hints are not measurements of physical memory savings.
+
+### Follow-up: idle send storage, mapped pool and owned descriptor references
+
+Three opt-in paths (2026-12-07, no new gameplay):
+
+- `VICTORY_SEND_IDLE_TRIM=1`: the host-pressure sweep takes only returned
+  send buffers idle for at least five seconds, under the same spare-pool
+  mutex that a new submission takes them from. A take clears the idle age;
+  returning after completion starts it again. The sweep does not wait for
+  the mutex or inspect in-flight storage. Release is outside the mutex and
+  large buffers use the existing asynchronous destruction path. The
+  earlier census saw 248 MiB spare and 176 MiB peak in flight (above);
+  idle age is unknown, so 0–248 MiB is only a capacity bound for that
+  snapshot. Recreating a long-idle large buffer can cost driver time.
+  A distinct release log reports capacity removed, not OS RAM reclaimed.
+  Prewarm returns no longer subtract from another submission's in-flight
+  count; the spare count is also updated when a buffer is taken.
+- `VICTORY_POOL_MAPPED_PRESSURE_ZERO=1`: only fully empty PC-mapped copy
+  blocks are trimmed to zero under the existing hysteretic host-pressure
+  signal, both at demand allocation and sweep. The earlier ownership
+  audit bounds these spares at 64 MiB on the pressure sweep and up to
+  128 MiB before it. Fitting retired pieces are reused before trimming;
+  live/resting pieces, GPU/BAR pools and staging's warm spare are unchanged.
+  New heap creation can cost more if pressure persists; no physical gain
+  or stutter reduction is established.
+- `VICTORY_KEPT_MOVE=1`: transfer the owned COM reference passed to
+  `HostHeap::keep` directly into a changed non-null slot, avoiding exactly
+  one AddRef and one Release. Borrowed references, identity checks, pins,
+  ownership flags and old-resource retirement stay the same. Historical
+  descriptor counts do not identify eligible owned publications; the
+  actual frame-time saving is unmeasured.
+
+The three switches stay off in code and in the launcher. The historical
+CPU and shader audits did not reveal another proven above-noise cut;
+no new shader arithmetic, quality setting or barrier change was made.
+
+Validation: all three targeted regressions passed, including actual D3D12
+owned-reference replacement in all four storage modes and concurrent
+replacement during a pin. GPU diagnostics: 1,177 passed, 57 ignored;
+locked workspace: all suites passed (GPU 1,078, shaders 448, HLE 254).
+Both strict workspace Clippy modes, asset policy (609 files) and diff
+checks passed. Logs: local data directory `issues/pressure-idle-20261207`.
+The installed player and both external PGO executable hashes are unchanged.
+
+See [LARP memory activation and native frame validation](larp-memory-activation-2026-12-07.md) for the subsequent review, ports and capture results.
+
+See [audio deadlines and native frame tail](larp-audio-tail-2026-12-07.md)
+for the subsequent audio, RAM admission and streaming ports.

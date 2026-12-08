@@ -1309,6 +1309,7 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests;
+mod budget_retry;
 
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
@@ -1353,10 +1354,8 @@ pub(crate) struct HostList {
     /// What its indirect executions ran, for the report of a removed device.
     #[cfg(feature = "diagnostics")]
     indirects: indirects::Shared,
-    /// The work its indirect executions may still do (`indirect`): a
-    /// shader-writable word, zeroed when the list is submitted, and after
-    /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// Mapped indirect-work budget and clamp notes, zeroed per recording.
+    budget: budget_retry::RetryBudget<(ID3D12Resource, usize)>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -2764,6 +2763,7 @@ fn uav_line(frames: f64) {
 /// lists of the next frames: with under 4 GiB of commit left one frame a second took 60 to
 /// 130 ms (nb2-1130-1550), and no memory was won.
 fn trim_spare_chunks() {
+    send::trim_idle();
     let low = crate::toggled!("VICTORY_SPARE_LOW");
     let idle_uploads = {
         let mut spare = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
@@ -6020,7 +6020,7 @@ impl Host {
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
-                budget: OnceLock::new(),
+                budget: Default::default(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
@@ -9556,6 +9556,7 @@ impl HostList {
         crate::streamline::hudless_discarded(self.take_hudless());
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        self.budget.reset();
         for seen in &self.bound_seen {
             seen.store(0, Ordering::Relaxed);
         }
@@ -10866,11 +10867,10 @@ impl HostList {
     pub(crate) fn budget(&self) -> Option<u64> {
         let (buffer, data) = self
             .budget
-            .get_or_init(|| {
+            .get_or_make(|| {
                 let (b, d) = host()?.shared_buffer_listed(256)?;
                 Some((b, d as usize))
-            })
-            .as_ref()?;
+            })?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
@@ -10948,7 +10948,7 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(Some(card)), Some((mapped, _))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
@@ -13463,6 +13463,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, id = "E-GPU-HOST-SHARED-BUFFER", "no shared buffer");
                 None
             }
@@ -13492,9 +13493,8 @@ impl Host {
         })
     }
 
-    /// A buffer in the card's own memory that the CPU maps, shaders read and
-    /// (with `written`) may write. The CPU should only write it: a read of the
-    /// mapping crosses the bus a few bytes at a time.
+    /// Card memory mapped by the CPU, read by shaders and writable with
+    /// `written`. CPU reads cross the bus a few bytes at a time; only write.
     #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         #[cfg(feature = "diagnostics")]
@@ -13556,6 +13556,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, id = "E-GPU-HOST-BUFFER-CARD-MEMORY-CPU", "no buffer in card memory the CPU maps");
                 None
             }
@@ -13664,6 +13665,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, id = "E-GPU-HOST-UNORDERED-ACCESS-BUFFER", "no unordered-access buffer");
                 None
             }

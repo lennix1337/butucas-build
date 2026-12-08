@@ -450,6 +450,7 @@ and turned on by the launcher.
 | `VICTORY_CARD_BUFFERS_MIN_KB` | 64 | by VRAM | smallest copy that gets one | once |
 | `VICTORY_CARD_BUFFERS_MB` | 1536 | by VRAM | card bytes for such copies | once |
 | `VICTORY_CARD_ALL` | not set | off | every copy gets a card side | once |
+| `VICTORY_HOST_RAM_FLOOR_MB` | not set | off (0) | optional new card-local shadow copies require this much available physical RAM in MiB; unknown sample allows the copy; mandatory uploads and CARD_ALL fallback unchanged | once |
 | `VICTORY_CARD_ROOM_FOR_BUFFERS` | not set | on | texture queue leaves room for them | once |
 | `VICTORY_WINDOW_KB`, `WINDOW_TAILS` | 256, 1 | 4 MiB grid | window grid / tails | once |
 | `VICTORY_COPY_BLOCK_MB`, `VICTORY_BAR_BLOCK_MB` | not set | 64 | MiB of a block of the pools windows and copies are cut from (1 to 64, a power of two; the BAR pool of windows in card memory is cut from it too; pieces over half a block are made on their own); smaller blocks empty and go back (`pool/mod.rs::block_for`) | once |
@@ -464,6 +465,9 @@ and turned on by the launcher.
 | `VICTORY_WIDE_BACK` | 1 | on | snapshots taken wide at the end | once |
 | `VICTORY_ASK_LINE`, `_LISTS`, `_MS` | not set | off | one asking of the write watch for a submission and the lists behind it in the line, kept (up to 8 ms) for the submissions whose lists it holds (`host/ask_line.rs`, `watch::carry_*`) | live (`toggled_off!`) |
 | `VICTORY_KEEP_SNAPSHOTS` | not set | off | kept snapshots; also turns `relay` off | once |
+| `VICTORY_SNAPSHOT_PRESSURE_CAP` | 1 | off | under host pressure, cap the idle snapshot pool to 64 MiB of capacity on borrow/return; active snapshots and the normal pool policy are unchanged | once |
+| `VICTORY_JOIN_RANGES_IN_PLACE` | 1 | off | merge sorted overlapping or touching shadow ranges in their consumed vector, without a second vector | asked_for! |
+| `VICTORY_MEMORY_FAULT_SCRATCH` | 1 | off | reuse a bounded CPU vector for sorted shader fault pages; preserve duplicate faults and volatile read/clear order | asked_for! |
 | `VICTORY_EXACT_BACK` | not set | on | write back run by run, not first-to-last byte | once |
 | `VICTORY_SEND_OWN` | not set | on | sends read from memory of the submission | once |
 | `VICTORY_SEND_CHANGED` | not set | off | card copies send changed dwords only | once |

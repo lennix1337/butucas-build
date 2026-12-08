@@ -57,8 +57,8 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    /// The nodes by what they hold: node numbers, each at the place of its
-    /// hash or after it (0: none, as node 0 is a constant). A power of two.
+    /// The nodes by what they hold: node numbers with high hash bits above
+    /// them, each at the place of its hash or after it (0: none). A power of two.
     unique: Vec<u32>,
     /// What [`Self::ite`] gave last for the arguments that fall on each place
     /// (the arguments, the result; an argument 0: nothing yet). A result lost
@@ -73,6 +73,9 @@ pub struct Bools {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+const NODE_BITS: u32 = MAX_NODES.trailing_zeros();
+const NODE_MASK: u32 = (1 << NODE_BITS) - 1;
+const _: () = assert!(MAX_NODES.is_power_of_two() && NODE_BITS < 32);
 /// Results [`Bools::ite`] keeps, at most.
 const MAX_MEMO: usize = 1 << 18;
 
@@ -80,6 +83,12 @@ const MAX_MEMO: usize = 1 << 18;
 fn mix(a: u32, b: u32, c: u32) -> usize {
     let n = (u64::from(a) << 32 | u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(c);
     (n.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32) as usize
+}
+
+/// The same hash still selects the same slot; its high bits avoid loading
+/// a node on most collisions. A matching tag always needs the full tuple.
+fn unique_tag(hash: usize) -> u32 {
+    (hash as u32) & !NODE_MASK
 }
 
 /// Case splits [`Bools::meet`] makes before it gives up.
@@ -198,9 +207,12 @@ impl Bools {
             return lo;
         }
         let mask = self.unique.len() - 1;
-        let mut at = mix(v, lo.0, hi.0) & mask;
-        while let n @ 1.. = self.unique[at] {
-            if self.nodes[n as usize] == (v, lo, hi) {
+        let hash = mix(v, lo.0, hi.0);
+        let tag = unique_tag(hash);
+        let mut at = hash & mask;
+        while let slot @ 1.. = self.unique[at] {
+            let n = slot & NODE_MASK;
+            if slot & !NODE_MASK == tag && self.nodes[n as usize] == (v, lo, hi) {
                 return Bool(n);
             }
             at = (at + 1) & mask;
@@ -212,7 +224,7 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
-        self.unique[at] = b.0;
+        self.unique[at] = tag | b.0;
         if self.nodes.len() * 2 > self.unique.len() {
             self.grow();
         }
@@ -227,11 +239,12 @@ impl Bools {
         self.unique = vec![0; places];
         for n in 2..self.nodes.len() {
             let (v, lo, hi) = self.nodes[n];
-            let mut at = mix(v, lo.0, hi.0) & (places - 1);
+            let hash = mix(v, lo.0, hi.0);
+            let mut at = hash & (places - 1);
             while self.unique[at] != 0 {
                 at = (at + 1) & (places - 1);
             }
-            self.unique[at] = n as u32;
+            self.unique[at] = unique_tag(hash) | n as u32;
         }
         self.memo = vec![[Bool::FALSE; 4]; places.min(MAX_MEMO)];
     }
@@ -1736,6 +1749,101 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
 mod tests {
     use super::*;
     use crate::ir;
+
+    // The previous untagged production lookup and growth, including its
+    // node limit and memo reset. Used only as a numbering oracle.
+    fn old_mk(b: &mut Bools, v: u32, lo: Bool, hi: Bool) -> Bool {
+        if lo == hi {
+            return lo;
+        }
+        let mask = b.unique.len() - 1;
+        let mut at = mix(v, lo.0, hi.0) & mask;
+        while let n @ 1.. = b.unique[at] {
+            if b.nodes[n as usize] == (v, lo, hi) {
+                return Bool(n);
+            }
+            at = (at + 1) & mask;
+        }
+        if b.nodes.len() >= MAX_NODES {
+            b.overflow = true;
+            return Bool::FALSE;
+        }
+        let n = Bool(b.nodes.len() as u32);
+        b.nodes.push((v, lo, hi));
+        b.unique[at] = n.0;
+        if b.nodes.len() * 2 > b.unique.len() {
+            let places = b.unique.len() * 4;
+            b.unique = vec![0; places];
+            for n in 2..b.nodes.len() {
+                let (v, lo, hi) = b.nodes[n];
+                let mut at = mix(v, lo.0, hi.0) & (places - 1);
+                while b.unique[at] != 0 {
+                    at = (at + 1) & (places - 1);
+                }
+                b.unique[at] = n as u32;
+            }
+            b.memo = vec![[Bool::FALSE; 4]; places.min(MAX_MEMO)];
+        }
+        n
+    }
+
+    fn old_ite(b: &mut Bools, f: Bool, g: Bool, h: Bool) -> Bool {
+        if f == Bool::TRUE || g == h {
+            return g;
+        }
+        if f == Bool::FALSE {
+            return h;
+        }
+        if (g, h) == (Bool::TRUE, Bool::FALSE) {
+            return f;
+        }
+        let [mf, mg, mh, r] = b.memo[mix(f.0, g.0, h.0) & (b.memo.len() - 1)];
+        if (mf, mg, mh) == (f, g, h) {
+            return r;
+        }
+        let top = |x: Bool| b.nodes[x.0 as usize].0;
+        let v = top(f).min(top(g)).min(top(h));
+        let ((f0, f1), (g0, g1), (h0, h1)) = (b.split(f, v), b.split(g, v), b.split(h, v));
+        let lo = old_ite(b, f0, g0, h0);
+        let hi = old_ite(b, f1, g1, h1);
+        let r = old_mk(b, v, lo, hi);
+        let at = mix(f.0, g.0, h.0) & (b.memo.len() - 1);
+        b.memo[at] = [f, g, h, r];
+        r
+    }
+
+    #[test]
+    fn tagged_unique_preserves_old_node_numbers_and_memo() {
+        let (mut b, mut old) = (Bools::new(), Bools::new());
+        let mut values = vec![Bool::FALSE, Bool::TRUE];
+        for v in 0..8 {
+            let n = b.mk(v, Bool::FALSE, Bool::TRUE);
+            assert_eq!(n, old_mk(&mut old, v, Bool::FALSE, Bool::TRUE));
+            values.push(n);
+        }
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..600 {
+            let mut pick = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                values[(state % values.len() as u64) as usize]
+            };
+            let (f, g, h) = (pick(), pick(), pick());
+            let n = b.ite(f, g, h);
+            assert_eq!(n, old_ite(&mut old, f, g, h));
+            values.push(n);
+        }
+        assert!(b.unique.len() > 64);
+        assert!(!b.overflow);
+        assert_eq!(b.nodes, old.nodes);
+        assert_eq!(b.memo, old.memo);
+        assert_eq!(b.unique.iter().map(|slot| slot & NODE_MASK).collect::<Vec<_>>(), old.unique);
+        for (n, &(v, lo, hi)) in old.nodes.iter().enumerate().skip(2) {
+            assert_eq!(b.mk(v, lo, hi), Bool(n as u32));
+        }
+        assert_eq!(b.nodes, old.nodes);
+    }
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 

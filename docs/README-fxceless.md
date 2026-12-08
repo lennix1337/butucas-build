@@ -329,6 +329,9 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
+| `VICTORY_XMA_SPLIT=1` | experimental: the mixer advances a ring without waiting for its voice's decoder; the decoder fills voices in rounds |
+| `VICTORY_SOUND_THREADS=1` | experimental: register known audio threads with Windows MMCSS Pro Audio |
+| `VICTORY_HOST_RAM_FLOOR_MB=auto` | experimental: optional card-local copy admission reserves one eighth of physical RAM (768–4096 MiB); not a process memory limit |
 
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder.

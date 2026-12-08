@@ -1,18 +1,20 @@
 """One report of a capture.sh run: fps, where the frame's time goes on the
 layer's threads, the card's time per command, the PC's counters and the CPU
 profile, in report.md beside the files."""
-import csv, datetime, glob, json, os, re, statistics, subprocess, sys
+import csv, datetime, glob, json, math, os, re, statistics, subprocess, sys
+from pathlib import Path
 # capture.sh and its regression suite invoke this script with Python -I.
 # Import only its trusted sibling; never depend on the caller's PYTHONPATH.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from preset_audit import native60_core_status, read_process_switches
+from frame_diagnose import text_lines, open_capture_text, sampled_gpu_memory
 
 D = sys.argv[1]
 NORMAL = (140, 182)   # seconds after the start: plain play (old runs)
 TIMED = (190, 245)    # the card timed per command (old runs)
 ansi = re.compile(r'\x1b\[[0-9;]*m')
 lines = []
-for raw in open(os.path.join(D, 'game.log'), encoding='utf-8', errors='replace'):
+for raw in text_lines(Path(D) / 'game.log', 'utf-8'):
     s = ansi.sub('', raw.rstrip('\n'))
     m = re.match(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z\s+(\w+)\s+(\S+): (.*)', s)
     if m:
@@ -21,11 +23,16 @@ for raw in open(os.path.join(D, 'game.log'), encoding='utf-8', errors='replace')
     elif lines:
         lines.append((lines[-1][0], '', '', s))
 start = lines[0][0] if lines else 0
+window_scope = 'legacy time ranges; gameplay window not verified'
 # capture.sh writes the measured window (seconds since 1970) once the world
 # held still; the card's times are read in the same one.
 try:
-    a, b = (int(x) for x in open(os.path.join(D, 'window')).read().split())
+    with open_capture_text(Path(D) / 'window') as stream:
+        a, b = (int(x) for x in stream.read().split())
+    if a >= b:
+        raise ValueError('invalid window order')
     NORMAL = TIMED = (a - start, b - start)
+    window_scope = 'capture-declared measurement window'
 except (OSError, ValueError):
     pass
 def window(w):
@@ -36,6 +43,7 @@ def last(w, needle):
 out = []
 p = out.append
 p('# Capture %s\n' % os.path.basename(D))
+p('Window scope: %s.\n' % window_scope)
 hash_file = os.path.join(D, 'binary-sha256.txt')
 if os.path.isfile(hash_file):
     digest = open(hash_file, encoding='utf-8', errors='replace').read().split()
@@ -48,7 +56,7 @@ crash = [l[3] for l in lines if re.search(r'unhandled exception|DEVICE_REMOVED|d
 p('**Crash/device loss:** %s\n' % (crash[0][:200] if crash else 'none'))
 fps = [float(x) for l in window(NORMAL) for x in re.findall(r'([\d.]+) fps, [\d.]+ ms/frame', l[3])]
 if fps:
-    p('## Frame rate (%d-%d s after the log began, the world held still)\nmedian **%.1f fps** (%.0f ms), min %.1f, max %.1f, %d samples\n' % (
+    p('## Frame rate (%d-%d s after the log began)\nmedian **%.1f fps** (%.0f ms), min %.1f, max %.1f, %d samples\n' % (
         NORMAL[0], NORMAL[1], statistics.median(fps), 1000 / statistics.median(fps), min(fps), max(fps), len(fps)))
 else:
     p('## Frame rate\nno samples in the window (not in the world?)\n')
@@ -70,7 +78,7 @@ try:
         raise ValueError('outdated per-frame CSV')
     with open(meta_path, encoding='utf-8') as f:
         analysed = json.load(f)
-    with open(win_path, encoding='utf-8') as f:
+    with open_capture_text(Path(win_path)) as f:
         expected_window = [int(v) for v in f.read().split()]
     if (analysed.get('schema_version') != 1
             or analysed.get('capture') != os.path.basename(os.path.normpath(D))
@@ -96,6 +104,8 @@ if ft:
         pct(ft, .5), 1000 / pct(ft, .5), pct(ft, .95), pct(ft, .99), ft[-1], len(ft))
     p('frame times (%d-%d s): %s\nsource: %s\n' % (
         NORMAL[0], NORMAL[1], summary, interval_source))
+    if all(math.isfinite(v) and v > 0 for v in ft):
+        p('Base interval throughput: %.2f fps (includes hitches; not displayed FPS).\n' % (1000 * len(ft) / math.fsum(ft)))
     p('frames above 40 ms: %d of %d (%.1f%%)\n' % (
         sum(frame > 40.0 for frame in ft), len(ft),
         100 * sum(frame > 40.0 for frame in ft) / len(ft)))
@@ -263,9 +273,16 @@ else:
         p(' | '.join('%s %s' % (h, round(statistics.mean(float(x) for x in c if x not in '-'), 1)) for h, c in zip(hdr, cols) if all(x != '-' for x in c) and h != 'gpu'))
     except Exception as e:
         p('(no data: %s)' % e)
+memory_samples = sampled_gpu_memory(l[3] for l in window(NORMAL))
+if memory_samples:
+    p('DXGI segment-memory sampled maxima in log window: local %d MiB, shared %d MiB (%d observations, not continuous peaks).' % (
+        memory_samples['local_peak_sampled_mib'], memory_samples['shared_peak_sampled_mib'], memory_samples['sample_count']))
+else:
+    p('DXGI segment-memory peaks unavailable: no samples in log window.')
 p('\n## PC (typeperf, averages)')
 try:
-    rows = [r for r in csv.reader(open(os.path.join(D, 'paging.csv'), encoding='utf-8', errors='replace')) if len(r) > 3]
+    with open_capture_text(Path(D) / 'paging.csv', newline='') as stream:
+        rows = [r for r in csv.reader(stream) if len(r) > 3]
     for i, h in enumerate(rows[0][1:], 1):
         v = [float(r[i]) for r in rows[1:] if r[i].strip()]
         if v:

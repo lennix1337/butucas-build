@@ -2291,8 +2291,21 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.cache_topology(topology, fixed_state_dedupe()) {
+            Self::emit_topology(list, topology);
+        }
+    }
+
+    fn cache_topology(&mut self, topology: u32, dedupe: bool) -> bool {
+        if dedupe && self.topology_set && self.topology == topology {
+            return false;
+        }
         self.topology = topology;
         self.topology_set = true;
+        true
+    }
+
+    fn emit_topology(list: &HostList, topology: u32) {
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -2598,18 +2611,45 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.blend = factor.copied();
-        crate::draw::blend_factor(list, factor);
+        if self.cache_blend(factor.copied(), fixed_state_dedupe()) {
+            crate::draw::blend_factor(list, factor);
+        }
+    }
+
+    fn cache_blend(&mut self, factor: Option<[f32; 4]>, dedupe: bool) -> bool {
+        if dedupe && same_fixed_floats(self.blend, factor) {
+            return false;
+        }
+        self.blend = factor;
+        true
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.cache_stencil(reference, fixed_state_dedupe()) {
+            crate::draw::stencil_ref(list, reference);
+        }
+    }
+
+    fn cache_stencil(&mut self, reference: u32, dedupe: bool) -> bool {
+        if dedupe && self.stencil == Some(reference) {
+            return false;
+        }
         self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
+        true
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        self.depth_bounds = Some([min, max]);
-        crate::draw::depth_bounds(list, min, max);
+        if self.cache_depth_bounds([min, max], fixed_state_dedupe()) {
+            crate::draw::depth_bounds(list, min, max);
+        }
+    }
+
+    fn cache_depth_bounds(&mut self, bounds: [f32; 2], dedupe: bool) -> bool {
+        if dedupe && same_fixed_floats(self.depth_bounds, Some(bounds)) {
+            return false;
+        }
+        self.depth_bounds = Some(bounds);
+        true
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -2648,7 +2688,7 @@ impl State {
         self.sampler_tail = None;
         self.sampler_seen = 0;
         if self.topology_set {
-            self.set_topology(list, self.topology);
+            Self::emit_topology(list, self.topology);
         }
         self.host_targets = None;
         if self.targets_set {
@@ -7486,14 +7526,11 @@ impl State {
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
-        if ran {
+        let count = if rects { expanded_rect_vertices(vertices) } else { Some(vertices) };
+        let ran = ready && count.is_some() && (!rects || self.rectangles(list, vertices, first));
+        if let Some(count) = count.filter(|_| ran) {
             // Rectangles were expanded into their own vertex buffers.
-            let (count, from) = if rects {
-                (vertices / 3 * 6, 0)
-            } else {
-                (vertices, first)
-            };
+            let from = if rects { 0 } else { first };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             let frontend = if count == 3 && instances == 1 { self.frontend_place() } else { None };
@@ -7866,7 +7903,6 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let rects = u64::from(count / 3);
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
                 .inputs
@@ -7878,36 +7914,34 @@ impl State {
                 continue;
             }
             let v = self.vertex[slot as usize];
-            let stride = u64::from(v.stride);
-            let from = v.address + u64::from(first) * stride;
-            if v.address == 0
-                || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
-                || crate::shadow::find(from, rects * 3 * stride).is_none()
-            {
+            let Some((from, vertex_len, scratch_len)) = rectangle_ranges(v.address, v.size, v.stride, first, count) else {
+                once!(slot, id = "E-GPU-DRAW-RECTANGLE-VERTICES-OUTSIDE-THEIR", "rectangle vertices or expanded scratch outside their buffer");
+                return false;
+            };
+            if crate::shadow::find(from, vertex_len).is_none() {
                 once!(slot, id = "E-GPU-DRAW-RECTANGLE-VERTICES-OUTSIDE-THEIR", "rectangle vertices outside their buffer");
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            let Some((gpu, to)) = list.scratch(u64::from(scratch_len)) else {
                 return false;
             };
             // A piece's address is not memory: its system copy is read, and with no live piece nothing is drawn.
             let address = from;
-            let from = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects);
+            let from = crate::pieces::readable(from, vertex_len, crate::pieces::Reader::Rects);
             if crate::pieces::holds(from, 1) {
                 once!(slot, id = "E-GPU-DRAW-RECTANGLE-VERTICES-OUTSIDE-THEIR", "rectangle vertices at a piece's address with no piece");
                 return false;
             }
             let system_copy = from != address;
-            let (from, to, stride) = (from as usize, to as usize, stride as usize);
-            let n = rects as usize;
-            list.defer_host_read(from, n * 3 * stride, move || {
+            let (from, to, stride) = (from as usize, to as usize, v.stride as usize);
+            let (vertex_len, scratch_bytes) = (vertex_len as usize, scratch_len as usize);
+            list.defer_host_read(from, vertex_len, move || {
                 // The vertices are read through the kernel, at submission; in
                 // place only if that fails, with no change of mapping under
                 // the read (see `crate::watch::title_memory_reading`): while
                 // the world streams a change is under way most of the time,
                 // and this is the thread that submits.
-                let mut read = vec![0u8; n * 3 * stride];
+                let mut read = vec![0u8; vertex_len];
                 // A system copy may be given back by now: zeros then (triangles of no area), never a read in place.
                 let whole = crate::host::read_into(from as *const u8, &mut read);
                 if system_copy && !whole {
@@ -7919,15 +7953,15 @@ impl State {
                 // recorded) and the scratch memory is the list's.
                 let (src, dst) = unsafe {
                     (
-                        if held.is_some() { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) } else { &read[..] },
-                        std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride),
+                        if held.is_some() { std::slice::from_raw_parts(from as *const u8, vertex_len) } else { &read[..] },
+                        std::slice::from_raw_parts_mut(to as *mut u8, scratch_bytes),
                     )
                 };
                 crate::primitive::expand_rects(src, dst, stride, &elements);
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: scratch_len,
                 StrideInBytes: v.stride,
             };
             // (the host list has this slot's view from here on: the next draw sets its own)
@@ -9449,6 +9483,46 @@ const LINE_LOOP: u32 = 18;
 const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
 
+/// The expanded draw count must fit the host's u32 DrawInstanced argument,
+/// even when the pipeline has no vertex inputs to expand.
+fn expanded_rect_vertices(count: u32) -> Option<u32> {
+    (count / 3).checked_mul(6)
+}
+
+/// Source address and bytes, followed by expanded scratch bytes. Check the
+/// source range, address arithmetic and the host vertex view's u32 size
+/// before asking for a buffer or constructing a slice of its memory.
+fn rectangle_ranges(address: u64, size: u32, stride: u32, first: u32, count: u32) -> Option<(u64, u64, u32)> {
+    if address == 0 || stride == 0 {
+        return None;
+    }
+    let stride = u64::from(stride);
+    let first = u64::from(first);
+    if (first + u64::from(count)).checked_mul(stride)? > u64::from(size) {
+        return None;
+    }
+    let from = address.checked_add(first * stride)?;
+    let rects = u64::from(count / 3);
+    let vertex_len = rects.checked_mul(3)?.checked_mul(stride)?;
+    from.checked_add(vertex_len)?;
+    let scratch_len = u32::try_from(rects.checked_mul(6)?.checked_mul(stride)?).ok()?;
+    Some((from, vertex_len, scratch_len))
+}
+
+/// `VICTORY_FIXED_STATE_DEDUPE=1` (off by default): omit repeated scalar
+/// state calls on the same recording. Reset clears the saved state; replay
+/// after a cut or external work emits it unconditionally. Viewports and
+/// scissors are left alone because our draws can temporarily override them.
+fn fixed_state_dedupe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FIXED_STATE_DEDUPE"))
+}
+
+fn same_fixed_floats<const N: usize>(previous: Option<[f32; N]>, next: Option<[f32; N]>) -> bool {
+    // None is also the uninitialized state, so a null blend factor still emits.
+    matches!((previous, next), (Some(a), Some(b)) if a.map(f32::to_bits) == b.map(f32::to_bits))
+}
+
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
@@ -9477,11 +9551,16 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
-        // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        if fixed_state_dedupe() {
+            if let Some(l1) = list.list.depth_bounds_list() {
+                // SAFETY: an open list on a device that supports depth bounds.
+                unsafe { l1.OMSetDepthBounds(min, max) };
+            }
+        } else if let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            // SAFETY: an open list on a device that supports depth bounds.
+            unsafe { l1.OMSetDepthBounds(min, max) };
+        }
     }
 }
 
@@ -9500,6 +9579,52 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rectangle_expansion_refuses_wrapped_draws_and_scratch_views() {
+        use super::{expanded_rect_vertices, rectangle_ranges};
+        assert_eq!(expanded_rect_vertices(8), Some(12));
+        assert_eq!(expanded_rect_vertices(u32::MAX), None);
+        assert_eq!(rectangle_ranges(0x1000, 128, 16, 1, 6), Some((0x1010, 96, 192)));
+        assert_eq!(rectangle_ranges(0x1000, u32::MAX, 2048, 0, 699_050 * 3), None);
+        assert_eq!(rectangle_ranges(0x1000, u32::MAX, u32::MAX, 0, u32::MAX), None);
+        assert_eq!(rectangle_ranges(0x1000, u32::MAX, 1, u32::MAX, 1), None);
+        assert_eq!(rectangle_ranges(u64::MAX - 1, 32, 4, 1, 3), None);
+        assert_eq!(rectangle_ranges(u64::MAX - 1, 32, 4, 0, 3), None);
+        assert_eq!(rectangle_ranges(0x1000, 32, 4, 1, 8), None);
+        assert_eq!(rectangle_ranges(0x1000, 32, 0, 0, 3), None);
+    }
+
+    #[test]
+    fn fixed_state_emission_decisions_survive_changes_and_reset() {
+        let mut state = super::State::default();
+        assert!(state.cache_topology(4, true));
+        assert!(!state.cache_topology(4, true));
+        assert!(state.cache_topology(4, false));
+        // The title's topology matters even when both map to host triangles.
+        assert!(state.cache_topology(super::RECTANGLES, true));
+        assert!(state.cache_stencil(7, true));
+        assert!(!state.cache_stencil(7, true));
+        assert!(state.cache_stencil(8, true));
+        assert!(state.cache_blend(None, true));
+        assert!(state.cache_blend(None, true));
+        assert!(state.cache_blend(Some([1.0; 4]), true));
+        assert!(!state.cache_blend(Some([1.0; 4]), true));
+        assert!(state.cache_blend(None, true));
+        assert!(state.cache_blend(Some([1.0; 4]), true));
+        assert!(state.cache_depth_bounds([0.0, 1.0], true));
+        assert!(!state.cache_depth_bounds([0.0, 1.0], true));
+        assert!(state.cache_depth_bounds([-0.0, 1.0], true));
+        let nan = f32::from_bits(0x7fc0_0001);
+        assert!(state.cache_depth_bounds([nan, 1.0], true));
+        assert!(!state.cache_depth_bounds([nan, 1.0], true));
+        assert!(state.cache_depth_bounds([f32::from_bits(0x7fc0_0002), 1.0], true));
+        state.reset(std::ptr::null());
+        assert!(state.cache_topology(super::RECTANGLES, true));
+        assert!(state.cache_stencil(8, true));
+        assert!(state.cache_blend(Some([1.0; 4]), true));
+        assert!(state.cache_depth_bounds([f32::from_bits(0x7fc0_0002), 1.0], true));
+    }
+
     #[test]
     fn dropped_reason_census_keeps_all_seven_distinct_paths() {
         use super::{DROP_LABELS, DropReason};

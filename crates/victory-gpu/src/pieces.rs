@@ -330,6 +330,9 @@ struct State {
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<CopyUp>,
     bytes: u64,
+    /// The submission drain that counted a reservation. A failed upload
+    /// must not subtract bytes reserved by another thread after a drain.
+    room_epoch: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -552,6 +555,21 @@ impl State {
         self.resting.push_back((started, rest));
     }
 
+    /// Return a piece only if its initial copy was queued and it is still
+    /// this making's piece. A refusal uses the ordinary retirement path;
+    /// the address may already have been reused while the upload ran.
+    fn finish_initial(&mut self, address: u64, id: u64, uploaded: bool) -> Option<u64> {
+        if self.pieces.get(&address).is_none_or(|p| p.id != id) {
+            return None;
+        }
+        if uploaded {
+            Some(address)
+        } else {
+            self.release(address);
+            None
+        }
+    }
+
     /// `len` bytes of upload memory, cut from the current upload buffer, or
     /// what must be made first. `made`, memory made for an earlier `Want`
     /// of the same `len`: a buffer of its own is taken; an upload buffer
@@ -746,11 +764,16 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, _bind: u16)
         s.by_object.insert(object, address);
         (address, id)
     };
+    let uploaded = go_up(address, id, system, len, 0, true);
+    let result = state().as_mut().and_then(|s| s.finish_initial(address, id, uploaded));
+    if result.is_none() {
+        add(REFUSED, 1);
+        return None;
+    }
     add(MADE + kind as usize, 1);
-    go_up(address, id, system, len, 0);
     add(MADE_BYTES, len as u64);
     add(MADE_US, began.elapsed().as_micros() as u64);
-    Some(address)
+    result
 }
 
 /// The piece made at `address` was not used after all (the title's
@@ -784,30 +807,33 @@ pub fn ended(object: usize, system: usize) {
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// piece is gone by then. False if no copy could be queued; an empty copy
+/// needs no upload. An unreadable initial copy is refused; later fills
+/// retain their existing behavior. The making caller checks the result.
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, initial: bool) -> bool {
     if len == 0 {
-        return;
+        return true;
     }
-    wait_for_room(len as u64);
+    let epoch = wait_for_room(len as u64);
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once!(SAID_UPLOAD, id = "E-GPU-PIECES-UPLOAD", "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
-        return;
+        release_room(len as u64, epoch);
+        return false;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_into(system as *const u8, into) {
-        add(UNREADABLE, 1);
+    if !read_upload(system, into, initial) {
+        release_room(len as u64, epoch);
+        return false;
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
-        return;
+        s.cancel_room(len as u64, epoch);
+        return false;
     };
     let (to, offset_in) = to;
     s.copies.push(CopyUp {
@@ -817,11 +843,20 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
+    true
+}
+
+fn read_upload(system: usize, into: &mut [u8], initial: bool) -> bool {
+    let readable = crate::host::read_into(system as *const u8, into);
+    if !readable {
+        add(UNREADABLE, 1);
+    }
+    readable || !initial
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
-fn wait_for_room(len: u64) {
+fn wait_for_room(len: u64) -> u64 {
     let mut g = state();
     let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
     if busy(&g) {
@@ -836,12 +871,22 @@ fn wait_for_room(len: u64) {
             g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    let s = g.get_or_insert_with(State::default);
+    s.bytes += len;
+    s.room_epoch
 }
 
-fn release_room(len: u64) {
+impl State {
+    fn cancel_room(&mut self, len: u64, epoch: u64) {
+        if self.room_epoch == epoch {
+            self.bytes = self.bytes.saturating_sub(len);
+        }
+    }
+}
+
+fn release_room(len: u64, epoch: u64) {
     if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+        s.cancel_room(len, epoch);
     }
 }
 
@@ -855,6 +900,7 @@ pub(crate) fn take() -> Vec<CopyUp> {
     let copies = std::mem::take(&mut s.copies);
     let had = s.bytes;
     s.bytes = 0;
+    s.room_epoch = s.room_epoch.wrapping_add(1);
     drop(g);
     if had != 0 {
         DRAINED.notify_all();
@@ -888,7 +934,7 @@ pub fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, at, false);
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -1137,4 +1183,92 @@ fn line(s: &State) {
         heaps >> 20, tiles >> 20, sum(READS, 6), sum(READS_WRITTEN, 6), c(READ_NO_PIECE), sum(WRITES, 3), c(WRITE_BYTES) >> 20,
         c(WRITES_NO_PIECE), sum(REFUSED_WRITES, 3), c(ALIAS_NO_PIECE), c(ALIAS_PAST_END), c(RECTS_GONE),
     );
+}
+
+#[cfg(test)]
+mod initial_upload_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_initial_source_is_refused_and_readable_source_recovers() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
+        // SAFETY: test-owned virtual memory, initially inaccessible.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS) };
+        assert!(!page.is_null());
+        let mut staging = [0u8; 16];
+        let refused = !read_upload(page as usize, &mut staging, true);
+        let filled_unchanged = read_upload(page as usize, &mut staging, false);
+        let mut old = 0;
+        // SAFETY: the allocation belongs to this test and has no other users.
+        let readable = unsafe { VirtualProtect(page, 4096, PAGE_READWRITE, &mut old) } != 0;
+        let recovered = if readable {
+            // SAFETY: the test made the first 4096 bytes writable.
+            unsafe { std::ptr::write_bytes(page.cast::<u8>(), 0x5a, staging.len()) };
+            read_upload(page as usize, &mut staging, true)
+        } else {
+            false
+        };
+        // SAFETY: release exactly the test-owned reservation.
+        assert_ne!(unsafe { VirtualFree(page, 0, MEM_RELEASE) }, 0);
+        assert!(refused);
+        assert!(filled_unchanged);
+        assert!(recovered);
+        assert_eq!(staging, [0x5a; 16]);
+    }
+
+    #[test]
+    fn cancelled_upload_does_not_debit_a_later_drain_epoch() {
+        let mut state = State { bytes: 48, room_epoch: 1, ..Default::default() };
+        state.cancel_room(16, 1);
+        assert_eq!(state.bytes, 32);
+        state.room_epoch += 1;
+        state.bytes = 24;
+        state.cancel_room(32, 1);
+        assert_eq!(state.bytes, 24);
+        state.cancel_room(8, 2);
+        assert_eq!(state.bytes, 16);
+    }
+
+    #[test]
+    fn refused_initial_copy_retires_only_its_own_generation() {
+        let mut state = State::default();
+        let address = 0x10000;
+        let system = REACH;
+        let object = 1;
+        let piece = |id| Piece {
+            id,
+            slot: 0,
+            offset: 0,
+            len: UNIT,
+            system,
+            used: 16,
+            object,
+            kind: Kind::Placed,
+            written: false,
+            span: None,
+        };
+        state.pieces.insert(address, piece(1));
+        state.by_object.insert(object, address);
+        state.by_system.insert(system / REACH, vec![address]);
+
+        assert_eq!(state.finish_initial(address, 1, false), None);
+        assert!(!state.pieces.contains_key(&address));
+        assert!(!state.by_object.contains_key(&object));
+        assert!(state.meeting(system, system + 16).is_empty());
+        assert!(matches!(state.resting.front(), Some((_, Rest::Units(0, 0, 1, None)))));
+        assert!(state.copies.is_empty());
+
+        // Simulate the same address being handed out after retirement.
+        state.resting.clear();
+        state.pieces.insert(address, piece(2));
+        state.by_object.insert(object, address);
+        state.by_system.insert(system / REACH, vec![address]);
+        assert_eq!(state.finish_initial(address, 1, false), None);
+        assert_eq!(state.finish_initial(address, 1, true), None);
+        assert_eq!(state.pieces[&address].id, 2);
+        assert_eq!(state.by_object[&object], address);
+        assert_eq!(state.meeting(system, system + 16), vec![address]);
+        assert!(state.resting.is_empty());
+        assert_eq!(state.finish_initial(address, 2, true), Some(address));
+    }
 }

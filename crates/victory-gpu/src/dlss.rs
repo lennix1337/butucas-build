@@ -159,15 +159,24 @@ pub(crate) const CNN_PRESET: u32 = 5;
 
 /// Parses `VICTORY_DLSS_PRESET=<letter>` as NGX's preset number (`E` 5, `J` 10, `K` 11, ...).
 /// Empty or `"default"` leaves the driver's default (`None`).
-#[cfg_attr(not(dlss), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn parse_preset(raw: &str) -> Option<u32> {
+    checked_preset(raw).ok().flatten()
+}
+
+/// Preserve the local driver-default and CNN policy; reject values outside
+/// NGX's known letter range before passing a hint to the SDK.
+#[cfg(any(dlss, test))]
+fn checked_preset(raw: &str) -> Result<Option<u32>, &str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
-        return None;
+        return Ok(None);
     }
-    let mut chars = trimmed.chars();
-    let letter = chars.next()?.to_ascii_uppercase();
-    (chars.next().is_none() && letter.is_ascii_uppercase()).then(|| u32::from(letter) - u32::from('A') + 1)
+    match trimmed.as_bytes() {
+        [letter] if (b'A'..=b'O').contains(&letter.to_ascii_uppercase()) =>
+            Ok(Some(u32::from(letter.to_ascii_uppercase() - b'A') + 1)),
+        _ => Err(trimmed),
+    }
 }
 
 /// Which NGX feature instance ran on an evaluation when `VICTORY_DLSS_PRESET` is unset.
@@ -230,7 +239,7 @@ mod sdk {
     use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
     use windows::core::Interface;
 
-    use super::{ActiveModel, CNN_PRESET, Create, Inputs, ModelTracker, parse_preset, quality};
+    use super::{ActiveModel, CNN_PRESET, Create, Inputs, ModelTracker, checked_preset, quality};
 
     type Result32 = u32;
     const SUCCESS: Result32 = 1;
@@ -607,7 +616,13 @@ mod sdk {
     /// `VICTORY_DLSS_PRESET=<letter>` as NGX's preset number (E 5, J 10, K 11, ...).
     fn preset() -> Option<u32> {
         static PRESET: OnceLock<Option<u32>> = OnceLock::new();
-        *PRESET.get_or_init(|| parse_preset(&std::env::var("VICTORY_DLSS_PRESET").ok()?))
+        *PRESET.get_or_init(|| {
+            let raw = std::env::var("VICTORY_DLSS_PRESET").ok()?;
+            checked_preset(&raw).unwrap_or_else(|value| {
+                tracing::warn!(id = "E-GPU-DLSS-PRESET-INVALID", value, "invalid VICTORY_DLSS_PRESET; using the existing driver-default policy (A to O or default)");
+                None
+            })
+        })
     }
 }
 
@@ -670,6 +685,10 @@ mod tests {
         assert_eq!(parse_preset("m"), Some(13));
         assert_eq!(parse_preset("1"), None);
         assert_eq!(parse_preset("unknown"), None);
+        assert_eq!(checked_preset(" o "), Ok(Some(15)));
+        for value in ["P", "Z", "16", "99", "-1", "KL"] {
+            assert_eq!(checked_preset(value), Err(value));
+        }
     }
 
     #[test]

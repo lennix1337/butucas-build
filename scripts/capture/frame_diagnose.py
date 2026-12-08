@@ -16,8 +16,10 @@ All paging, WARN, PSO, phase and GPU observations retain their source scope.
 from __future__ import annotations
 
 import argparse
+import codecs
 import csv
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import math
 from pathlib import Path
@@ -34,6 +36,10 @@ LOG = re.compile(
 )
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 GPU_TIME = re.compile(r"\ball\s+\d+\s+kinds together:\s*([\d.]+)\s*ms a frame\b")
+GPU_MEMORY = re.compile(
+    r"video memory as the system counts it, .*?: the card's own: budget (\d+) MB, in use (\d+) MB,"
+    r".*?; the PC's shared with the card: budget (\d+) MB, in use (\d+) MB,"
+)
 QPC = re.compile(r"^frame ends, qpc hz=(\d+):\s*(.*)$")
 QPC_UTC_ANCHOR = re.compile(
     r"^frame qpc utc anchor:\s+unix_ns=(\d+)\s+qpc_lo=(\d+)\s+qpc_hi=(\d+)\s+hz=(\d+)$"
@@ -89,9 +95,42 @@ def qpc_epoch_ns(tick: int, anchor: dict[str, int]) -> int:
     return anchor["unix_ns"] + delta
 
 
+def open_capture_text(path: Path, encoding: str = "utf-8", *, newline=None):
+    """PowerShell 5.1 writes UTF-16 BOM; newer tools may write UTF-8 BOM."""
+    raw = path.open("rb")
+    try:
+        prefix = raw.read(4)
+        if prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            encoding = "utf-16"
+        elif prefix.startswith(codecs.BOM_UTF8):
+            encoding = "utf-8-sig"
+        raw.seek(0)
+        return io.TextIOWrapper(raw, encoding=encoding, errors="replace", newline=newline)
+    except BaseException:
+        raw.close()
+        raise
+
+
 def text_lines(path: Path, encoding: str):
-    with path.open(encoding=encoding, errors="replace") as stream:
+    with open_capture_text(path, encoding) as stream:
         yield from stream
+
+
+def sampled_gpu_memory(messages):
+    """DXGI process-local segment samples, never an inferred continuous peak."""
+    samples = [tuple(map(int, match.groups())) for message in messages
+               if (match := GPU_MEMORY.search(message))]
+    if not samples:
+        return None
+    def budget_percent(budget, usage):
+        return max((100 * row[usage] / row[budget] for row in samples if row[budget]), default=None)
+    return {
+        "sample_count": len(samples),
+        "local_peak_sampled_mib": max(row[1] for row in samples),
+        "local_peak_sampled_budget_percent": budget_percent(0, 1),
+        "shared_peak_sampled_mib": max(row[3] for row in samples),
+        "shared_peak_sampled_budget_percent": budget_percent(2, 3),
+    }
 
 
 def ranked(values: list[float], quantile: float) -> float | None:
@@ -105,6 +144,7 @@ def ranked(values: list[float], quantile: float) -> float | None:
 def stats(values: list[float]) -> dict[str, Any]:
     return {
         "count": len(values),
+        "interval_throughput_fps": 1000 * len(values) / math.fsum(values) if values else None,
         "p50_ms": ranked(values, .5),
         "p95_ms": ranked(values, .95),
         "p99_ms": ranked(values, .99),
@@ -149,6 +189,10 @@ def perf_warning(message: str, when: float, line: int) -> dict[str, Any]:
             "disk_pages_read_system": optional_integer(message, r"\bdisk_pages_read=(\d+)"),
             "available_ram_gib": optional_float(message, r"\bram_free=([\d.]+)GiB"),
             "commit_left_gib": optional_float(message, r"\bcommit_left=([\d.]+)GiB"),
+            "system_commit_gib": optional_float(message, r"\bsystem_commit=([\d.]+)GiB"),
+            "system_commit_limit_gib": optional_float(message, r"\bsystem_commit_limit=([\d.]+)GiB"),
+            "process_commit_gib": optional_float(message, r"\bprocess_commit=([\d.]+)GiB"),
+            "process_working_set_gib": optional_float(message, r"\bprocess_ws=([\d.]+)GiB"),
             "pso_wait_reported_ms": optional_integer(message, r"\bpipelines=\[waited\s+(\d+)\s+ms"),
             "phase_observations_ms": [
                 {"name": name, "observed_ms_in_window": int(ms)}
@@ -167,7 +211,8 @@ def read_metadata(directory: Path, issues: list[str]) -> dict[str, Any]:
                 issues.append("Missing window: all log frame batches will be selected.")
             continue
         try:
-            values = [int(x) for x in path.read_text(encoding="utf-8").split()]
+            with open_capture_text(path) as stream:
+                values = [int(x) for x in stream.read().split()]
             if len(values) != expected or (name == "window" and values[0] >= values[1]):
                 raise ValueError("invalid epoch count or ordering")
             out["window_epoch" if name == "window" else "t0_epoch"] = values if expected == 2 else values[0]
@@ -176,7 +221,8 @@ def read_metadata(directory: Path, issues: list[str]) -> dict[str, Any]:
     memory = directory / "mem.txt"
     if memory.is_file():
         try:
-            parts = memory.read_text(encoding="utf-8").split()
+            with open_capture_text(memory) as stream:
+                parts = stream.read().split()
             if len(parts) % 2:
                 raise ValueError("uneven key/value pairs")
             values = dict(zip(parts[::2], parts[1::2]))
@@ -190,7 +236,7 @@ def read_metadata(directory: Path, issues: list[str]) -> dict[str, Any]:
 
 
 def read_log(directory: Path, window: list[int] | None, issues: list[str]) -> tuple[
-    list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[tuple[float, float]]
+    list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[tuple[float, float]], dict[str, Any] | None
 ]:
     path = directory / "game.log"
     if not path.is_file():
@@ -199,6 +245,7 @@ def read_log(directory: Path, window: list[int] | None, issues: list[str]) -> tu
     warnings: list[dict[str, Any]] = []
     perf_runs: list[dict[str, Any]] = []
     gpu_timing: list[tuple[float, float]] = []
+    memory_messages: list[str] = []
     previous_block: float | None = None
     pending_qpc: dict[str, Any] | None = None
     pending_anchor: dict[str, Any] | None = None
@@ -298,6 +345,8 @@ def read_log(directory: Path, window: list[int] | None, issues: list[str]) -> tu
                 issues.append(f"Unpaired QPC UTC anchor at game.log:{line}; omitted.")
             pending_anchor = None
         if selected:
+            if "video memory as the system counts it," in message:
+                memory_messages.append(message)
             if hit.group("level") in {"WARN", "ERROR"}:
                 found = re.search(r'\bid="([^"]+)"', message)
                 warning_id = found.group(1) if found else "unlabeled_" + hit.group("level").lower()
@@ -309,7 +358,7 @@ def read_log(directory: Path, window: list[int] | None, issues: list[str]) -> tu
                 gpu_timing.append((at, float(timing.group(1))))
     if not blocks:
         raise ValueError("No usable 'frame times, ms:' batches in game.log; check VICTORY_FRAME_TIMES=1.")
-    return blocks, warnings, perf_runs, gpu_timing
+    return blocks, warnings, perf_runs, gpu_timing, sampled_gpu_memory(memory_messages)
 
 
 def read_paging(directory: Path, issues: list[str]) -> list[dict[str, Any]]:
@@ -319,7 +368,7 @@ def read_paging(directory: Path, issues: list[str]) -> list[dict[str, Any]]:
         issues.append("Missing paging.csv: no system paging/available RAM association.")
         return []
     result: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8-sig", errors="replace", newline="") as stream:
+    with open_capture_text(path, newline="") as stream:
         header: dict[str, int] | None = None
         for line, fields in enumerate(csv.reader(stream), 1):
             if header is None:
@@ -520,7 +569,7 @@ def analyze(directory: Path, paging_utc_offset: int | None = None, date_order: s
     issues: list[str] = []
     metadata = read_metadata(directory, issues)
     window = metadata["window_epoch"]
-    blocks, warnings, runs, gpu_times = read_log(directory, window, issues)
+    blocks, warnings, runs, gpu_times, memory_samples = read_log(directory, window, issues)
     paging = read_paging(directory, issues)
     alignment = align_paging(paging, window, paging_utc_offset, date_order, issues)
     frames: list[dict[str, Any]] = []
@@ -708,6 +757,7 @@ def analyze(directory: Path, paging_utc_offset: int | None = None, date_order: s
             "committed_system_max_gib": max((r["system_committed_gib"] for r in system_rows), default=None),
         },
         "gpu_dmon": gpu_dmon(directory, issues),
+        "gpu_memory_samples": memory_samples,
         "warning_counts_by_id": {
             key: sum(w["id"] == key for w in warnings)
             for key in sorted(set(w["id"] for w in warnings))
@@ -757,6 +807,7 @@ def report(analysis: dict[str, Any]) -> str:
         f"{s['count']} frame intervals in {summary['block_count']} logged batches. "
         f"p50 {fmt(s['p50_ms'])} ms; p95 {fmt(s['p95_ms'])} ms; "
         f"p99 {fmt(s['p99_ms'])} ms; p99.9 {fmt(s['p99_9_ms'])} ms; max {fmt(s['max_ms'])} ms.",
+        f"Interval throughput {fmt(s.get('interval_throughput_fps'))} fps (all selected durations, including hitches; not displayed FPS).",
         f"Over 16.667 ms: {s['over_16_667_ms']}; over 40 ms: {s['over_40_ms']}; "
         f"over 50 ms: {s['over_50_ms']}; "
         f"over 100 ms: {s['over_100_ms']}. (Strictly greater.)",
@@ -828,6 +879,17 @@ def report(analysis: dict[str, Any]) -> str:
             "These are not per-frame GPU busy measurements."
         )
     memory = summary["inputs"].get("post_window_memory_snapshot_gib", {})
+    samples = summary.get("gpu_memory_samples")
+    if samples:
+        lines.append(
+            f"DXGI sampled memory maxima ({samples['sample_count']} observations): "
+            f"local {samples['local_peak_sampled_mib']} MiB, "
+            f"shared {samples['shared_peak_sampled_mib']} MiB; "
+            f"maximum same-sample budget usage {fmt(samples['local_peak_sampled_budget_percent'])}% / "
+            f"{fmt(samples['shared_peak_sampled_budget_percent'])}%. Not a continuous peak."
+        )
+    else:
+        lines.append("No DXGI segment-memory samples in the selected log scope; peak unavailable.")
     if memory:
         lines.append(
             "Post-window snapshot (GiB): "

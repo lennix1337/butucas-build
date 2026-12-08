@@ -386,6 +386,8 @@ struct Change {
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
     done: BTreeSet<(u32, u32)>,
+    failures: PieceFailures,
+    read_failed: bool,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -621,6 +623,8 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         open: 0,
         issued: false,
         done: BTreeSet::new(),
+        failures: PieceFailures::default(),
+        read_failed: false,
         name,
         found,
         found_hashes,
@@ -1072,6 +1076,7 @@ pub fn landed(into: Destination, ok: bool) {
             return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
+        c.read_failed |= b.failed;
         c.open -= 1;
         advance(&mut m.store, handle, r);
         None
@@ -1143,6 +1148,8 @@ pub fn landed(into: Destination, ok: bool) {
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
         c.done.extend(d.done);
+        c.failures.upload.extend(d.failures.upload);
+        c.failures.detile.extend(d.failures.detile);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1162,11 +1169,65 @@ struct Detiled {
     done: Vec<(u32, u32)>,
     /// A level the change brings lies partly in the buffer, or none whole.
     misplaced: bool,
+    failures: PieceFailures,
     /// Level 0's slices as plain images, for [`cpu_image`].
     cpu: Vec<(u32, Vec<u8>)>,
     /// Asked for ([`kept_check`]): a hash of each piece detiled, (level,
     /// slice).
     hashes: Vec<((u32, u32), u64)>,
+}
+
+/// Only pieces whose places and footprints were already established may
+/// be attributed to an unavailable upload or a failed detiling.
+#[derive(Default)]
+struct PieceFailures {
+    upload: BTreeSet<(u32, u32)>,
+    detile: BTreeSet<(u32, u32)>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct MissingPieces {
+    uncovered: usize,
+    upload: usize,
+    detile: usize,
+}
+
+impl MissingPieces {
+    fn count(&self) -> usize {
+        self.uncovered + self.upload + self.detile
+    }
+}
+
+fn missing_pieces(
+    expected: impl Iterator<Item = (u32, u32)>,
+    done: impl Fn(&(u32, u32)) -> bool,
+    failures: &PieceFailures,
+) -> MissingPieces {
+    let mut missing = MissingPieces::default();
+    for piece in expected.filter(|p| !done(p)) {
+        if failures.detile.contains(&piece) {
+            missing.detile += 1;
+        } else if failures.upload.contains(&piece) {
+            missing.upload += 1;
+        } else {
+            missing.uncovered += 1;
+        }
+    }
+    missing
+}
+
+fn report_missing(subject: impl Fn() -> String, missing: &MissingPieces, read_failed: bool) {
+    if missing.uncovered != 0 {
+        premise(if read_failed { UNLANDED } else { PLACE }, || {
+            format!("{}: {} pieces not accounted for by whole reads (failed read: {read_failed}): not uploaded", subject(), missing.uncovered)
+        });
+    }
+    if missing.upload != 0 {
+        premise(UPLOAD_UNAVAILABLE, || format!("{}: upload memory unavailable for {} whole pieces: not uploaded", subject(), missing.upload));
+    }
+    if missing.detile != 0 {
+        premise(DETILE_FAILED, || format!("{}: detiling failed for {} whole pieces: not uploaded", subject(), missing.detile));
+    }
 }
 
 /// A hash of a piece detiled into upload memory at `data` (its footprint's
@@ -1270,6 +1331,25 @@ fn relocated(
     r
 }
 
+/// A whole read already holds the layout's slices in their original places;
+/// borrow its mip metadata instead of allocating a clone for every slice.
+fn slice_layout<'a>(
+    layout: &'a victory_formats::texture::Layout,
+    whole: bool,
+    slice: u32,
+    offset: u64,
+    len: u64,
+    pieces: &[(u32, u32)],
+    shift: u32,
+) -> (std::borrow::Cow<'a, victory_formats::texture::Layout>, u32) {
+    use std::borrow::Cow;
+    if whole {
+        (Cow::Borrowed(layout), slice)
+    } else {
+        (Cow::Owned(relocated(layout, slice, offset, len, pieces, shift)), 0)
+    }
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1299,6 +1379,7 @@ fn detile(
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
+        failures: PieceFailures::default(),
         cpu: Vec::new(),
         hashes: Vec::new(),
     };
@@ -1356,6 +1437,7 @@ fn detile(
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
+        d.failures.upload.extend(parts.iter().map(|p| (p.0, p.1)));
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
@@ -1363,15 +1445,16 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        let (r, in_layout) = slice_layout(layout, whole, slice, offset, len, &pieces, shift);
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r.as_ref(), bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
+            d.failures.detile.extend(these.iter().map(|p| (p.0, p.1)));
             continue;
         }
         for &&(level, slice, sub, f, rows, row_bytes) in &these {
@@ -1459,25 +1542,18 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
-    if missing > 0 {
-        premise(PLACE, || {
-            format!(
-                "handle {handle:#x}: {missing} of the (level, slice) pieces of levels {}..{} it brings were in no read \
-                 whole: not uploaded",
-                c.new.0, c.new.1
-            )
-        });
-    }
+    let missing = missing_pieces(
+        (c.new.0..c.new.1.min(layout.desc.mips)).flat_map(|level| (0..slices).map(move |slice| (level, slice))),
+        |p| c.done.contains(p),
+        &c.failures,
+    );
+    report_missing(|| format!("handle {handle:#x} levels {}..{}", c.new.0, c.new.1), &missing, c.read_failed);
     // The levels it holds already, with nothing brought: no change.
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
         return;
     }
     // Whether it will hold every piece of its levels, and their hashes.
-    let mut whole = missing == 0;
+    let mut whole = missing.count() == 0;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
@@ -1519,6 +1595,12 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 });
             }
         }
+    }
+    // Do not replace complete published content with a partially filled
+    // texture. Views already clamp to the levels the old texture holds.
+    // Queued uploads retain their own resources through the drain's fence.
+    if !whole && r.shown_whole && r.shown.is_some() {
+        return;
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
@@ -1799,16 +1881,25 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-            let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
+            let missing = if d.done.len() == (mips * slices) as usize {
+                MissingPieces::default()
+            } else {
+                missing_pieces(
+                    (0..mips).flat_map(|level| (0..slices).map(move |slice| (level, slice))),
+                    |p| d.done.contains(p),
+                    &d.failures,
+                )
+            };
+            if d.misplaced {
                 premise(PLACE, || {
                     format!(
-                        "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
+                        "loaded texture {texture:#x}: some pieces are not in its {:#x} bytes \
                          where the layout puts them (size {:#x}): not uploaded",
                         l.size, layout.size
                     )
                 });
             }
+            report_missing(|| format!("loaded texture {texture:#x}"), &missing, false);
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
@@ -2588,8 +2679,8 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// is kept. The budget is queried once a frame; the opt-in ceiling
+    /// is enforced at every keep, including subsequent keeps in that frame.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
@@ -2610,13 +2701,13 @@ impl Store {
             return;
         };
         if capped {
-            self.limit = kept_limit(f.target());
+            self.limit = kept_limit(f.target(), kept_cap_override());
             self.trim_to_limit(frame);
         }
         let finished = crate::host::submissions().1;
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
@@ -2705,8 +2796,21 @@ fn kept_cap_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MIPS_KEPT_CAP").is_some_and(|v| v == "1"))
 }
 
-fn kept_limit(target: u64) -> u64 {
-    (target / 24).clamp(128 << 20, 512 << 20)
+/// `VICTORY_KEPT_MIPS_MB=<n>` overrides the target-based ceiling, only
+/// when `VICTORY_MIPS_KEPT_CAP=1`. Zero keeps no idle textures. The existing
+/// card pressure policy still applies, and no reported budget keeps none.
+fn kept_cap_override() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| parse_kept_cap(std::env::var("VICTORY_KEPT_MIPS_MB").ok().as_deref()))
+}
+
+fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    Some(mb.min(1 << 20) << 20)
+}
+
+fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
+    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
 /// Drop only entries selected by the store's idle LRU. The callback does the
@@ -2717,7 +2821,7 @@ fn trim_kept_to<T>(
     bytes: impl Fn(&T) -> u64,
     mut drop_oldest: impl FnMut(&mut T) -> Option<u64>,
 ) {
-    while bytes(store) > limit && drop_oldest(store).is_some() {}
+    while (limit == 0 || bytes(store) > limit) && drop_oldest(store).is_some() {}
 }
 
 /// The store's look at the card's memory once a submission
@@ -2829,7 +2933,9 @@ const ARENA: usize = 15;
 const READ_OBJECT: usize = 16;
 const NOT_READ: usize = 17;
 const NOT_GIVEN: usize = 18;
-const PREMISES: usize = 19;
+const UPLOAD_UNAVAILABLE: usize = 19;
+const DETILE_FAILED: usize = 20;
+const PREMISES: usize = 21;
 const PREMISE_NAMES: [&str; PREMISES] = [
     "a handle not known",
     "a handle used after its release",
@@ -2850,6 +2956,8 @@ const PREMISE_NAMES: [&str; PREMISES] = [
     "a CPU reader's loaded texture with a resource object (its state is the title's lists')",
     "a loaded texture's level not read back",
     "loaded textures' pages the system would not take back",
+    "whole mip pieces not uploaded because upload memory was unavailable",
+    "whole mip pieces not uploaded because detiling failed",
 ];
 /// Since the start, in every build.
 static WRONG: [AtomicU64; PREMISES] = [const { AtomicU64::new(0) }; PREMISES];
@@ -3080,14 +3188,94 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+mod missing_piece_tests {
+    use super::{missing_pieces, MissingPieces, PieceFailures};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn allocation_refusal_does_not_hide_uncovered_or_failed_detiling() {
+        let mut failures = PieceFailures::default();
+        failures.upload.extend([(0, 0), (1, 0), (2, 0)]);
+        failures.detile.insert((2, 0));
+        let mut done = BTreeSet::from([(0, 0)]);
+        let expected = || (0..4).map(|level| (level, 0));
+        let missing = missing_pieces(expected(), |p| done.contains(p), &failures);
+        assert_eq!(missing, MissingPieces { uncovered: 1, upload: 1, detile: 1 });
+        assert_eq!(missing.count(), 3);
+
+        // Another complete read can supply a piece whose previous attempt failed.
+        done.extend([(1, 0), (2, 0), (3, 0)]);
+        assert_eq!(missing_pieces(expected(), |p| done.contains(p), &failures).count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod slice_layout_tests {
+    use super::slice_layout;
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    #[test]
+    fn whole_array_and_partial_slice_detile_the_same_bytes() {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 2,
+            mips: 2,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        }).unwrap();
+        let mut tiled = vec![0; layout.size as usize];
+        let pitch = 32 * 4;
+        let len = pitch * 32;
+        let pieces = [(4, 0), (4, 1)];
+        for slice in 0..2 {
+            let pixels: Vec<u8> = (0..len).map(|i| (i + 17 * slice as usize) as u8).collect();
+            layout.tile(&mut tiled, 1, slice, &pixels, pitch, len).unwrap();
+        }
+        for slice in 0..2 {
+            let (whole, index) = slice_layout(&layout, true, slice, 0, layout.size, &pieces, 3);
+            assert!(std::ptr::eq(whole.as_ref(), &layout));
+            assert_eq!(index, slice);
+            let mut full_image = vec![0; len];
+            whole.detile(&tiled, 1, index, &mut full_image, pitch, len).unwrap();
+
+            let offset = u64::from(slice) * layout.slice_size;
+            let (partial, index) = slice_layout(&layout, false, slice, offset, layout.slice_size, &pieces, 3);
+            assert!(!std::ptr::eq(partial.as_ref(), &layout));
+            assert_eq!(index, 0);
+            let mut partial_image = vec![0; len];
+            partial.detile(&tiled[offset as usize..(offset + layout.slice_size) as usize], 1, index, &mut partial_image, pitch, len).unwrap();
+            let expected: Vec<u8> = (0..len).map(|i| (i + 17 * slice as usize) as u8).collect();
+            assert_eq!(full_image, expected);
+            assert_eq!(partial_image, expected);
+        }
+    }
+}
+
+#[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, trim_kept_to, Name, Store, KEPT_EVICTED_NAMES, KEPT_REPORT_FRAMES};
+    use super::{kept_limit, parse_kept_cap, trim_kept_to, Name, Store, KEPT_EVICTED_NAMES, KEPT_REPORT_FRAMES};
 
     #[test]
     fn cap_tracks_the_target_with_bounded_headroom() {
-        assert_eq!(kept_limit(0), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX), 512 << 20);
+        assert_eq!(kept_limit(0, None), 128 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
+        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn explicit_cap_parses_mib_including_zero_without_overflow() {
+        for invalid in [None, Some(""), Some("-1"), Some("not a number")] {
+            assert_eq!(parse_kept_cap(invalid), None);
+        }
+        assert_eq!(parse_kept_cap(Some(" 64 ")), Some(64 << 20));
+        assert_eq!(parse_kept_cap(Some("0")), Some(0));
+        assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 
     #[test]
@@ -3101,7 +3289,7 @@ mod kept_cap_tests {
             dropped: u64,
         }
         let mut cache = Fake { kept: Default::default(), bytes: 0, shown: 256 << 20, dropped: 0 };
-        let limit = kept_limit(7680 << 20);
+        let limit = kept_limit(7680 << 20, None);
         for _ in 0..7 {
             cache.kept.push_back(96 << 20);
             cache.bytes += 96 << 20;
@@ -3126,7 +3314,7 @@ mod kept_cap_tests {
 
     #[test]
     fn zero_budget_drops_only_idle_entries() {
-        let mut idle = (vec![64 << 20, 32 << 20], 96 << 20);
+        let mut idle = (vec![0, 64 << 20, 32 << 20], 96 << 20);
         trim_kept_to(&mut idle, 0, |s| s.1, |s| {
             let released = s.0.pop()?;
             s.1 -= released;

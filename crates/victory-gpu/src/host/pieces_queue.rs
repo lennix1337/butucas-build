@@ -435,9 +435,13 @@ pub(super) fn behind(queue: &ID3D12CommandQueue, value: u64) {
         return;
     }
     let Some(f) = FENCE.get() else { return };
+    behind_copy(queue, &f.copy, value);
+}
+
+fn behind_copy(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) {
     // SAFETY: a plain query.
     let query_at = profile_on().then(Instant::now);
-    let completed = unsafe { f.copy.GetCompletedValue() };
+    let completed = unsafe { fence.GetCompletedValue() };
     let query_us = query_at.map_or(0, |at| at.elapsed().as_micros() as u64);
     if completed >= value {
         if query_at.is_some() {
@@ -456,7 +460,7 @@ pub(super) fn behind(queue: &ID3D12CommandQueue, value: u64) {
     }
     // SAFETY: a host queue and our fence, at a value whose signal is on the copy queue.
     let wait_at = query_at.map(|_| Instant::now());
-    if let Err(e) = unsafe { queue.Wait(&f.copy, value) } {
+    if let Err(e) = unsafe { queue.Wait(fence, value) } {
         fail(format_args!("a host queue could not be told to wait for the pieces' copy queue ({e})"));
     }
     if let Some(at) = wait_at {
@@ -473,15 +477,32 @@ pub(super) fn behind(queue: &ID3D12CommandQueue, value: u64) {
     }
 }
 
+/// An unmap must follow the copy queue's already published work. The copy
+/// signal was enqueued after waiting for an older mapping signal, already
+/// on the direct queue; the new mapping signal comes after this call.
+/// Under the submission lock, no future copy can enter this dependency.
+fn send_tiles(
+    queue: &ID3D12CommandQueue,
+    unmaps: bool,
+    copies: Option<(&ID3D12Fence, u64)>,
+    send: impl FnOnce(&ID3D12CommandQueue),
+) {
+    if unmaps && let Some((fence, value)) = copies && value != 0 {
+        behind_copy(queue, fence, value);
+    }
+    send(queue);
+}
+
 impl crate::sparse::Sends for Host {
     fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
-        // Mappings taken out: behind every compute flight, which may still use them. New ones need no wait.
+        // Mappings taken out: behind every compute flight and every prior
+        // copy that may still use them. New ones need no wait.
         if unmaps {
             async_compute::before_tiles(self);
         } else if async_compute::tracking() {
             super::send_thread::wait_idle();
         }
-        send(&self.queue);
+        send_tiles(&self.queue, unmaps, FENCE.get().map(|f| (&f.copy, SENT.load(Ordering::Acquire))), send);
         // Compute submissions from here on go behind the mappings.
         if async_compute::tracking()
             && let Some(v) = async_compute::signal_after(self)
@@ -606,6 +627,54 @@ fn copy_runs_profiled(copies: &[(usize, u64, u64)], overlap_fallback: Option<&mu
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
+
+    #[test]
+    fn unmaps_wait_for_prior_copy_without_blocking_its_mapping_signal() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        // SAFETY: isolated device, queues and fences owned by this test.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(crate::host::test_adapter().as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let device = device.unwrap();
+            let queue = |kind| -> ID3D12CommandQueue {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap()
+            };
+            let direct = queue(D3D12_COMMAND_LIST_TYPE_DIRECT);
+            let copy = queue(D3D12_COMMAND_LIST_TYPE_COPY);
+            let fence = || -> ID3D12Fence { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+            let tiles = fence();
+            let copied = fence();
+            let gate = fence();
+            let unmap_event = CreateEventW(None, false, false, None).unwrap();
+            let done_event = CreateEventW(None, false, false, None).unwrap();
+
+            // Old mappings were queued first; hold their copy behind a CPU
+            // gate so that an incorrectly ordered unmap can pass it.
+            direct.Signal(&tiles, 1).unwrap();
+            copy.Wait(&tiles, 1).unwrap();
+            copy.Wait(&gate, 1).unwrap();
+            copy.Signal(&copied, 1).unwrap();
+            // The production unmap wrapper: its callback's signal stands for
+            // completion of the queue operation, and for the next mapping.
+            send_tiles(&direct, true, Some((&copied, 1)), |q| q.Signal(&tiles, 2).unwrap());
+            copy.Wait(&tiles, 2).unwrap();
+            copy.Signal(&copied, 2).unwrap();
+            tiles.SetEventOnCompletion(2, unmap_event).unwrap();
+            let premature = WaitForSingleObject(unmap_event, 200).0 == 0;
+            // Always release the gate before asserting so failed tests do
+            // not leave a blocked GPU queue behind.
+            gate.Signal(1).unwrap();
+            copied.SetEventOnCompletion(2, done_event).unwrap();
+            let completed = WaitForSingleObject(done_event, 10_000).0 == 0;
+            let _ = windows::Win32::Foundation::CloseHandle(unmap_event);
+            let _ = windows::Win32::Foundation::CloseHandle(done_event);
+            assert!(!premature, "unmap ran before prior copy finished");
+            assert!(completed && copied.GetCompletedValue() == 2, "old mapping, copy, unmap and next copy form no cycle");
+        }
+    }
 
     #[test]
     fn profile_reports_the_general_planner_only_for_overlap_fallback() {

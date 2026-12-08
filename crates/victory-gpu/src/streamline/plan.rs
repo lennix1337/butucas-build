@@ -269,6 +269,37 @@ impl Camera {
             min_relative_linear_depth_object_separation: 40.0,
         }
     }
+
+    /// FG requires a usable projection and finite frame inputs. Keep SR's
+    /// existing constants path unchanged; an invalid FG frame is untagged.
+    pub fn fg_constants(&self, jitter: [f32; 2], mvec: [f32; 2]) -> Option<abi::Constants> {
+        if self.near.is_nan() || self.far.is_nan() || self.render.contains(&0) || self.output.contains(&0) {
+            return None;
+        }
+        let camera = self.planes_in_order();
+        if !(camera.near.is_finite() && camera.near > 0.0 && camera.near < camera.far.min(1e30)
+            && camera.fov_y > 0.0 && camera.fov_y < std::f32::consts::PI) {
+            return None;
+        }
+        let mut constants = camera.constants(jitter, mvec);
+        constants.camera_far = camera.far.min(1e30);
+        // The ordinary finite projection is already correct. Reject a
+        // singular/overflowed projection instead of supplying its identity fallback.
+        constants.clip_to_camera_view = invert(&constants.camera_view_to_clip)?;
+        if !constants.camera_view_to_clip.iter().chain(&constants.clip_to_camera_view).flatten()
+            .chain(&constants.jitter_offset).chain(&constants.mvec_scale).all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(constants)
+    }
+}
+
+/// The last successfully tagged and enabled frame's extents, including the
+/// actual back buffer. A gap (None) or size change starts fresh history.
+pub type FgSizes = [[u32; 2]; 4];
+
+pub fn fg_reset(previous: Option<FgSizes>, current: FgSizes, title_reset: bool) -> bool {
+    title_reset || previous != Some(current)
 }
 
 pub const IDENTITY: abi::Float4x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -517,6 +548,44 @@ mod tests {
         assert_eq!(endless.planes_in_order(), endless);
         (endless.near, endless.far) = (0.15, 0.0);
         assert_eq!(endless.planes_in_order(), endless);
+    }
+
+    #[test]
+    fn fg_constants_validate_projection_and_keep_neutral_reprojection() {
+        let mut c = camera(FFX_DEPTH_INVERTED);
+        for far in [10_000.0, f32::MAX, f32::INFINITY] {
+            (c.near, c.far) = (far, 0.15);
+            let constants = c.fg_constants([1.0; 2], [1.0; 2]).unwrap();
+            let m = constants.camera_view_to_clip;
+            assert!((m[2][2] + m[3][2] / 0.15 - 1.0).abs() < 1e-5);
+            assert!((m[2][2] + m[3][2] / far).abs() < 1e-5);
+            assert!(constants.camera_far.is_finite());
+            assert_eq!(constants.clip_to_prev_clip, IDENTITY);
+            assert_eq!(constants.prev_clip_to_clip, IDENTITY);
+        }
+        for (near, far) in [(f32::NAN, 10.0), (1.0, f32::NAN), (1.0, 1.0), (0.0, 10.0)] {
+            (c.near, c.far) = (near, far);
+            assert!(c.fg_constants([1.0; 2], [1.0; 2]).is_none());
+        }
+        (c.near, c.far) = (0.15, 10_000.0);
+        c.jitter[0] = f32::NAN;
+        assert!(c.fg_constants([1.0; 2], [1.0; 2]).is_none());
+        c.jitter[0] = 0.0;
+        c.render[0] = 0;
+        assert!(c.fg_constants([1.0; 2], [1.0; 2]).is_none());
+    }
+
+    #[test]
+    fn fg_history_restarts_after_gap_or_any_extent_change() {
+        let sizes = [[1280, 720], [1280, 720], [2560, 1440], [2560, 1440]];
+        assert!(fg_reset(None, sizes, false));
+        assert!(!fg_reset(Some(sizes), sizes, false));
+        assert!(fg_reset(Some(sizes), sizes, true));
+        for i in 0..sizes.len() {
+            let mut changed = sizes;
+            changed[i][0] += 1;
+            assert!(fg_reset(Some(sizes), changed, false));
+        }
     }
 
     #[test]

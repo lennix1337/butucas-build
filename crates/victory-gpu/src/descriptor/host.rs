@@ -13,6 +13,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
+mod kept;
+use kept::KeptSlots;
 
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
@@ -245,13 +247,12 @@ struct FreeSlot(std::sync::atomic::AtomicPtr<std::ffi::c_void>);
 impl FreeSlot {
     /// Slot now views `resource`; what it viewed is handed back for the
     /// caller to retire (`None`: the same one, or a pinner has it).
-    fn swap(&self, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
+    fn swap(&self, want: *mut std::ffi::c_void, resource: impl FnOnce() -> Option<ID3D12Resource>) -> Option<ID3D12Resource> {
         use windows::core::Interface;
-        let want = resource.map_or(std::ptr::null_mut(), Interface::as_raw);
         if self.0.load(Ordering::Acquire) == want {
             return None;
         }
-        let new = resource.cloned().map_or(std::ptr::null_mut(), Interface::into_raw);
+        let new = resource().map_or(std::ptr::null_mut(), Interface::into_raw);
         let old = self.0.swap(new, Ordering::AcqRel);
         if old.is_null() || old == PINNED {
             return None;
@@ -285,14 +286,17 @@ impl Drop for FreeSlot {
 
 /// A slot of [`HostHeap::kept`] held to look at or take from.
 enum KeptGuard<'a> {
-    Locked(std::sync::MutexGuard<'a, Option<ID3D12Resource>>),
+    Locked {
+        cur: std::sync::MutexGuard<'a, Option<ID3D12Resource>>,
+        owns: Option<&'a std::sync::atomic::AtomicBool>,
+    },
     Pinned { slot: &'a FreeSlot, cur: Option<ID3D12Resource>, _pins: std::sync::MutexGuard<'a, ()> },
 }
 
 impl KeptGuard<'_> {
     fn as_ref(&self) -> Option<&ID3D12Resource> {
         match self {
-            Self::Locked(g) => g.as_ref(),
+            Self::Locked { cur, .. } => cur.as_ref(),
             Self::Pinned { cur, .. } => cur.as_ref(),
         }
     }
@@ -300,7 +304,15 @@ impl KeptGuard<'_> {
     /// Empties the slot (for a pinned one, when the guard goes).
     fn take(&mut self) -> Option<ID3D12Resource> {
         match self {
-            Self::Locked(g) => g.take(),
+            Self::Locked { cur, owns } => {
+                let old = cur.take();
+                // Still under the slot lock, so a replacement cannot
+                // publish a new resource before this flag is cleared.
+                if let Some(owns) = owns {
+                    owns.store(false, Ordering::Relaxed);
+                }
+                old
+            }
             Self::Pinned { cur, .. } => cur.take(),
         }
     }
@@ -544,14 +556,17 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// `VICTORY_HEAP_KEEP_SPARSE=1` allocates stable pages on demand; the
+    /// slot's lock and resource retirement are otherwise unchanged.
+    kept: KeptSlots<Mutex<Option<ID3D12Resource>>>,
     /// [`Self::kept`] without the locks (`VICTORY_HEAP_KEEP_FREE`, chosen
     /// when the heap is made): one atomic word a slot, empty (and `kept`
     /// full) with the switch off, and the other way round with it on.
-    kept_free: Box<[FreeSlot]>,
+    kept_free: KeptSlots<FreeSlot>,
     /// Whether a dynamic slot (index minus `count`) may own a resource in
     /// [`Self::kept`] (`VICTORY_LIST_HOLDS`): set under the slot's lock when
-    /// it is given one, cleared when it is emptied through `keep_swap`. A
+    /// it is given one, cleared when it is emptied through `keep_swap`
+    /// or `KeptGuard::take`. A
     /// stale `true` is harmless (the slow path looks and clears it); a stale
     /// `false` cannot happen, because only the thread that owns a dynamic
     /// slot gives it a resource, and the sweep only takes resources out.
@@ -634,31 +649,45 @@ pub(crate) struct HostHeap {
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
 /// texture code, which has no heap at hand ([`next_start`],
 /// [`first_viewed`]).
-static PLACED_SPANS: Mutex<Vec<std::sync::Weak<Mutex<Spans>>>> = Mutex::new(Vec::new());
+type PlacedSpans = Vec<std::sync::Weak<Mutex<Spans>>>;
+static PLACED_SPANS: Mutex<PlacedSpans> = Mutex::new(Vec::new());
+
+fn register_spans(heaps: &mut PlacedSpans, spans: &std::sync::Arc<Mutex<Spans>>) {
+    // A dead weak reference still owns its Arc allocation. Heap creation
+    // alone must not accumulate them, even if no texture queries run.
+    heaps.retain(|heap| heap.strong_count() != 0);
+    heaps.push(std::sync::Arc::downgrade(spans));
+}
+
+fn query_spans<T: Ord>(heaps: &mut PlacedSpans, mut query: impl FnMut(&Spans) -> Option<T>) -> Option<T> {
+    let mut best = None;
+    heaps.retain(|heap| {
+        let Some(spans) = heap.upgrade() else { return false };
+        if let Some(value) = query(&spans.lock().unwrap_or_else(|e| e.into_inner()))
+            && best.as_ref().is_none_or(|current| &value < current)
+        {
+            best = Some(value);
+        }
+        true
+    });
+    best
+}
 
 /// Where the next texture placed inside `[start, end)` starts, past the
 /// first bytes of the one at `start` ([`HEAD`]): what is there of the
 /// texture at `start` ends there, whatever its full size. `None`: no view
 /// in a slot shaders pick by index describes memory in that range.
 pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
-    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
-    heaps
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .filter_map(|spans| spans.lock().unwrap_or_else(|e| e.into_inner()).next_start(start, end))
-        .min()
+    let mut heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    query_spans(&mut heaps, |spans| spans.next_start(start, end))
 }
 
 /// The lowest level that a view of the placed texture at `start` shows,
 /// over the slots shaders pick by index that hold one now. The title
 /// views a texture from the first level it holds. `None`: no such slot.
 pub(crate) fn first_viewed(start: u64) -> Option<u32> {
-    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
-    heaps
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .filter_map(|spans| spans.lock().unwrap_or_else(|e| e.into_inner()).first_viewed(start))
-        .min()
+    let mut heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    query_spans(&mut heaps, |spans| spans.first_viewed(start))
 }
 
 /// Levels on demand (`crate::tiles`): where the placed textures start
@@ -2806,6 +2835,11 @@ fn seen_twice(seen: &mut std::collections::HashMap<u32, usize>, slot: u32, ptr: 
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
+        Self::new_with_kept_mode(sampler, count, keep_free(), crate::asked_for!("VICTORY_HEAP_KEEP_SPARSE"))
+    }
+
+    /// Storage choices are fixed for this heap's lifetime.
+    fn new_with_kept_mode(sampler: bool, count: u32, keep_free: bool, sparse: bool) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
@@ -2938,9 +2972,9 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..if keep_free() { 0 } else { count + extra }).map(|_| Mutex::new(None)).collect(),
-            kept_free: (0..if keep_free() { count + extra } else { 0 }).map(|_| FreeSlot::default()).collect(),
-            owns: (0..if keep_free() { 0 } else { extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            kept: KeptSlots::new(if keep_free { 0 } else { (count + extra) as usize }, sparse),
+            kept_free: KeptSlots::new(if keep_free { (count + extra) as usize } else { 0 }, sparse),
+            owns: (0..if keep_free { 0 } else { extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             kept_pins: Mutex::new(()),
             next: (0..stripes_of(extra))
                 .map(|s| {
@@ -2965,10 +2999,7 @@ impl HostHeap {
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
-                    PLACED_SPANS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(std::sync::Arc::downgrade(&spans));
+                    register_spans(&mut PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner()), &spans);
                 }
                 spans
             },
@@ -4640,8 +4671,6 @@ impl HostHeap {
     /// are not touched: nothing says whether a shader picks them. Runs on
     /// the thread that runs the sweep. Returns the slots let go.
     pub(crate) fn let_go_free_slots(&self) -> u64 {
-        use std::sync::atomic::Ordering::Relaxed;
-        use windows::core::Interface;
         if self.sampler || self.dynamic == 0 {
             return 0;
         }
@@ -4651,6 +4680,12 @@ impl HostHeap {
         if look.heap != self.id {
             *look = FreeLook { heap: self.id, cursor: 0, seen: Default::default() };
         }
+        self.let_go_free_slots_in(look, began)
+    }
+
+    fn let_go_free_slots_in(&self, look: &mut FreeLook, began: std::time::Instant) -> u64 {
+        use windows::core::Interface;
+        use std::sync::atomic::Ordering::Relaxed;
         let (from, to, next) = ring_window(look.cursor, FREE_SLOTS_A_LOOK, self.dynamic);
         look.cursor = next;
         let (mut free_seen, mut gone) = (0u64, 0u64);
@@ -4668,6 +4703,12 @@ impl HostHeap {
                     continue;
                 }
                 let index = self.count + k;
+                // An unallocated page cannot own a resource. Do not allocate
+                // pages merely by sweeping free dynamic slots.
+                if self.kept.get(index as usize).is_none() && self.kept_free.get(index as usize).is_none() {
+                    look.seen.remove(&k);
+                    continue;
+                }
                 let Some(mut slot) = self.kept_guard(index) else {
                     continue;
                 };
@@ -5074,7 +5115,15 @@ impl HostHeap {
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = self.keep_swap(index, resource.as_ref()) {
+        // VICTORY_KEPT_MOVE=1 (off, read once): move the already owned
+        // reference into the slot instead of cloning it then releasing the
+        // input. Same slot, same identity check and old-resource retirement.
+        let old = if crate::asked_for!("VICTORY_KEPT_MOVE") {
+            self.keep_swap_owned(index, resource)
+        } else {
+            self.keep_swap(index, resource.as_ref())
+        };
+        if let Some(old) = old {
             crate::host::retire_resource_batched(old);
         }
     }
@@ -5113,11 +5162,9 @@ impl HostHeap {
         }
         let (first, n) = (first as usize, n.min(256) as usize);
         if !self.kept_free.is_empty() {
-            let end = (first + n).min(self.kept_free.len());
-            lines(self.kept_free.get(first..end).unwrap_or(&[]));
+            self.kept_free.warm(first, n, lines);
         } else {
-            let end = (first + n).min(self.kept.len());
-            lines(self.kept.get(first..end).unwrap_or(&[]));
+            self.kept.warm(first, n, lines);
         }
         if let Some(k) = first.checked_sub(self.count as usize) {
             let end = (k + n).min(self.owns.len());
@@ -5141,26 +5188,54 @@ impl HostHeap {
     /// (`None` when it showed the same one, which is then not even cloned).
     fn keep_swap(&self, index: u32, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
         use windows::core::Interface;
+        let want = resource.map_or(std::ptr::null_mut(), Interface::as_raw);
+        self.keep_swap_with(index, want, || resource.cloned())
+    }
+
+    fn keep_swap_owned(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        use windows::core::Interface;
+        let want = resource.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw);
+        self.keep_swap_with(index, want, || resource)
+    }
+
+    /// `want` is the identity of the resource produced by `resource`, or
+    /// null for no resource. Acquire the new slot reference only after the
+    /// existing identity differs. The previous slot reference is returned
+    /// to its caller, never released under the slot lock.
+    fn keep_swap_with(
+        &self,
+        index: u32,
+        want: *mut std::ffi::c_void,
+        resource: impl FnOnce() -> Option<ID3D12Resource>,
+    ) -> Option<ID3D12Resource> {
+        use windows::core::Interface;
+        let present = !want.is_null();
         if !self.kept_free.is_empty() {
-            return self.kept_free.get(index as usize)?.swap(resource);
+            return self.kept_free.for_write(index as usize, present)?.swap(want, resource);
         }
-        let slot = self.kept.get(index as usize)?;
+        let slot = self.kept.for_write(index as usize, present)?;
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
         // The same again: nothing to retire.
-        if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+        if slot.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw) == want {
+            // Repair a conservative ownership hint even on the empty
+            // identity hit: otherwise every later LIST_HOLDS write
+            // would enter the slow path only to find the slot empty.
+            if !present && let Some(owns) = index.checked_sub(self.count).and_then(|k| self.owns.get(k as usize)) {
+                owns.store(false, Ordering::Relaxed);
+            }
             return None;
         }
         if let Some(owns) = index.checked_sub(self.count).and_then(|k| self.owns.get(k as usize)) {
-            owns.store(resource.is_some(), Ordering::Relaxed);
+            owns.store(present, Ordering::Relaxed);
         }
-        std::mem::replace(&mut *slot, resource.cloned())
+        std::mem::replace(&mut *slot, resource())
     }
 
     /// Whether dynamic slot `index` may own a resource: a load, no lock
     /// (see [`Self::owns`]; a pinned free slot counts as owning).
     fn dynamic_owns(&self, index: u32) -> bool {
-        if let Some(slot) = self.kept_free.get(index as usize) {
-            return !slot.0.load(Ordering::Acquire).is_null();
+        if (index as usize) < self.kept_free.len() {
+            return self.kept_free.get(index as usize).is_some_and(|slot| !slot.0.load(Ordering::Acquire).is_null());
         }
         index.checked_sub(self.count).and_then(|k| self.owns.get(k as usize)).is_none_or(|o| o.load(Ordering::Relaxed))
     }
@@ -5168,12 +5243,15 @@ impl HostHeap {
     /// Slot `index` held for looking at (and taking from), `None` past the
     /// heap's end. With locks the slot's lock; without, the slot pinned.
     fn kept_guard(&self, index: u32) -> Option<KeptGuard<'_>> {
-        if let Some(slot) = self.kept_free.get(index as usize) {
+        if let Some(slot) = self.kept_free.get_or_init(index as usize) {
             let pins = self.kept_pins.lock().unwrap_or_else(|e| e.into_inner());
             return Some(KeptGuard::Pinned { cur: slot.pin(), slot, _pins: pins });
         }
-        let slot = self.kept.get(index as usize)?;
-        Some(KeptGuard::Locked(slot.lock().unwrap_or_else(|e| e.into_inner())))
+        let slot = self.kept.get_or_init(index as usize)?;
+        Some(KeptGuard::Locked {
+            cur: slot.lock().unwrap_or_else(|e| e.into_inner()),
+            owns: index.checked_sub(self.count).and_then(|k| self.owns.get(k as usize)),
+        })
     }
 
     /// Whether slot `index` views something, without a lock, a clone or a
@@ -5209,6 +5287,7 @@ impl HostHeap {
     #[cfg(feature = "diagnostics")]
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         if !self.kept_free.is_empty() {
+            self.kept_free.get(index as usize)?;
             return self.kept_guard(index)?.as_ref().cloned();
         }
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -5320,17 +5399,7 @@ impl HostHeap {
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         let Some(host) = host() else { return };
-        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        };
+        let desc = null_raw_uav_desc();
         // SAFETY: a slot of our heap; a null resource is allowed with a desc.
         unsafe {
             host.device.CreateUnorderedAccessView(
@@ -6642,6 +6711,12 @@ fn buffer_srv(
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let width = shadow.width();
+    if count == 0 {
+        // An empty view already takes the caller's null descriptor path.
+        static EMPTY: std::sync::Once = std::sync::Once::new();
+        EMPTY.call_once(|| tracing::debug!(format = desc.Format.0, first, raw, width, "empty buffer view left null"));
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -6782,6 +6857,12 @@ fn buffer_uav(
     }
     // SAFETY: a live buffer.
     let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    if count == 0 {
+        // The same null UAV as before: reads give zeros and writes are dropped.
+        static EMPTY: std::sync::Once = std::sync::Once::new();
+        EMPTY.call_once(|| tracing::debug!(format = desc.Format.0, first, raw, width, "empty unordered buffer view left null"));
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -7853,11 +7934,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_buffer_uav_desc(view)
     } else {
         null_uav_desc(dimension)
     };
@@ -7870,6 +7947,35 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             at,
         )
     };
+}
+
+fn null_raw_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// Translated shaders use raw handles for raw and structured buffers, so a
+/// null in their place must also be raw (as in the LARP descriptor fix).
+/// Only an explicitly typed view needs the typed null.
+fn null_buffer_uav_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if matches!(view_elements(view), Some((0, false, format)) if format != 0) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    } else {
+        null_raw_uav_desc()
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -8000,6 +8106,168 @@ fn bake_slot_published_state(made: Option<u64>, key: u64, resource_present: impl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_kept_swap_transfers_one_reference_in_each_storage_mode() {
+        use windows::core::Interface;
+        let Some(host) = host() else { return };
+        let texture = neutral().cloned().expect("test texture");
+        let (replacement, _) = host.upload_buffer(64 << 10).expect("test resource");
+        for (free, sparse) in [(false, false), (true, false), (false, true), (true, true)] {
+            let heap = HostHeap::new_with_kept_mode(false, 128, free, sparse).expect("test descriptor heap");
+            let index = heap.dynamic(1).unwrap();
+            assert!(heap.keep_swap_owned(index, Some(texture.clone())).is_none());
+            assert!(heap.dynamic_owns(index));
+            // The identity hit must not ask for another reference.
+            assert!(heap.keep_swap_with(index, texture.as_raw(), || panic!("same resource acquired again")).is_none());
+            assert!(heap.keep_swap_owned(index, Some(texture.clone())).is_none());
+            let old = heap.keep_swap_owned(index, Some(replacement.clone())).unwrap();
+            assert_eq!(old.as_raw(), texture.as_raw());
+            assert_eq!(heap.kept_guard(index).unwrap().as_ref().unwrap().as_raw(), replacement.as_raw());
+            assert_eq!(heap.keep_swap_owned(index, None).unwrap().as_raw(), replacement.as_raw());
+            assert!(!heap.dynamic_owns(index));
+            assert!(heap.keep_swap_with(index, std::ptr::null_mut(), || panic!("empty slot acquired again")).is_none());
+            // A stale conservative hint must be repaired even when the
+            // slot is already empty (the ordinary list-holds clear path).
+            if !free {
+                heap.owns[(index - heap.count) as usize].store(true, Ordering::Relaxed);
+                assert!(heap.dynamic_owns(index));
+                assert!(heap.keep_swap_owned(index, None).is_none());
+                assert!(!heap.dynamic_owns(index));
+            }
+            if free {
+                assert!(heap.keep_swap_owned(index, Some(texture.clone())).is_none());
+                let mut guard = heap.kept_guard(index).unwrap();
+                std::thread::scope(|scope| {
+                    let heap = &heap;
+                    let new = replacement.clone();
+                    scope.spawn(move || {
+                        assert!(heap.keep_swap_owned(index, Some(new)).is_none());
+                    }).join().unwrap();
+                });
+                assert_eq!(guard.take().unwrap().as_raw(), texture.as_raw());
+                drop(guard);
+                assert_eq!(heap.keep_swap_owned(index, None).unwrap().as_raw(), replacement.as_raw());
+                // A diagnostic pin that returns without take must not
+                // put its old reference back over a concurrent writer.
+                assert!(heap.keep_swap_owned(index, Some(texture.clone())).is_none());
+                let guard = heap.kept_guard(index).unwrap();
+                std::thread::scope(|scope| {
+                    let heap = &heap;
+                    let new = replacement.clone();
+                    scope.spawn(move || {
+                        assert!(heap.keep_swap_owned(index, Some(new)).is_none());
+                    }).join().unwrap();
+                });
+                drop(guard);
+                assert_eq!(heap.keep_swap_owned(index, None).unwrap().as_raw(), replacement.as_raw());
+            }
+            heap.release(heap.id(), index, 1);
+            eprintln!("D3D12 owned kept reference exercised: free={free}, sparse={sparse}");
+        }
+    }
+
+    #[test]
+    fn sparse_kept_slots_preserve_guards_sweep_and_dynamic_reuse() {
+        use windows::core::Interface;
+        let Some(host) = host() else { return };
+        let texture = neutral().cloned().expect("test texture");
+        let (replacement, _) = host.upload_buffer(64 << 10).expect("test resource");
+        for (free, sparse) in [(false, false), (true, false), (false, true), (true, true)] {
+            let heap = HostHeap::new_with_kept_mode(false, 128, free, sparse).expect("test descriptor heap");
+            let memory = || heap.kept.backing_bytes() + heap.kept_free.backing_bytes();
+            let empty = memory();
+            let index = 1;
+            let key = (3u64 << 32) | 7;
+            heap.made.set(index, key);
+            assert!(!heap.kept_present(index));
+            assert!(!heap.bake_slot_published(index, key));
+            assert!(heap.keep_swap(index, None).is_none());
+            heap.warm_run(0, 256);
+            assert_eq!(memory(), empty);
+            assert!(heap.keep_swap(index, Some(&texture)).is_none());
+            assert!(heap.keep_swap(index, Some(&texture)).is_none());
+            assert!(heap.kept_present(index));
+            assert!(heap.bake_slot_published(index, key));
+            assert_eq!(memory() > empty, sparse);
+            let mut guard = heap.kept_guard(index).unwrap();
+            assert_eq!(guard.as_ref().unwrap().as_raw(), texture.as_raw());
+            std::thread::scope(|scope| {
+                let heap = &heap;
+                let replacement = &replacement;
+                scope.spawn(move || {
+                    if free {
+                        // The pinner still owns the original reference;
+                        // a writer may publish a new one without waiting.
+                        assert!(heap.keep_swap(index, Some(replacement)).is_none());
+                    } else {
+                        assert!(matches!(heap.kept.get(index as usize).unwrap().try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                    }
+                    // A different slot in the very same page has its own
+                    // lock/word, not a coarse page lock.
+                    assert!(heap.keep_swap(index + 1, Some(replacement)).is_none());
+                }).join().unwrap();
+            });
+            assert_eq!(guard.take().unwrap().as_raw(), texture.as_raw());
+            drop(guard);
+            if free {
+                assert!(heap.kept_present(index));
+                assert_eq!(heap.keep_swap(index, None).unwrap().as_raw(), replacement.as_raw());
+            } else {
+                assert!(!heap.kept_present(index));
+                assert!(heap.keep_swap(index, Some(&texture)).is_none());
+                assert_eq!(heap.keep_swap(index, Some(&replacement)).unwrap().as_raw(), texture.as_raw());
+                assert_eq!(heap.keep_swap(index, None).unwrap().as_raw(), replacement.as_raw());
+            }
+            assert!(!heap.kept_present(index));
+            assert!(!heap.bake_slot_published(index, key));
+            assert_eq!(heap.keep_swap(index + 1, None).unwrap().as_raw(), replacement.as_raw());
+
+            let dynamic = heap.dynamic(1).unwrap();
+            assert!(!heap.dynamic_owns(dynamic));
+            assert!(heap.keep_swap(dynamic, Some(&texture)).is_none());
+            assert!(heap.dynamic_owns(dynamic));
+            let touched = memory();
+            let mut look = FreeLook { heap: heap.id, cursor: 0, seen: Default::default() };
+            let rounds = heap.dynamic.div_ceil(FREE_SLOTS_A_LOOK) * 2;
+            // An owned dynamic slot cannot be swept, even after two rounds.
+            std::thread::scope(|scope| {
+                let heap = &heap;
+                let look = &mut look;
+                scope.spawn(move || {
+                    for _ in 0..rounds {
+                        assert_eq!(heap.let_go_free_slots_in(look, std::time::Instant::now()), 0);
+                    }
+                }).join().unwrap();
+            });
+            assert!(heap.kept_present(dynamic));
+            assert_eq!(memory(), touched);
+            heap.release(heap.id(), dynamic, 1);
+            assert!(heap.kept_present(dynamic)); // release alone is not retirement
+            let mut gone = 0;
+            for _ in 0..rounds / 2 {
+                assert_eq!(heap.let_go_free_slots_in(&mut look, std::time::Instant::now()), 0);
+            }
+            assert!(heap.kept_present(dynamic)); // first observation is not enough
+            for _ in 0..rounds / 2 {
+                gone += heap.let_go_free_slots_in(&mut look, std::time::Instant::now());
+            }
+            assert_eq!(gone, 1);
+            assert!(!heap.kept_present(dynamic));
+            assert!(!heap.dynamic_owns(dynamic)); // sweep cleared the hint under its guard
+            assert_eq!(memory(), touched); // the sweep never allocates a page
+            // The old dynamic slot is free. Return its stripe's search
+            // cursor to it, then take it through the ordinary allocator.
+            let (stripe, base) = heap.stripe_of(dynamic - heap.count);
+            heap.next[stripe].lock().unwrap().0 = dynamic - heap.count - base;
+            let reused = heap.dynamic(1).unwrap();
+            assert_eq!(reused, dynamic);
+            assert!(heap.keep_swap(reused, Some(&replacement)).is_none());
+            assert_eq!(heap.keep_swap(reused, None).unwrap().as_raw(), replacement.as_raw());
+            heap.release(heap.id(), reused, 1);
+            eprintln!("D3D12 kept-store regression exercised: free={free}, sparse={sparse}, initial backing bytes={empty}, touched backing bytes={touched}");
+        }
+    }
 
     #[test]
     fn a_new_host_texture_rearms_only_its_missing_view() {
@@ -8361,6 +8629,35 @@ mod tests {
         assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
     }
 
+    #[test]
+    fn null_buffer_uavs_match_raw_and_structured_handles() {
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let placed = |format, stride, flags| {
+            let mut resource = [0; 14];
+            resource[0] = 1;
+            let mut desc = [0; 16];
+            desc[..10].copy_from_slice(&[format, 1, 0, 0, 64, stride, 0, 0, flags, 0]);
+            View::Placed(true, resource, desc)
+        };
+        for view in [uav(39, 0, 1), uav(0, 16, 0), placed(39, 0, 1), placed(0, 8, 0), View::Unordered(0, 0, None)] {
+            let desc = null_buffer_uav_desc(&view);
+            assert_eq!(desc.Format, DXGI_FORMAT_R32_TYPELESS);
+            assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: the member named by the buffer dimension.
+            let buffer = unsafe { desc.Anonymous.Buffer };
+            assert_eq!(buffer.Flags, D3D12_BUFFER_UAV_FLAG_RAW);
+            assert_eq!(buffer.NumElements, 1);
+            assert_eq!(buffer.StructureByteStride, 0);
+        }
+        for view in [uav(42, 0, 0), placed(42, 0, 0)] {
+            let desc = null_buffer_uav_desc(&view);
+            assert_eq!(desc.Format, DXGI_FORMAT_R32_UINT);
+            assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: the member named by the buffer dimension.
+            assert_eq!(unsafe { desc.Anonymous.Buffer.Flags }, D3D12_BUFFER_UAV_FLAG_NONE);
+        }
+    }
+
     /// What the texture code asks of the spans (levels on demand): where
     /// the next texture starts inside a span, the lowest level a view of a
     /// texture shows, and a texture's slots.
@@ -8382,6 +8679,38 @@ mod tests {
         // The view from level 1 goes: the texture is viewed from level 3.
         spans.forget(2);
         assert_eq!(spans.first_viewed(0x1_0000), Some(3));
+    }
+
+    #[test]
+    fn placed_span_registry_reclaims_dead_heaps_without_changing_live_queries() {
+        let mut heaps = PlacedSpans::new();
+        let make = |level, next| {
+            let mut spans = Spans::default();
+            spans.note(1, 0x1_0000, 0x6_6000, true);
+            spans.shows(1, level, u64::MAX);
+            spans.note(2, next, next + 0x5_6000, true);
+            std::sync::Arc::new(Mutex::new(spans))
+        };
+        let first = make(3, 0x1_6000);
+        let second = make(1, 0x1_8000);
+        register_spans(&mut heaps, &first);
+        register_spans(&mut heaps, &second);
+        for _ in 0..1024 {
+            let dead = make(0, 0x1_4000);
+            register_spans(&mut heaps, &dead);
+            assert_eq!(heaps.len(), 3);
+            assert_eq!(std::sync::Arc::weak_count(&dead), 1);
+            drop(dead);
+        }
+        assert_eq!(query_spans(&mut heaps, |s| s.next_start(0x1_0000, 0x6_6000)), Some(0x1_6000));
+        assert_eq!(heaps.len(), 2);
+        assert_eq!(query_spans(&mut heaps, |s| s.first_viewed(0x1_0000)), Some(1));
+        assert_eq!(std::sync::Arc::weak_count(&first), 1);
+        drop(first);
+        assert_eq!(query_spans(&mut heaps, |s| s.next_start(0x1_0000, 0x6_6000)), Some(0x1_8000));
+        drop(second);
+        assert_eq!(query_spans(&mut heaps, |s| s.first_viewed(0x1_0000)), None);
+        assert!(heaps.is_empty());
     }
 
     /// Views of one placed texture are told from views of others by the
@@ -8515,6 +8844,18 @@ mod tests {
         };
         let view = View::Unordered(0, 0, Some([28, 8, 0, 0, 0, 0, 0, 0, 0, 0]));
         null_for(&view, heap.cpu(0));
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn null_raw_and_structured_uavs_are_accepted_by_the_device() {
+        let Some(host) = host() else { return };
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        let raw = View::Unordered(0, 0, Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0]));
+        let structured = View::Unordered(0, 0, Some([0, 1, 0, 0, 64, 16, 0, 0, 0, 0]));
+        null_for(&raw, heap.cpu(0));
+        null_for(&structured, heap.cpu(1));
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }

@@ -1102,26 +1102,24 @@ impl Lanes {
 
     /// The queue closes without executing its unstarted requests. Running
     /// requests stay indexed until `finish` has written their destination.
-    fn cancel_unstarted(&mut self, id: u64) {
+    fn cancel_unstarted(&mut self, id: u64) -> Vec<Destination> {
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return Vec::new();
         };
         lane.closed = true;
-        let cancelled: Vec<_> = lane
-            .unsubmitted
-            .iter()
-            .filter_map(|command| match command {
-                Command::Read(read) => address_destination(&read.request),
-                Command::Status(_) => None,
-            })
-            .chain(lane.reads.iter().filter_map(|(_, read)| address_destination(&read.request)))
-            .collect();
-        lane.unsubmitted.clear();
-        lane.reads.clear();
-        lane.statuses.clear(); // releases their arrays
-        for dest in cancelled {
-            self.destinations.remove(Some(dest));
+        let mut dropped = Vec::new();
+        let reads = lane.unsubmitted.drain(..).filter_map(|command| match command {
+            Command::Read(read) => Some(read),
+            Command::Status(_) => None,
+        }).chain(lane.reads.drain(..).map(|(_, read)| read));
+        for read in reads {
+            self.destinations.remove(address_destination(&read.request));
+            if let Some(into) = read.into {
+                dropped.push(into);
+            }
         }
+        lane.statuses.clear(); // releases their arrays
+        dropped
     }
 
     /// Reads submitted and not yet started, over all queues.
@@ -1303,7 +1301,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -1402,7 +1400,7 @@ fn close_lane(id: u64) {
     if !lanes.lanes.contains_key(&id) {
         return;
     }
-    lanes.cancel_unstarted(id);
+    let dropped = lanes.cancel_unstarted(id);
     lanes.publish_waiting();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes.finished_waiters += 1;
@@ -1414,6 +1412,12 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.notify_finished(&lanes);
+    drop(lanes);
+    // The mip subsystem may complete a change and queue GPU work here.
+    // Do not hold the storage scheduler lock across that boundary.
+    for into in dropped {
+        victory_gpu::mips::landed(into, false);
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1454,6 +1458,14 @@ const PAGE: usize = 64 * 1024;
 enum Command {
     Read(Read),
     Status(Status),
+}
+
+/// A refused command never runs, but its mip destination still needs the
+/// completion notification that a failed worker read would have sent.
+fn drop_unrun(command: Command) {
+    if let Command::Read(Read { into: Some(into), .. }) = command {
+        victory_gpu::mips::landed(into, false);
+    }
 }
 
 /// An enqueued request, and what the trace knows of it.
@@ -1740,12 +1752,15 @@ fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
+        drop_unrun(command);
         return;
     };
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+            drop(lanes);
+            drop_unrun(command);
+            return;
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
@@ -3192,6 +3207,39 @@ mod tests {
     }
 
     #[test]
+    fn submit_retains_pending_capacity_and_global_sequence_across_batches() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        let mut retained = None;
+        for (batch, id) in [0, 1, 0].into_iter().enumerate() {
+            for item in 0..4 {
+                let mut r = request(0, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+                (r.destination_size, r.source_size) = (16, 16);
+                r.tag = (batch * 4 + item) as u64;
+                l.queue_command(id, Command::Read(Read { request: r, note: Note::default(), into: None }));
+            }
+            let pending = &l.lanes[&id].unsubmitted;
+            let allocation = (pending.capacity(), pending.as_ptr());
+            if id == 0 {
+                assert_eq!(*retained.get_or_insert(allocation), allocation);
+            }
+            l.submit(id, batch == 1);
+            let pending = &l.lanes[&id].unsubmitted;
+            assert!(pending.is_empty());
+            assert_eq!((pending.capacity(), pending.as_ptr()), allocation);
+        }
+        let mut reads: Vec<_> = l.lanes.values().flat_map(|lane| lane.reads.iter().map(|(seq, read)| (*seq, read.request.tag))).collect();
+        reads.sort_unstable();
+        assert_eq!(reads, (0..12).map(|n| (n, n)).collect::<Vec<_>>());
+        assert_eq!(l.next_seq, 12);
+        l.submit(0, false);
+        assert_eq!(l.next_seq, 12);
+        let pending = &l.lanes[&0].unsubmitted;
+        assert_eq!((pending.capacity(), pending.as_ptr()), retained.unwrap());
+    }
+
+    #[test]
     fn submit_phase_ring_counts_real_uid_order_and_recovers_after_invalid_clock() {
         // A synthetic QPC clock (1 MHz) isolates percentiles from the host's
         // speed. Invalid QPC cannot silently become a zero-microsecond sample.
@@ -3312,10 +3360,46 @@ mod tests {
         lanes.finish(&zero, Ok(())); // zero-sized requests must never hide another read
         let running = lanes.start().unwrap();
         assert!(lanes.destinations.meets(address, 1));
-        lanes.cancel_unstarted(7); // discards the last duplicate while one read runs
+        assert!(lanes.cancel_unstarted(7).is_empty()); // discards the last duplicate while one read runs
         assert!(lanes.destinations.meets(address, 1), "running write remains protected");
         lanes.finish(&running, Ok(()));
         assert!(!lanes.destinations.meets(address, 0x3000));
+    }
+
+    #[test]
+    fn cancelled_reads_end_transient_mip_changes() {
+        use victory_gpu::mips::{self, Kind, Range};
+        let mut lanes = lanes(STAGING);
+        lanes.lanes.insert(7, Lane::new(0, 32));
+        let make = |texinfo| {
+            let handle = mips::hand_out(&Range {
+                kind: Kind::Whole, texinfo, class: 0, desc: [0; 14], first: 0,
+                size: 64, cpu_read: true, shifted: false, content: None,
+            });
+            let ptr = mips::read_into(handle, 0, 64);
+            mips::issued(handle);
+            assert!(mips::reads_pending(handle));
+            let into = mips::destination(ptr as usize, 64);
+            assert!(matches!(into, Destination::Buffer(_)));
+            let r = request(MEMORY_SOURCE, ptr.cast(), 64, std::ptr::null(), 0, 64);
+            (handle, Command::Read(Read { request: r, note: Note::default(), into: Some(into) }))
+        };
+        let (submitted, command) = make(0x1000);
+        lanes.queue_command(7, command);
+        lanes.submit(7, false);
+        let (unsubmitted, command) = make(0x2000);
+        lanes.queue_command(7, command);
+        let dropped = lanes.cancel_unstarted(7);
+        assert_eq!(dropped.len(), 2);
+        for into in dropped {
+            mips::landed(into, false);
+        }
+        let (refused, command) = make(0x3000);
+        drop_unrun(command);
+        for handle in [submitted, unsubmitted, refused] {
+            assert!(!mips::reads_pending(handle));
+            mips::release(handle);
+        }
     }
 
     /// The summary's window: nothing before 5 s, then the window's sums,

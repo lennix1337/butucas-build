@@ -2923,6 +2923,20 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
 }
 
+/// Advance through a sparse table sorted by job index. Both callers' job
+/// passes enumerate the same vector in order; skipped jobs add no entry.
+fn next_indexed<'a, T>(items: &'a [T], cursor: &mut usize, index: usize, key: impl Fn(&T) -> usize) -> Option<&'a T> {
+    while items.get(*cursor).is_some_and(|item| key(item) < index) {
+        *cursor += 1;
+    }
+    let item = items.get(*cursor)?;
+    if key(item) != index {
+        return None;
+    }
+    *cursor += 1;
+    Some(item)
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
@@ -2999,7 +3013,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         });
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
-    // level's instance array.
+    // level's instance array. Entries are appended once in job-index order.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
@@ -3087,8 +3101,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
     {
+        let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
-            let instances = tables.iter().find(|t| t.0 == k);
+            let instances = next_indexed(&tables, &mut table_cursor, k, |t| t.0);
             if job.top && job.count > 0 && job.array.is_none() {
                 // No room for its instance array (counted).
                 map().as_mut().and_then(|m| gone(m, job.dest));
@@ -5027,5 +5042,30 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod indexed_tables_tests {
+    use super::next_indexed;
+
+    #[test]
+    fn cursor_matches_linear_lookup_for_sparse_job_indices() {
+        for jobs in 0..=64 {
+            for step in 1..=9 {
+                let tables: Vec<_> = (0..jobs).filter(|k| k % step == step - 1).map(|k| (k, k * 3)).collect();
+                let mut cursor = 0;
+                for k in 0..jobs + 2 {
+                    assert_eq!(next_indexed(&tables, &mut cursor, k, |t| t.0), tables.iter().find(|t| t.0 == k));
+                }
+                assert_eq!(cursor, tables.len());
+            }
+        }
+        // A consumer can skip jobs, including ones that did have tables.
+        let tables = [(1, 10), (2, 20), (5, 50), (7, 70)];
+        let mut cursor = 0;
+        for k in [0, 2, 4, 7, 10] {
+            assert_eq!(next_indexed(&tables, &mut cursor, k, |t| t.0), tables.iter().find(|t| t.0 == k));
+        }
     }
 }

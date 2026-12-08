@@ -26,6 +26,8 @@
 //!   and says why the sleep goes there), and every ten seconds a line of
 //!   what `slReflexGetState` reports. Unset, the calls made of Streamline
 //!   are those made before the switch existed.
+//! - `VICTORY_FG_PRESENT_TRACE=1`: adds the last host Present/marker
+//!   observations to SDK skip warnings, not an attribution to an SDK frame.
 //! - `VICTORY_DLSS_RR=1` (needs `VICTORY_DLSS=1`): loads DLSS Ray
 //!   Reconstruction's plugin beside DLSS, checks support, logs the buffer
 //!   tags the plugin says it needs, its version and its optimal render size
@@ -350,6 +352,7 @@ struct Calls {
     /// the frame whose simulation began.
     framegen_on: bool,
     framegen_times: u32,
+    fg_previous_sizes: Option<plan::FgSizes>,
     simulating: Option<u32>,
 }
 
@@ -358,6 +361,7 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     last: None,
     framegen_on: false,
     framegen_times: 0,
+    fg_previous_sizes: None,
     simulating: None,
 });
 
@@ -605,6 +609,56 @@ fn line_asked() -> bool {
     on("VICTORY_THIN") || on("VICTORY_ASYNC_SUBMIT")
 }
 
+// Opt-in last observations, not a coherent snapshot of the SDK's queues.
+// Each packed pair is one atomic observation; no lock or SDK call is added.
+static FG_TRACE_START: AtomicU64 = AtomicU64::new(0);
+static FG_TRACE_END: AtomicU64 = AtomicU64::new(0);
+static FG_TRACE_CALL: AtomicU64 = AtomicU64::new(0);
+static FG_TRACE_RETURN: AtomicU64 = AtomicU64::new(0);
+static FG_TRACE_TITLE: AtomicU64 = AtomicU64::new(0);
+
+fn fg_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_PRESENT_TRACE").is_some_and(|v| v == "1"))
+}
+
+fn fg_trace_pair(index: u32, thread: u32) -> u64 {
+    u64::from(index) << 32 | u64::from(thread)
+}
+
+fn fg_trace_observation(pair: u64) -> (u32, u32) {
+    ((pair >> 32) as u32, pair as u32)
+}
+
+fn fg_trace_skip(text: &str) -> bool {
+    text.contains("Out of order frame - will skip the present")
+        || text.contains("Couldn't lock the mutex on sync present - will skip the present")
+        || text.contains("Couldn't lock mutex on sync present - will skip the present")
+}
+
+fn fg_trace_marker(marker: u32, index: u32) {
+    let slot = match marker {
+        abi::PRESENT_START => &FG_TRACE_START,
+        abi::PRESENT_END => &FG_TRACE_END,
+        _ => return,
+    };
+    if fg_trace_on() {
+        slot.store(fg_trace_pair(index, crate::host::thread_id()), Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fg_trace_keeps_index_and_thread_and_matches_only_skips() {
+    for pair in [(0, 0), (9, 22676), (u32::MAX, u32::MAX)] {
+        assert_eq!(fg_trace_observation(fg_trace_pair(pair.0, pair.1)), pair);
+    }
+    assert!(fg_trace_skip("dlfgPresent.cpp:1553[presentFrame] Couldn't lock the mutex on sync present - will skip the present."));
+    assert!(fg_trace_skip("dlfgPresent.cpp:1553[presentFrame] Couldn't lock mutex on sync present - will skip the present."));
+    assert!(fg_trace_skip("dlfgPresent.cpp:1563[presentFrame] Out of order frame - will skip the present."));
+    assert!(!fg_trace_skip("Exceeded VRAM budget"));
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -617,6 +671,17 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // the other frame generation path: what is not on it stays a warning.
     match crate::fg_sl::told(kind, text) {
         crate::fg_sl::Told::Error => tracing::error!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
+        crate::fg_sl::Told::Warn if fg_trace_skip(text) && fg_trace_on() => tracing::warn!(
+            target: "streamline",
+            id = "E-GPU-STREAMLINE-EVENT",
+            callback_tid = crate::host::thread_id(),
+            last_title_present = FG_TRACE_TITLE.load(Relaxed),
+            last_start_index_tid = ?fg_trace_observation(FG_TRACE_START.load(Relaxed)),
+            last_end_index_tid = ?fg_trace_observation(FG_TRACE_END.load(Relaxed)),
+            last_call_index_tid = ?fg_trace_observation(FG_TRACE_CALL.load(Relaxed)),
+            last_return_index_tid = ?fg_trace_observation(FG_TRACE_RETURN.load(Relaxed)),
+            "{text} (last host observations, not SDK frame attribution)"
+        ),
         crate::fg_sl::Told::Warn => tracing::warn!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
         crate::fg_sl::Told::Debug => tracing::debug!(target: "streamline", "{text}"),
     }
@@ -1094,6 +1159,7 @@ fn send_markers(
     for which in markers.iter() {
         // SAFETY: a marker of the header's for a token of ours, made just
         // above and still in our keeping.
+        fg_trace_marker(which, index);
         let code = unsafe { marker(which, token.token) };
         if code != 0 {
             once!(warn, marker = which, "Reflex: slPCLSetMarker failed: {} ({code})", abi::result_name(code));
@@ -1346,7 +1412,7 @@ fn reflex_present_begins(present: u64) -> Option<Presenting> {
     // What the frame still owes (all of it, if the title began no frame for
     // this present), the end of its submissions, the present's start.
     reflex_reach(index, reflex::Stage::PresentStart);
-    Some(Presenting { frame: index, hudless: None })
+    Some(Presenting { frame: index, title_present: present, hudless: None })
 }
 
 /// Reflex by itself, about every ten seconds, on the presenting thread
@@ -1589,6 +1655,13 @@ impl Source {
             Source::Fixed(t, state) => abi::Resource::texture(t.as_raw(), *state),
         }
     }
+
+    fn covers(&self, size: [u32; 2]) -> bool {
+        let resource = match self { Source::Host(t) => &t.texture, Source::Fixed(t, _) => t };
+        // SAFETY: this retained resource lives through the query.
+        let desc = unsafe { resource.GetDesc() };
+        !size.contains(&0) && u64::from(size[0]) <= desc.Width && size[1] <= desc.Height
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1739,6 +1812,17 @@ fn optimal_cached(
     Some(size)
 }
 
+/// Streamline 2.14.16 commonInterface.cpp::slEvaluateFeatureInternal checks
+/// the VRAM budget after both evaluation callbacks succeeded. Result 39
+/// means the commands were recorded; the SDK already logs its budget warning.
+fn evaluation_result(code: i32) -> Result<(), String> {
+    if matches!(code, 0 | 39) {
+        Ok(())
+    } else {
+        Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)))
+    }
+}
+
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
@@ -1829,9 +1913,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token.token, inputs.as_ptr(), inputs.len() as u32, list) };
     // The last call that reads the token has returned.
     drop(token);
-    if code != 0 {
-        return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
-    }
+    evaluation_result(code)?;
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
@@ -2060,7 +2142,10 @@ fn hudless_texture(target: &ID3D12Resource, id: u64, shown: usize) -> Option<ID3
         // Resize replaces only a free slot; a copy or a tag can still own
         // the old texture. No pixels move outside the card.
         match texture(&host.device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST) {
-            Ok(texture) => *slot = Some(HudlessSlot { size, format: format.0, texture, usage: Use::default() }),
+            Ok(texture) => {
+                crate::residency::set_committed(&host.device, &texture, crate::residency::Priority::Critical);
+                *slot = Some(HudlessSlot { size, format: format.0, texture, usage: Use::default() });
+            }
             Err(e) => {
                 once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
                 return None;
@@ -2149,11 +2234,25 @@ pub(crate) struct Planes<'a> {
     pub hdr_blend: bool,
 }
 
+/// The DLSS-G guide §5.1 requires the two optional inputs to reconstruct the
+/// back buffer. An extent crops a texture; it does not scale the separate 4K
+/// interface to our output. Clear both tags when either plane needs scaling.
+fn separate_plane_tags(resources: &mut [abi::Resource; 2], sizes: [(u64, u32); 2], output: [u32; 2]) -> [abi::ResourceTag; 2] {
+    let matches = sizes == [(u64::from(output[0]), output[1]); 2];
+    let extent = if matches { abi::Extent::sized(output) } else { abi::Extent::default() };
+    let [base, over] = resources;
+    [
+        abi::ResourceTag::new(if matches { base } else { std::ptr::null_mut() }, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, extent),
+        abi::ResourceTag::new(if matches { over } else { std::ptr::null_mut() }, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, extent),
+    ]
+}
+
 /// What [`present_begins`] began, for [`present_ends`].
 pub(crate) struct Presenting {
     /// Keep the index across Present, not a borrowed SDK token: upscaling
     /// can make more tokens while the presenting thread waits.
     frame: u32,
+    title_present: u64,
     hudless: Option<usize>,
 }
 
@@ -2186,6 +2285,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     // and its earlier markers had tokens of the same index; the constants
     // and tags below get it too, as frame generation wants the present's
     // markers and the constants to name one frame).
+    let title_present = frame;
     let marking = reflex_marking();
     let frame = if marking {
         let index = lock(&REFLEX_FRAMES).presenting(frame);
@@ -2201,6 +2301,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     };
     let mark = |m: u32, token: *mut abi::FrameToken| {
         let began = std::time::Instant::now();
+        fg_trace_marker(m, frame);
         // SAFETY: the caller keeps the token until this call returns.
         unsafe { marker(m, token) };
         spent(T_MARKERS, began);
@@ -2213,9 +2314,29 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
+    // Consume submitted inputs even when this present has no usable token.
+    // Never reuse a skipped frame's tags on a later present.
+    if let Some((id, ..)) = &fresh {
+        PRESENTED_ID.store(*id, Relaxed);
+    }
+    let previous_sizes = calls.fg_previous_sizes.take();
     // Take the token last, after CALLS and the submitted inputs: an
     // upscaling cannot replace it while this thread waits for either.
-    let kept = frame_token(sl.get_new_frame_token, frame)?;
+    let Some(kept) = frame_token(sl.get_new_frame_token, frame) else {
+        if copy_wanted {
+            let _ = hudless_for(planes.base.0, false);
+        }
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+        if disable_for_resize(&mut calls.framegen_on, || {
+            // SAFETY: filled options for the presenting thread; no frame token required.
+            unsafe { set_options(&viewport, &options) }
+        }) {
+            calls.framegen_times = 0;
+            FG_PER.store(1, Relaxed);
+        }
+        return None;
+    };
     let token = kept.token;
     if !marking {
         if calls.simulating != Some(frame) {
@@ -2229,13 +2350,18 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let wanted = requested_framegen();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut hudless_slot = None;
-    let on = if let Some((id, depth, motion, camera)) = fresh {
-        PRESENTED_ID.store(id, Relaxed);
+    let mut tagged_sizes = None;
+    let fresh = fresh.filter(|_| wanted != 0).and_then(|(_, depth, motion, camera)| {
         let plan = PLAN.get()?;
-        // (Frame generation reads the camera's planes and matrices: the
-        // nearer plane is the near one, whichever way the title names them.)
-        let camera = camera.planes_in_order();
-        let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+        if !depth.covers(camera.render) || !motion.covers(camera.motion_size()) || planes.size.contains(&0) {
+            return None;
+        }
+        let sizes = [camera.render, camera.motion_size(), camera.output, planes.size];
+        let mut constants = camera.fg_constants(plan.asked.jitter, plan.asked.mvec)?;
+        constants.reset = abi::boolean(plan::fg_reset(previous_sizes, sizes, camera.reset));
+        Some((depth, motion, camera, constants, sizes))
+    });
+    let on = if let Some((depth, motion, camera, constants, sizes)) = fresh {
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         let constants_ready = code == 0;
@@ -2250,30 +2376,44 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // Two planes: the scene is the colour without the interface, the
         // interface plane its colour and alpha (premultiplied, as `compose`
         // blends it).
-        if let Some((over, over_state)) = planes.overlay {
-            resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
-            resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
-        } else if let Some((_, copy)) = &hudless {
+        let mut separate = planes.overlay.map(|(over, over_state)| {
+            // SAFETY: both resources are live throughout this call.
+            let (base_desc, over_desc) = unsafe { (planes.base.0.GetDesc(), over.GetDesc()) };
+            ([abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::Resource::texture(over.as_raw(), over_state)],
+                [(base_desc.Width, base_desc.Height), (over_desc.Width, over_desc.Height)])
+        });
+        if separate.is_none() && let Some((_, copy)) = &hudless {
             // One plane with the interface drawn into it: the copy taken in
             // front of the interface composite (ours, always a copy's
             // destination; Streamline holds it until the tags of the frame
             // go).
             resources.push((abi::Resource::texture(copy.as_raw(), COPY_DEST), abi::BUFFER_HUDLESS_COLOR, planes.size));
             HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
-        } else if hudless_wanted() && !planes.hdr_blend {
+        } else if separate.is_none() && hudless_wanted() && !planes.hdr_blend {
             HUD_COUNTS[HUD_MISSING].fetch_add(1, Relaxed);
         }
-        let tags: Vec<abi::ResourceTag> = resources
+        let mut tags: Vec<abi::ResourceTag> = resources
             .iter_mut()
             .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*size)))
             .collect();
+        if let Some((resources, sizes)) = &mut separate {
+            let optional = separate_plane_tags(resources, *sizes, planes.size);
+            if optional[0].resource.is_null() {
+                once!(warn, output = ?planes.size, planes = ?sizes, "frame generation: separate planes do not match the back buffer; the interface is interpolated with the scene");
+            }
+            tags.extend(optional);
+        }
         // SAFETY: tags of live textures in the states they are in at the
         // present (the line of submissions sends the present after them).
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-        if code != 0 {
+        let code = if constants_ready {
+            // SAFETY: tags of retained resources for this frame.
+            unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) }
+        } else { code };
+        if constants_ready && code != 0 {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
-        } else {
+        } else if code == 0 {
             hudless_slot = hudless.as_ref().map(|(slot, _)| *slot);
+            tagged_sizes = Some(sizes);
         }
         once!(
             info,
@@ -2301,16 +2441,16 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             // Consume this frame's copy even though none is tagged.
             let _ = hudless_for(planes.base.0, false);
         }
-        if calls.framegen_on {
+        false
+    };
+    if (!on || wanted == 0) && calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
             // no longer hold what it did.
             let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
                 .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
             // SAFETY: null tags.
             unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-        }
-        false
-    };
+    }
     // The constants and tags are set: other threads may make tokens again.
     drop(kept);
     let on = on && wanted != 0;
@@ -2363,6 +2503,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
     }
     if calls.framegen_on {
+        if on {
+            calls.fg_previous_sizes = tagged_sizes;
+        }
         FG_ON.fetch_add(1, Relaxed);
         // What it takes of the card's memory: before its first present and
         // some seconds of presents later.
@@ -2388,7 +2531,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         mark(abi::PRESENT_START, token.token);
     }
     spent(T_BEFORE, began);
-    Some(Presenting { frame, hudless: hudless_slot })
+    Some(Presenting { frame, title_present, hudless: hudless_slot })
 }
 
 fn requested_framegen() -> u32 {
@@ -2431,12 +2574,20 @@ fn spent(slot: usize, since: std::time::Instant) {
 /// When the present call of a frame [`present_begins`] began begins: `None`
 /// without frame generation (nothing is timed then).
 pub(crate) fn present_called(presenting: &Option<Presenting>) -> Option<std::time::Instant> {
+    if let Some(p) = presenting.as_ref().filter(|_| fg_trace_on()) {
+        FG_TRACE_TITLE.store(p.title_present, Relaxed);
+        FG_TRACE_CALL.store(fg_trace_pair(p.frame, crate::host::thread_id()), Relaxed);
+    }
     presenting.is_some().then(std::time::Instant::now)
 }
 
 /// The present call that began at `called` returned.
 pub(crate) fn present_returned(called: Option<std::time::Instant>) {
     if let Some(called) = called {
+        if fg_trace_on() {
+            // The host presenter serializes calls and returns on its thread.
+            FG_TRACE_RETURN.store(FG_TRACE_CALL.load(Relaxed), Relaxed);
+        }
         let took = called.elapsed().as_micros() as u64;
         TIMES[T_PRESENT].fetch_add(took, Relaxed);
         TIMES[T_PRESENT_LONGEST].fetch_max(took, Relaxed);
@@ -2557,11 +2708,11 @@ fn foreground_now() -> &'static str {
 /// the next frame's first marker is not sent here, and about every ten
 /// seconds its state is logged.
 pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
-    let Some(Presenting { frame, hudless }) = presenting else { return };
+    let Some(Presenting { frame, hudless, .. }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let Some(marker) = functions.pcl_set_marker else { return };
     let began = std::time::Instant::now();
-    let calls = if reflex_marking() {
+    let mut calls = if reflex_marking() {
         // Reflex by itself: the frame's last marker, and the frame is over.
         // The next frame's simulation start is not marked here: it is marked
         // where that frame's sleep returns ([`input_sampling`] or
@@ -2579,6 +2730,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
     } else {
         if let Some(token) = frame_token(sl.get_new_frame_token, frame) {
             // SAFETY: this frame's token, kept until the marker returns.
+            fg_trace_marker(abi::PRESENT_END, frame);
             unsafe { marker(abi::PRESENT_END, token.token) };
         }
         let mut calls = calls();
@@ -2590,6 +2742,9 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
         spent(T_MARKERS, began);
         calls
     };
+    if !present_ok {
+        calls.fg_previous_sizes = None;
+    }
     // (Frame generation's state: only while it is on, so only with its
     // functions found.)
     if calls.framegen_on
@@ -2678,6 +2833,7 @@ pub(crate) fn resizing() -> bool {
         FG_PER.store(1, Relaxed);
     }
     // Copies waiting for a tag on the old buffers will not be presented.
+    calls.fg_previous_sizes = None;
     // Keep their write fence and leave Streamline's in-flight slots alone.
     for slot in lock(&HUD_TEXTURES).iter_mut().flatten() {
         if matches!(slot.usage.tag, Tag::Submitted { .. }) {
@@ -3127,6 +3283,43 @@ mod resize_off_tests {
         assert!(disable_for_resize(&mut on, || 39));
         assert!(!on);
     }
+}
+
+#[cfg(test)]
+mod evaluation_result_tests {
+    use super::evaluation_result;
+
+    #[test]
+    fn vram_warning_records_output_but_actual_errors_do_not() {
+        // The same result gate used by record, before evaluate marks the
+        // host texture written. Only the post-evaluation warning is success.
+        assert!(evaluation_result(0).is_ok());
+        assert!(evaluation_result(39).is_ok());
+        for code in 1..39 {
+            assert!(evaluation_result(code).is_err(), "SDK error {code}");
+        }
+        assert!(evaluation_result(40).is_err());
+        assert!(evaluation_result(-1).is_err());
+        assert!(evaluation_result(0).is_ok());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn separate_plane_tags_clear_both_when_either_needs_scaling() {
+    let mut resources = [abi::Resource::texture(std::ptr::null_mut(), 0); 2];
+    let output = [2560, 1440];
+    let exact = (2560, 1440);
+    for sizes in [[exact, (3840, 2160)], [(1920, 1080), exact], [exact, (2560, 2160)]] {
+        let tags = separate_plane_tags(&mut resources, sizes, output);
+        assert_eq!(tags[0].kind, abi::BUFFER_HUDLESS_COLOR);
+        assert_eq!(tags[1].kind, abi::BUFFER_UI_COLOR_AND_ALPHA);
+        assert!(tags.iter().all(|t| t.resource.is_null() && t.extent == abi::Extent::default()));
+    }
+    let tags = separate_plane_tags(&mut resources, [exact; 2], output);
+    assert_eq!(tags[0].resource, &raw mut resources[0]);
+    assert_eq!(tags[1].resource, &raw mut resources[1]);
+    assert!(tags.iter().all(|t| t.lifecycle == abi::VALID_UNTIL_PRESENT && t.extent == abi::Extent::sized(output)));
 }
 
 #[cfg(test)]

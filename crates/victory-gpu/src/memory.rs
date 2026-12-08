@@ -137,6 +137,29 @@ use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
+
+/// `VICTORY_MEMORY_FAULT_SCRATCH=1` (off by default): reuse the bounded
+/// CPU scratch list of shader fault pages across frames. Allocate only on
+/// the first nonzero fault; never change the order or number of faults.
+fn fault_scratch() -> bool {
+    crate::asked_for!("VICTORY_MEMORY_FAULT_SCRATCH")
+}
+
+fn collect_fault_pages(pages: &mut Vec<u64>, reuse: bool, mut read: impl FnMut(usize) -> u32, mut clear: impl FnMut(usize)) {
+    pages.clear();
+    for i in 1..MEMORY_FAULTS as usize {
+        let page = read(i);
+        if page != 0 {
+            if reuse && pages.capacity() == 0 {
+                pages.reserve_exact(MEMORY_FAULTS as usize - 1);
+            }
+            pages.push(u64::from(page));
+            clear(i);
+        }
+    }
+    pages.sort_unstable();
+}
+
 /// A directory page.
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
@@ -1049,6 +1072,8 @@ struct Memory {
     faulted: usize,
     /// The frame the faults were last read in.
     frame: u64,
+    /// Bounded scratch for the frame's fault snapshot (opt-in).
+    fault_pages: Vec<u64>,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
     /// Pages the "no copy" line has named, for the run: a page a shader finds
@@ -1217,6 +1242,7 @@ impl Memory {
             open: Default::default(),
             faulted: 0,
             frame: u64::MAX,
+            fault_pages: Vec::new(),
             refused: Default::default(),
             told: Default::default(),
             no_arena_before: 0,
@@ -2058,23 +2084,33 @@ impl Memory {
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
         self.watch_line();
-        let mut pages = Vec::new();
-        for i in 1..MEMORY_FAULTS as usize {
+        let reuse = fault_scratch();
+        let mut pages = std::mem::take(&mut self.fault_pages);
+        if !reuse {
+            pages = Vec::new();
+        }
+        let faults = self.faults.1;
+        collect_fault_pages(&mut pages, reuse, |i| {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
             // a number missed now is written again next frame.
-            let at = unsafe { self.faults.1.add(i) };
+            let at = unsafe { faults.add(i) };
             // SAFETY: as above.
-            let page = unsafe { at.read_volatile() };
-            if page != 0 {
-                pages.push(u64::from(page));
-                // SAFETY: as above.
-                unsafe { at.write_volatile(0) };
-            }
+            unsafe { at.read_volatile() }
+        }, |i| {
+            // SAFETY: the same mapped slot just read, known nonzero.
+            unsafe { faults.add(i).write_volatile(0) };
+        });
+        self.process_fault_pages(&pages);
+        if reuse {
+            pages.clear();
+            self.fault_pages = pages;
         }
+    }
+
+    fn process_fault_pages(&mut self, pages: &[u64]) {
         if pages.is_empty() {
             return;
         }
-        pages.sort_unstable();
         let kinds_before = self.stats.fault_kinds;
         let mut again = 0u64;
         let mut turned: Vec<String> = Vec::new();
@@ -2084,7 +2120,7 @@ impl Memory {
         // (the pages come sorted: a structure's other pages need no second
         // look).
         let (mut named, mut named_until) = (0u64, 0u64);
-        for &page in &pages {
+        for &page in pages {
             if page < 0x1_0000 {
                 self.stats.fault_kinds[0] += 1;
                 continue;
@@ -3486,6 +3522,38 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_scratch_preserves_sorted_snapshot_and_reuses_bounded_capacity() {
+        use std::cell::Cell;
+        let mut pages = Vec::new();
+        collect_fault_pages(&mut pages, true, |_| 0, |_| panic!("zero is not cleared"));
+        assert_eq!(pages.capacity(), 0);
+        let slots: Vec<_> = (0..MEMORY_FAULTS).map(|_| Cell::new(0u32)).collect();
+        slots[0].set(99); // slot zero is never read or cleared
+        for frame in 0..3 {
+            for (i, slot) in slots.iter().enumerate().skip(1) {
+                slot.set(if frame == 1 { 0 } else { MEMORY_FAULTS - i as u32 });
+            }
+            if frame != 1 {
+                slots[2].set(slots[1].get()); // duplicates remain distinct faults
+            }
+            let mut expected: Vec<_> = slots[1..].iter().map(Cell::get).filter(|&p| p != 0).map(u64::from).collect();
+            expected.sort_unstable();
+            let mut baseline = Vec::new();
+            collect_fault_pages(&mut baseline, false, |i| slots[i].get(), |_| {});
+            assert_eq!(baseline, expected);
+            let before = pages.capacity();
+            collect_fault_pages(&mut pages, true, |i| slots[i].get(), |i| slots[i].set(0));
+            assert_eq!(pages, expected);
+            assert_eq!(slots[0].get(), 99);
+            assert!(slots[1..].iter().all(|p| p.get() == 0));
+            assert_eq!(pages.capacity(), MEMORY_FAULTS as usize - 1);
+            if frame != 0 {
+                assert_eq!(pages.capacity(), before);
+            }
+        }
+    }
 
     #[test]
     fn a_released_heap_leaves_the_runs_map() {

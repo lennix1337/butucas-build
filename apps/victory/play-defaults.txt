@@ -50,6 +50,27 @@ VICTORY_TABLE_ENTRY_ONCE=1
 VICTORY_TABLE_NAMED=1
 # views that are ready are not asked again (-4 ms of CPU a frame).
 VICTORY_READY_VIEWS=1
+# exact scalar-state deduplication and cached depth-bounds interface; enabled at the owner's request, live gain not measured.
+VICTORY_FIXED_STATE_DEDUPE=1
+# transient oversized CPU texture reads; retain at most 2 MiB of small scratch, live gain not measured.
+VICTORY_TEXTURE_READ_CAP=1
+# reviewed lazy descriptor backing and transfer of owned COM references; live gain not measured.
+VICTORY_HEAP_KEEP_SPARSE=1
+VICTORY_KEPT_MOVE=1
+# cap idle snapshot scratch under RAM pressure and idle mip textures; owner requested, live effect unmeasured.
+VICTORY_SNAPSHOT_PRESSURE_CAP=1
+VICTORY_MIPS_KEPT_CAP=1
+# audio deadlines and adaptive physical RAM admission; owner requested, live effect unmeasured.
+VICTORY_XMA_SPLIT=1
+VICTORY_SOUND_THREADS=1
+VICTORY_HOST_RAM_FLOOR_MB=auto
+# exact in-place union of shadow ranges, without a second vector.
+VICTORY_JOIN_RANGES_IN_PLACE=1
+# reuse bounded fault-page CPU scratch, without changing the reported faults.
+VICTORY_MEMORY_FAULT_SCRATCH=1
+# lossless compact CPU view registry, exact collision comparison; fixed for the run.
+VICTORY_VIEW_HASH_INDEX=1
+VICTORY_VIEW_SHAPE_COMPACT=1
 # small gains of CPU, on because they are gains: m2, m3, m4.
 VICTORY_SRV_FAST=1
 VICTORY_CBV_FAST=1
@@ -264,6 +285,9 @@ VICTORY_FIRST_SEND_AHEAD=1
 VICTORY_FIRST_SEND_MB=1024
 VICTORY_FIRST_SEND_LEAN=1
 VICTORY_SEND_KEEP_MB=256
+# host pressure: trim expired idle sends and empty PC-mapped blocks; live gain not measured.
+VICTORY_SEND_IDLE_TRIM=1
+VICTORY_POOL_MAPPED_PRESSURE_ZERO=1
 VICTORY_PRETAKE_PIECES=1
 VICTORY_DYNAMIC_SLOTS=524288
 VICTORY_DYNAMIC_WAIT=1

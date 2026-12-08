@@ -53,6 +53,7 @@ def fixture(directory: Path, *, aggregate_warning: bool = False) -> tuple[float,
         "pipelines=[waited 52 ms, 0 draws dropped: worker made=yes] "
         "phases=['translating a list's calls' 15111 ms, 'a landing's job' 2301 ms] "
         "paging: disk_pages_read=700 hard_faults=120 commit_left=7.2GiB ram_free=4.1GiB "
+        "system_commit=24.8GiB system_commit_limit=32.0GiB process_commit=12.3GiB process_ws=15.4GiB "
         'id="E-GPU-PERF-DROP"'
     )
     directory.joinpath("game.log").write_text(
@@ -97,6 +98,41 @@ class FrameDiagnoseTests(unittest.TestCase):
         values = diagnose.stats([16.667, 39.9, 40.0, 40.1, 100.0])
         self.assertEqual(values["over_40_ms"], 2)
         self.assertEqual(values["over_100_ms"], 0)
+
+    def test_throughput_includes_hitches_and_empty_is_unavailable(self) -> None:
+        values = [10.0] * 99 + [1000.0]
+        self.assertAlmostEqual(diagnose.stats(values)["interval_throughput_fps"], 100000 / 1990)
+        self.assertIsNone(diagnose.stats([])["interval_throughput_fps"])
+
+    def test_powershell_bom_capture_files_match_utf8(self) -> None:
+        original = diagnose.analyze(self.folder)["summary"]
+        for encoding in ("utf-16", "utf-8-sig"):
+            for name in ("game.log", "paging.csv", "window", "t0", "mem.txt", "gpu.txt"):
+                path = self.folder / name
+                with diagnose.open_capture_text(path) as stream:
+                    content = stream.read()
+                path.write_text(content, encoding=encoding)
+            revised = diagnose.analyze(self.folder)["summary"]
+            for key in ("frame_statistics", "inputs", "system_paging", "gpu_dmon"):
+                self.assertEqual(revised[key], original[key], key)
+
+    def test_sampled_gpu_memory_peak_uses_same_sample_budget_and_window(self) -> None:
+        path = self.folder / "game.log"
+        def sample(at, local_budget, local, shared_budget, shared):
+            return log(at, f"video memory as the system counts it, with the memory line: the card's own: budget {local_budget} MB, in use {local} MB, 0 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget {shared_budget} MB, in use {shared} MB, 0 MB could still be reserved, 0 MB reserved (the layer reserves none)")
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(sample(self.start - 1, 100, 900, 100, 900))
+            stream.write(sample(self.start + 1, 1000, 800, 2000, 500))
+            stream.write(sample(self.start + 2, 2000, 900, 1000, 700))
+            stream.write(sample(self.start + 3, 0, 0, 0, 0))
+            stream.write(sample(self.end, 100, 999, 100, 999))
+        samples = diagnose.analyze(self.folder)["summary"]["gpu_memory_samples"]
+        self.assertEqual(samples["sample_count"], 3)
+        self.assertEqual(samples["local_peak_sampled_mib"], 900)
+        self.assertEqual(samples["local_peak_sampled_budget_percent"], 80.0)
+        self.assertEqual(samples["shared_peak_sampled_mib"], 700)
+        self.assertEqual(samples["shared_peak_sampled_budget_percent"], 70.0)
+        self.assertIsNone(diagnose.sampled_gpu_memory(["unrelated log line"]))
 
     def test_frame_statistics_window_and_no_fabricated_timestamps(self) -> None:
         result = diagnose.analyze(self.folder)
@@ -333,6 +369,13 @@ class FrameDiagnoseTests(unittest.TestCase):
         self.assertEqual(run["cause_reported"], "pipeline")
         self.assertEqual(run["worst_window"]["hard_faults_process"], 120)
         self.assertEqual(run["worst_window"]["disk_pages_read_system"], 700)
+        self.assertEqual(run["worst_window"]["system_commit_gib"], 24.8)
+        self.assertEqual(run["worst_window"]["system_commit_limit_gib"], 32.0)
+        self.assertEqual(run["worst_window"]["process_commit_gib"], 12.3)
+        self.assertEqual(run["worst_window"]["process_working_set_gib"], 15.4)
+        old = diagnose.perf_warning("perf drop: paging: commit_left=1.5GiB", 0.0, 1)
+        self.assertIsNone(old["worst_window"]["process_commit_gib"])
+        self.assertIsNone(old["worst_window"]["system_commit_limit_gib"])
         self.assertEqual(run["worst_window"]["pso_wait_reported_ms"], 52)
         self.assertEqual(run["worst_window"]["phase_observations_ms"][0]["name"], "translating a list's calls")
         self.assertEqual(run["worst_window"]["phase_observations_ms"][0]["observed_ms_in_window"], 15111)

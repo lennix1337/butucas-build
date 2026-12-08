@@ -75,6 +75,14 @@ pub struct Frame {
     pub next: Option<usize>,
 }
 
+/// Offsets and length of a frame read into caller-owned scratch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameMeta {
+    pub bits: usize,
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
 /// Bit positions in a buffer of packets, skipping each packet's header and
 /// the packets of other streams.
 struct Cursor<'a> {
@@ -144,12 +152,28 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let meta = read_frame_into(data, start, &mut out)?;
+    Some(Frame { data: out, bits: meta.bits, start: meta.start, next: meta.next })
+}
+
+/// Reuses the caller's allocation. A failed read leaves no usable frame.
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    out.clear();
+    let meta = read_frame_payload(data, start, out);
+    if meta.is_none() {
+        out.clear();
+    }
+    meta
+}
+
+fn read_frame_payload(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    out.reserve(bits.div_ceil(8));
     let mut cursor = Cursor { data, pos: start };
     for _ in 0..bits / 8 {
         out.push(cursor.byte()?);
@@ -160,8 +184,7 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
-    Some(Frame {
-        data: out,
+    Some(FrameMeta {
         bits,
         start,
         next,
@@ -190,9 +213,8 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
             cursor.bits(LENGTH_BITS)? as usize
         };
         // The same rule as `read_frame`: a length that does not cover its own
-        // field is not a frame. A zero length would never move `at`, so a
-        // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
+        // field is not a frame; 0x7fff marks the end of the packet.
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
             return None;
         }
         at += bits;
@@ -724,6 +746,7 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
+        out.reserve(FRAME_SAMPLES * self.channels);
         for i in 0..FRAME_SAMPLES {
             for c in 0..self.channels {
                 out.push(to_i16(self.ch[c].out[i]));
@@ -1328,7 +1351,7 @@ mod tests {
         while at < start {
             let mut cursor = Cursor { data, pos: at };
             let bits = slow_cursor_bits(&mut cursor, LENGTH_BITS)? as usize;
-            if bits <= LENGTH_BITS as usize {
+            if bits <= LENGTH_BITS as usize || bits == 0x7fff {
                 return None;
             }
             at += bits;
@@ -1386,6 +1409,22 @@ mod tests {
         assert_eq!(first.bits, 300);
         assert_eq!(first.next, Some(HEADER_BITS + 300));
         assert_eq!(data, before, "parsing must never change the frame buffer");
+    }
+
+    #[test]
+    fn next_frame_stops_at_end_sentinel_before_frame() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        put_bits(&mut data, 0, 32, 3 << 26);
+        put_bits(&mut data, PACKET_BITS, 32, 1 << 26);
+        let start = HEADER_BITS + 64;
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 0x7fff);
+        put_bits(&mut data, start, LENGTH_BITS, 40);
+        assert_eq!(next_frame(&data, start, start + 40), None);
+        assert_eq!(read_frame(&data, start).unwrap().next, None);
+        // The fixture writer only sets bits, so clear the old sentinel first.
+        data[HEADER_BITS / 8..(HEADER_BITS + LENGTH_BITS as usize).div_ceil(8)].fill(0);
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 64);
+        assert_eq!(read_frame(&data, start).unwrap().next, Some(start + 40));
     }
 
     /// Offline microbenchmark for the two bit-reading implementations. It
@@ -1713,6 +1752,14 @@ mod tests {
         let a = read_frame(&data, 32).unwrap();
         assert_eq!((a.bits, a.next), (100, Some(132)));
         let b = read_frame(&data, 132).unwrap();
+        let mut scratch = Vec::with_capacity(4096);
+        let ptr = scratch.as_ptr();
+        let meta = read_frame_into(&data, 132, &mut scratch).unwrap();
+        assert_eq!((meta.bits, meta.start, meta.next), (b.bits, b.start, b.next));
+        assert_eq!(scratch, b.data);
+        assert_eq!(scratch.as_ptr(), ptr);
+        assert!(read_frame_into(&data[..PACKET_BYTES], 132, &mut scratch).is_none());
+        assert!(scratch.is_empty());
         assert_eq!((b.bits, b.next), (16300, Some(c_start)));
         // Its last bits come from after packet 1's header.
         assert_eq!(b.data.len(), 16300usize.div_ceil(8));

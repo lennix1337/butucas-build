@@ -22,6 +22,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const QUEUE_FULL: HRESULT = 0x8AC8_1000_u32 as i32;
 /// No result yet, which titles poll for.
@@ -372,6 +373,7 @@ fn spawn_worker(state: Arc<Mutex<State>>, event: usize, options: u32, streams: u
             };
             // SAFETY: the pseudo handle of this thread.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            super::sound_thread::register();
             // Decays end in denormals, which cost far more than normal
             // floats; this thread's output is not compared bit for bit.
             #[cfg(target_arch = "x86_64")]
@@ -409,6 +411,11 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
+    // Register before taking the queue lock: the first MMCSS call reaches
+    // Windows, and must not delay other producers or result publication.
+    if id.kind == PROCESS {
+        super::sound_thread::register();
+    }
     let mut state = lock(connection);
     let stream = id.stream as usize;
     if stream >= state.streams.len() {
@@ -421,17 +428,22 @@ pub extern "system" fn XApuEnqueueCommand(
     let Some(body) = (unsafe { read_body(command, id.kind) }) else {
         return INVALID_COMMAND;
     };
+    if let Some(worker) = &connection.worker {
+        // The unbounded channel does not wait for the worker. Keep the queue
+        // lock across the send so concurrent callers cannot reverse the order
+        // of the commands relative to their counts. The worker also takes
+        // this lock before publishing a result.
+        if worker.tx.send(Message::Run(Job { id, body })).is_err() {
+            return E_FAIL;
+        }
+    }
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
-    if let Some(worker) = &connection.worker {
-        // The result shows up when the worker is done; the per-stream count
-        // already holds the slot, so the title cannot overfill the queue.
-        drop(state);
-        let _ = worker.tx.send(Message::Run(Job { id, body }));
+    if connection.worker.is_some() {
         return S_OK;
     }
     let state = &mut *state;
@@ -560,6 +572,64 @@ mod tests {
             options: 0,
             context: 0x1234,
         }
+    }
+
+    #[test]
+    fn async_queue_preserves_command_counts_and_rejects_a_closed_worker() {
+        // A manually drained channel makes the queued order observable without
+        // the worker consuming or publishing results during the test.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut connection = Connection {
+            memory: std::ptr::null_mut(),
+            layout: Layout::new::<u8>(),
+            event: std::ptr::null_mut(),
+            options: 0,
+            per_stream: 16,
+            state: Arc::new(Mutex::new(State {
+                streams: vec![None],
+                queued: vec![0],
+                results: VecDeque::new(),
+                commands: 0,
+                dequeued: 0,
+            })),
+            worker: Some(Worker { tx, join: std::thread::spawn(|| {}) }),
+        };
+        let handle = &raw mut connection;
+        let address = handle as usize;
+        let barrier = std::sync::Barrier::new(8);
+        let mut accepted = std::thread::scope(|scope| {
+            let barrier = &barrier;
+            let threads: Vec<_> = (0..8u32).map(|sequence| scope.spawn(move || {
+                let mut command = id(NOTIFY, 0);
+                command.sequence = sequence;
+                let mut total = 0;
+                barrier.wait();
+                // The connection remains alive until all callers join; its
+                // mutable queue state is protected by its mutex.
+                assert_eq!(XApuEnqueueCommand(address as *mut Connection, &command, &mut total), S_OK);
+                (total, sequence)
+            })).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>()
+        });
+        accepted.sort_unstable();
+        for (index, (total, sequence)) in accepted.into_iter().enumerate() {
+            assert_eq!(total, index as u32 + 1);
+            let Message::Run(job) = rx.recv().unwrap() else { panic!("unexpected stop") };
+            assert_eq!({ job.id.sequence }, sequence);
+        }
+
+        drop(rx);
+        let command = id(NOTIFY, 0);
+        let mut total = u32::MAX;
+        assert_eq!(XApuEnqueueCommand(handle, &command, &mut total), E_FAIL);
+        assert_eq!(total, u32::MAX);
+        {
+            let state = lock(&connection);
+            assert_eq!(state.commands, 8);
+            assert_eq!(state.queued, [8]);
+            assert!(state.results.is_empty());
+        }
+        connection.worker.take().unwrap().join.join().unwrap();
     }
 
     #[test]

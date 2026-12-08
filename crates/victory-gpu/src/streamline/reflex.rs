@@ -408,10 +408,15 @@ impl Frames {
 
     /// A new frame with the next index (indexes count from 1 and wrap).
     fn push(&mut self, origin: u64, present: u64, begun: bool, thread: u32, at: u64) -> u32 {
-        // The oldest goes if the title begins frames it never presents.
-        // (Never the open simulation: it is the newest, and KEPT is above 1.)
+        // The oldest frame without a present goes first. An assigned frame
+        // can still be waiting on the submission line; losing its index
+        // would let that present take a newer simulation, then the next
+        // queued present would send an older PresentStart to Streamline.
+        // Keep the existing bound even if every entry has a present (more
+        // outstanding presents than the SDK's supported flight depth).
         if self.live.len() >= KEPT {
-            self.live.remove(0);
+            let at = self.live.iter().position(|f| f.present == 0).unwrap_or(0);
+            self.live.remove(at);
             self.counts.never_presented += 1;
         }
         self.last = self.last.wrapping_add(1);
@@ -1362,6 +1367,36 @@ mod tests {
         }
         assert_eq!(frames.live.len(), KEPT);
         assert_eq!(frames.take_counts().never_presented, 36 + 1 - KEPT as u32);
+    }
+
+    #[test]
+    fn abandoned_frames_do_not_displace_queued_present_indexes() {
+        let mut frames = Frames::new();
+        let first = paced(&mut frames, 1, 0);
+        frames.submit(1, ORIGIN, 1);
+        frames.title_presents(1, 1, ORIGIN);
+        let second = paced(&mut frames, 2, 2);
+        frames.submit(2, ORIGIN, 3);
+        frames.title_presents(2, 2, ORIGIN);
+
+        // The host has not reached these presents yet. Subsequent origin
+        // waits without presents fill the bounded table, followed by an
+        // opening reading of the next simulation.
+        for origin in 3..=KEPT as u64 {
+            paced(&mut frames, origin, origin * 2);
+        }
+        frames.submit(KEPT as u64, ORIGIN, 20);
+        let next = KEPT as u32 + 1;
+        assert_eq!(frames.sample(READER, 21), Sample::Open(next));
+        frames.sampled(next, 22);
+        assert_eq!(frames.live.len(), KEPT);
+
+        // Losing the first association used to consume `next` for the
+        // first present, then send the second present's older index.
+        assert_eq!(host_presents(&mut frames, 1), (first, AT_PRESENT.to_vec()));
+        assert_eq!(host_presents(&mut frames, 2), (second, AT_PRESENT.to_vec()));
+        assert_eq!(frames.begin(KEPT as u64 + 1, ORIGIN, 23), Begin::Adopted(next));
+        assert_eq!(frames.take_counts().never_presented, 1);
     }
 
     #[test]

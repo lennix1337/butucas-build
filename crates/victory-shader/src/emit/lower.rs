@@ -132,9 +132,10 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    let fixed = Fixed::new(parts.p);
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, &fixed).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -146,6 +147,42 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
             }
             Err(Stop::Fail(e)) => return Err(e),
         }
+    }
+}
+
+/// Facts of a single input program and structure, unchanged by a retry
+/// with another missing phi. The lazy indices retain their original order
+/// and are never shared across different forms of a program.
+struct Fixed {
+    phi_at: HashMap<Value, (usize, usize)>,
+    def_block: HashMap<Value, usize>,
+    readers: std::cell::OnceCell<HashMap<Value, Vec<Reader>>>,
+    descriptor_uses: std::cell::OnceCell<HashMap<Site, Vec<(Site, u8)>>>,
+    whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
+}
+
+impl Fixed {
+    fn new(p: &Program) -> Self {
+        let mut phi_at = HashMap::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, phi) in block.phis.iter().enumerate() {
+                phi_at.insert(phi.value, (b, i));
+            }
+        }
+        Self {
+            phi_at,
+            def_block: p.blocks.iter().enumerate().flat_map(|(b, block)| {
+                block.insts.iter().flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                    .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+            }).collect(),
+            readers: Default::default(),
+            descriptor_uses: Default::default(),
+            whole_blocks: Default::default(),
+        }
+    }
+
+    fn whole_blocks(&self, st: &Structured) -> Option<&[bool]> {
+        self.whole_blocks.get_or_init(|| all_lane_blocks(st)).as_deref()
     }
 }
 
@@ -296,16 +333,17 @@ struct Lower<'a> {
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
     /// See [`Self::readers`].
-    readers: std::cell::OnceCell<HashMap<Value, Vec<Reader>>>,
+    readers: &'a std::cell::OnceCell<HashMap<Value, Vec<Reader>>>,
     /// See [`Self::descriptor_uses`].
-    descriptor_uses: std::cell::OnceCell<HashMap<Site, Vec<(Site, u8)>>>,
+    descriptor_uses: &'a std::cell::OnceCell<HashMap<Site, Vec<(Site, u8)>>>,
+    fixed: &'a Fixed,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
-    phi_at: HashMap<Value, (usize, usize)>,
+    phi_at: &'a HashMap<Value, (usize, usize)>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
@@ -442,7 +480,7 @@ struct Lower<'a> {
     /// with another) would otherwise recurse until the stack overflows.
     balloting: HashSet<Value>,
     /// Block writing each value.
-    def_block: HashMap<Value, usize>,
+    def_block: &'a HashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -1311,14 +1349,8 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, fixed: &'a Fixed) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
-            }
-        }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
@@ -1339,8 +1371,12 @@ impl<'a> Lower<'a> {
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
+            let name = i.name();
+            // GLOBAL addresses title memory through UAVs; scratch and LDS-backed
+            // flat operations do not. Their stores must not all be treated alike.
+            (matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+                || (matches!(i.fields, Fields::Flat { lds: false, .. }) && name.starts_with("global_")))
+                && (name.contains("store") || name.contains("atomic"))
         });
         marks::begin(x.native);
         let mut console_lanes = false;
@@ -1440,7 +1476,7 @@ impl<'a> Lower<'a> {
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                             && !lds_order.unordered.contains(&(b, k))
                     };
-                    if let Some(all) = all_lane_blocks(x.st) {
+                    if let Some(all) = fixed.whole_blocks(x.st).map(<[bool]>::to_vec) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
                             blk.insts.iter().enumerate().all(|(k, inst)| {
                                 !lds(b, k, inst) || all.get(b).copied().unwrap_or(false)
@@ -1526,11 +1562,11 @@ impl<'a> Lower<'a> {
                     }
                     if s.lds_dwords > 0 && group > 32 {
                         why.push("LDS in a group over 32");
-                        match all_lane_blocks(x.st) {
+                        match fixed.whole_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all, &lds_order.unordered).is_none() => {
+                            Some(all) if lds_meetings(p, x.st, all, &lds_order.unordered).is_none() => {
                                 why.push("an LDS read and write in one lane-branch region");
-                                for line in lds::lds_conflicts(p, x.st, &all, &lds_order.unordered) {
+                                for line in lds::lds_conflicts(p, x.st, all, &lds_order.unordered) {
                                     super::wave_why!("WAVE64-LDS {line}");
                                 }
                             }
@@ -1666,13 +1702,14 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
-            readers: Default::default(),
-            descriptor_uses: Default::default(),
+            readers: &fixed.readers,
+            descriptor_uses: &fixed.descriptor_uses,
+            fixed,
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
             lane_bits: HashMap::new(),
-            phi_at,
+            phi_at: &fixed.phi_at,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
@@ -1777,18 +1814,7 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            def_block: &fixed.def_block,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: HashSet::new(),
@@ -2323,7 +2349,7 @@ impl<'a> Lower<'a> {
         let every = if halves {
             self.all_lanes(self.cur_ir)
         } else {
-            all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+            self.fixed.whole_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
         if !every && halves {
             need(self.cur_ir);
@@ -6215,6 +6241,8 @@ impl<'a> Lower<'a> {
                     // after (`VICTORY_WAVE_BARRIER_CUT`)
                     self.lds_seen = (false, false);
                 }
+                #[cfg(test)]
+                TEST_CONSOLE_BARRIER_MODE.set(Some(mode));
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s
@@ -9492,7 +9520,7 @@ impl<'a> Lower<'a> {
                 self.cross_lane(false)?;
                 let fetch_inactive = v.opsel & 1 != 0;
                 if fetch_inactive
-                    && !all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+                    && !self.fixed.whole_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
                 {
                     // DXIL cannot read the last VGPR value of a host invocation
                     // that has left through a lane branch. A guard keeps it here.
@@ -9559,7 +9587,7 @@ impl<'a> Lower<'a> {
             }
             "v_readlane_b32" => {
                 if PAIRED.get()
-                    && !all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+                    && !self.fixed.whole_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
                 {
                     // READLANE can observe a lane after it left a branch or loop. Keep
                     // those branches wave-wide so VGPR writes retain their EXEC guard
@@ -14282,4 +14310,95 @@ impl<'a> Lower<'a> {
     }
 
     #[cfg(test)]
+    mod fixed_tests {
+        use super::*;
+
+        fn same(a: Result<Lowered, Stop>, b: Result<Lowered, Stop>) {
+            match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.dxil, b.dxil);
+                    assert_eq!(a.cmp_samplers, b.cmp_samplers);
+                    assert_eq!(a.root_cbvs, b.root_cbvs);
+                    assert_eq!(a.root_srvs, b.root_srvs);
+                    assert_eq!(a.root_uavs, b.root_uavs);
+                    assert_eq!(a.table_cbvs, b.table_cbvs);
+                    assert_eq!(a.user_data, b.user_data);
+                    assert_eq!(a.samplers, b.samplers);
+                    assert_eq!(a.wave_size, b.wave_size);
+                }
+                (Err(Stop::Retry(a, aw)), Err(Stop::Retry(b, bw))) => assert_eq!((a, aw), (b, bw)),
+                (Err(Stop::Fail(a)), Err(Stop::Fail(b))) => assert_eq!(a, b),
+                _ => panic!("a reused input index changed the lowering's outcome"),
+            }
+        }
+
+        #[test]
+        fn fixed_indices_match_fresh_attempts_with_a_changed_missing_phi() {
+            // Two scalar control-flow paths join a register, then read it
+            // for another branch. No captured program data is used.
+            let words = [
+                0xBE86_0381u32, // s_mov_b32 s6, 1
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0001, // skip the overwrite
+                0xBE86_0380, // s_mov_b32 s6, 0
+                0xBF07_8006, // s_cmp_lg_u32 s6, 0
+                0xBF85_0001, // skip the following move
+                0xBE83_0380,
+                0xBF81_0000,
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 256,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(crate::native::ComputeIo { rsrc2: 1 << 7, threads: [1, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, false, 256).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let parts = Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+                inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0 };
+            let fixed = Fixed::new(&p);
+            let mut bad = HashMap::new();
+            let phi = p.blocks.iter().flat_map(|b| &b.phis).find(|p| p.reg == Reg::S(6)).expect("join of s6").value;
+            // Rebuild the original lookup tables with the original walks.
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, phi) in block.phis.iter().enumerate() {
+                    assert_eq!(fixed.phi_at.get(&phi.value), Some(&(b, i)));
+                    assert_eq!(fixed.def_block.get(&phi.value), Some(&b));
+                }
+                for i in &block.insts {
+                    for (_, v) in &i.writes {
+                        assert_eq!(fixed.def_block.get(v), Some(&b));
+                    }
+                }
+            }
+            assert_eq!(fixed.whole_blocks(&st), all_lane_blocks(&st).as_deref());
+            for missing in [false, true, false] {
+                if missing {
+                    bad.insert(phi, "test missing phi");
+                } else {
+                    bad.clear();
+                }
+                let warm = Lower::new(&parts, &bad, &fixed);
+                // Exercise the existing production lazy lookup methods even
+                // if this simple program needs no descriptor lowering.
+                let _ = warm.readers(phi);
+                assert!(warm.descriptor_uses((0, 0)).is_empty());
+                let fresh = Fixed::new(&p);
+                same(warm.run(false), Lower::new(&parts, &bad, &fresh).run(false));
+            }
+            assert!(fixed.readers.get().is_some() && fixed.descriptor_uses.get().is_some());
+        }
+    }
+
+    #[cfg(test)]
     mod tests;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_CONSOLE_BARRIER_MODE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}

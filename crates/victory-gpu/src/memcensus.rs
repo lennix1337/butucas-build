@@ -120,7 +120,10 @@ struct Slot {
     size: usize,
     frames: [usize; FRAMES],
 }
-static LIVE: Mutex<[Slot; SLOTS]> = Mutex::new([Slot { ptr: 0, size: 0, frames: [0; FRAMES] }; SLOTS]);
+impl Slot {
+    const EMPTY: Self = Self { ptr: 0, size: 0, frames: [0; FRAMES] };
+}
+static LIVE: Mutex<[Slot; SLOTS]> = Mutex::new([Slot::EMPTY; SLOTS]);
 static LIVE_ON: AtomicBool = AtomicBool::new(false);
 static LIVE_LOST: AtomicU64 = AtomicU64::new(0);
 
@@ -146,19 +149,43 @@ fn note(ptr: *mut u8, size: usize) {
         LIVE_LOST.fetch_add(1, Relaxed);
         return;
     };
-    if let Some(slot) = live.iter_mut().find(|s| s.ptr == 0) {
-        *slot = Slot { ptr: ptr as usize, size, frames: frames.map(|f| f as usize) };
-    } else {
+    if !insert_slot(&mut *live, Slot { ptr: ptr as usize, size, frames: frames.map(|f| f as usize) }) {
         LIVE_LOST.fetch_add(1, Relaxed);
     }
+}
+
+fn insert_slot(live: &mut [Slot], value: Slot) -> bool {
+    // A zero pointer with nonzero size reserves a slot during realloc.
+    let Some(slot) = live.iter_mut().find(|s| s.size == 0) else { return false };
+    *slot = value;
+    true
 }
 
 fn forget(ptr: *mut u8) {
     if let Ok(mut live) = LIVE.lock()
         && let Some(slot) = live.iter_mut().find(|s| s.ptr == ptr as usize)
     {
-        slot.ptr = 0;
+        *slot = Slot::EMPTY;
     }
+}
+
+/// Hide the old address while it is still ours. Reserve its table slot until
+/// the allocator returns, so failure restores its original stack even if
+/// concurrent allocations fill the table. Do not hold a lock over realloc.
+fn tracked_realloc(table: &Mutex<[Slot]>, ptr: *mut u8, run: impl FnOnce() -> *mut u8) -> *mut u8 {
+    let reserved = table.lock().ok().and_then(|mut live| {
+        let (index, slot) = live.iter_mut().enumerate().find(|(_, s)| s.ptr == ptr as usize)?;
+        let old = *slot;
+        slot.ptr = 0;
+        Some((index, old))
+    });
+    let p = run();
+    if let Some((index, old)) = reserved {
+        // No other allocation can claim this slot while its size is nonzero.
+        let mut live = table.lock().unwrap_or_else(|e| e.into_inner());
+        live[index] = if p.is_null() { old } else { Slot::EMPTY };
+    }
+    p
 }
 
 // SAFETY: every call is forwarded to the wrapped allocator with the same arguments; the table is only a side record.
@@ -188,15 +215,11 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Watch<A> {
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
         let old_large = layout.size() >= LARGE && LIVE_ON.load(Relaxed);
-        // SAFETY: as the caller's.
-        let p = unsafe { self.0.realloc(ptr, layout, new) };
-        if !p.is_null() {
-            if old_large {
-                forget(ptr);
-            }
-            if new >= LARGE && LIVE_ON.load(Relaxed) {
-                note(p, new);
-            }
+        // SAFETY: as the caller's; invoked exactly once in either branch.
+        let run = || unsafe { self.0.realloc(ptr, layout, new) };
+        let p = if old_large { tracked_realloc(&LIVE, ptr, run) } else { run() };
+        if !p.is_null() && new >= LARGE && LIVE_ON.load(Relaxed) {
+            note(p, new);
         }
         p
     }
@@ -705,6 +728,45 @@ pub(crate) fn tick(frames: f64) {
 #[cfg(test)]
 mod reservation_tests {
     use super::*;
+
+    #[test]
+    fn realloc_attribution_does_not_remove_reused_address() {
+        let old = Slot { ptr: 0x1000, size: LARGE, frames: [1; FRAMES] };
+        let other = Slot { ptr: old.ptr, size: 2 * LARGE, frames: [2; FRAMES] };
+        let table = Mutex::new([old, Slot::EMPTY]);
+        let moved = 0x2000 as *mut u8;
+        let p = tracked_realloc(&table, old.ptr as *mut u8, || {
+            // Model an inner allocator which moves the block and lets another
+            // allocation claim the old address before returning to its caller.
+            let mut live = table.lock().unwrap();
+            assert_eq!(live[0].ptr, 0);
+            assert!(insert_slot(&mut *live, other));
+            moved
+        });
+        assert_eq!(p, moved);
+        let mut live = table.lock().unwrap();
+        assert!(insert_slot(&mut *live, Slot { ptr: p as usize, size: 3 * LARGE, frames: [3; FRAMES] }));
+        assert_eq!(live[0].ptr, moved as usize);
+        assert_eq!((live[1].ptr, live[1].size, live[1].frames), (other.ptr, other.size, other.frames));
+    }
+
+    #[test]
+    fn failed_realloc_restores_original_slot_even_with_full_table() {
+        let old = Slot { ptr: 0x1000, size: LARGE, frames: [7; FRAMES] };
+        let other = Slot { ptr: 0x2000, size: 2 * LARGE, frames: [8; FRAMES] };
+        let table = Mutex::new([old, Slot::EMPTY]);
+        let p = tracked_realloc(&table, old.ptr as *mut u8, || {
+            let mut live = table.lock().unwrap();
+            assert_eq!(live[0].ptr, 0);
+            assert!(insert_slot(&mut *live, other));
+            assert!(!insert_slot(&mut *live, other));
+            std::ptr::null_mut()
+        });
+        assert!(p.is_null());
+        let live = table.lock().unwrap();
+        assert_eq!((live[0].ptr, live[0].size, live[0].frames), (old.ptr, old.size, old.frames));
+        assert_eq!((live[1].ptr, live[1].size, live[1].frames), (other.ptr, other.size, other.frames));
+    }
 
     #[test]
     fn raw_win32_one_gib_reservation_has_no_origin_and_decommit_is_not_release() {

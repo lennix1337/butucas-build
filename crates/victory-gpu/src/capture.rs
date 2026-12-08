@@ -752,6 +752,17 @@ const GRID: u32 = 4;
 /// alignment).
 const SLOT: u64 = 512;
 
+/// The pixel boxes below require a single-sampled 2D subresource with a
+/// supported 8-bit colour format. Keep the diagnostic grid on full-sized
+/// targets and refuse extents that cannot be represented by its coordinates.
+fn probeable(format: i32, samples: u32, dimension: i32, width: u64, height: u32) -> bool {
+    matches!(format, 27..=29 | 87 | 90 | 91)
+        && samples == 1
+        && dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+        && (64..=u64::from(u32::MAX / (2 * GRID - 1))).contains(&width)
+        && (64..=u32::MAX / (2 * GRID - 1)).contains(&height)
+}
+
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
 /// copy-source state) into a readback buffer, to tell black frames.
 pub(crate) fn probe(
@@ -761,7 +772,7 @@ pub(crate) fn probe(
 ) -> Option<ID3D12Resource> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
+    if !probeable(d.Format.0, d.SampleDesc.Count, d.Dimension.0, d.Width, d.Height) {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC {
@@ -874,6 +885,27 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn probe_accepts_only_supported_single_sampled_2d_targets() {
+        use super::*;
+        let dim = D3D12_RESOURCE_DIMENSION_TEXTURE2D.0;
+        for format in [27, 28, 29, 87, 90, 91] {
+            assert!(probeable(format, 1, dim, 1920, 1080));
+            assert!(probeable(format, 1, dim, 64, 64));
+        }
+        for (format, samples, dimension, width, height) in [
+            (28, 0, dim, 1920, 1080), (28, 2, dim, 1920, 1080),
+            (28, 1, D3D12_RESOURCE_DIMENSION_TEXTURE1D.0, 1920, 1080),
+            (28, 1, D3D12_RESOURCE_DIMENSION_TEXTURE3D.0, 1920, 1080),
+            (28, 1, D3D12_RESOURCE_DIMENSION_BUFFER.0, 1920, 1080),
+            (28, 1, dim, 63, 1080), (28, 1, dim, 1920, 63),
+            (28, 1, dim, u64::MAX, 1080), (28, 1, dim, 1920, u32::MAX),
+            (2, 1, dim, 1920, 1080),
+        ] {
+            assert!(!probeable(format, samples, dimension, width, height));
+        }
+    }
+
     #[test]
     fn one_frame_an_interval_is_taken_however_often_it_is_asked_about() {
         let mut taken = (u64::MAX, u64::MAX);

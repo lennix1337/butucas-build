@@ -639,8 +639,10 @@ fn fetch_all(shadow: &Shadow, ranges: &[(usize, usize)]) -> Vec<Vec<u8>> {
     match rig.fetch_many(&shadow.buffer, &asked, after.as_ref().map(|(f, v)| (f, *v))) {
         Ok(bytes) => bytes,
         Err(e) => crate::host::fail(format_args!(
-            "what was left on the card at {:#x} could not be fetched ({e}, VICTORY_LAZY_LANDING)",
-            shadow.span().0 as usize
+            "what was left on the card at {:#x} could not be fetched ({e}, VICTORY_LAZY_LANDING); {} ranges, {} bytes requested",
+            shadow.span().0 as usize,
+            asked.len(),
+            asked.iter().fold(0usize, |total, &(_, size)| total.saturating_add(size))
         )),
     }
 }

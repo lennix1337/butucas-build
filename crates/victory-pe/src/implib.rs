@@ -620,15 +620,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_member_whose_data_is_cut_off() {
-        // The header promises 0x100 bytes, the archive holds 4.
-        let mut data = b"!<arch>\n".to_vec();
+    fn rejects_a_member_whose_data_is_cut_off_even_after_valid_imports() {
+        // A partial import map must not be returned as a complete library.
+        let mut data = archive(vec![("good.dll/", import_object(import_type::CODE, name_type::NAME, 0, "Good", "good.dll", None))]);
         let mut member = archive_member("a.dll/", &[0u8; 0x100]);
         member.truncate(60 + 4);
         data.extend_from_slice(&member);
-        assert!(matches!(
-            ImportLibrary::parse(&data),
-            Err(PeError::Malformed(_))
-        ));
+        assert!(matches!(ImportLibrary::parse(&data), Err(PeError::Malformed(_))));
     }
 }

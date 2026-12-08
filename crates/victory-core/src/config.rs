@@ -78,7 +78,7 @@ impl Config {
         source: Option<PathBuf>,
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
-        let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let env_path = |k: &str| env(k).and_then(|v| env_path_value(&v));
         let test_titles = match env("VICTORY_TEST_TITLES") {
             Some(v) if !v.is_empty() => std::env::split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
@@ -122,9 +122,17 @@ impl Config {
 /// The config file explicitly named by the environment, if any. An empty
 /// `VICTORY_CONFIG` means unset, like the other path variables.
 fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    env("VICTORY_CONFIG")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    env("VICTORY_CONFIG").and_then(|v| env_path_value(&v))
+}
+
+// cmd retains quotes in `set NAME="path"`; empty values are unset.
+fn env_path_value(value: &std::ffi::OsStr) -> Option<PathBuf> {
+    let value = value.to_str().map_or(value, |s| {
+        let trimmed = s.trim();
+        let unquoted = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(trimmed);
+        std::ffi::OsStr::new(if unquoted.trim().is_empty() { "" } else { unquoted })
+    });
+    (!value.is_empty()).then(|| PathBuf::from(value))
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -160,6 +168,28 @@ mod tests {
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
+    }
+
+    #[test]
+    fn quoted_environment_paths_are_resolved_before_file_fallback() {
+        let file = FilePaths { game_dir: Some("from-file".into()), cache_dir: Some("cache-file".into()), data_dir: Some("data-file".into()), ..Default::default() };
+        let cfg = Config::resolve(file, None, |k| match k {
+            "VICTORY_GAME_DIR" => Some(OsString::from("  \"D:\\my game\"  ")),
+            "VICTORY_CACHE_DIR" => Some(OsString::from(" \"\" ")),
+            "VICTORY_DATA_DIR" => Some(OsString::from("\"D:\\my data\"")),
+            _ => None,
+        }).unwrap();
+        assert_eq!(cfg.game_dir, Some(PathBuf::from(r"D:\my game")));
+        assert_eq!(cfg.cache_dir, PathBuf::from("cache-file"));
+        assert_eq!(cfg.data_dir, PathBuf::from(r"D:\my data"));
+    }
+
+    #[test]
+    fn explicit_config_path_uses_the_same_balanced_quote_rules() {
+        assert_eq!(explicit_config_path(|_| Some(OsString::from("  \"custom config.toml\"  "))), Some(PathBuf::from("custom config.toml")));
+        assert_eq!(explicit_config_path(|_| Some(OsString::from(" \"\" "))), None);
+        assert_eq!(env_path_value(std::ffi::OsStr::new("\"unpaired")), Some(PathBuf::from("\"unpaired")));
+        assert_eq!(env_path_value(std::ffi::OsStr::new("\" a \"")), Some(PathBuf::from(" a ")));
     }
 
     #[test]

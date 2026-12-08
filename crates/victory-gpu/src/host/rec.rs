@@ -58,6 +58,8 @@ pub(crate) struct Rec {
     /// The list as an enhanced barrier list, if the device has them
     /// ([`Rec::buffer_barriers`]).
     enhanced: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
+    // A depth-bounds interface is independent of enhanced-barrier support.
+    depth_bounds: std::sync::OnceLock<Option<ID3D12GraphicsCommandList1>>,
     held: Mutex<Held>,
 }
 
@@ -70,6 +72,7 @@ impl Rec {
             quiet: AtomicBool::new(false),
             clamped: AtomicBool::new(false),
             enhanced: std::sync::OnceLock::new(),
+            depth_bounds: std::sync::OnceLock::new(),
             held: Mutex::new(Held(Vec::new())),
         }
     }
@@ -256,6 +259,13 @@ impl Rec {
         .as_ref()
     }
 
+    /// Cached COM interface of this same list, not of its allocator. Every
+    /// use still begins the recording and flushes barriers through Deref.
+    pub(crate) fn depth_bounds_list(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        let list = std::ops::Deref::deref(self);
+        self.depth_bounds.get_or_init(|| list.cast().ok()).as_ref()
+    }
+
     /// One global barrier that makes every earlier write of shaders and copies
     /// visible to reads as indirect arguments, with every earlier work
     /// finished (`VICTORY_CLAMP_GONE`: a title barrier that names indirect
@@ -359,5 +369,25 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             "barrier calls per frame (VICTORY_JOIN_BARRIERS): {asked:.0} asked for, {made:.0} made of them"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn depth_bounds_interface_is_cached_but_each_access_begins_recording() {
+        let Some(host) = crate::host::host() else { return };
+        if !host.depth_bounds() { return }
+        let list = host.new_list().unwrap();
+        let first = list.list.depth_bounds_list().expect("depth bounds interface");
+        // SAFETY: the method opened this list and the device supports depth bounds.
+        unsafe { first.OMSetDepthBounds(0.0, 1.0) };
+        list.list.waited();
+        let second = list.list.depth_bounds_list().unwrap();
+        assert!(std::ptr::eq(first, second));
+        assert!(!list.list.quiet());
+        // SAFETY: the same open list, with the preceding state restored.
+        unsafe { second.OMSetDepthBounds(0.25, 0.75) };
+        list.close();
     }
 }

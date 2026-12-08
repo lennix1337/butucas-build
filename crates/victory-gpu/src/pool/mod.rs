@@ -47,8 +47,22 @@ fn retire_audit() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_RETIRE_AUDIT").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_POOL_MAPPED_PRESSURE_ZERO=1` (off by default): while the host's
+/// hysteretic physical/commit pressure is active, retain no completely
+/// empty PC-mapped copy blocks. The allocator still uses an existing
+/// fitting range before trimming, and live/resting pieces are unchanged.
+/// Keep staging's existing mild-pressure spare (needed for texture streaming)
+/// and leave card-local and GPU-upload (BAR) pools unchanged.
+fn mapped_pressure_zero() -> bool {
+    crate::asked_for!("VICTORY_POOL_MAPPED_PRESSURE_ZERO")
+}
+
+fn mapped_spares_for(limit: usize, pressure: bool, zero: bool) -> usize {
+    if pressure && zero { 0 } else { limit }
+}
+
 fn staging_spares_for(pressure: bool, critical: bool, texture_limit: usize) -> usize {
-    if critical {
+    if critical || texture_limit == 0 {
         0
     } else if pressure {
         1
@@ -60,8 +74,15 @@ fn staging_spares_for(pressure: bool, critical: bool, texture_limit: usize) -> u
 }
 
 fn buffer_spares_for(kind: BufferKind) -> usize {
-    let base = if pool_spares_lean() { SPARE } else { SPARES.load(Ordering::Relaxed) };
-    base * scale_of(kind.block_size())
+    let limit = SPARES.load(Ordering::Relaxed);
+    let base = if pool_spares_lean() { SPARE.min(limit) } else { limit };
+    let limit = base * scale_of(kind.block_size());
+    if matches!(kind, BufferKind::Mapped) {
+        let pressure = crate::residency::pressured();
+        mapped_spares_for(limit, pressure, pressure && mapped_pressure_zero())
+    } else {
+        limit
+    }
 }
 
 /// Bytes of a block of staging buffers: 8 MiB unless `VICTORY_STAGING_BLOCK_MB`
@@ -93,7 +114,8 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below the eviction line, else [`SPARE`]. Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let critical = crate::residency::critical_commit();
+    let limit = if critical { 0 } else { spares(memory, crate::host::keep_freed() && !pressure) };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     let buried = crate::host::buried();
@@ -106,7 +128,6 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, buried, limit, true);
         if audit { released[0] = before.saturating_sub(pool.blocks() as u64 * pool.size()); }
     }
-    let critical = crate::residency::critical_commit();
     let staging_limit = staging_spares_for(pressure, critical, limit);
     for (i, staging) in [&*STAGING, &*STAGING_LASTING].into_iter().enumerate() {
         if let Ok(mut pool) = staging.try_lock() {
@@ -117,7 +138,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         }
     }
     let mapped_limit = if pool_spares_lean() {
-        if critical {
+        if critical || limit == 0 {
             0
         } else if pressure {
             scale_of(copy_block())
@@ -127,6 +148,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     } else {
         staging_limit * scale_of(copy_block())
     };
+    let mapped_limit = mapped_spares_for(mapped_limit, pressure, pressure && mapped_pressure_zero());
     if let Ok(mut pool) = MAPPED.try_lock() {
         if audit { blocked[3] = pool.fenced_behind_front(tick, buried); }
         let before = if audit { pool.blocks() as u64 * pool.size() } else { 0 };
@@ -136,13 +158,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = CARD.try_lock() {
         if audit { blocked[4] = pool.fenced_behind_front(tick, buried); }
         let before = if audit { pool.blocks() as u64 * pool.size() } else { 0 };
-        pool.reclaim(tick, buried, SPARE, true);
+        pool.reclaim(tick, buried, SPARE.min(limit), true);
         if audit { released[4] = before.saturating_sub(pool.blocks() as u64 * pool.size()); }
     }
     if let Ok(mut pool) = BAR.try_lock() {
         if audit { blocked[5] = pool.fenced_behind_front(tick, buried); }
         let before = if audit { pool.blocks() as u64 * pool.size() } else { 0 };
-        pool.reclaim(tick, buried, SPARE * scale_of(bar_block()), true);
+        pool.reclaim(tick, buried, SPARE.min(limit) * scale_of(bar_block()), true);
         if audit { released[5] = before.saturating_sub(pool.blocks() as u64 * pool.size()); }
     }
     if audit {
@@ -170,10 +192,14 @@ fn staging_apart() -> bool {
 }
 
 /// Many empty blocks stay only while the card is under the line where
-/// textures start to be let go ([`crate::host::vram_keep_for`]).
+/// textures start to be let go ([`crate::host::vram_keep_for`]). When either
+/// reported video-memory segment reaches its budget, keep no empty blocks and
+/// make none ahead. Live and resting pieces retain the same retirement rules.
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && crate::host::vram_keep_for(budget, used, false).1 == u64::MAX => {
+        Some([budget, used, shared_budget, shared_used])
+            if (budget != 0 && used >= budget) || (shared_budget != 0 && shared_used >= shared_budget) => 0,
+        Some([budget, used, ..]) if budget != 0 && keep && crate::host::vram_keep_for(budget, used, false).1 == u64::MAX => {
             SPARE_KEPT
         }
         _ => SPARE,
@@ -197,8 +223,9 @@ fn ahead() -> usize {
 
 fn ripe_now() -> Ripe {
     let (started, finished) = crate::host::submissions();
-    // Not more than are kept ([`room`]): they would go and be made again.
-    Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)) }
+    // Keep the usual size and age rules during a zero-spare sweep. The
+    // allocator and background worker independently refuse speculative growth.
+    Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed).max(SPARE)) }
 }
 
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
@@ -732,6 +759,7 @@ fn texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     if let Some(h) = &heap
         && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
     {
+        crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, id = "E-GPU-POOL-BLOCK-TEXTURE-MEMORY-RESIDENT", "a block of texture memory is not resident");
         return None;
     }
@@ -971,8 +999,13 @@ fn buffer_block(device: &ID3D12Device, properties: D3D12_HEAP_PROPERTIES, size: 
     }
     let heap = heap?;
     if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped(device)) {
+        crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, id = "E-GPU-POOL-BLOCK-BUFFER-MEMORY-RESIDENT", "a block of buffer memory is not resident");
         return None;
+    }
+    // This is the physical backing heap, not a placed buffer inside it.
+    if let Some(priority) = crate::residency::for_buffer_heap_properties(&properties) {
+        crate::residency::set_heap(device, &heap, priority);
     }
     let n = BUFFER_COUNTS.blocks_made.fetch_add(1, Ordering::Relaxed) + 1;
     tracing::info!(
@@ -1057,7 +1090,13 @@ fn nudge_blocks(device: &ID3D12Device, kind: BufferKind) {
                         break;
                     };
                     let made = if matches!(kind, BufferKind::Texture) { started } else { crate::host::submissions().0 };
-                    lock(kind.pool()).add(heap, made, now());
+                    let unused = {
+                        let mut pool = lock(kind.pool());
+                        pool.add_ahead(heap, made, now(), kind.target())
+                    };
+                    // Pressure can change during the driver call. Release
+                    // the unneeded block outside the pool lock.
+                    drop(unused);
                 }
                 WANTED[kind.index()].store(false, Ordering::Release);
             }
@@ -1293,6 +1332,54 @@ mod tests {
         assert_eq!(spares(Some([10 * GIB, 10 * GIB / 100 * 83, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([10 * GIB, GIB, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn exhausted_video_memory_leaves_no_spares_until_recovery() {
+        const MIB: u64 = 1 << 20;
+        let budget = 11102 * MIB;
+        let shared = 15058 * MIB;
+        assert_eq!(spares(Some([budget, 11711 * MIB, shared, 14994 * MIB]), true), 0);
+        assert_eq!(spares(Some([budget, budget, shared, 0]), false), 0);
+        assert_eq!(spares(Some([budget, 7000 * MIB, shared, shared]), true), 0);
+        assert_eq!(spares(Some([budget, 7000 * MIB, shared, 3000 * MIB]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([0, 0, 0, 0]), true), SPARE);
+        assert_eq!(staging_spares_for(true, false, 0), 0);
+        assert_eq!(staging_spares_for(false, false, 0), 0);
+    }
+
+    #[test]
+    fn mapped_pressure_zero_releases_only_empty_blocks_and_reuses_retired_pieces() {
+        use allocator::REST;
+        for size in [8 << 20, BLOCK] {
+            let normal_limit = scale_of(size);
+            let mut pool = Pool::sized(normal_limit, size);
+            let a = pool.take(size / 2, 512, 0, 0, normal_limit, || Some(1)).unwrap();
+            let b = pool.take(size / 2, 512, 0, 0, normal_limit, || None).unwrap();
+            pool.give(b.piece, 0, ONLY_REST);
+            for i in 0..normal_limit {
+                pool.add(i + 2, 0, 0);
+            }
+            let off = mapped_spares_for(normal_limit, true, false);
+            pool.reclaim(1, 0, off, true);
+            assert_eq!(pool.blocks(), normal_limit + 1);
+            let on = mapped_spares_for(normal_limit, true, true);
+            pool.reclaim(1, 0, on, true);
+            assert_eq!(pool.blocks(), 1);
+            assert_eq!(pool.held(a.piece.block), size / 2);
+            assert_eq!(pool.resting_bytes(), size / 2);
+            let no_growth = || panic!("the retired range should be reused");
+            let reused = pool.take(size / 2, 512, REST, 0, on, no_growth).unwrap();
+            assert_eq!(reused.piece, b.piece);
+            assert_eq!(reused.memory, a.memory);
+            assert!(reused.again);
+            pool.give(reused.piece, REST, ONLY_REST);
+            pool.give(a.piece, REST, ONLY_REST);
+            let recovered = mapped_spares_for(normal_limit, false, true);
+            assert_eq!(recovered, normal_limit);
+            pool.reclaim(2 * REST, 0, recovered, true);
+            assert_eq!(pool.empty_blocks(), 1);
+        }
     }
 
     #[test]

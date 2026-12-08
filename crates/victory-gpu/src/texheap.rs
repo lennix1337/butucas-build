@@ -131,6 +131,11 @@ fn own(
         });
         return None;
     }
+    if let Some(t) = &texture
+        && let Some(priority) = crate::residency::for_texture_flags(desc.Flags.0 as u32)
+    {
+        crate::residency::set_committed(&host.device, t, priority);
+    }
     texture
 }
 

@@ -412,12 +412,16 @@ impl Scoped {
         let [sync_before, sync_after, access_before, access_after] = words;
         let sync_ok = |s: u32| s != 0 && s & !SYNC_KNOWN == 0;
         let access_ok = |a: u32| a != 0 && a & !BUFFER_ACCESS == 0;
+        // ALL already includes every stage and must stand alone in a
+        // native enhanced barrier. Keep the existing fallback for zero,
+        // split and unknown scopes rather than treating them as precise.
+        let normalize = |s: u32| if s & 1 != 0 { 1 } else { s };
         (resource != 0
             && sync_ok(sync_before)
             && sync_ok(sync_after)
             && access_ok(access_before)
             && access_ok(access_after))
-        .then_some(Self { resource, sync_before, sync_after, access_before, access_after })
+        .then_some(Self { resource, sync_before: normalize(sync_before), sync_after: normalize(sync_after), access_before, access_after })
     }
 }
 
@@ -890,6 +894,18 @@ mod tests {
                 access_after: SRV,
             }])
         );
+    }
+
+    #[test]
+    fn scoped_barriers_send_all_without_other_sync_bits() {
+        let b = buffer([ALL | COMPUTE, ALL | 0x800, UNORDERED_ACCESS, 0x200], 0x1000);
+        let Plan::Buffers(scoped) = planned(BUFFER, 1, &b) else { panic!("not scoped") };
+        assert_eq!(scoped[0].sync_before, ALL);
+        assert_eq!(scoped[0].sync_after, ALL);
+        assert!(scoped[0].publishes());
+        // Unknown and split bits cannot be made precise by dropping them.
+        let invalid = buffer([ALL | SYNC_SPLIT, ALL, UNORDERED_ACCESS, SRV], 0x1000);
+        assert_eq!(planned(BUFFER, 1, &invalid), Plan::Global);
     }
 
     #[test]

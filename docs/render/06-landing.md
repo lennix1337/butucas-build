@@ -539,3 +539,13 @@ From docs/findings.md, as written there; none re-measured for this document.
   the card's fence.
 - Bytes over the bus for fetches in a current run: not measured (the 23 to 38 MB of
   2026-11-26 are old).
+
+## Demand readback recovery (2026-12-07)
+
+`inplace.rs::Rig::fetch_many` retains one fence-completed readback of at most
+1 MiB. A fitting request reuses it; after a larger allocation's OOM, the
+completed buffer and a new remainder can serve the packed ranges. Both exist
+before the dependency wait, and all copies are in one list and one fence
+wait. Separate GPU submissions could observe different source bytes. Failure
+after submission remains fatal, not a reason to retry or publish stale data.
+The actual terminal request size in the old log was not recorded.

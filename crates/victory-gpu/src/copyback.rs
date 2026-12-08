@@ -16,7 +16,7 @@
 //! and inserts only.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -152,7 +152,7 @@ fn table_mut() -> std::sync::RwLockWriteGuard<'static, Table> {
 
 /// Whether any texture has a buffer (one load for every transition otherwise).
 pub(crate) fn any() -> bool {
-    ANY.load(Relaxed)
+    ANY.load(Acquire)
 }
 
 /// The address of texture `resource`'s buffer, made at the first ask.
@@ -217,7 +217,8 @@ fn make_kept(resource: usize) -> Result<usize, &'static str> {
     if before {
         t.first.push(k);
     }
-    ANY.store(true, Relaxed);
+    // Publish the first entry before list threads use the lock-free shortcut.
+    ANY.store(true, Release);
     Ok(data)
 }
 

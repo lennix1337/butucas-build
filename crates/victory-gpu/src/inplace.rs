@@ -821,7 +821,13 @@ pub(crate) struct Rig {
     fence: ID3D12Fence,
     done: u64,
     event: HANDLE,
+    /// A completed small demand readback, kept for later landings only.
+    readback: Option<(ID3D12Resource, usize)>,
 }
+
+/// At most one MiB of completed readback storage per rig; larger fetches
+/// are never retained.
+const FETCH_KEEP: usize = 1 << 20;
 
 impl Drop for Rig {
     fn drop(&mut self) {
@@ -843,7 +849,7 @@ impl Rig {
             list.Close()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
-            Ok(Rig { device: device.clone(), queue, allocator, list, fence, done: 0, event })
+            Ok(Rig { device: device.clone(), queue, allocator, list, fence, done: 0, event, readback: None })
         }
     }
 
@@ -893,7 +899,7 @@ impl Rig {
     }
 
     /// What the GPU reads of each of `ranges` (offset, size) of `resource`,
-    /// in one list, one readback buffer and one wait: after `after` (a fence
+    /// in one list and one wait: after `after` (a fence
     /// of another queue and a value on it) has reached its value, so that
     /// what that queue ran before is in what is read.
     pub(crate) fn fetch_many(
@@ -902,36 +908,116 @@ impl Rig {
         ranges: &[(u64, usize)],
         after: Option<(&ID3D12Fence, u64)>,
     ) -> windows::core::Result<Vec<Vec<u8>>> {
-        let total: usize = ranges.iter().map(|r| r.1).sum();
-        let back = self.committed(D3D12_HEAP_TYPE_READBACK, total as u64, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        self.fetch_many_with(resource, ranges, after, |rig, size| {
+            rig.committed(D3D12_HEAP_TYPE_READBACK, size as u64, D3D12_RESOURCE_STATE_COPY_DEST)
+        })
+    }
+
+    fn fetch_many_with(
+        &mut self,
+        resource: &ID3D12Resource,
+        ranges: &[(u64, usize)],
+        after: Option<(&ID3D12Fence, u64)>,
+        mut make: impl FnMut(&Self, usize) -> windows::core::Result<ID3D12Resource>,
+    ) -> windows::core::Result<Vec<Vec<u8>>> {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        let invalid = || windows::core::Error::from_hresult(E_INVALIDARG);
+        let oom = |_| windows::core::Error::from_hresult(E_OUTOFMEMORY);
+        // SAFETY: a live resource; its description is immutable.
+        let width = unsafe { resource.GetDesc() }.Width;
+        let total = ranges
+            .iter()
+            .try_fold(0usize, |at, &(offset, size)| {
+                if offset.checked_add(size as u64).is_none_or(|end| end > width) {
+                    return None;
+                }
+                at.checked_add(size).filter(|&end| end <= isize::MAX as usize)
+            })
+            .ok_or_else(invalid)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(ranges.len()).map_err(oom)?;
+        for &(_, size) in ranges {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(oom)?;
+            out.push(bytes);
+        }
+        if total == 0 {
+            return Ok(out);
+        }
+        // Reuse a completed small readback; after OOM on a larger request,
+        // that buffer reduces the new allocation to the exact remainder.
+        // Its capacity is 64 KiB aligned, so splitting adds no minimum heap
+        // alignment cost. All buffers exist before even the queue wait is
+        // enqueued: separate submissions could see different source bytes.
+        let size = if total <= FETCH_KEEP { total.next_multiple_of(K64) } else { total };
+        let (first, second, keep) = match self.readback.take() {
+            Some((back, cap)) if cap >= total => ((back, total), None, Some(cap)),
+            cached => match make(self, size) {
+                Ok(back) if size <= FETCH_KEEP => ((back, total), None, Some(size)),
+                Ok(back) => {
+                    self.readback = cached;
+                    ((back, total), None, None)
+                }
+                Err(e) if e.code() == E_OUTOFMEMORY => {
+                    let Some((back, cap)) = cached else { return Err(e) };
+                    tracing::warn!(error = %e, size = total, id = "E-GPU-HOST-READ-BACK-BUFFER", "no read-back buffer; using the completed buffer and trying its remainder");
+                    let rest = match make(self, total - cap) {
+                        Ok(rest) => rest,
+                        Err(e) => {
+                            self.readback = Some((back, cap));
+                            return Err(e);
+                        }
+                    };
+                    ((back, cap), Some((rest, total - cap)), Some(cap))
+                }
+                Err(e) => {
+                    self.readback = cached;
+                    return Err(e);
+                }
+            },
+        };
+        let parts = [Some(first), second];
         if let Some((fence, value)) = after {
             // SAFETY: two live objects; the queue's later work waits on the GPU.
             unsafe { self.queue.Wait(fence, value)? };
         }
-        self.run(|list| {
-            let mut at = 0u64;
-            for &(offset, size) in ranges {
-                // SAFETY: two live buffers, each range inside both.
-                unsafe { list.CopyBufferRegion(&back, at, resource, offset, size as u64) };
-                at += size as u64;
+        let ran = self.run(|list| {
+            let mut start = 0;
+            for (back, len) in parts.iter().flatten() {
+                for (_, offset, at, size) in fetch_spans(ranges, start, *len) {
+                    // SAFETY: two live buffers, each checked range inside both.
+                    unsafe { list.CopyBufferRegion(back, at as u64, resource, offset, size as u64) };
+                }
+                start += len;
             }
-        })?;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: the mapping holds `total` bytes until unmapped.
-        unsafe {
-            back.Map(0, None, Some(&mut data))?;
-            let all = std::slice::from_raw_parts(data.cast::<u8>(), total);
-            let mut at = 0;
-            let out = ranges
-                .iter()
-                .map(|&(_, size)| {
-                    at += size;
-                    all[at - size..at].to_vec()
-                })
-                .collect();
-            back.Unmap(0, None);
-            Ok(out)
+        });
+        if let Err(e) = ran {
+            // The list may already be executing (Signal/event/timeout).
+            // The demand landing's only production caller ends the process
+            // on failure; do that here with both readbacks still live rather
+            // than releasing an in-flight resource before that fatal path.
+            crate::host::fail(format_args!("demand readback of {total} bytes could not finish ({e}, VICTORY_LAZY_LANDING)"));
         }
+        let mut start = 0;
+        for (back, len) in parts.iter().flatten() {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: the completed list wrote the mapping's bytes; output
+            // capacity was reserved above, and each segment is in bounds.
+            unsafe {
+                back.Map(0, None, Some(&mut data))?;
+                let all = std::slice::from_raw_parts(data.cast::<u8>(), *len);
+                for (i, _, at, size) in fetch_spans(ranges, start, *len) {
+                    out[i].extend_from_slice(&all[at..at + size]);
+                }
+                back.Unmap(0, None);
+            }
+            start += len;
+        }
+        // Only a successful, waited and unmapped fetch may be cached.
+        if let Some(cap) = keep {
+            self.readback = parts.into_iter().next().flatten().map(|(back, _)| (back, cap));
+        }
+        Ok(out)
     }
 
     /// The GPU writes `bytes` at `offset` of `resource` (a copy).
@@ -995,6 +1081,23 @@ impl Rig {
         }
         Ok(best)
     }
+}
+
+/// Intersections of packed output ranges with one readback buffer, in order:
+/// output index, source offset, buffer offset and length. Total and source
+/// ranges have already been checked by `fetch_many_with`.
+fn fetch_spans(ranges: &[(u64, usize)], start: usize, len: usize) -> impl Iterator<Item = (usize, u64, usize, usize)> + '_ {
+    ranges
+        .iter()
+        .enumerate()
+        .scan(0usize, move |at, (i, &(offset, size))| {
+            let lo = *at;
+            *at += size;
+            let from = lo.max(start);
+            let to = (*at).min(start + len);
+            Some((from < to).then(|| (i, offset + (from - lo) as u64, from - start, to - from)))
+        })
+        .flatten()
 }
 
 fn fill(at: *mut u8, len: usize, seed: u8) {
@@ -1509,6 +1612,144 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn readback_spans_preserve_packed_order_across_a_split() {
+        let ranges = [(80, 3), (7, 0), (20, 8), (1, 2)];
+        assert_eq!(fetch_spans(&ranges, 0, 6).collect::<Vec<_>>(), vec![(0, 80, 0, 3), (2, 20, 3, 3)]);
+        assert_eq!(fetch_spans(&ranges, 6, 7).collect::<Vec<_>>(), vec![(2, 23, 0, 5), (3, 1, 5, 2)]);
+    }
+
+    #[test]
+    fn hardware_fetch_many_recovers_pre_submit_oom_with_completed_readback() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1};
+        let Some(adapter) = crate::host::test_adapter() else { return };
+        let Ok(dxgi) = adapter.cast::<IDXGIAdapter1>() else { return };
+        // SAFETY: plain adapter queries and device creation.
+        let Some(device) = (unsafe {
+            let Ok(desc) = dxgi.GetDesc1() else { return };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                return;
+            }
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            device
+        }) else { return };
+        let mut rig = Rig::new(&device).unwrap();
+        let mut writer = Rig::new(&device).unwrap();
+        let bytes: Vec<u8> = (0..6 * K64).map(|i| (i * 31 + i / 251) as u8).collect();
+        let source = writer.committed(D3D12_HEAP_TYPE_DEFAULT, bytes.len() as u64, D3D12_RESOURCE_STATE_COMMON).unwrap();
+        writer.store(&source, 0, &bytes).unwrap();
+        let prime = [(0, 2 * K64)];
+        assert_eq!(rig.fetch_many(&source, &prime, None).unwrap(), vec![bytes[..2 * K64].to_vec()]);
+        assert_eq!(rig.readback.as_ref().map(|(_, cap)| *cap), Some(2 * K64));
+        assert_eq!(rig.fetch_many_with(&source, &prime, None, |_, _| panic!("completed buffer must be reused")).unwrap(), vec![bytes[..2 * K64].to_vec()]);
+
+        // A successful normal fetch above the cache cap keeps the completed
+        // small allocation, without retaining the new large buffer.
+        let cached = rig.readback.as_ref().unwrap().0.as_raw();
+        let large = [(0, bytes.len()); 3];
+        let mut attempts = 0;
+        assert_eq!(rig.fetch_many_with(&source, &large, None, |rig, size| {
+            attempts += 1;
+            assert_eq!(size, 3 * bytes.len());
+            rig.committed(D3D12_HEAP_TYPE_READBACK, size as u64, D3D12_RESOURCE_STATE_COPY_DEST)
+        }).unwrap(), vec![bytes.clone(); 3]);
+        assert_eq!(attempts, 1);
+        assert_eq!(rig.readback.as_ref().unwrap().0.as_raw(), cached);
+        assert_eq!(rig.readback.as_ref().unwrap().1, 2 * K64);
+
+        // A later GPU copy from another queue is the authoritative source.
+        // The ranges cross the cached/new buffer boundary and are neither
+        // sorted nor disjoint; each output must keep its original ordering.
+        let changed: Vec<u8> = bytes.iter().map(|b| b ^ 0xa5).collect();
+        let upload = writer.committed(D3D12_HEAP_TYPE_UPLOAD, changed.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ).unwrap();
+        let gate: ID3D12Fence;
+        // SAFETY: our completed writer's allocator, live source/upload and
+        // a gate released by the scoped thread before the objects are dropped.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut data)).unwrap();
+            std::ptr::copy_nonoverlapping(changed.as_ptr(), data.cast::<u8>(), changed.len());
+            upload.Unmap(0, None);
+            gate = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            writer.allocator.Reset().unwrap();
+            writer.list.Reset(&writer.allocator, None).unwrap();
+            writer.list.CopyBufferRegion(&source, 0, &upload, 0, changed.len() as u64);
+            writer.list.Close().unwrap();
+            writer.queue.Wait(&gate, 1).unwrap();
+            writer.queue.ExecuteCommandLists(&[Some(writer.list.cast().unwrap())]);
+            writer.done += 1;
+            writer.queue.Signal(&writer.fence, writer.done).unwrap();
+        }
+        let ranges = [(3 * K64 as u64, K64 + 7), (17, 0), (19, 2 * K64 + 19), (4, 11)];
+        let total: usize = ranges.iter().map(|r| r.1).sum();
+        let mut attempts = Vec::new();
+        let before = rig.done;
+        let got = std::thread::scope(|scope| {
+            let release = scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                // SAFETY: test-owned gate, signalled once by this thread.
+                unsafe { gate.Signal(1) }.unwrap();
+            });
+            let got = rig.fetch_many_with(&source, &ranges, Some((&writer.fence, writer.done)), |rig, size| {
+                attempts.push(size);
+                if attempts.len() == 1 {
+                    return Err(windows::core::Error::from_hresult(E_OUTOFMEMORY));
+                }
+                rig.committed(D3D12_HEAP_TYPE_READBACK, size as u64, D3D12_RESOURCE_STATE_COPY_DEST)
+            });
+            release.join().unwrap();
+            got
+        });
+        // SAFETY: the writer's gate is released and its fence/event are
+        // live; keep the source and upload until even a failed test lands it.
+        unsafe {
+            writer.fence.SetEventOnCompletion(writer.done, writer.event).unwrap();
+            assert_eq!(WaitForSingleObject(writer.event, 10_000).0, 0);
+        }
+        let got = got.unwrap();
+        assert_eq!(attempts, vec![total.next_multiple_of(K64), total - 2 * K64]);
+        assert_eq!(rig.done, before + 1, "one submission for both readbacks");
+        // SAFETY: completed writer and reader fences, plain queries.
+        assert!(unsafe { writer.fence.GetCompletedValue() } >= writer.done);
+        for ((offset, size), actual) in ranges.into_iter().zip(got) {
+            assert_eq!(actual, changed[offset as usize..offset as usize + size]);
+        }
+
+        let before = rig.done;
+        let invalid = rig.fetch_many_with(&source, &[(u64::MAX, 2)], None, |_, _| panic!("invalid source range allocated"));
+        assert_eq!(invalid.unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(rig.done, before);
+        let mut tries = 0;
+        let bad = rig.fetch_many_with(&source, &ranges, None, |_, _| {
+            tries += 1;
+            Err(windows::core::Error::from_hresult(E_INVALIDARG))
+        });
+        assert_eq!(bad.unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(tries, 1, "non-OOM never retries");
+        assert_eq!(rig.done, before);
+        // A second OOM must return before even enqueuing an unsignalled
+        // dependency. The same rig can then fetch independently.
+        // SAFETY: test-owned unsignalled fence.
+        let pending: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut tries = 0;
+        let failed = rig.fetch_many_with(&source, &ranges, Some((&pending, 1)), |_, _| {
+            tries += 1;
+            Err(windows::core::Error::from_hresult(E_OUTOFMEMORY))
+        });
+        assert_eq!(failed.unwrap_err().code(), E_OUTOFMEMORY);
+        assert_eq!(tries, 2);
+        assert_eq!(rig.done, before);
+        let recovered = rig.fetch_many_with(&source, &prime, None, |_, _| panic!("pre-submit failure discarded a completed buffer"));
+        // SAFETY: release even a wrongly enqueued wait before assertions.
+        unsafe { pending.Signal(1) }.unwrap();
+        assert_eq!(recovered.unwrap(), vec![changed[..2 * K64].to_vec()]);
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over

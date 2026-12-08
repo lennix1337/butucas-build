@@ -329,6 +329,11 @@ not measured (a capture records no dispatch of a left-out pipeline, so no replay
   `mrt`, `mrtz` and discard at the `done` export. Mesh shaders: `PSG1` per-primitive outputs, primitive id and cull flags
   dropped. Geometry programs: `lower/geometry.rs` (straight-line only). Interpolation modes are set in `emit_program`.
 
+Global flat-memory stores and atomics count as UAV writes when lowering a
+console barrier; loads, scratch and LDS do not acquire that classification.
+DXBC signature rows are bounded by their actual container part before allocating
+the row vector, including packed semantics that share a register.
+
 ## 6. Switches
 
 Reading styles (`switch.rs`, `ab.rs`): every switch below is read once, from the environment, into a `OnceLock`, except
@@ -338,6 +343,12 @@ are live in builds with the `ab` or `diagnostics` feature when the name is liste
 (that crate cannot see `switch.rs`) and is baked into cached translations, so it is compared run against run, never with
 `VICTORY_AB`. The launcher clears every `VICTORY_*` of the shell first (set through `-More @{...}`). "Cmd" is
 `Play-VIctory.cmd`; `apps/victory/src/play.rs::SETTINGS` holds a similar list for `victory play` (differences noted).
+
+`VICTORY_WAVE_DEEP_REUSE=1` (off by default, read once) keeps the result of
+the deep skip-form preparation for the last-resort retry of the same program
+in the same proof scope. The diagnostic tracing route still prepares it
+again, as before. Lowering also shares immutable program lookup tables
+across missing-phi retries; no branch, guard or error decision changes.
 
 Pipeline making and waiting (`pipeline/make.rs`, `pipeline.rs`):
 

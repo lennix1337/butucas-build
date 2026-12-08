@@ -312,6 +312,8 @@ struct Mem {
     read_pages: u64,
     reads: u64,
     working_set: u64,
+    /// Private commit charge of this process, in bytes; absent on query failure.
+    process_commit: Option<u64>,
     /// Pages of RAM available, committed, and the commit limit.
     avail: u64,
     committed: u64,
@@ -331,6 +333,7 @@ fn mem_now() -> Mem {
     // SAFETY: our own process and a sized structure.
     if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 {
         (mem.faults, mem.working_set) = (u64::from(c.PageFaultCount), c.WorkingSetSize as u64);
+        mem.process_commit = Some(c.PagefileUsage as u64);
     }
     // SystemPerformanceInformation (class 2): 32-bit counters from byte 44
     // on (AvailablePages, CommittedPages, CommitLimit, PeakCommitment,
@@ -372,11 +375,21 @@ fn paging_text(from: &Mem, to: &Mem, hard_faults: Option<u32>) -> Option<String>
     if to.limit == 0 || (read < PAGED_PAGES && hard < 50 && left >= COMMIT_LOW_PAGES) {
         return None;
     }
-    Some(format!(
+    let mut text = format!(
         "paging: disk_pages_read={read} hard_faults={hard} commit_left={:.1}GiB ram_free={:.1}GiB",
         gib(left),
         gib(to.avail),
-    ))
+    );
+    // The system limit may change as the page file grows. Compare absolute
+    // charges, not just the remaining headroom, and keep process and system
+    // counters separate (the working set is not a commit charge).
+    use std::fmt::Write as _;
+    let _ = write!(text, " system_commit={:.1}GiB system_commit_limit={:.1}GiB", gib(to.committed), gib(to.limit));
+    if let Some(commit) = to.process_commit {
+        let bytes_gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let _ = write!(text, " process_commit={:.1}GiB process_ws={:.1}GiB", bytes_gib(commit), bytes_gib(to.working_set));
+    }
+    Some(text)
 }
 
 /// The paging counters now, and this process's hard faults, to give [`paging_since`] later.
@@ -1236,5 +1249,19 @@ mod tests {
     fn the_pc_counters_read() {
         let m = mem_now();
         assert!(m.faults > 0 && m.working_set > 0 && m.avail > 0 && m.limit >= m.committed && m.read_pages > 0, "{m:?}");
+        assert!(m.process_commit.is_some_and(|bytes| bytes > 0), "{m:?}");
+    }
+
+    #[test]
+    fn paging_distinguishes_process_charge_from_system_commit_and_missing_samples() {
+        let gib = 1u64 << 30;
+        let mut to = Mem { limit: 32 * 262_144, committed: 31 * 262_144, avail: 262_144, ..Mem::default() };
+        let text = paging_text(&Mem::default(), &to, None).unwrap();
+        assert!(text.contains("system_commit=31.0GiB system_commit_limit=32.0GiB"));
+        assert!(!text.contains("process_commit="));
+        to.process_commit = Some(12 * gib);
+        to.working_set = 16 * gib;
+        let text = paging_text(&Mem::default(), &to, None).unwrap();
+        assert!(text.contains("process_commit=12.0GiB process_ws=16.0GiB"));
     }
 }

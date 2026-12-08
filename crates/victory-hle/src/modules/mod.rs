@@ -40,6 +40,7 @@ pub mod placement;
 pub mod rpcrt4;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod sleep_watch;
+mod sound_thread;
 pub mod speech;
 pub mod storage;
 pub mod stream_band;

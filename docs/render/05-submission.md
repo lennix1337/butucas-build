@@ -346,6 +346,9 @@ takes what changed since the last send.
       must come last, so that no refresh of this submission leaves it alone.
     - tile mappings pending (memory::tile_maps_pending): flushed on the host
       queue; with async compute the compute queue is told first.
+      Sparse unmaps also order the direct queue after the already-published
+      pieces copy fence, under the submission lock. New mappings do not take
+      this dependency; future copies cannot be included in the waited fence.
     - card_before: the sends of changed ranges and the compare to run after
       the lists. Inline on the submitting thread, or, when VICTORY_CARD_BEHIND
       conditions hold (see invariants), as a Tail for the send thread, with the
@@ -505,6 +508,7 @@ that is read once in the shipped build (the macros say so in switch.rs).
 | VICTORY_SEND_THREAD | set 1 | the send thread (only exactly 1; late() needed) | once |
 | VICTORY_RECORD_BEHIND | set 1 | recording of own lists done by the send thread; needs RELAY_COPY and no compute | live in ab |
 | VICTORY_SENDS_BEHIND | set 1 | the sends' list recorded by the send thread | live |
+| VICTORY_SEND_IDLE_TRIM | 1 (code default off) | under host pressure, release returned send uploads idle for at least five seconds; never touch submissions in flight | once |
 | VICTORY_CARD_BEHIND | set 1 | card_before done by the send thread (the Tail) | live |
 | VICTORY_PLACED_BEHIND | set 1 | copies at their place prepared by the send thread too | live |
 | VICTORY_PRESENT_BEHIND | set 1 | swap_chain.Present called on the send thread | live |

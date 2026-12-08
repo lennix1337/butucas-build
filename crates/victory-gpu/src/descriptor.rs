@@ -14,6 +14,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+mod compact;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -1441,7 +1442,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1503,13 +1504,13 @@ impl View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: compact::Index<View>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
-    shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shapes: compact::Shapes,
+    shape_index: compact::Index<Shape>,
     /// Entries of views that no resource releases (constant buffer views
     /// and views of placed memory that did not fit a record), oldest first,
     /// with the generation each was made at: past [`ownerless_cap`] the
@@ -1521,14 +1522,14 @@ struct Views {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
-static VIEWS: crate::sharded::RwLock<Views> = crate::sharded::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
-    ownerless: std::collections::VecDeque::new(),
+static VIEWS: std::sync::LazyLock<crate::sharded::RwLock<Views>> = std::sync::LazyLock::new(|| {
+    // VICTORY_VIEW_HASH_INDEX and VICTORY_VIEW_SHAPE_COMPACT (off):
+    // fixed at registry creation; the IDs already published in descriptor
+    // records must retain their meaning throughout the run.
+    crate::sharded::RwLock::new(Views::new(
+        std::env::var_os("VICTORY_VIEW_HASH_INDEX").is_some_and(|v| v == "1"),
+        std::env::var_os("VICTORY_VIEW_SHAPE_COMPACT").is_some_and(|v| v == "1"),
+    ))
 });
 
 /// How many table entries of views without a resource are kept
@@ -1643,10 +1644,26 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
 }
 
 impl Views {
+    fn new(hash_index: bool, compact_shapes: bool) -> Self {
+        Self {
+            list: Vec::new(),
+            index: compact::Index::new(hash_index),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            shapes: compact::Shapes::new(compact_shapes),
+            shape_index: compact::Index::new(compact_shapes),
+            ownerless: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn shape_number(&self, shape: &Shape) -> Option<u32> {
+        self.shape_index.get(shape, |i| self.shapes.get(i as usize).as_ref() == Some(shape))
+    }
+
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
     fn shape(&mut self, shape: Shape) -> Option<u32> {
-        if let Some(&at) = self.shape_index.get(&shape) {
+        if let Some(at) = self.shape_number(&shape) {
             return Some(at);
         }
         if self.shapes.len() >= SHAPES {
@@ -1662,7 +1679,7 @@ impl Views {
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let low = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, is_handle, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        let (unordered, is_handle, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
         let address = if is_handle { low | crate::mips::HANDLE } else { low };
         let mut desc = [0u32; 16];
         desc[..10].copy_from_slice(&rest[..10]);
@@ -1673,8 +1690,12 @@ impl Views {
 
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
-        let &i = self.index.get(view)?;
+        let i = self.index_of(view)?;
         Some([i, self.list[i as usize].1])
+    }
+
+    fn index_of(&self, view: &View) -> Option<u32> {
+        self.index.get(view, |i| self.list.get(i as usize).is_some_and(|(v, _)| v == view))
     }
 
     /// The record words of `view` as a table entry: its entry (a new or a
@@ -1687,8 +1708,9 @@ impl Views {
     /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        let existing = self.index_of(&view);
+        let fresh = existing.is_none();
+        let words = self.entry_made(view, existing);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
@@ -1705,18 +1727,18 @@ impl Views {
         let Some((view, current)) = self.list.get(i as usize).cloned() else {
             return;
         };
-        if current != generation || self.index.get(&view) != Some(&i) {
+        if current != generation || self.index_of(&view) != Some(i) {
             return;
         }
-        self.index.remove(&view);
+        self.index.remove(&view, i);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         VIEWS_GONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.free.push(i);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
+    fn entry_made(&mut self, view: View, existing: Option<u32>) -> [u32; 2] {
+        let i = match existing {
+            Some(i) => i,
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
@@ -1737,6 +1759,29 @@ impl Views {
         };
         [i, self.list[i as usize].1]
     }
+
+    fn lookup(&self, i: u32, generation: u32) -> Option<View> {
+        let (view, current) = self.list.get(i as usize)?;
+        (*current == generation).then(|| view.clone())
+    }
+
+    fn forget_resource(&mut self, resource: usize) {
+        let Some(entries) = self.by_resource.remove(&resource) else {
+            return;
+        };
+        for i in entries {
+            let (view, generation) = self.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if self.index_of(&view) != Some(i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            self.index.remove(&view, i);
+            self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            VIEWS_GONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.free.push(i);
+        }
+    }
 }
 
 /// The two words that name `view` in a record: the view itself where its
@@ -1755,7 +1800,7 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
+                    let known = views_read().shape_number(&shape);
                     let shape = known.or_else(|| views_write().shape(shape));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
@@ -1803,7 +1848,9 @@ pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = views_read();
     let each = size_of::<(View, u32)>() as u64;
-    let shape = size_of::<Shape>() as u64;
+    if let Some((records, wide, records_bytes, wide_bytes)) = views.shapes.compact_backing() {
+        tracing::info!(records, wide, records_bytes, wide_bytes, "compact placed shapes: inline records and full-shape fallback backing");
+    }
     let (mut constants, mut placed) = (0, 0);
     for (view, _) in &views.list {
         match view {
@@ -1816,9 +1863,9 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.list.len() as u64,
         views.free.len() as u64,
         views.list.capacity() as u64 * each
-            + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + views.index.bytes()
+            + views.shapes.bytes()
+            + views.shape_index.bytes(),
         constants,
         placed,
         views.shapes.len() as u64,
@@ -2015,25 +2062,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = views_write();
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
-        }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        VIEWS_GONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-    }
+    views_write().forget_resource(resource);
 }
 
 /// How many views of the registry were freed, or went stale with their
@@ -2083,9 +2112,7 @@ fn view_cached(i: u32, generation: u32) -> Option<View> {
         return Some(view);
     }
     let found = {
-        let views = views_read();
-        let (view, current) = views.list.get(i as usize)?;
-        (*current == generation).then(|| view.clone())
+        views_read().lookup(i, generation)
     }?;
     let _ = CACHE.try_with(|c| {
         let mut c = c.borrow_mut();
@@ -2101,11 +2128,7 @@ fn view_cached(i: u32, generation: u32) -> Option<View> {
 pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 if crate::asked_for!("VICTORY_LT_VIEW_CACHE") => view_cached(i, generation),
-        0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
-        }
+        0 => views_read().lookup(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
@@ -2867,15 +2890,7 @@ mod tests {
     /// reused rather than added, and views of resources are never dropped.
     #[test]
     fn ownerless_entries_are_capped() {
-        let mut views = Views {
-            list: Vec::new(),
-            index: std::collections::BTreeMap::new(),
-            by_resource: std::collections::BTreeMap::new(),
-            free: Vec::new(),
-            shapes: Vec::new(),
-            shape_index: std::collections::BTreeMap::new(),
-            ownerless: std::collections::VecDeque::new(),
-        };
+        let mut views = Views::new(false, false);
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
         let named = |views: &Views, words: [u32; 2], view: &View| {
             views.list.get(words[0] as usize).is_some_and(|(v, g)| *g == words[1] && v == view)
@@ -2906,6 +2921,75 @@ mod tests {
         assert_eq!(views.index.len(), 1 + 4 + 20);
     }
 
+    #[test]
+    fn compact_registry_publishes_exact_views_and_reuses_generations() {
+        for hash_index in [false, true] {
+            for compact_shapes in [false, true] {
+                let mut views = Views::new(hash_index, compact_shapes);
+                let first = View::Unordered(101, 102, Some([7; 10]));
+                let words = views.entry_kept(first.clone(), 2);
+                assert_eq!(views.entry_of(&first), Some(words));
+                assert_eq!(views.lookup(words[0], words[1]), Some(first.clone()));
+                views.forget_resource(101);
+                assert_eq!(views.lookup(words[0], words[1]), None);
+                let next = View::Shader(103, None);
+                let reused = views.entry_kept(next.clone(), 2);
+                assert_eq!(reused[0], words[0]);
+                assert_ne!(reused[1], words[1]);
+                views.forget_resource(102); // stale counter-resource entry
+                assert_eq!(views.lookup(reused[0], reused[1]), Some(next.clone()));
+                assert_eq!(views.entry_of(&first), None);
+                let stale = views.entry_kept(View::Constant(1 << 48, 1), 2);
+                for n in 1..=2 {
+                    views.entry_kept(View::Constant((1 << 48) + n, 1), 2);
+                }
+                assert_eq!(views.lookup(stale[0], stale[1]), None);
+                assert_eq!(views.lookup(reused[0], reused[1]), Some(next));
+                assert_eq!(views.index.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_shapes_keep_inline_identity_after_dictionary_saturation() {
+        let mut views = Views::new(true, true);
+        // Resource word 2 is dictionary-coded. Distinct arbitrary u32
+        // values fill all 256 codes; the 257th keeps a full inline shape.
+        let mut all = Vec::new();
+        for n in 0..260u32 {
+            let mut resource = [0; 14];
+            resource[2] = 0xf000_0000 | n;
+            let mut desc = [0; 16];
+            let address = crate::mips::HANDLE | 0x1234_0000 | u64::from(n);
+            desc[10] = address as u32;
+            desc[11] = (address >> 32) as u32;
+            for unordered in [false, true] {
+                let (shape, low) = shape_of(unordered, &resource, &desc);
+                let number = views.shape(shape).unwrap();
+                assert_eq!(views.shape_number(&shape), Some(number));
+                assert_eq!(views.shape(shape), Some(number));
+                let words = placed_words(number, low);
+                let expected = View::Placed(unordered, resource, desc);
+                assert_eq!(views.placed_of(words[0], words[1]), Some(expected.clone()));
+                all.push((words, expected));
+                // Same low address without mip flag must be distinct.
+                let mut plain = shape;
+                plain.1 = false;
+                assert_ne!(views.shape(plain), Some(number));
+            }
+        }
+        for (words, expected) in all {
+            assert_eq!(views.placed_of(words[0], words[1]), Some(expected));
+        }
+        assert!(views.ownerless.is_empty());
+        assert!(views.list.is_empty());
+        assert_eq!(views.shapes.len(), 260 * 4);
+        let (records, wide, records_bytes, wide_bytes) = views.shapes.compact_backing().unwrap();
+        assert_eq!((records, wide), (260 * 4, 4 * 4));
+        assert!(records_bytes >= records * 52);
+        assert!(wide_bytes >= wide * size_of::<Shape>());
+    }
+
     /// The leak of run 65: a title that writes constant buffer views and
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
@@ -2927,7 +3011,10 @@ mod tests {
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.2 == resource).count();
+        let shapes = || {
+            let views = VIEWS.read().unwrap();
+            (0..views.shapes.len()).filter(|&i| views.shapes.get(i).is_some_and(|s| s.2 == resource)).count()
+        };
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);

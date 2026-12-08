@@ -19,6 +19,7 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// A tile's size.
 const STEP: u64 = 64 << 10;
+const OOM_RETRY_MS: u64 = 500;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,13 +54,36 @@ impl Heap {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
+    /// A non-memory failure disables new heaps of this kind.
     refused: bool,
+    /// A temporary allocation failure backs off growth, not existing pieces.
+    retry_at: u64,
+}
+
+impl Pool {
+    fn can_grow(&self, now: u64) -> bool {
+        !self.refused && now >= self.retry_at
+    }
+
+    fn refuse(&mut self, now: u64, out_of_memory: bool) -> bool {
+        // Heap creation runs outside POOLS. A permanent refusal from an
+        // already-running creation still matters during another one's OOM
+        // cooldown; only repeated transient refusals are folded together.
+        if self.refused || (out_of_memory && now < self.retry_at) {
+            return false;
+        }
+        if out_of_memory {
+            self.retry_at = now.saturating_add(OOM_RETRY_MS);
+        } else {
+            self.refused = true;
+        }
+        true
+    }
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 1]> = Mutex::new([Pool { heaps: Vec::new(), refused: false }]);
+static POOLS: Mutex<[Pool; 1]> = Mutex::new([Pool { heaps: Vec::new(), refused: false, retry_at: 0 }]);
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 1]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -102,7 +126,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free_bytes -= len;
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
+        if !pool.can_grow(crate::host::coarse_ms()) {
             return None;
         }
     }
@@ -117,16 +141,21 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        let error = made.err();
+        let out_of_memory = error.as_ref().is_some_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY);
+        if let Some(e) = &error {
+            crate::residency::allocation_error(e);
+        }
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, id = "E-GPU-SPARSE-HEAP", "no heap for the tiles of reserved buffers: what needs one is refused from now on");
+        if pool.refuse(crate::host::coarse_ms(), out_of_memory) {
+            tracing::warn!(kind = kind as usize, ?error, out_of_memory, id = "E-GPU-SPARSE-HEAP", "no heap for the tiles of reserved buffers: new heap creation refused");
         }
         return None;
     };
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::residency::set_heap(device, &heap, crate::residency::Priority::Critical);
     crate::host::name(&heap, || "a heap of reserved buffers' tiles".into());
     let mut free = BTreeMap::new();
     if HEAP > len {
@@ -234,4 +263,33 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_failure_allows_growth_again_after_backoff() {
+        let mut pool = Pool::default();
+        assert!(pool.can_grow(100));
+        assert!(pool.refuse(100, true));
+        assert!(!pool.can_grow(599));
+        assert!(!pool.refuse(599, true));
+        assert!(pool.can_grow(600));
+        assert!(pool.refuse(600, true));
+        assert!(pool.can_grow(1100));
+        assert!(pool.refuse(1100, false));
+        assert!(!pool.can_grow(u64::MAX));
+    }
+
+    #[test]
+    fn a_concurrent_permanent_refusal_is_not_hidden_by_memory_backoff() {
+        let mut pool = Pool::default();
+        assert!(pool.refuse(100, true));
+        assert!(pool.refuse(101, false));
+        assert!(!pool.can_grow(600));
+        assert!(!pool.can_grow(u64::MAX));
+        assert!(!pool.refuse(102, true));
+    }
 }

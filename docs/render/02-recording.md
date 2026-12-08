@@ -416,6 +416,7 @@ toggled_off! is off unless set and not "0"; asked_for! is on only for "1".
 | VICTORY_CUT_WRITES | not set | also cut the host list after a bottom-of-pipe value write | once (== "1") |
 | VICTORY_CUT_WAITS, VICTORY_SPLIT_WAITS, VICTORY_QUEUE_WAIT | not set (on) | 0: lists are not cut at waits for memory values (queue::cuts) | once |
 | VICTORY_ROOT_DEDUPE | not set (on) | leave out root argument and vertex/index calls the host list already has | toggled! |
+| VICTORY_FIXED_STATE_DEDUPE | 1 (code default off) | leave out identical topology, explicit blend factor, stencil reference and depth bounds; cache the depth-bounds COM interface per recording | once |
 | VICTORY_BIND_CACHE | not set (on) | 0: set targets every time | once |
 | VICTORY_INDIRECT_WINDOW | 1 | windows of clamped indirect records | once (== "1") |
 | VICTORY_INDIRECT_BATCH | 2 | 0 none, 1 batches, 2 batches kept past dispatches until a wait (unset: 1) | once |
