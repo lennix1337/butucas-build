@@ -27,6 +27,8 @@ import subprocess
 import sys
 from typing import Any, Iterable
 
+from flight_overlap_diagnose import analyze as flight_overlap
+
 
 START = re.compile(r"Start time \(UTC\)\s*:\s*(\d{4}/\d\d/\d\d:\d\d:\d\d:\d\d\.\d+)")
 LOST = re.compile(r"Total # Lost (Events|Buffers)\s*:\s*(\d+)")
@@ -34,7 +36,7 @@ PID = re.compile(r"\(\s*(\d+)\s*\)\s*$")
 CLASSES = ("submit", "send", "relay", "list", "heap_sync", "other_layer", "unidentified")
 METRICS = tuple(f"{state}_{role}_ms" for state in ("blocked", "ready", "running") for role in CLASSES)
 FRAME_FIELDS = ("frame_index", "block_id", "frame_ms", "frame_end_utc_estimate",
-                "etw_covered_ms", "hard_faults", "hard_fault_bytes", *METRICS)
+                "etw_covered_ms", "hard_faults", "hard_fault_bytes", "translation_observed_wall_ms", *METRICS)
 
 
 def epoch_us(value: str) -> int:
@@ -356,7 +358,7 @@ def analysis(frames: list[dict[str, Any]], chain: Chain, source: dict[str, Any],
             "ETW HardFault event timestamp is associated with its overlapping frame, "
             "but faulted bytes and I/O elapsed time are not frame-wall savings.",
             "ETW covers only its measured subwindow; no claim about displayed scanout.",
-            "Flight X spans cannot be joined to QPC UTC without a verified shared clock.",
+            "Optional flight spans use retained QPC/TSC anchors, not ETW wall-clock calibration.",
         ],
     }
 
@@ -396,6 +398,11 @@ def report(result: dict[str, Any]) -> str:
             f"| {row['block_id']} | {row['covered_frames']} | {fmt(row['frame_p95_ms'])} "
             f"| {row['hard_faults']} | {fmt(row['submit_blocked_ms'])} | {fmt(row['submit_ready_ms'])} |"
         )
+    if "translation" in result:
+        lines.extend(["", f"Frames covered by ETW and selected flight streams: "
+                      f"{result['translation']['frames_with_etw_and_flight']}. "
+                      "See `translation_observed_wall_ms` and `hard_faults` in `frames.csv`. "
+                      "Blank translation cells lack common coverage."])
     lines.extend(["", "## Limitations", ""])
     lines.extend(f"- {item}" for item in result["limits"])
     return "\n".join(lines) + "\n"
@@ -417,8 +424,31 @@ def write(result: dict[str, Any], frames: list[dict[str, Any]], folder: Path) ->
     (folder / "report.md").write_text(report(result), encoding="utf-8")
 
 
+def join_translation(flight: Path, frame_csv: Path, frames: list[dict[str, Any]], pid: int,
+                     threads: list[str]) -> dict[str, Any]:
+    # The capture copies dumps only from its verified runner PID. Do not
+    # combine a different run's QPC anchors with this frame series.
+    if not re.fullmatch(rf"flight-{pid}-[A-Za-z0-9_-]+-\d+\.json", flight.name):
+        raise ValueError("Flight dump filename does not match the capture PID.")
+    if not threads or len(set(threads)) != len(threads):
+        raise ValueError("Select one or more distinct translation thread names.")
+    with flight.open(encoding="utf-8") as f, frame_csv.open(newline="", encoding="utf-8-sig") as c:
+        overlap = flight_overlap(json.load(f), list(csv.DictReader(c)),
+                                 {t: (t, "translating a list's calls") for t in threads})
+    indexed = {s["frame_index"]: s["observed_union_ms"] for s in overlap["samples"]}
+    count = 0
+    for frame in frames:
+        if frame["etw_covered_ms"] >= frame["frame_ms"] - .15 and frame["frame_index"] in indexed:
+            frame["translation_observed_wall_ms"] = round(indexed[frame["frame_index"]], 3)
+            count += 1
+    return {"dump": flight.name, "threads": threads, "frames_with_etw_and_flight": count,
+            "anchor_count": overlap["anchor_count"], "rejected_unanchored_spans": overlap["rejected_unanchored_spans"],
+            "limits": overlap["limits"]}
+
+
 def run(capture: Path, output: Path, dump: Path | None = None,
-        override_start: str | None = None) -> dict[str, Any]:
+        override_start: str | None = None,
+        translation: tuple[Path, list[str]] | None = None) -> dict[str, Any]:
     if output.resolve() == Path(__file__).resolve().parent or Path(__file__).resolve().parent in output.resolve().parents:
         raise ValueError("Analysis outputs must be outside the source scripts folder.")
     frames, summary = read_frames(capture)
@@ -473,6 +503,9 @@ def run(capture: Path, output: Path, dump: Path | None = None,
         "pid": pid, "etw_start_utc": utc(start_us), "etw_end_utc": utc(end_us),
         "time_join": "QPC bracketed UTC estimate vs ETW UTC; no flight X alignment",
     }, lost, summary)
+    if translation is not None:
+        flight, threads = translation
+        result["translation"] = join_translation(flight, capture / "frame_diagnose" / "frames.csv", frames, pid, threads)
     write(result, frames, output)
     return result
 
@@ -485,11 +518,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="Existing text from xperf -i trace.etl -a dumper")
     parser.add_argument("--etw-start-utc",
                         help="Precise trace UTC origin, required only if ETL is unavailable")
+    parser.add_argument("--flight", type=Path, help="Retained flight JSON from the same capture")
+    parser.add_argument("--translation-thread", action="append", help="Exact flight thread label; repeat for more threads")
     args = parser.parse_args(argv)
+    if bool(args.flight) != bool(args.translation_thread):
+        parser.error("--flight and --translation-thread must be used together")
     try:
         output = args.out or args.capture_dir / "cpu_chain_diagnose"
-        result = run(args.capture_dir, output, args.xperf_dump, args.etw_start_utc)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        translation = (args.flight, args.translation_thread) if args.flight else None
+        result = run(args.capture_dir, output, args.xperf_dump, args.etw_start_utc, translation)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         parser.exit(2, f"cpu_chain_diagnose: {exc}\n")
     print(f"{result['decision']}; {result['etw_fully_covered_frames']} frames "
           f"covered by ETW; outputs: {output}")

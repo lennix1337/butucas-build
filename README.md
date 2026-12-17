@@ -46,7 +46,93 @@ Os dados de compatibilidade aprovados (`title.toml`, `bcpack-tables.bin`) já es
 uma pasta de título separada. Uma pasta local opcional com os dois arquivos substitui o par incorporado; sem ela, vale o padrão.
 O instalador verifica a sintaxe TOML, a estrutura das tabelas BCPack e a identidade da versão do executável, quando informada, sem iniciar o jogo.
 
-## Where it stands (4 December 2026)
+## Where it stands (11 December 2026)
+
+**Current target: Series X fidelity, native base-present p95 at or below 16.667 ms (60 FPS), zero intervals above 50 ms in qualified gameplay, and substantial reductions in RAM and VRAM, with frame generation disabled.** Architectural changes are authorized to reach this target. This is not achieved yet. Native ray-tracing, decal relocation and water-pass compatibility still have open work; the current frame timings are not a full-fidelity certification. The exact timing and memory baseline is in [the floor measurements](docs/findings-floors-2026-12-10.md).
+
+The profile-guided development candidates were measured on the same RTX 4070 SUPER / Ryzen 7 9800X3D / 32 GB system, with Series X, 1440p output, 720p scene upscaled by XeSS SR, LOD 1, FG off and 30-second world windows. These are base-present QPC intervals, not display scanouts or the older PresentMon test below.
+
+The 11 December R3 transport trial removes a redundant upload bounce when the source is actually in GPU_UPLOAD memory; four real GPU readbacks passed. The combined BAR/direct trial changed p95 from 41.34 to 42.04 ms, p99 from 52.03 to 55.78 ms, and intervals above 50 ms from 17 to 26. Median working set fell by 1.52 GiB, but private commit increased by 0.16 GiB and post-window local GPU memory increased by 0.22 GiB. Both arms still excluded structure-builder work and a dispatch; neither establishes full visual fidelity. The BAR/direct options remain opt-in. The exact-adapter Vulkan aperture probe and XeSS-FG HUD-less resource-state correction passed hardware tests; see [the validation record](docs/findings-floors-2026-12-10.md). No installed binary or public release was replaced.
+
+R4 uses a newly collected gameplay PGO profile. On the same E: runner, R3 control / R4 base / R4 XMA measured p95 47.08 / 46.86 / 43.79 ms, p99 57.3 / 60.9 / 50.8 ms, and 33 / 32 / 12 intervals above 50 ms. Median private commit was 23.53 / 22.66 / 22.69 GiB. These are experimental observations, not qualified gains: paging and draw counts differ, all windows still omit work, and GPU Busy and independent visual equivalence are unverified. The new candidate and raw/merged profiles are preserved on E:; no R4 or experimental-switch promotion. The corrected BVH trial reached gameplay but failed settling under memory and pipeline pressure. Shared ownership hooks and exact loaded-PSO provenance are implemented; the 64-PSO real-driver sample showed no private-commit saving. See the [R4 record](docs/findings-floors-2026-12-10.md).
+
+Post-R4 source changes add an opt-in ordered BVH publication-prefix wait and an opt-in direct flag-key gather for landing. Three targeted queue tests and one landing test passed. Neither has a qualified gameplay result yet; neither is enabled by default. Native compacted-size consumption and duplicate-backing removal are still open.
+
+The R4 ownership trial aborted before gameplay with severe memory pressure; its 81 create-only events establish no exclusive backing lifetime. The post-R4 mouse prompt adaptation passed 41 GameInput tests (one hardware-dependent test ignored). A restricted wave leader ticket experiment passed shader tests and a paired hardware replay with exact presented bytes, but did not reduce the target pass time; it is archived, not included in the next PGO source.
+
+The 12 December [upstream review](docs/upstream-review-2026-12-12.md) inventories 485 entries from LarpCity 1.3.1 and Clancy-Larp 1.7.8, separates existing mechanisms from proposed ports, and records new local correctness work. This is development work, not a qualified frame-time gain or a new release. A separate DLSS/Series X baseline is required because the retained R4 measurements used XeSS and omitted rendering work.
+
+The same review records six complete-gameplay DLSS/Series X comparison captures and actual-work matching. No candidate has passed the 16.667 ms p95, zero >50 ms, FG-off and complete-fidelity gate. Pipeline readiness now distinguishes persisted names from real driver load/store operations.
+
+The new independent-switch Series X/DLSS PGO control records whole confirmed
+gameplay (FG off): 38.6712ms p95, 43.0513ms p99, six intervals above 50ms,
+36.18 native FPS. The settled window alone missed those six spikes.
+Known dropped draws still prevent visual qualification; no probe has been
+promoted to a player default.
+
+The repeated all-off control had 33.6128ms whole-gameplay p95 but eleven
+intervals above 50ms, including a 20-second freeze; the refresh-on arm did
+not complete. A known compute pipeline was missing from the preload
+selection. An opt-in offline compute cohort expansion now covers that
+record class, but has not yet qualified in gameplay. No timing gain is
+credited from these non-comparable controls.
+
+The compute cohort PGO trial stored 1696 new exact host names in 26s,
+versus six in 14s for its same-binary control. The previously stalled
+compute was requested without a timeout, but the control did not request
+it. Whole-gameplay p95 was 38.48/38.97ms (on/off), with 44/5 hitches
+above 50ms, differing draw counts and RAM pressure. No promotion.
+The revised exact SCC waterfall proof passed synthetic pixel DXIL
+validation but certified zero of 512 actual refused shaders; it is
+archived rather than changing the production translator.
+
+The new DLSS warm control / candidate measured native QPC p95 37.81 / 38.64 ms, p99 41.77 / 42.34 ms and zero intervals above 50 ms in both selected 30-second windows. Both runs reported a world freeze outside the window and still omitted rendering work; no speed or memory improvement is promoted. A guarded graphics branch recovery passed synthetic tests; actual title admission is not yet established. See the same review for validation and limits.
+
+Reanalysis from the historical camera-start marker through the settled window's end finds p95 38.47 / 39.27 ms and **5 / 9 intervals above 50 ms** for the warm control / candidate, with maxima 290.86 / 360.38 ms. Historical captures lack explicit complete-gameplay boundary evidence and cannot pass the new gate. Future live ladders record verified world entry, required end and pre-inspection boundaries, preserve the settled-window comparison and reject incomplete QPC coverage or world freeze evidence. The 60 FPS native/full-fidelity target remains open.
+
+| Translation/journal trial | p50 | p95 | p99 |
+|---|---:|---:|---:|
+| A (three candidates off) | 28.1 ms | 40.7 ms | 58.9 ms |
+| B (three candidates on) | 27.3 ms | 36.5 ms | 46.1 ms |
+| A2 (off again) | 28.1 ms | 44.5 ms | 57.2 ms |
+
+The first B2 attempt lost foreground focus; its retry stopped before measurement with a previously observed title watchdog signature. The improvement in B is promising, not a replicated causal p99 result. An earlier four-switch memory trial improved median time in both pairs, with inconsistent p99. The seven switches are now enabled in the shared player defaults as a cumulative trial, each independently reversible with `0`; raw-run defaults remain off. Their first run together (10 December evening, one 30-second window) measured 25.0 / 33.0 / 37.6 ms at p50 / p95 / p99, with the card busy 23.0 ms of the median frame; our CPU work with no command on the card is 22.0 ms, and the title alone holds the 16.667 ms tick. See [findings](docs/findings.md) and the [architecture and validation record](docs/architecture-overhaul-2026-12-09.md) for measurements, limits and rollback switches. The development source update is not a new public release.
+
+Further development: exact packed vertex IA tests passed on hardware and
+WARP, and two real vertex programs created host PSOs with auxiliary pixel
+stages; actual title draw recovery is not yet certified. Cross-process PSO
+writer exclusion passed, and opt-in fused refresh-span and writable-library
+mapping candidates passed focused tests. See the [12 December review](docs/upstream-review-2026-12-12.md)
+for coverage limits and remaining gates. No new gameplay speedup or default
+promotion follows from these isolated tests. The subsequent v2 PGO ladder
+measured integral p95 of 39.74 ms (control), 35.10 ms (four opt-ins), and
+34.45 ms (grouped notes only), with 10, 9 and 7 intervals above 50 ms.
+The executed-work comparison did not establish equivalent workloads, and
+the native 60 FPS/full-fidelity gate remains open. An isolated PSO library
+restart reused all 4428 certified host names in 3.52 s without new loads
+or stores; this is a preload result, not a gameplay speedup.
+The repeated v2 control reached 34.18 ms p95 and five intervals over 50 ms,
+without the new switches. Historical counter publications are not a common
+five-second workload window; the revised comparison uses publication-local
+operation proxies, and new builds carry explicit present-QPC boundaries.
+Six previously refused real graphics shaders now translate and validate
+with the exact opt-in EXECZ mask-phi proof. The packed rectangle differential
+also passes direct/indexed/counted indirect execution on hardware and WARP.
+Neither result certifies recovered gameplay effects or all title draws.
+
+The subsequent v4 integral controls and diagnostics identified real
+submission/landing delays and an 11.77-second pipeline freeze. Targeted
+preload reloaded all eight affected host PSOs from the driver in 3 seconds;
+the learned-cache run had no interval above 100 ms, but its integral p95
+was 39.05 ms with three intervals above 50 ms. An isolated mip-staging
+trial omitted 6.02 billion bytes of redundant initialization writes;
+this is not an allocation or RAM-saving measurement. The offline-qualified
+shader set now contains 15 containers, including two packed vertex shaders.
+Their gameplay execution and full Series X fidelity remain unqualified.
+See the [updated review](docs/upstream-review-2026-12-12.md) for integral
+capture metrics, coverage limits and the remaining RT/OMM blockers.
+
+### Earlier reference measurements (4 December 2026)
 
 | Stage | State |
 |---|---|
@@ -57,7 +143,7 @@ O instalador verifica a sintaxe TOML, a estrutura das tabelas BCPack e a identid
 | 60 fps at p95 without frame generation | 🟡 53.6 fps (18.66 ms, Series S) / 31.2 fps (32.01 ms, Series X) |
 | Tests | `cargo test --workspace`, run by CI on every push |
 
-**The goal is 60 fps at p95 (16.7 ms), without frame generation, with nothing missing from the picture. Series S is at 60.0 fps at the median and 18.66 ms at p95; Series X (4K output) is at 36.3 fps at the median and 32.01 ms at p95.**
+**At that earlier checkpoint the goal was 60 fps at p95 (16.7 ms), without frame generation. Series S was at 60.0 fps at the median and 18.66 ms at p95; Series X (4K output) was at 36.3 fps at the median and 32.01 ms at p95.**
 
 Ryzen 7 9800X3D, 32 GB, RTX 4070 SUPER 12 GB, Windows 11. DLSS Performance, no frame generation. PresentMon, one street scene (a save, standing still), the profile-guided build with the launcher's defaults (`pgo1203-1203-1746` for Series S, 25 s / 1,491 frames; `sx8pgo-1203-1907` for Series X, 20 s / 712 frames). Moving through the city is not measured yet.
 
@@ -114,10 +200,7 @@ light stands in. Some 150 draws a frame are left out (passes known to be slow or
    [`Play-VIctory.cmd`](Play-VIctory.cmd) itself. It sets every default, preloads shaders only if the translator, its settings,
    the driver or the exe's path changed, and runs `target\release\victory.exe`.
 
-What is known of your copy of the title (places in its image, programs that need care, a format's tables) is not in this
-repository. It is read from a folder of yours, `VICTORY_TITLE_DIR` ([docs/architecture.md](docs/architecture.md)); without it the title
-does not get into the world (its compressed textures cannot be read), and the launcher stops and says so. The folder is made from
-your own copy and is not handed out.
+The approved `title.toml` and `bcpack-tables.bin` pair is embedded. A complete optional local pair in `VICTORY_TITLE_DIR` overrides it ([docs/architecture.md](docs/architecture.md)). Additional private experimental facts and certificates are not distributed; paths requiring them retain their guarded fallback when evidence is missing.
 
 **F1** settings, **F3** stats. `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` say where caches and saves go.
 

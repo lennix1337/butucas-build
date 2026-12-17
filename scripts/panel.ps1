@@ -23,20 +23,83 @@ function T([string]$a, [string]$b) { if ($pt) { $a } else { $b } }
 
 # --- the PC
 $cards = @(Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI*' } | ForEach-Object { $_.Name })
+$screens = @([System.Windows.Forms.Screen]::AllScreens)
 # Hardware GPU scheduling is off only when Windows says so (HwSchMode 1). Newer Windows leaves the value out while the
 # setting is on, so a missing value is not "off"; Streamline still checks it at start and logs it when it is not.
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -ErrorAction SilentlyContinue).HwSchMode -ne 1
 # A release package has no NGX linked: DLSS goes through Streamline for every console.
 $prebuilt = Test-Path (Join-Path $root 'target\release\PREBUILT')
+# Lossless Scaling (Steam app 993090) generates frames outside the game, on any card.
+$lossless = (Get-ItemProperty 'HKCU:\Software\Valve\Steam\Apps\993090' -ErrorAction SilentlyContinue).Installed -eq 1
 . (Join-Path $PSScriptRoot 'folders.ps1')
 . (Join-Path $PSScriptRoot 'memcheck.ps1')
 . (Join-Path $PSScriptRoot 'larp.ps1')
+. (Join-Path $PSScriptRoot 'trusted-path.ps1')
 function Local([string]$name) { Local-Get $name }
 function Find-Sdk {
     @((Join-Path $root 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $home_ 'nvidia-sdk\Streamline\bin\x64')) |
         Where-Object { Test-Path (Join-Path $_ 'sl.dlss.dll') } | Select-Object -First 1
 }
 $sdk = Find-Sdk
+# Starts the elevated recorder. Returns $null, or the text that tells the player why nothing will be recorded (the game
+# then runs unmeasured). The recorder refuses a folder that already exists, and it runs hidden and elevated, so the panel
+# checks first and says so itself; a refusal of Windows' question is written to measure-status.txt for the launcher's sake.
+function Start-Recorder([string]$folder, [string[]]$arg) {
+    if (Test-Path -LiteralPath $folder) {
+        return (T "Medição NÃO gravada: a pasta de resultados já existe ($folder). O jogo abre sem medir; tente de novo." "Measurement NOT recorded: the results folder already exists ($folder). The game opens unmeasured; try again.")
+    }
+    try { Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList $arg -ErrorAction Stop }
+    catch {
+        [void](New-Item -ItemType Directory -Force -Path $folder)
+        Set-Content -LiteralPath (Join-Path $folder 'measure-status.txt') -Value 'CANCELLED: Windows did not give administrator rights; nothing was recorded'
+        return (T 'Medição NÃO gravada: o Windows não deu permissão de administrador. O jogo abre sem medir.' 'Measurement NOT recorded: Windows did not give administrator rights. The game opens unmeasured.')
+    }
+    $null
+}
+
+# PresentMon, for the "Measure" switch: the newest PresentMon*.exe of the first folder that has one that is safe to run
+# with administrator rights (the capture helper's folder too). One that an ordinary user can rewrite is refused and
+# named in $script:presentMonRefused: elevating it would give that user administrator rights.
+$script:presentMonRefused = $null
+function Find-PresentMon {
+    $dirs = @((Local 'VICTORY_PRESENTMON_DIR'), (Join-Path $home_ 'tools\presentmon'), (Join-Path $root 'tools\presentmon'), 'D:\VIctory-data\tools\presentmon', (Join-Path $env:ProgramFiles 'PresentMon')) | Where-Object { $_ }
+    $script:presentMonRefused = $null
+    foreach ($d in $dirs) {
+        $f = Get-ChildItem -LiteralPath $d -Filter 'PresentMon*.exe' -File -ErrorAction SilentlyContinue | Sort-Object { [regex]::Replace($_.Name, '\d+', { param($m) $m.Value.PadLeft(6, '0') }) } | Select-Object -Last 1
+        if (-not $f) { continue }
+        $why = Test-TrustedExecutable $f.FullName
+        if (-not $why) { return $f.FullName }
+        if (-not $script:presentMonRefused) { $script:presentMonRefused = $why }
+    }
+}
+function Find-Xess {
+    $dir = Local 'VICTORY_XESS_DIR'
+    if ($dir) {
+        if (-not [IO.Path]::IsPathRooted($dir)) { $dir = Join-Path $root $dir }
+        return [IO.Path]::GetFullPath($dir)
+    }
+    Join-Path $root 'third_party\xess\bin'
+}
+function Test-XessFiles {
+    $dir = Find-Xess
+    if ($now.sr -eq 'xess' -and $now.dlss -ne 'off') {
+        $srFile = Join-Path $dir 'libxess.dll'
+        if (-not (Test-Path -LiteralPath $srFile -PathType Leaf)) { return $false }
+        # State refreshes repeatedly. Reverify on file changes, not on every UI tick.
+        $item = Get-Item -LiteralPath $srFile
+        $key = "$($item.FullName)|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)|$($item.CreationTimeUtc.Ticks)"
+        if ($script:xessSrSignatureKey -ne $key) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $srFile
+            $script:xessSrSignatureValid = $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'CN=Intel Corporation(?:,|$)'
+            $script:xessSrSignatureKey = $key
+        }
+        if (-not $script:xessSrSignatureValid) { return $false }
+    }
+    if ($now.fg -like 'xess*') {
+        return (Test-Path -LiteralPath (Join-Path $dir 'libxess_fg.dll') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $dir 'libxell.dll') -PathType Leaf)
+    }
+    $true
+}
 # A release package keeps data and cache under the player's profile; the launcher's own default is a developer's D: drive.
 if ($prebuilt -and -not ($Print -or $Preset -or $Set -or $Shot)) {
     foreach ($f in $script:Folders) { if ($f.kind -in 'data', 'cache' -and -not (Local-Get $f.key)) { Local-Set $f.key (Folder-Default $f) } }
@@ -57,12 +120,16 @@ $options = @(
         @('1440', '2560×1440', (T '!Saída 1440p do Series X.' '!Series X at 1440p.')),
         @('3440x1440', '3440×1440', (T '!Ultrawide 21:9; a interface fica em 16:9 no meio.' '!Ultrawide 21:9; the interface stays 16:9 in the middle.')),
         @('5120x1440', '5120×1440', (T '!Super ultrawide 32:9.' '!Super ultrawide 32:9.')),
-        @('4k', '3840×2160', (T '!A saída original do Series X: muito pesada.' '!The stock Series X output: very heavy.'))) }
-    @{ id = 'dlss'; tab = 0; label = 'DLSS'; values = @(
+        @('4k', '3840×2160', (T '!A saída original do Series X: muito pesada.' '!The stock Series X output: very heavy.')),
+        @('monitor-native', (T 'Monitor (1440p)' 'Monitor (1440p)'), (T 'A resolução física do monitor escolhido; somente altura 1440 e largura múltipla de 8 entre 2560 e 7680.' 'Physical resolution of the chosen monitor; only height 1440 and widths divisible by 8 from 2560 to 7680.'))) }
+    @{ id = 'sr'; tab = 0; label = (T 'Reconstrução de imagem' 'Super resolution'); values = @(
+        @('dlss', 'NVIDIA DLSS', (T 'O caminho NVIDIA original.' 'The original NVIDIA path.')),
+        @('xess', 'Intel XeSS', (T '!XeSS SR independente da geração de quadros; requer libxess.dll oficial.' '!XeSS SR independent of frame generation; requires official libxess.dll.'))) }
+    @{ id = 'dlss'; tab = 0; label = (T 'Modo de reconstrução' 'Super resolution mode'); values = @(
         @('performance', 'Performance', (T 'Metade da resolução por eixo. O padrão medido.' 'Half the size per axis. The measured default.')),
         @('balanced', 'Balanced', (T '59% da resolução por eixo.' '59% of the size per axis.')),
         @('quality', 'Quality', (T '$Mais nítido (67% por eixo) e mais pesado para a placa.' '$Sharper (67% per axis) and heavier for the card.')),
-        @('dlaa', 'DLAA', (T '$Resolução cheia: o mais nítido e o mais pesado.' '$Full size: the sharpest and the heaviest.')),
+        @('dlaa', (T 'Nativo (DLAA/XeSS)' 'Native (DLAA/XeSS)'), (T '$Resolução cheia: o mais nítido e o mais pesado.' '$Full size: the sharpest and the heaviest.')),
         @('ultra', 'Ultra Perf', (T 'Um terço da resolução: o mais leve e o mais borrado.' 'A third of the size: the lightest and softest.')),
         @('off', (T 'Desligado' 'Off'), (T '$O FSR do próprio jogo: cerca de 7 ms por quadro mais lento.' '$The title''s own FSR: some 7 ms a frame slower.'))) }
     @{ id = 'model'; tab = 0; label = (T 'Modelo do DLSS' 'DLSS model'); values = @(
@@ -89,8 +156,14 @@ $options = @(
     @{ id = 'hdr'; tab = 0; label = 'HDR10'; values = @(
         @('', (T 'Desligado' 'Off'), 'SDR.'), @('1', (T 'Ligado' 'On'), (T '!O HDR do Windows precisa estar ligado.' '!Windows HDR has to be on.'))) }
     @{ id = 'screen'; tab = 0; label = (T 'Janela' 'Window'); values = @(
-        @('1', 'Borderless', (T 'Sem borda, do tamanho do monitor principal.' 'No border, the size of the main monitor.')),
+        @('1', 'Borderless', (T 'Sem borda, do tamanho do monitor escolhido.' 'No border, the size of the selected monitor.')),
         @('0', (T 'Janela' 'Windowed'), (T 'Janela normal.' 'A plain window.'))) }
+    @{ id = 'monitor'; tab = 0; label = 'Monitor'; values = @(
+        , @('', (T 'Principal' 'Primary'), (T 'O monitor principal do Windows.' 'The Windows primary monitor.'))) + @($screens | ForEach-Object {
+            , @($_.DeviceName, $_.DeviceName.Replace('\\.\', ''), "$($_.Bounds.Width) × $($_.Bounds.Height)") }) }
+    @{ id = 'vsync'; tab = 0; label = 'V-Sync'; values = @(
+        @('0', (T 'Desligado' 'Off'), (T 'Apresentação como antes.' 'Present as before.')),
+        @('1', (T 'Ligado' 'On'), (T 'Sincroniza com o monitor; pode aumentar a latência. Apenas sem geração de quadros.' 'Synchronizes with the monitor; may increase latency. Only without frame generation.'))) }
     @{ id = 'aspect'; tab = 0; label = (T 'Proporção' 'Shape'); values = @(
         @('1', (T 'Manter' 'Keep'), (T 'Imagem sem distorção; barras pretas se o monitor for mais largo.' 'No distortion; black bars where the screen is wider.')),
         @('0', (T 'Esticar' 'Stretch'), (T 'Enche a tela e distorce em monitor ultrawide.' 'Fills the screen and distorts on an ultrawide.'))) }
@@ -99,8 +172,19 @@ $options = @(
         @('8.333', '120', (T '!Sem ganho em cena pesada.' '!No gain in a heavy scene.'))) }
     @{ id = 'fg'; tab = 1; label = (T 'Geração de quadros' 'Frame generation'); values = @(
         @('0', (T 'Desligada' 'Off'), (T 'Só quadros de verdade.' 'Rendered frames only.')),
-        @('2', '2×', (T '$Dobra os quadros mostrados com o jogo em foco; a resposta do controle não melhora.' '$Shows twice the frames while the game has the focus; the response does not improve.')),
-        @('3', '3×', (T '!Precisa de RTX 50.' '!Needs an RTX 50.')), @('4', '4×', (T '!Precisa de RTX 50.' '!Needs an RTX 50.'))) }
+        @('2', 'DLSS 2×', (T '$Dobra os quadros mostrados com o jogo em foco; a resposta do controle não melhora.' '$Shows twice the frames while the game has the focus; the response does not improve.')),
+        @('3', 'DLSS 3×', (T '!Precisa de RTX 50.' '!Needs an RTX 50.')), @('4', 'DLSS 4×', (T '!Precisa de RTX 50.' '!Needs an RTX 50.')),
+        @('xess', 'XeSS 2×', (T '!Intel XeSS-FG 3.0.2. Use XeSS SR ou DLSS via NGX. O Reflex fica desligado.' '!Intel XeSS-FG 3.0.2. Use XeSS SR or DLSS via NGX. Reflex is off.')),
+        @('xess-adaptive', (T 'XeSS adaptativo' 'XeSS adaptive'), (T '!Modo adaptativo do SDK, experimental; mede os quadros efetivamente apresentados.' '!Experimental SDK adaptive mode; counts frames actually presented.'))) }
+    @{ id = 'lsfg'; tab = 1; label = 'Lossless Scaling'; values = @(
+        @('', (T 'Desligado' 'Off'), (T 'O jogo abre sozinho.' 'The game starts alone.')),
+        @('1', (T 'Abrir junto' 'Start with the game'), (T '!App da Steam, pago. Gera 2× a 20× em qualquer placa; o atraso do controle aumenta.' '!A paid Steam app. Makes 2× to 20× on any card; the controller delay grows.'))) }
+    @{ id = 'xessui'; tab = 1; label = (T 'HUD com XeSS-FG' 'HUD with XeSS-FG'); values = @(
+        @('auto', (T 'Automático' 'Automatic'), (T 'O caminho seguro do SDK.' 'The SDK safe path.')),
+        @('interpolate', (T 'Interpolar HUD' 'Interpolate HUD'), (T '!Pode causar artefatos na interface.' '!May cause HUD artifacts.'))) }
+    @{ id = 'xessdefer'; tab = 3; label = (T 'XeSS: marcação adiada' 'XeSS: deferred tagging'); values = @(
+        @('0', (T 'Desligada' 'Off'), (T 'Caminho padrão.' 'Default path.')),
+        @('1', (T 'Ligada' 'On'), (T '!Experimental; somente com XeSS-FG.' '!Experimental; only with XeSS-FG.'))) }
     @{ id = 'fgui'; tab = 1; label = (T 'Interface com geração de quadros' 'Interface with frame generation'); values = @(
         @('1', (T 'Tamanho da tela' 'Screen size'), (T 'A interface é redesenhada no tamanho da tela: sem aviso de tamanho.' 'The interface is drawn again at screen size: no size warning.')),
         @('0', (T 'Do jogo' 'The title''s'), (T '!A interface fica no tamanho do jogo; o DLSS pode reclamar.' '!The interface keeps the title''s size; DLSS may complain.'))) }
@@ -140,6 +224,9 @@ $options = @(
     @{ id = 'stats'; tab = 4; label = (T 'Painel de números' 'Numbers panel'); values = @(
         @('', (T 'Escondido' 'Hidden'), (T 'F3 abre e fecha durante o jogo.' 'F3 opens and closes it in the game.')),
         @('1', (T 'Aberto' 'Open'), (T 'Os números da corrida sobre a imagem desde o começo.' 'The run''s numbers over the picture from the start.'))) }
+    @{ id = 'measure'; tab = 4; label = (T 'Medir' 'Measure'); values = @(
+        @('', (T 'Desligado' 'Off'), (T 'Nada é gravado.' 'Nothing is recorded.')),
+        @('1', (T 'Gravar quadros' 'Record frames'), (T 'O Windows pede permissão de administrador ao jogar. O PresentMon grava os quadros e, ao fechar o jogo, a pasta com o CSV e o resumo abre para você enviar.' 'Windows asks for administrator rights when you play. PresentMon records the frames and, when the game closes, the folder with the CSV and the summary opens for you to send.'))) }
     @{ id = 'log'; tab = 4; label = (T 'Janela de log' 'Log window'); values = @(
         @('1', (T 'Mostrar' 'Show'), (T 'Terminal com cores: FPS e avisos ao vivo.' 'A coloured terminal: frame rate and warnings.')), @('0', (T 'Minimizada' 'Minimised'), (T 'O terminal abre minimizado.' 'The terminal opens minimised.'))) }
 )
@@ -152,17 +239,22 @@ $tips = @{
     engine = (T 'Qual motor roda o jogo. VIctory é o padrão deste launcher; Larp é o fork comunitário (CNF).' 'Which engine runs the game. VIctory is this launcher''s default; Larp is the community fork (CNF).')
     console = (T 'Qual console o jogo imita. O Series S é o mais leve e o mais testado.' 'Which console the game imitates. Series S is the lightest and the most tested.')
     res = (T 'Tamanho da imagem de saída. No Series S só existe 1080p.' 'Size of the output picture. Series S only has 1080p.')
-    dlss = (T 'Desenha em tamanho menor e amplia com a IA da NVIDIA, para ganhar FPS. Performance é o mais leve.' 'Draws smaller and enlarges with NVIDIA''s AI to gain FPS. Performance is the lightest.')
+    sr = (T 'Escolha o reconstrutor de imagem independentemente da geração de quadros.' 'Choose the image reconstruction provider independently of frame generation.')
+    dlss = (T 'Controla a resolução interna. O provedor escolhido reconstrói a imagem.' 'Controls the internal resolution. The chosen provider reconstructs the image.')
     model = (T 'Versão da IA do DLSS. Deixe em Padrão se não tiver certeza.' 'Version of the DLSS AI. Leave it on Default if unsure.')
     mip = (T 'Deixa as texturas mais nítidas quando o DLSS está ligado. Experimental.' 'Sharper textures when DLSS is on. Experimental.')
     aniso = (T 'Melhora texturas vistas de lado, como o chão. Experimental.' 'Improves textures seen from the side, like the ground. Experimental.')
     light = (T 'Quão clara é a luz que rebate dentro dos prédios.' 'How bright the bounced light is indoors.')
     hdr = (T 'Cores e brilho de HDR. Só ligue se o HDR do Windows estiver ligado.' 'HDR colours and brightness. Only turn on if Windows HDR is on.')
     screen = (T 'Tela cheia sem borda, ou uma janela comum.' 'Full screen with no border, or a plain window.')
+    monitor = (T 'Monitor usado pela janela e pelo HDR na próxima partida.' 'Monitor used by the window and HDR on the next start.')
+    vsync = (T 'Sincronização vertical na próxima partida; indisponível com geração de quadros.' 'Vertical sync on the next start; unavailable with frame generation.')
     aspect = (T 'Manter evita imagem esticada em monitor largo (aparecem barras pretas).' 'Keep avoids a stretched picture on a wide monitor (black bars show).')
     cap = (T 'Máximo de quadros por segundo. 60 é o ritmo medido.' 'Most frames a second. 60 is the measured pace.')
-    fg = (T 'Cria quadros extras com IA. Precisa de RTX 40 ou mais nova; não melhora a resposta do controle.' 'Makes extra frames with AI. Needs an RTX 40 or newer; does not improve control response.')
+    fg = (T 'Cria quadros extras com DLSS FG ou XeSS-FG. Não melhora a resposta do controle.' 'Makes extra frames with DLSS FG or XeSS-FG. Does not improve control response.')
     fgui = (T 'Como a interface é desenhada com a geração de quadros ligada.' 'How the interface is drawn with frame generation on.')
+    xessui = (T 'Auto preserva os planos de interface quando disponíveis; interpolar desativa essa composição.' 'Auto preserves UI planes when available; interpolate disables that composition.')
+    xessdefer = (T 'Marcação adiada dos recursos privados compatíveis; experimental.' 'Deferred tagging of compatible private resources; experimental.')
     lod = (T 'Até onde o jogo desenha coisas distantes. Mais curto dá mais FPS.' 'How far the game draws distant things. Shorter gives more FPS.')
     card = (T 'Qual placa de vídeo roda o jogo. Automática serve para quase todos.' 'Which graphics card runs the game. Automatic suits almost everyone.')
     prompts = (T 'Quais botões aparecem nos avisos da tela. Automático segue o aparelho usado por último.' 'Which buttons show in on-screen prompts. Automatic follows the device used last.')
@@ -170,15 +262,17 @@ $tips = @{
     sens = (T 'Velocidade da câmera com o mouse.' 'Camera speed with the mouse.')
     inverty = (T 'Inverte cima e baixo na câmera.' 'Swaps up and down on the camera.')
     rt = (T 'Ray tracing do jogo. Ainda não funciona direito: deixe desligado.' 'The game''s ray tracing. It does not work properly yet: leave it off.')
+    lsfg = (T 'Abre o Lossless Scaling com o jogo. No app, escolha o modo e aperte Ctrl+Alt+S com o jogo em foco.' 'Starts Lossless Scaling with the game. In the app, pick the mode and press Ctrl+Alt+S with the game in focus.')
     reflex = (T 'Reduz o atraso entre o controle e a tela. Sem teste ainda.' 'Cuts the delay between the controller and the screen. Untested.')
     tudo = (T 'Liga de uma vez tudo o que ainda não foi testado. Só para quem quer ajudar a testar.' 'Turns on everything not yet tested, together. Only for those who want to help test.')
     fps = (T 'Mostra quantos quadros por segundo o jogo faz.' 'Shows how many frames a second the game makes.')
+    measure = (T 'Grava o tempo de cada quadro com o PresentMon e guarda um CSV para você enviar.' 'Records the time of each frame with PresentMon and keeps a CSV for you to send.')
     stats = (T 'Mostra números técnicos sobre a imagem. F3 abre e fecha dentro do jogo.' 'Shows technical numbers over the picture. F3 opens and closes it in the game.')
     log = (T 'Mostrar abre uma janela com as mensagens do jogo. Minimizada deixa a janela na barra de tarefas. As mensagens são guardadas nos dois casos.' 'Show opens a window with the game''s messages. Minimised keeps the window in the taskbar. The messages are kept either way.')
 }
 function Def($o) { if ($o.first) { $o.first } else { $o.values[0][0] } }
 # A preset is the default of every picture and speed choice, then its own changes. The card, window, HDR and controls stay as they are.
-$presetIds = 'console', 'res', 'dlss', 'model', 'water', 'mip', 'aniso', 'light', 'cap', 'fg', 'fgui', 'lod', 'rt', 'reflex', 'tudo'
+$presetIds = 'console', 'res', 'sr', 'dlss', 'model', 'water', 'mip', 'aniso', 'light', 'cap', 'fg', 'fgui', 'xessui', 'xessdefer', 'lod', 'rt', 'reflex', 'tudo'
 function PresetSet([hashtable]$over) {
     $h = @{}
     foreach ($o in $options) { if ($o.id -in $presetIds) { $h[$o.id] = Def $o } }
@@ -300,23 +394,51 @@ function Why([string]$id, [string]$v) {
         'res' {
             if ($x -and $v -eq '1080') { return (T 'O Series X não tem saída 1080p.' 'Series X has no 1080p output.') }
             if (-not $x -and $v -ne '1080') { return (T 'Só no Series X.' 'Series X only.') }
+            if ($v -eq 'monitor-native') {
+                $m = if ($now.monitor) { $screens | Where-Object DeviceName -eq $now.monitor | Select-Object -First 1 } else { [System.Windows.Forms.Screen]::PrimaryScreen }
+                if (-not $m -or $m.Bounds.Height -ne 1440 -or $m.Bounds.Width -lt 2560 -or $m.Bounds.Width -gt 7680 -or $m.Bounds.Width % 8 -ne 0) {
+                    return (T 'O monitor precisa de uma resolução 1440p compatível.' 'The monitor needs a supported 1440p resolution.')
+                }
+                if ($now.fg -like 'xess*' -and $now.sr -ne 'xess') { return (T 'Use XeSS SR neste modo.' 'Use XeSS SR in this mode.') }
+            }
         }
+        'vsync' { if ($v -eq '1' -and $now.fg -ne '0') { return (T 'Indisponível com geração de quadros.' 'Unavailable with frame generation.') } }
         'dlss' { if ($v -ne 'off' -and -not $rtx) { return (T 'Precisa de uma NVIDIA RTX.' 'Needs an NVIDIA RTX.') }
             if ($v -eq 'ultra' -and $x) { return (T 'Só no Series S.' 'Series S only.') } }
-        'model' { if ($v -and $now.dlss -eq 'off') { return (T 'Com o DLSS ligado.' 'With DLSS on.') } }
+        'model' { if ($now.sr -eq 'xess') { return (T 'Ajuste exclusivo do DLSS.' 'DLSS-only setting.') }; if ($v -and $now.dlss -eq 'off') { return (T 'Com o DLSS ligado.' 'With DLSS on.') } }
         'fg' {
             if ($v -eq '0') { return '' }
+            if ($v -like 'xess*') {
+                if ($prebuilt -and $now.sr -ne 'xess') { return (T 'Use XeSS SR ou uma compilação com DLSS NGX.' 'Use XeSS SR or a build with DLSS NGX.') }
+                if ($now.dlss -eq 'off') { return (T 'Precisa de reconstrução de imagem ligada.' 'Needs super resolution on.') }
+                return ''
+            }
+            if ($now.sr -eq 'xess') { return (T 'FG NVIDIA exige DLSS.' 'NVIDIA FG needs DLSS.') }
             if ($now.dlss -eq 'off') { return (T 'Precisa do DLSS ligado.' 'Needs DLSS on.') }
             if ($card -notmatch 'RTX (PRO )?[45]0') { return (T 'Precisa de RTX 40 ou mais nova.' 'Needs an RTX 40 or newer.') }
             if (-not $hags) { return (T 'Ligue o agendamento de GPU por hardware no Windows.' 'Turn on hardware-accelerated GPU scheduling in Windows.') }
             if ($v -gt '2' -and $card -notmatch 'RTX 50') { return (T 'Precisa de RTX 50.' 'Needs an RTX 50.') }
         }
         'fgui' {
+            if ($now.fg -like 'xess*') { return (T 'Ajuste do DLSS FG.' 'DLSS FG setting.') }
             if ($x) { return (T 'Só no Series S.' 'Series S only.') }
             if ($now.fg -eq '0') { return (T 'Com a geração de quadros ligada.' 'With frame generation on.') }
         }
-        'mip' { if ($v -and $now.dlss -eq 'off') { return (T 'Com o DLSS ligado.' 'With DLSS on.') } }
-        'reflex' { if ($v -and $now.dlss -eq 'off') { return (T 'Com o DLSS ligado.' 'With DLSS on.') } }
+        'measure' {
+            if ($v -and -not (Find-PresentMon)) {
+                if ($script:presentMonRefused) { return (T "O PresentMon roda como administrador e não pode ficar onde um usuário comum o troque: $($script:presentMonRefused). Instale em C:\Program Files\PresentMon." "PresentMon runs as administrator and cannot sit where an ordinary user can replace it: $($script:presentMonRefused). Install it in C:\Program Files\PresentMon.") }
+                return (T 'Coloque o PresentMon*.exe em C:\Program Files\PresentMon (ou numa pasta que só administradores alteram).' 'Put PresentMon*.exe in C:\Program Files\PresentMon (or a folder only administrators can change).')
+            }
+        }
+        'lsfg' { if ($v -and -not $lossless) { return (T 'Instale o Lossless Scaling pela Steam.' 'Install Lossless Scaling from Steam.') } }
+        'xessui' { if ($now.fg -notlike 'xess*') { return (T 'Com XeSS-FG ligado.' 'With XeSS-FG on.') } }
+        'xessdefer' { if ($now.fg -notlike 'xess*') { return (T 'Com XeSS-FG ligado.' 'With XeSS-FG on.') } }
+        'mip' { if ($now.sr -eq 'xess') { return (T 'Ajuste exclusivo do DLSS.' 'DLSS-only setting.') }; if ($v -and $now.dlss -eq 'off') { return (T 'Com o DLSS ligado.' 'With DLSS on.') } }
+        'reflex' {
+            if ($now.fg -like 'xess*' -or $now.sr -eq 'xess') { return (T 'Indisponível com XeSS.' 'Unavailable with XeSS.') }
+            if ($v -and $now.dlss -eq 'off') { return (T 'Com o DLSS ligado.' 'With DLSS on.') }
+            if ($v -and -not (Streamline-Loaded (Vars))) { return (T 'Só no Series X (ou no pacote pronto), onde o DLSS passa pelo Streamline.' 'Series X (or the release package) only, where DLSS goes through Streamline.') }
+        }
         'aspect' { if ($now.screen -eq '0' -and $v -eq '0') { return (T 'Só em borderless.' 'Borderless only.') } }
         'sens' { if ($now.mouse -eq '0') { return (T 'Com o mouse ligado.' 'With mouse look on.') } }
     }
@@ -333,48 +455,88 @@ function Settle {
         }
     }
 }
+# Streamline is loaded exactly where the choices end with VICTORY_DLSS=1 (DLSS goes through it; 'ngx' is the other
+# route and '0' is off). launcher-native/src/launch.rn states the same rule; scripts/reflex-cases.json is checked against both.
+function Streamline-Loaded($e) { $e.VICTORY_DLSS -eq '1' }
 # The variables of the choices.
 function Vars {
+    $xe = $now.fg -like 'xess*'
+    $xs = $now.sr -eq 'xess' -and $now.dlss -ne 'off'
     $e = [ordered]@{
         VICTORY_CONSOLE = $now.console; VICTORY_FULLSCREEN = $now.screen; VICTORY_KEEP_ASPECT = $now.aspect; VICTORY_FRAME_INTERVAL_MS = $now.cap
         VICTORY_AMBIENT = $now.light; VICTORY_LOD_SCALE = $now.lod; VICTORY_FPS_LINE = $now.fps
+        VICTORY_FRAMEGEN = '0'; VICTORY_FRAME_GEN = '0'
         # warn only: the log holds what should not happen (perf-drop and freeze lines name their cause); diagnostics runs add victory_gpu::frames=info (docs/measuring.md)
         VICTORY_LOG = 'warn'
     }
     if ($now.card) { $e.VICTORY_ADAPTER = $now.card }
+    if ($now.monitor) { $e.VICTORY_MONITOR = $now.monitor }
+    if ($now.vsync -eq '1' -and $now.fg -eq '0') { $e.VICTORY_VSYNC = '1' }
     if ($now.hdr) { $e.VICTORY_HDR = '1' }
     if ($now.water -eq '1') { $e.VICTORY_WATER_LIGHT = '1'; $e.VICTORY_SHADER_PATCH = '1' }
     # texture quality (claude/quality-free, sampler.rs): auto takes the bias from VICTORY_DLSS_MODE; the anisotropy is a sample count
-    if ($now.mip) { $e.VICTORY_UPSCALE_MIP_BIAS = $now.mip }
+    if ($now.mip -and -not $xs) { $e.VICTORY_UPSCALE_MIP_BIAS = $now.mip }
     if ($now.aniso) { $e.VICTORY_FORCE_ANISO = $now.aniso }
     if ($now.stats) { $e.VICTORY_PANEL = '1' }
     if ($now.tudo) { $e.VICTORY_TUDO = '1' }
-    if ($now.reflex -and $now.dlss -ne 'off') { $e.VICTORY_REFLEX = $now.reflex }
     if ($now.rt -eq '1') { $e.VICTORY_BVH_BUILDER = '1' }
     if ($now.rt -eq 'native') { $e.VICTORY_RT_NATIVE = '1'; $e.VICTORY_BVH_BUILDER = '1' }
-    if ($now.model) { $e.VICTORY_DLSS_PRESET = $now.model }
+    if ($now.model -and -not $xs) { $e.VICTORY_DLSS_PRESET = $now.model }
     $x = $now.console -eq 'series-x'
     if ($x) {
         # Series X: DLSS and frame generation go through Streamline, which the 1440p and wide pictures are made with.
         if ($now.res -ne '4k') { $e.VICTORY_NATIVE_1440P = '1' }
         if ($now.res -like '*x1440') { $e.VICTORY_DISPLAY_WIDE = $now.res }
-        if ($now.dlss -ne 'off') {
-            $e.VICTORY_DLSS = '1'; $e.VICTORY_DLSS_MODE = $now.dlss
-            if ($sdk) { $e.VICTORY_STREAMLINE_DIR = $sdk }
-            # (without frame generation Streamline has to be shown the presents, or it says it saw none)
-            if ($now.fg -ne '0') { $e.VICTORY_FRAMEGEN = '1'; $e.VICTORY_FRAMEGEN_X = $now.fg } else { $e.VICTORY_STREAMLINE_PRESENT = '1' }
+        if ($now.res -eq 'monitor-native') { $e.VICTORY_DISPLAY_WIDE = 'host' }
+        if ($now.dlss -ne 'off' -and -not $xs) {
+            $e.VICTORY_DLSS = if ($xe) { 'ngx' } else { '1' }; $e.VICTORY_DLSS_MODE = $now.dlss
+            if (-not $xe) {
+                if ($sdk) { $e.VICTORY_STREAMLINE_DIR = $sdk }
+                # (without frame generation Streamline has to be shown the presents, or it says it saw none)
+                if ($now.fg -ne '0') { $e.VICTORY_FRAMEGEN = '1'; $e.VICTORY_FRAMEGEN_X = $now.fg } else { $e.VICTORY_STREAMLINE_PRESENT = '1' }
+            }
         }
-    } elseif ($prebuilt -and $now.dlss -ne 'off') {
+    } elseif ($prebuilt -and $now.dlss -ne 'off' -and -not $xs) {
         $e.VICTORY_DLSS = '1'; $e.VICTORY_DLSS_MODE = $now.dlss
         if ($sdk) { $e.VICTORY_STREAMLINE_DIR = $sdk }
         # (this path never asks for frame generation, so Streamline is always shown the presents, or it says it saw none)
         $e.VICTORY_STREAMLINE_PRESENT = '1'
-    } elseif ($now.dlss -ne 'off') {
+    } elseif ($now.dlss -ne 'off' -and -not $xs) {
         $e.VICTORY_DLSS = 'ngx'; $e.VICTORY_DLSS_MODE = $now.dlss
-        if ($now.fg -ne '0') { $e.VICTORY_FRAME_GEN = '1'; $e.VICTORY_FRAME_GEN_FRAMES = "$([int]$now.fg - 1)"; $e.VICTORY_FRAME_GEN_UI = $now.fgui }
+        if (-not $xe -and $now.fg -ne '0') { $e.VICTORY_FRAME_GEN = '1'; $e.VICTORY_FRAME_GEN_FRAMES = "$([int]$now.fg - 1)"; $e.VICTORY_FRAME_GEN_UI = $now.fgui }
     }
     if ($now.dlss -eq 'off') { $e.VICTORY_DLSS = '0' }
+    $e.VICTORY_XESS_FG = if ($xe) { '1' } else { '0' }
+    $e.VICTORY_XESS_SR = if ($xs) { '1' } else { '0' }
+    $e.VICTORY_XESS_ADAPTIVE = if ($now.fg -eq 'xess-adaptive') { '1' } else { '0' }
+    $e.VICTORY_XESS_UI = if ($xe -and $now.xessui -eq 'interpolate') { 'interpolate' } else { 'auto' }
+    $e.VICTORY_XESS_DEFER_TAG = if ($xe -and $now.xessdefer -eq '1') { '1' } else { '0' }
+    if ($xs) { $e.VICTORY_DLSS = '0'; $e.VICTORY_DLSS_MODE = $now.dlss }
+    if ($xe -or $xs) {
+        # the XeSS swap chain owns presents; explicit zeros also override launch defaults.
+        $e.VICTORY_FRAMEGEN = '0'
+        $e.VICTORY_FRAME_GEN = '0'
+        $e.VICTORY_REFLEX = '0'
+        $e.VICTORY_STREAMLINE_PRESENT = '0'
+        $e.VICTORY_DLSS_RR = '0'
+        # Bounded periodic counters for the first live XeSS qualification.
+        $e.VICTORY_LOG = 'warn,victory_gpu::xess=info,victory_gpu::streamline::xess_inputs=info'
+        $e.VICTORY_XESS_DIR = Find-Xess
+        if (-not $xs -and $now.dlss -ne 'off') {
+            $ngxDir = Local 'VICTORY_DLSS_DIR'
+            if (-not $ngxDir) {
+                $ngxDir = @((Join-Path $root 'third_party\dlss\lib\Windows_x86_64\rel'), (Join-Path $root 'third_party\streamline\bin\x64'), $sdk) | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'nvngx_dlss.dll') -PathType Leaf) } | Select-Object -First 1
+            }
+            if ($ngxDir) { $e.VICTORY_DLSS_DIR = $ngxDir }
+        }
+    }
+    # Reflex by itself runs through Streamline: asked only where it is loaded, anywhere else it only logs that it stays off.
+    if ($now.reflex -and (Streamline-Loaded $e)) { $e.VICTORY_REFLEX = $now.reflex }
     $e
+}
+if ($Print -and ($now.fg -like 'xess*' -or $now.sr -eq 'xess')) {
+    $why = Why 'fg' $now.fg
+    if ($why) { throw (T "XeSS-FG: $why" "XeSS-FG: $why") }
 }
 Settle
 if ($Print) {
@@ -661,6 +823,7 @@ function Update {
         }
         $v = @($o.values | Where-Object { $_[0] -eq $now[$o.id] })[0]
         $note = "$($v[2])"
+        if ($o.id -eq 'reflex' -and ($now.fg -like 'xess*' -or $now.sr -eq 'xess')) { $note = T 'Indisponível com XeSS; o ajuste fica salvo para o DLSS.' 'Unavailable with XeSS; the setting stays saved for DLSS.' }
         $r.note.Text = $note.TrimStart('!', '$')
         $r.note.Foreground = Brush $(if ($note.StartsWith('!')) { '#FFB067' } elseif ($note.StartsWith('$')) { '#FF9DB4' } else { '#A89FC0' })
         $r.note.Visibility = if ($note) { 'Visible' } else { 'Collapsed' }
@@ -709,8 +872,8 @@ function Update {
         $ui.Summary.Text = "Larp · $verLabel" + [Environment]::NewLine + "$(& $name 'console') · options.ini"
         $ui.Diff.Text = T 'As opções do VIctory ficam salvas sem uso enquanto o Larp está escolhido.' 'VIctory options stay saved unused while Larp is picked.'
     } else {
-        $dlss = if ($now.dlss -eq 'off') { 'FSR' } else { 'DLSS ' + (& $name 'dlss') }
-        $fg = if ($now.fg -eq '0') { '' } else { ' · FG ' + $now.fg + '×' }
+        $dlss = if ($now.dlss -eq 'off') { 'FSR' } elseif ($now.sr -eq 'xess') { 'XeSS ' + (& $name 'dlss') } else { 'DLSS ' + (& $name 'dlss') }
+        $fg = if ($now.fg -eq '0') { '' } elseif ($now.fg -eq 'xess-adaptive') { ' · XeSS FG Auto' } elseif ($now.fg -eq 'xess') { ' · XeSS FG 2×' } else { ' · DLSS FG ' + $now.fg + '×' }
         $ui.Summary.Text = "$(& $name 'console') · $(& $name 'res')" + [Environment]::NewLine + "$dlss$fg · $(& $name 'cap') FPS · $(& $name 'screen')"
         $ui.Diff.Text = if ($changed) { (T "$changed escolha(s) fora do padrão. A predefinição Padrão volta tudo." "$changed choice(s) off the default. The Default preset brings them back.") } else { T 'Tudo no padrão do launcher (●).' 'Everything at the launcher default (●).' }
     }
@@ -730,7 +893,7 @@ function Update {
         if ($now.console -eq 'series-x') { $w += (T 'O Series X é experimental nesta linha.' 'Series X is experimental on this line.') }
         if ($now.rt -ne '0') { $w += (T 'Ray tracing ainda não funciona direito.' 'Ray tracing does not work properly yet.') }
         if ($now.tudo) { $w += (T 'O conjunto não rodado está ligado: um defeito pode vir de qualquer item dele.' 'The not-yet-run set is on: a fault may come from any item in it.') }
-        if (($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off' -and -not $sdk) { $w += (T 'Os arquivos da NVIDIA (70 MB) serão baixados antes.' 'NVIDIA''s files (70 MB) will be fetched first.') }
+        if ($now.fg -notlike 'xess*' -and $now.sr -ne 'xess' -and ($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off' -and -not $sdk) { $w += (T 'Os arquivos da NVIDIA (70 MB) serão baixados antes.' 'NVIDIA''s files (70 MB) will be fetched first.') }
     }
     $ui.Warn.Text = $w -join ' '
     $ui.Warn.Visibility = if ($w) { 'Visible' } else { 'Collapsed' }
@@ -1021,6 +1184,12 @@ function Start-NvidiaDownload {
     [void](Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "& '$s'; Read-Host 'Enter'")
     Notice (T 'Baixando os arquivos da NVIDIA numa janela. Quando ela terminar, volte aqui.' 'Downloading NVIDIA''s files in a window. When it ends, come back here.')
 }
+function Start-XessDownload {
+    if ($script:xessFetch -and -not $script:xessFetch.HasExited) { return }
+    $s = Join-Path $root 'scripts\xess\fetch.ps1'
+    $script:xessFetch = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $s + '"') -WorkingDirectory $root -PassThru
+    Notice (T 'Baixando o Intel XeSS-FG 3.0.2. O launcher verifica os arquivos ao terminar.' 'Downloading Intel XeSS-FG 3.0.2. The launcher checks the files when it finishes.')
+}
 function Copy-Diagnostic {
     $off = @($options | Where-Object { $now[$_.id] -ne (Def $_) } | ForEach-Object { "$($_.id)=$($now[$_.id])" })
     $newestLarp = Get-LarpNewestInstalled $script:larpInstalled
@@ -1147,10 +1316,20 @@ function Get-Problem {
     }
     if (-not $script:osOk) { return @{ text = T 'Este programa precisa do Windows 11. Atualize o Windows.' 'This needs Windows 11. Update Windows.' } }
     if (-not $script:rtx) { return @{ text = T 'Não achei uma placa NVIDIA RTX. Este programa só roda em placa RTX; se você tem uma, instale o driver da NVIDIA.' 'No NVIDIA RTX card found. This only runs on an RTX card; if you have one, install NVIDIA''s driver.'; label = (T 'Abrir a página de drivers da NVIDIA' 'Open NVIDIA''s driver page'); act = { Start-Process 'https://www.nvidia.com/drivers' } } }
-    if (-not $sdk -and ($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off') { return @{ text = T 'Faltam os arquivos da NVIDIA para o DLSS (uns 70 MB). Eles são baixados ao jogar; dá para baixar agora.' 'NVIDIA''s DLSS files are missing (about 70 MB). They are fetched when you play; you can fetch them now.'; label = (T 'Baixar arquivos da NVIDIA agora' 'Download NVIDIA files now'); act = { Start-NvidiaDownload } } }
+    if (($now.fg -like 'xess*' -or ($now.sr -eq 'xess' -and $now.dlss -ne 'off')) -and -not (Test-XessFiles)) {
+        if ($script:xessFetch -and -not $script:xessFetch.HasExited) { return @{ xess = $true; text = T 'Baixando o Intel XeSS-FG 3.0.2...' 'Downloading Intel XeSS-FG 3.0.2...' } }
+        $problem = @{ xess = $true; text = T 'Faltam arquivos válidos do Intel XeSS 3.0.2: libxess.dll (SR), libxess_fg.dll e libxell.dll (FG), conforme a seleção. Confira VICTORY_XESS_DIR.' 'Valid Intel XeSS 3.0.2 files are missing: libxess.dll (SR), libxess_fg.dll and libxell.dll (FG), according to the selection. Check VICTORY_XESS_DIR.' }
+        if (-not (Local 'VICTORY_XESS_DIR') -and (Test-Path -LiteralPath (Join-Path $root 'scripts\xess\fetch.ps1'))) {
+            $problem.label = T 'Baixar Intel XeSS-FG' 'Download Intel XeSS-FG'
+            $problem.act = { Start-XessDownload }
+        }
+        return $problem
+    }
+    if ($now.fg -notlike 'xess*' -and $now.sr -ne 'xess' -and -not $sdk -and ($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off') { return @{ text = T 'Faltam os arquivos da NVIDIA para o DLSS (uns 70 MB). Eles são baixados ao jogar; dá para baixar agora.' 'NVIDIA''s DLSS files are missing (about 70 MB). They are fetched when you play; you can fetch them now.'; label = (T 'Baixar arquivos da NVIDIA agora' 'Download NVIDIA files now'); act = { Start-NvidiaDownload } } }
     if (-not (Running)) { $ram = Get-RamNote; if ($ram) { return @{ text = $ram } } }
-    $gap = @(Get-FactsGap)
-    if ($gap) { return @{ text = (T "A pasta do título está incompleta: $($gap.Count) otimizações ficam desligadas ($(($gap | ForEach-Object { $_.name }) -join ', ')). Atualize a pasta do título." "The title folder is incomplete: $($gap.Count) optimizations stay off ($(($gap | ForEach-Object { $_.name }) -join ', ')). Update the title folder.") } }
+    # Compatibility selections are internal diagnostics, not player settings.
+    # The bundled inputs are sufficient to start; an absent optional shader
+    # selection does not mean the user has turned a setting off.
     if ($script:oldDriver) { return @{ text = T 'O driver da NVIDIA tem mais de um ano. Se der erro ou ficar lento, atualize.' 'The NVIDIA driver is over a year old. If you get errors or slowness, update it.'; label = (T 'Abrir a página de drivers da NVIDIA' 'Open NVIDIA''s driver page'); act = { Start-Process 'https://www.nvidia.com/drivers' } } }
     $null
 }
@@ -1376,7 +1555,7 @@ function State {
     $ui.Fix.Visibility = if ($pr -and $pr.label -and -not $run -and -not $script:started) { 'Visible' } else { 'Collapsed' }
     if ($pr -and $pr.label) { $ui.Fix.Content = $pr.label }
     $ready = if ($now.engine -eq 'larp') { $true } else { $built }
-    $ui.Go.IsEnabled = $ready -and -not $run -and -not $script:started -and -not $updating -and -not $larpInstalling
+    $ui.Go.IsEnabled = $ready -and -not $pr.xess -and -not $run -and -not $script:started -and -not $updating -and -not $larpInstalling -and -not (($now.fg -like 'xess*' -or ($now.sr -eq 'xess' -and $now.dlss -ne 'off')) -and $script:xessFetch -and -not $script:xessFetch.HasExited)
     $ui.Go.Content = if ($run -or $script:started) { T 'JOGO ABERTO' 'RUNNING' } elseif ($pr -and $pr.folders) { T 'ACERTAR PASTAS' 'FIX FOLDERS' } else { T 'JOGAR' 'PLAY' }
     $amber = $true
     $ui.Status.Text = if ($script:notice -and (Get-Date) -lt $script:notice.until) { $script:notice.text }
@@ -1409,10 +1588,21 @@ function Start-Game {
     Write-Controls
     $pr = Get-Problem
     if ($pr -and $pr.folders) { $script:failed = $null; $ui.Tabs.Children[5].IsChecked = $true; State; return }
+    if ($pr -and $pr.xess) { State; return }
+    $presentMonFile = if ($now.measure) { Find-PresentMon }
+    if ($presentMonFile) {
+        # The recorder waits for the game by itself. Windows asks for administrator rights first; a refusal is written to measure-status.txt in the folder and the game runs unmeasured (the same as the native launcher).
+        # Only administrators can change this folder: the elevated recorder writes nowhere an ordinary account could plant a link (measure.ps1 refuses any other place).
+        $folder = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) ('VIctoryMeasure-' + [string][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + '-' + $PID)
+        $arg = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + (Join-Path $PSScriptRoot 'measure.ps1') + '"'), '-OutDir', ('"' + $folder + '"'), '-PresentMonPath', ('"' + $presentMonFile + '"'), '-Settings', ('"' + (Join-Path $home_ 'panel.json') + '"'), '-SinceUnix', [string][DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+        $refusal = Start-Recorder $folder $arg
+        if ($refusal) { [void][Windows.MessageBox]::Show($refusal, "Butuca's Build", 'OK', 'Warning') }
+    }
+    if ($now.lsfg -and $lossless) { Start-Process 'steam://rungameid/993090' }
     $lines = @('@echo off', 'chcp 65001 >nul', 'title Butuca''s Build')
     if ($env:VICTORY_RUNNER) { $lines += 'set "VICTORY_RUNNER=' + $env:VICTORY_RUNNER + '"' }
     foreach ($kv in (Vars).GetEnumerator()) { $lines += 'set "' + $kv.Key + '=' + $kv.Value + '"' }
-    if (($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off' -and -not $sdk) {
+    if ($now.fg -notlike 'xess*' -and $now.sr -ne 'xess' -and ($now.console -eq 'series-x' -or $prebuilt) -and $now.dlss -ne 'off' -and -not $sdk) {
         $lines += 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + "$root\scripts\get-nvidia-sdks.ps1" + '"'
         $lines += 'set "VICTORY_STREAMLINE_DIR=' + "$root\nvidia-sdk\Streamline\bin\x64" + '"'
     }

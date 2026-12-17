@@ -135,7 +135,9 @@ pub struct Connection {
 }
 
 struct State {
-    streams: Vec<Option<OpusDecoder>>,
+    // Only activated streams own decoder state; unused stream slots are
+    // pointer-sized instead of embedding the SILK and CELT histories.
+    streams: Vec<Option<Box<OpusDecoder>>>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -268,7 +270,7 @@ enum Body {
 
 /// Runs one command on its stream's decoder and makes its result. The same
 /// code serves the inline path and the worker, so both complete alike.
-fn execute(decoder: &mut Option<OpusDecoder>, options: u32, id: CommandId, body: Body) -> ApuResult {
+fn execute(decoder: &mut Option<Box<OpusDecoder>>, options: u32, id: CommandId, body: Body) -> ApuResult {
     let mut result = ApuResult {
         id,
         state: 0,
@@ -294,7 +296,7 @@ fn execute(decoder: &mut Option<OpusDecoder>, options: u32, id: CommandId, body:
             } else {
                 match OpusDecoder::new(48_000, channels as usize) {
                     Ok(d) => {
-                        *decoder = Some(d);
+                        *decoder = Some(Box::new(d));
                         S_OK
                     }
                     Err(_) => E_INVALIDARG,
@@ -385,7 +387,7 @@ fn spawn_worker(state: Arc<Mutex<State>>, event: usize, options: u32, streams: u
                 csr |= 0x8040;
                 std::arch::asm!("ldmxcsr [{0}]", in(reg) &raw const csr, options(nostack));
             }
-            let mut decoders: Vec<Option<OpusDecoder>> = (0..streams).map(|_| None).collect();
+            let mut decoders: Vec<Option<Box<OpusDecoder>>> = (0..streams).map(|_| None).collect();
             while let Ok(Message::Run(job)) = rx.recv() {
                 let stream = job.id.stream as usize;
                 let result = execute(&mut decoders[stream], options, job.id, job.body);
@@ -572,6 +574,28 @@ mod tests {
             options: 0,
             context: 0x1234,
         }
+    }
+
+    #[test]
+    fn inactive_opus_slots_are_pointer_sized() {
+        assert_eq!(std::mem::size_of::<Option<Box<OpusDecoder>>>(), std::mem::size_of::<usize>());
+        assert!(std::mem::size_of::<OpusDecoder>() > 1024);
+        let mut decoder = None;
+        let activate = Activate {
+            id: id(ACTIVATE, 0),
+            channels: 1,
+            init_length: 0,
+            init: std::ptr::null(),
+            start_pitch: 1.0,
+            processing_length: 0,
+            processing: std::ptr::null_mut(),
+        };
+        let error = execute(&mut decoder, 0, id(ACTIVATE, 0), Body::Activate(activate)).error;
+        assert_eq!(error, S_OK);
+        assert!(decoder.is_some());
+        let error = execute(&mut decoder, 0, id(DEACTIVATE, 0), Body::Other).error;
+        assert_eq!(error, S_OK);
+        assert!(decoder.is_none());
     }
 
     #[test]

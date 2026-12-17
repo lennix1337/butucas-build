@@ -174,6 +174,31 @@ fn indexed_heap_spans_rotate_parts_without_resurrecting_unseen_slots() {
 }
 
 #[test]
+fn unchanged_observed_slot_survives_rotation_but_missing_slot_does_not() {
+    for indexed in [false, true] {
+        let mut sweep = Sweep::new(indexed);
+        let mut oracle = Oracle::default();
+        let owner = Arc::new(7);
+        let other = Arc::new(7);
+        let step = HEAP_ROUND as u32;
+        set(&mut sweep, &mut oracle, 1, Some((owner.clone(), 10, 20)));
+        set(&mut sweep, &mut oracle, 1 + step, Some((owner.clone(), 0, 30)));
+        set(&mut sweep, &mut oracle, 1 + 2 * step, Some((other.clone(), 40, 50)));
+        assert_same(&mut sweep, &oracle);
+
+        for _ in 0..2 {
+            forget(&mut sweep, &mut oracle, 1);
+            // A full descriptor look finds exactly the previous copy and range.
+            set(&mut sweep, &mut oracle, 1, Some((owner.clone(), 10, 20)));
+            set(&mut sweep, &mut oracle, 1 + 2 * step, Some((other.clone(), 40, 50)));
+            assert_same(&mut sweep, &oracle);
+            assert!(sweep.get(1 + step).is_none());
+            assert_eq!(actual_bounds(&sweep).0[&(Arc::as_ptr(&owner) as usize)], (10, 20));
+        }
+    }
+}
+
+#[test]
 fn indexed_heap_spans_backend_transfers_keep_observed_slots() {
     let mut sweep = Sweep::new(false);
     let mut oracle = Oracle::default();

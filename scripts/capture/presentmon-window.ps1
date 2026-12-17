@@ -8,6 +8,18 @@ param(
     [ValidateRange(1, 3600)][int] $WaitSeconds = 900
 )
 $ErrorActionPreference = 'Stop'
+# Header and first data row of a display-change CSV. PresentMon 2.x with
+# --v2_metrics names the display interval DisplayedTime (v1: MsBetweenDisplayChange);
+# the file also starts with a UTF-8 BOM, which is stripped here in case the
+# reader keeps it. A header with no data row is not a measurement.
+function Test-DisplayCsvHead([string[]] $Lines) {
+    if ($null -eq $Lines -or $Lines.Count -lt 2) { return $false }
+    $head = $Lines[0].TrimStart([char]0xFEFF)
+    if ([string]::IsNullOrWhiteSpace($Lines[1])) { return $false }
+    $columns = $head.Split(',')
+    if ($columns -notcontains 'PresentMode' -or $columns -notcontains 'ProcessID') { return $false }
+    return ($columns -contains 'MsBetweenDisplayChange') -or ($columns -contains 'DisplayedTime')
+}
 $status = $null
 $ownsStatus = $false
 $started = $false
@@ -158,14 +170,14 @@ try {
         Write-Output "COMPLETE_API_ONLY (display UNMEASURED): $csv"
         return
     }
-    if ($lines.Count -lt 2 -or $lines[0] -notmatch 'PresentMode' -or $lines[0] -notmatch 'MsBetweenDisplayChange' -or $lines[0] -notmatch 'ProcessID') {
+    if (-not (Test-DisplayCsvHead $lines)) {
         throw 'PARTIAL_CSV: no valid header and data row; trace is not a valid measurement'
     }
     # Validate the full selected stream, PID, time window and display-change
     # coverage before claiming the collector succeeded. A header and one row
     # cannot establish any displayed-frame distribution.
     $analyzer = Join-Path $PSScriptRoot 'display_diagnose.py'
-    & $python -B -I $analyzer $csv --pid $gameId --window-file $windowFile --json $validation *> $validationOut
+    & $python -B -I $analyzer $csv --pid $gameId --window-file $windowFile --collector-start-unix-ms $startAnchor --collector-stop-unix-ms $stopAnchor --json $validation *> $validationOut
     if ($LASTEXITCODE -ne 0) { throw "INVALID_PRESENT_STREAM: collector output failed PID/window/stream validation; see $validationOut" }
     $checked = Get-Content -LiteralPath $validation -Raw | ConvertFrom-Json
     if ($checked.display_change_intervals.count -lt 100 -or $checked.display_change_coverage -lt 0.95) {

@@ -82,7 +82,7 @@ Who runs what:
 | extra workers (boost) | anything, only while `boosted()` and 4 GiB of PC memory free | `QUEUE` |
 | slow extras `victory-pipelines-slow-<i>` | only slow early pipelines, only while nothing is requested | `QUEUE` |
 | `victory-code-sweep` | every 15 s drops host code unused for 30 s (`pipeline.rs::sweep_code`) | `SHADERS`, each shader's `code` mutex |
-| `victory-library-save` | writes the open library file at 60 MB/s and the lists (`library.rs::write_out`) | `saving` (write side while serialising) |
+| `victory-library-save` | single-flight serialization and atomic writes, at 60 MB/s for the binary file; metadata lists separately | `saving` (write side while serialising), persistence owner |
 | `victory-library-trim` | lets the mapped library's pages go (`library.rs::trim`) | none |
 | `victory-known` | flushes the book to disk every 2 s (`known.rs::flush`), only with `VICTORY_PIPELINE_BOOK=1` | book lock |
 | `victory-programs` | builds the book's program index once, ahead of the title's first pieces call (`known.rs::prime`), only when pieces are on | `OnceLock` of the index |
@@ -111,6 +111,20 @@ Who waits for whom:
   under way pushes its pipeline to `LATER` and returns (`VICTORY_LIBRARY_STORE_LATER`, on by default), so a worker
   never waits for a save; what is left in `LATER` at process end is lost and made again next run.
 - The structure builder (section 7) makes its whole set of stages at once, so one dispatch can wait for all of them.
+
+Controlled native-performance candidates (13/12): `VICTORY_CRITICAL_PSO_LEARN=1`
+adds only observed world waits of at least 50 ms to a bounded, atomically
+published cache-side hint file (16 compute and 256 graphics candidates).
+Explicit seed lists take priority. Hints still require the exact book,
+immutable shader and graphics-state checks before adoption; a hint is not
+a stored driver PSO or evidence that a draw executed. With
+`VICTORY_CRITICAL_COMPUTE_BUILD=1`, a library miss for an eligible compute
+seed may be compiled before title startup, subject to the physical-memory
+reserve and critical commit guard. `VICTORY_PIPELINE_SEVERE_PHYSICAL_FLOOR=1`
+defers speculative early work below 1 GiB available physical RAM during
+the existing world cap, but does not defer requested work. These opt-ins
+do not disable normal pipeline retirement or bypass a synchronization or
+shader correctness check. They require gameplay and memory qualification.
 
 ## 4. Data
 
@@ -147,7 +161,8 @@ Main structs:
   at `b0` in `USER_DATA_SPACE`; descriptors by `ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]` at the console's index,
   so the host heaps keep the title's order.
 - `make.rs::Pending`: `shaders`, `graphics: Option<Box<GraphicsState>>` (None for compute and plain), `queue_state`
-  (NOT_QUEUED, EARLY, REQUESTED, MAKING), `made` (OnceLock<Option<HostPipeline>>; None inside means refused), `building`,
+  (NOT_QUEUED, EARLY, REQUESTED, MAKING), `made` (permanent OnceLock<Option<HostPipeline>> by default;
+  eligible idle-retirement pipelines use a resettable, Arc-owned slot; None inside means refused), `building`,
   `failed`, `key` (32 hex: hash of stage names, shader hashes and `GraphicsState::describe`: identifies the title pipeline
   across runs; keys the early list, slow list and book), `screen` (pass over the screen or opening-scene producer), `compute`,
   `left_out` (reason string: never made), `first_use` (frame and ms of first draw in the last run), `asked_ms` / `queued_ms`
@@ -155,7 +170,7 @@ Main structs:
 - `host.rs::GraphicsState`: the stream's state (blend, rasterizer, depth, input layout, formats, topology, strip cut, samples,
   depth bounds) read by `GraphicsState::read` subobject by subobject. Console topologies 19 (rectangles) and 32 (quads) map
   to triangle type on the host.
-- `host.rs::HostPipeline`: `compute`, `mesh`, `pso`, `root` (one root signature per pipeline), `stages: Vec<Stage>` (vertex or
+- `host.rs::HostPipeline`: `compute`, `mesh`, `pso`, `root` (a reference to its root signature), `stages: Vec<Stage>` (vertex or
   mesh first, then geometry, pixel last; or the compute stage), `slots` (vertex buffer slots read), `inputs`, `rects`
   (has the rectangle geometry stage), `over` (interface-composite blend shape), `name` (shader list for reports).
 - `host.rs::Stage`: `user_data: Option<(root param, dwords)>`, `root_cbvs` / `root_srvs` / `root_uavs`
@@ -168,6 +183,15 @@ order: root constants (user data, with the stage's shader visibility; mesh stage
 root descriptors with `VICTORY_ROOT_SRV_DIRECT=1`; our own strides/memory/arena/faults slots always stay root descriptors),
 then the sampler table or the static samplers. A stage with a sampler table skips its static samplers; the blocks
 live in the tail of the sampler heap (`SamplerBlocks`, shared by equal runs, `VICTORY_SAMPLER_SUBRUN` also by sub-runs).
+
+`VICTORY_ROOT_SIGNATURE_CACHE` (on by default at the owner's request, off at 0, read once) shares root signatures with identical serialized bytes on
+the same host device. The cache keeps at most 2,048 entries and 4 MiB of serialized keys; new layouts beyond either limit
+use the original creation path. It keeps the device alive and creates driver objects outside its lock. The pipeline still
+holds its own root reference. This avoids duplicate creation, not serialization; no gameplay gain has been measured.
+
+Pipeline library names hash the existing `Arc<Vec<u8>>` DXIL slices directly while their owners are held by the worker.
+Stage order, empty stages and serialized root bytes remain unchanged; the temporary bytecode copies used only for hashing
+are gone, including for the rectangle geometry stage and its fallback.
 The root signature's bytes are part of the library name, so any change to this layout invalidates the library.
 
 Pipeline kinds made (`HostPipeline::new`): compute; vertex (+ geometry) + pixel; mesh + pixel (mesh pipeline from a
@@ -186,9 +210,26 @@ Files in `<cache>/pipelines` (and who writes them):
 - `slow-pipelines.txt`: keys that took at least `SLOW_MS` (1000 ms) to make in any run, with the longest time (`note_time`).
 - `known-shaders.bin`, `known-pipelines.bin`: the book of every pipeline the title creates, append only, when
   `VICTORY_PIPELINE_BOOK=1` (`known.rs::note`). Hold the title's own code: stay in the cache folder.
+  Pending shader records retain immutable shader references instead of another payload copy. The writer
+  streams the same record format with bounded buffering, outside the book lock, before pipeline records.
 - `pieces-untranslated.txt`: containers from pieces that did not translate, keyed by translator identity (location inferred:
   beside the library).
-- `preloaded.txt`: marks a finished preload by fingerprint (`warm.rs::mark_preloaded`).
+- `preloaded.txt`: marks a finished preload by shader/driver/path fingerprint and a learned pipeline inventory digest (`warm.rs::mark_preloaded`). A new requested key or a growing book triggers incremental pipeline warming without repeating shader translation; changed first-use times alone do not invalidate the marker. Older one-word markers still certify the shader step. `warm --used` names only requested entries unless explicitly listing no-host results.
+  With experimental `VICTORY_PRELOAD_COMPUTE=1`, the used selection and library storage also include complete single-compute book entries, even before a prior draw has learned their key. The inventory digest distinguishes this expanded policy; it does not certify a successful host creation on its own. This is offline coverage, not a change to live dispatch or wait semantics.
+- With `VICTORY_SHADER_CACHE_META` unset, the shader conversion cache keeps the same `shader.dxil` v1 key, hashing
+  converter id/version, the build fingerprint and the original container
+  bytes in order. It feeds the fingerprint and container as separate slices,
+  not a new concatenated buffer; a cache miss translates the same borrowed
+  container, with the existing synchronous atomic publication and decode check.
+- `VICTORY_SHADER_CACHE_META=1` uses a separate `shader.dxil` v2 key and a
+  checksummed `VSM1` native-metadata prefix before the same `VSH2` host entry.
+  The native resource list, local buffer/raw-address store predicates and nonzero
+  compute group dimensions are read from that prefix on warm translation hits;
+  those hits no longer inflate or decode the native program for these fields.
+  A miss can reuse a valid v1 host entry under the exact same build/settings/container
+  key, inspecting the native program once and publishing v2 atomically. A different
+  translator fingerprint cannot reuse v1. The default path remains v1; no live gain
+  has been measured for this experiment.
 - Not ours: the driver's own pipeline cache (D3DSCache, keyed by program path), which makes a second compile fast.
 
 Cache identity (what makes an old file unusable):
@@ -242,11 +283,16 @@ One title pipeline, from creation to a draw.
       the host supports it, else a warning), input elements, rectangle geometry stage (refused by the host: made again without it);
    f. `library::pipeline`: name, then load from each library segment; on a miss, create (compile) outside every lock and
       store (or `LATER`). Pipelines with static samplers skip the library (`with_static_samplers`) because the driver's
-      places for static samplers differ between processes. E_OUTOFMEMORY from the driver is retried 3 times, 150 ms apart.
+      places for static samplers differ between processes. With the experimental
+      `VICTORY_STATIC_SAMPLER_PRIME=1` path, only samplers present in the complete
+      startup inventory may use a separately named library entry. E_OUTOFMEMORY
+      from the driver is retried 3 times, 150 ms apart.
 9. Meanwhile the draw's thread, still in `ready`, runs `make::wait` if the pipeline is not made: it takes the budget that applies
    (compute with `COMPUTE_WAIT`: `wait_for_worker`, up to 10 s, outside any budget; confirmed first-scene passes with
    `SCENE_PIPELINE_WAIT=1`: a separate 10 s deadline shared by those passes in a frame, rather than a reservation
-   by the first screen waiter; other screen passes: `screen_budget` 10 s; with
+   by the first screen waiter; optional `VICTORY_DEPTH_ONLY_PIPELINE_WAIT=1`
+   gives depth-only passes the same shared bounded deadline. Other screen passes:
+   `screen_budget` 10 s; with
    `VICTORY_COMPUTE_WAIT_MS` its own; else `wait_budget` 500 ms a frame shared by all threads, or `cold_budget` for a pipeline
    not known to be cheap) and waits on `DONE`. Shared graphics waits normally use one deadline from the frame's
    first wait: a waiting thread cannot reserve the time away from another, and time between waits counts too.
@@ -270,6 +316,10 @@ Offline, before a run (`victory preload`, started by `Play-VIctory.cmd` as `prel
 by the F1 menu's PRELOAD SHADERS):
 
 1. `translate::precompile`: every container found in the title's folder is translated into `<cache>/shaders` on all cores.
+   Candidate file paths are sorted by size and read in batches of at most 256 MiB of listed file bytes or 1,024 files,
+   whichever comes first (a single larger supported file gets its own batch). Within each batch the largest shaders
+   go first; full-container hash deduplication and result counts span all batches. Borrowed shader records finish before
+   their file buffers are dropped. The bound is on carrier bytes, not on the translator's working memory.
 2. `warm::run`: the book's pipelines are made in two worker processes of many threads each (`CHUNK` 24, `HEAVY`
    2 GiB, `LONGEST` 900 s); a crashing compiler costs one pipeline (named in `warm-bad.txt`). Names are kept by driver and
    by the program's path, so a translator change costs only the pipelines whose shaders changed.
@@ -277,7 +327,14 @@ by the F1 menu's PRELOAD SHADERS):
    (`heavy-pipelines.txt`, `STORE_MS`) are stored into the library the game starts from (a pipeline no run drew yet but whose
    compile is long is a load, not a freeze of the frame's budget, at its first draw; the driver's own cache is capped and is no store for it) (sampler tails unbounded so
    every stage gets a table: `sampler_tail_unbounded`).
-4. `mark_preloaded`: fingerprint of translator, settings, driver and the program's path.
+4. `mark_preloaded`: fingerprint of translator, settings, driver and the program's path. Pipeline readiness
+   also hashes the book identity and the union of the early, slow and heavy candidate keys, without their
+   order or timing. A newly learned heavy candidate invalidates readiness even when the early list is unchanged.
+
+For a cache hitch, enable the `victory_gpu::pso=debug` log target in a focused capture. Join `pipeline queued`
+and the `build` span by title key to see queue priority and age. The `pipeline library hit/miss/bypass` events
+inside the span give the exact host name. A bypass reports intentional `unkept` and static-sampler bypass;
+if both are false, there was no usable library. `load_ms` includes the library gates and segment lookup.
 
 ### Wave64 to wave32 (the form choice)
 
@@ -304,6 +361,17 @@ interpolation pairs, lane masks used as numbers, `s_bfm_b64` (`VICTORY_SHADER_BF
 thread; fewer barriers; off since foliage and hair vanished with it). `VICTORY_WAVE_WHY=1` prints every retry
 and the reason it stopped. On a 64-lane host (AMD) the same programs keep their 64 lanes.
 
+`VICTORY_IDLE_LDS_READS=1` selects the programs listed in the external title fact
+`emit.idle_lds_reads`. In these compute programs, an LDS read by an inactive lane uses
+dword zero instead of its potentially stale address; the destination remains masked by EXEC.
+Active lanes are unchanged. The enabled list is included in the translation cache key.
+This is an opt-in correctness fix adapted from the LARP lighting changes; the new lowering
+requires GPU validation before enabling it in the player launcher.
+
+`VICTORY_PIPELINE_CLASSIFY_ONCE=1` shares the decode for the two existing store
+predicates and memoizes the structure-builder classification on the immutable
+shader. It does not share pipeline-dependent root indices or skip PSO creation.
+
 Programs known to translate only in a wave-wide form but too slow or wrong on a 32-lane host are left out at pipeline
 level, not in the translator (`make.rs::left_out`): the water's tiled light (`VICTORY_WATER_LIGHT=1` runs it), seven
 wave-wide heavy programs (`VICTORY_WIDE_HEAVY=1`), whatever `VICTORY_LEAVE_OUT` names, and two ray-tracing passes without the builder
@@ -317,6 +385,39 @@ volumetrics get their shared min and max words written by every lane (thread 0 a
 code, and a tile whose thread 0 is dry reads unwritten memory: the likely cause of the dark tiles); they stay wave-wide
 and stay behind `VICTORY_WATER_LIGHT` / `VICTORY_WIDE_HEAVY`. Translations only: not run in the game, card time
 not measured (a capture records no dispatch of a left-out pipeline, so no replay can show it).
+
+`VICTORY_WATER_TILE_ALLOC=1` selects only the external `shader.water_tile_alloc` code rules, independently of
+the legacy patch switch. These rules reserve a water tile's list slot per active lane instead of sharing a
+reservation across a console wave. The surrounding classification, bindings and stores still go through the
+normal translator. The rules and switch join the translation key; the pipeline exclusion lists are unchanged.
+`VICTORY_RCP_QUANTIZED=1` corrects the host's normal f32 reciprocal only when its SSA value reaches a
+rounding through moves/selects/phis and at most one floating arithmetic instruction; the divide estimate used
+by integer division and exceptional inputs/results stay unchanged. `VICTORY_LDS_MIXED_GUARD=1` treats a
+plain store and atomic in the same divergent LDS region as a conflict requiring an ordered lowering.
+All three are opt-in until translation, pipeline and picture checks on the combined candidate are complete.
+
+`VICTORY_WATER_INIT=1` selects exact external `emit.water_init` container/site pairs for a single-writer
+LDS initialization repair. It requires the proven thread-zero store shape and converged, ordered Wave64
+execution on two host waves. An active guest lane is elected even if lane zero is dry; an empty mask does
+not store. Unsupported forms are rejected. Do not combine it with the legacy all-lane shader patch.
+`VICTORY_WATER_RESTORE=1` permits only the external `pipeline.water_restore` selection intersected with
+the existing water/heavy lists and the initialization and idle-LDS selections. Explicit exclusions win.
+`VICTORY_MASK_RESTRICT=1` uses bounded block-local BDD restriction for exact paired VALU masks;
+`VICTORY_EMPTY_EXEC_SKIP=1` preserves proven empty-mask loop skips. `VICTORY_EXEC_LOAD_SKIPS=1` uses
+`emit.exec_load_skips` to select a certified host-wave vote for straight-line static CBV load regions with
+no scalar live-out, retaining the original guards and resource metadata. Its terrain selection is not yet
+mapped. These switches are also off by default and the candidates require corpus and visual validation.
+
+Periodic library persistence has one owner for capture and writing. It keeps
+one serialization buffer at most (256 MiB limit), rotates at 128 MiB and retries
+one sealed segment before another rotation. Forced saves drain the previous
+owner. Full deferred-store queues and failed persistence may omit optional
+cache stores, never runtime pipelines. An oversized segment preserves older
+binary files and permits metadata-only saves. `VICTORY_LIBRARY_LOCK=1` still
+opts into serialized library calls. `VICTORY_RAW_CBV_DIAMOND=1` (off) removes
+identical raw scalar-load arms only in the proven resource-heap case, retaining
+the stride-table binding. Uniform and nonuniform heap indices remain separate
+during reuse; partial integer counter-image stores use proven single-channel views.
 
 ### Samplers and exports, in short
 
@@ -350,6 +451,14 @@ in the same proof scope. The diagnostic tracing route still prepares it
 again, as before. Lowering also shares immutable program lookup tables
 across missing-phi retries; no branch, guard or error decision changes.
 
+`VICTORY_MESH_WAVE32` (on unless `0`, read once, in the translation key only while off): on a host of waves of
+32, a mesh program of 64 to 128 threads whose threads never meet (no shared memory, barrier, quad or wave
+operation but the first-lane read, no store of any kind but the mesh outputs, one `SetMeshOutputCounts` with
+constant counts in the entry block, a single return where it reads the first lane) is written as one wave of 32
+that runs its body once for each 32 of the threads (`Module::fold_mesh_wave32`, `Shader::try_fold_mesh_wave32`).
+The host reads a translation's group size only for compute dispatches given in threads (`draw.rs`), never for mesh programs, and a mesh group's id stride comes from the console program, so the fold changes nothing it reads. Replay of both
+recorded frames: -0.5 and -0.6 ms of card time, picture bytes the same (docs/tried.md, "claude/shader-card").
+
 Pipeline making and waiting (`pipeline/make.rs`, `pipeline.rs`):
 
 | Switch | Cmd default | What it changes | Read |
@@ -364,6 +473,7 @@ Pipeline making and waiting (`pipeline/make.rs`, `pipeline.rs`):
 | `VICTORY_PIPELINE_WAIT_COLD_MS` | unset | budget of a pipeline no earlier run drew with | once |
 | `VICTORY_PIPELINE_WAIT_SHARED` | unset (on; 0 = per-thread budget) | one budget for all threads | once |
 | `VICTORY_PIPELINE_WAIT_DEADLINE` | unset (on with shared budget) | graphics waits share a deadline from the frame's first wait; 0 restores reservation | toggled! |
+| `VICTORY_PIPELINE_WAIT_OLDER` | unset (on) | in the per-kind budgets (screen, compute, graphics without the deadline) a thread on an older frame than the newest seen gets no budget and leaves the count alone; 0 resets the count to its frame as before | toggled! |
 | `VICTORY_PIPELINE_WAIT_BACKLOG` | 64 | past this many queued, draws are dropped without waiting | once |
 | `VICTORY_PIPELINE_WAIT_ONCE` | 1 | do not begin a wait that cannot end in budget; `=count` only counts; also turns on the "waits for host pipelines" line | asked_for! (wait) and once (line) |
 | `VICTORY_PIPELINE_WAIT_SELF` | unset (off) | a draw makes a known-cheap library load itself | asked_for! |
@@ -377,6 +487,9 @@ Pipeline making and waiting (`pipeline/make.rs`, `pipeline.rs`):
 | `VICTORY_PIPELINE_SLOW_WORKERS` | 8 | extra threads for slow early pipelines | once |
 | `VICTORY_PIPELINE_LOWEST` | unset (on; 0 = below normal) | worker priority | once per thread |
 | `VICTORY_PIPELINE_RESCUE` | 1 | re-make a pipeline whose worker ended, on a 4 GiB-stack thread; give up after two | once |
+| `VICTORY_PIPELINE_IDLE_S` | unset (off) | experimental idle retirement of cheap triangle graphics PSOs; owned recording leases and fence-held COM objects survive retirement; a reloaded PSO is never retired again in the session; reload can stall | once |
+| `VICTORY_PIPELINE_IDLE_PRESSURE` | unset (off) | retire cheap idle PSOs only under host pressure or sampled headroom below the compiler reserve (normally 4 GiB) | once |
+| `VICTORY_PIPELINE_PLAY_SPECULATIVE_CAP` | unset (off) | once world draws begin, only two ordinary workers take early work under low memory, even at a large backlog; with headroom, only unseen speculative work is capped at a small backlog. Requested work stays eligible; parked workers recheck once per second | once |
 | `VICTORY_THIN_PIPELINE_AHEAD` | 1 | queue a pipeline at the title's bind | asked_for! |
 | `VICTORY_SCREEN_RECTS` | 1 | rectangle-list full-screen draws count as screen passes | asked_for! |
 | `VICTORY_LEAVE_OUT` | set to three 16-hex hashes (also play.rs) | pipelines with these shaders are never made | once |
@@ -437,6 +550,7 @@ Translation (victory-shader; all baked into the cache key; none live):
 | `VICTORY_SHADER_PATCH` | unset | code rules of the title's facts applied before decoding; runs the defragmentation | once |
 | `VICTORY_WATERFALL_FORMS` | 1 | a proven waterfall loop stays proven in the program's other forms |
 | `VICTORY_GROUP_SYNC` | unset | which group barriers wait |
+| `VICTORY_IDLE_LDS_READS` | unset | safe inactive-lane LDS read addresses for the selected external title facts |
 | `VICTORY_SHADER_PACK16`, `_ADDR2`, `_RAW_GRAPHICS`, `_BFM64`, `_MASK_SELECT`, `_PS_MIXED_INTERP`, `_FETCH_FORMATS` | 1 each | translation gaps closed; some only retry a refused program |
 | `VICTORY_COMPUTE_IMPLICIT_LOD`, `VICTORY_HELPER_OWN`, `VICTORY_FIRSTLANE_OWN`, `VICTORY_FILTER_3D`, `VICTORY_F16_NEAREST`, `VICTORY_MED3_CLAMP`, `VICTORY_MINMAX_NONZERO`, `VICTORY_STRICT_JOINS`, `VICTORY_THREAD_TICKET`, `VICTORY_MESH_FIRSTLANE`, `VICTORY_MESH_OUTPUT_STRICT`, `VICTORY_SHADER_LDS_SUB_CAS` | unset | semantic fixes and experiments, each documented where read in victory-shader |
 | `VICTORY_RDNA_FLOAT` | unset | exact RDNA float rules (host_settings) |
@@ -475,11 +589,17 @@ What must hold:
    (or in the container bytes). The host wave size and view limit are in the key through `host_settings`; `translate`
    opens the host first (`probe_view_limit`) so they are known. If the host cannot be opened, the wave size stays 0 and
    translations are made and cached for that (inferred from `HOST_MAX_WAVE` default 0).
-5. **Static samplers never go through the library.** The driver puts the places of static samplers into the compiled
+5. **Unqualified static samplers skip the library.** The driver puts the places of static samplers into the compiled
    pipeline; loaded in another process they point at other samplers (measured: a linear sampler read a 3D table
    unfiltered, posterized light, 2026-11-26). Hence the sampler tables. Stages that cannot have a table (tail full,
    integer border colour) are compiled every run; the frame line counts them (`sampler_tables` in "host pipeline
-   library saved").
+   library saved"). The VODKA-inspired experimental startup priming path
+   (`VICTORY_STATIC_SAMPLER_PRIME=1`) learns effective host descriptors in the
+   absolute external file named by `VICTORY_STATIC_SAMPLER_INVENTORY`. A later
+   process registers that sorted inventory before any other root and namespaces
+   qualified library keys by the inventory fingerprint. A missing, unknown or
+   failed registration bypasses the library; the existing sampler table path
+   remains. Cross-process visual equivalence is not yet established.
 6. **The library file's handle stays open while mapped.** If the file is replaced and the handle was closed, pages not in
    memory read as zeros; the host's library reads them as stored pipelines and the driver, handed zeros, removes the device
    (DXGI_ERROR_DRIVER_INTERNAL_ERROR, runs 72, 73, 82). `removal_note` reports how many pages read as zeros.
@@ -553,7 +673,12 @@ Probes and tools:
   make a host pipeline for each, one line per program and outcome (set `VICTORY_HOST_WAVE=32` and `VICTORY_VIEW_LIMIT` to
   what the run's log says of the host). `--warm <file>` translates only the hashes in a file.
 - `victory shaders`, `victory warm [--used] [--again] [--list-no-host]`, `victory preload [--if-needed]`, F1 "PRELOAD SHADERS".
-  `warm --used` makes the early list's pipelines in first-use order.
+  `warm --used` makes early pipelines first, then known slow/heavy pipelines and optional extra compute coverage.
+  `victory preload --verify-library` requires actual driver loads of the exact known compute descriptions without PSO
+  creation or store fallback. Run with the same effective launcher settings, adapter and translator as the source cache;
+  a changed shader/root identity is not a rejected stored name. For isolation use a clone of the cache (shader translation
+  itself may still update it). The readiness receipt binds the certified segment contents, name inventory and adapter LUID;
+  earlier name lists are hints, not load proof.
 - `victory shader-info <files> [--verbose|--disasm]` and `VICTORY_SHADER_SAVE=<dir>` to look at a container and its DXIL by hash.
 - `VICTORY_WAVE_WHY=1` (the forms tried and why they stopped; `WAVE64-LDS` lines), `VICTORY_DESC_WHY=1`.
 - `VICTORY_SKIP_PIPELINES=<hash,..>` (diagnostics) and `victory replay --skip-shader <text>` to leave a program out and see

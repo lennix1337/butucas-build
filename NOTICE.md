@@ -15,10 +15,21 @@ contains are named in [CONTRIBUTORS.md](CONTRIBUTORS.md), and the READMEs of the
   `apps/victory/src/subrender.rs`) and the other parts ported from it.
 - **CNF-Larp** by recklessfish (GPL-3.0-or-later): host hardware ray tracing (`rt.rs`, `bvh.rs`,
   `sparse.rs`) and the replacement shaders' mechanism (`VICTORY_SHADER_REPLACE`).
+- **Clancy-Larp** (GPL-3.0-or-later), by ka1qux and the contributors named in its
+  [NOTICE](https://github.com/ka1qux/clancy-larp/blob/f81d38a8d/NOTICE): adapted DirectStorage file ownership,
+  XAsync completion ownership, unaligned pipeline-stream bytecode reads and window close handling.
+  Also adapted compact pixel export routing, monitor selection, native VSync and the DXR capability probe.
+  Source commits: `82c43071`, `38c9a8d5`, `e4c06ce0`, `35364149`, `82fd0f60`, `9db62779`,
+  `b1bfd981`, `c550b2e0`, `c34dd8e5`, `4daf60b7`, `568d8d1f`, `b194d52c`, `2edf4a74`,
+  `ae6ab488` (shared refresh ownership adapted to deferred lists), `593f44fa` (sequential XMA indexing),
+  `839768dc` (XeSS-FG HUD-less copy state), `76725083` (Vulkan aperture probe, adapted to exact adapter LUID).
+  The sequential XMA adaptation includes a local same-address refill guard. The local PSO provenance and shared ownership-observer hooks are not a port of the sibling's BUFOBJ/FED allocator.
+  The post-R4 publication-prefix and landing flag-key changes are local adaptations of this tree's queue and relay; they do not constitute a port of the sibling's backing allocator or native compaction path.
+  The deliberate raw-mouse prompt activity behavior is adapted from Clancy-Larp commit `248d74bf`; existing GameInput and capture ownership are retained. The optional wave leader ticket prologue is a local translator change.
 
 The streamed-memory allocator and the texture band choice (`VICTORY_STREAM_PAGER`, `VICTORY_TEXTURE_DROP`) are ported
 from the fork CNF-Larp by recklessfish, as are the reserved buffers and the pieces of streamed geometry
-(`VICTORY_PIECES`, not wired yet), the card memory budget of the mip port (`cardmem`), its host textures cut from this layer's pool (`texheap`), the card-only mip levels and loaded textures under handles (`mips`, with `VICTORY_STREAM_PAGER`) with the front end that replaces the title's mip functions (`apps/victory/src/mips.rs`), the registry of their host textures (`texevents`, the handle part only), the drain of their copies (`host/mips_queue`), the detiling of levels into upload memory (`texture::detile_into`) and the transient buffers' destinations in the storage queue (`victory-hle` `dstorage`).
+(`VICTORY_PIECES`, wired to certified buffer hooks, now shared with the local diagnostic observer), the card memory budget of the mip port (`cardmem`), its host textures cut from this layer's pool (`texheap`), the card-only mip levels and loaded textures under handles (`mips`, with `VICTORY_STREAM_PAGER`) with the front end that replaces the title's mip functions (`apps/victory/src/mips.rs`), the registry of their host textures (`texevents`, the handle part only), the drain of their copies (`host/mips_queue`), the detiling of levels into upload memory (`texture::detile_into`) and the transient buffers' destinations in the storage queue (`victory-hle` `dstorage`).
 CPU copy-back replacement, video plane statements and heap capacities (`VICTORY_COPYBACK`, `VICTORY_VIDEO_PLANES`,
 `VICTORY_CAPACITIES`) are ported from **CNF-Larp** by recklessfish.
 

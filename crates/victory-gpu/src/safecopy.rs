@@ -193,6 +193,74 @@ std::arch::global_asm!(
     "mov qword ptr [rax + 8], r11",
     "mov rax, r9",
     "ret",
+    ".globl victory_safe_merge_newer",
+    ".globl victory_safe_merge_newer_at",
+    ".globl victory_safe_merge_newer_after",
+    ".globl victory_safe_merge_newer_failed",
+    // Fused LAND_NEWER merge over 32-byte aligned blocks:
+    // rcx title memory, rdx card bytes, r8 held bytes, r9 blocks of 32 bytes,
+    // [rsp+40] counts [blocks_written, dwords_written, dwords_kept].
+    // For each dword where card != held: if title == held, writes card to title
+    // and held; if title != held (conflict), keeps both title and held and
+    // counts the dword in counts[2]. Blocks where card == held skip title
+    // completely.
+    "victory_safe_merge_newer:",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "test r9, r9",
+    "jz 6f",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm5, ymmword ptr [r8]",
+    "vpcmpeqd ymm1, ymm0, ymm5",
+    "vmovmskps eax, ymm1",
+    "xor eax, 255",
+    "jz 5f",
+    "victory_safe_merge_newer_at:",
+    "vmovdqu ymm2, ymmword ptr [rcx]",
+    "vpcmpeqd ymm3, ymm2, ymm5",
+    "vpandn ymm4, ymm1, ymm3",
+    "vmovmskps eax, ymm4",
+    "test eax, eax",
+    "jz 4f",
+    "cmp eax, 255",
+    "je 3f",
+    "vpmaskmovd ymmword ptr [rcx], ymm4, ymm0",
+    "jmp 7f",
+    "3:",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "victory_safe_merge_newer_after:",
+    "7:",
+    "inc r10",
+    "popcnt eax, eax",
+    "add r11, rax",
+    "shl rax, 32",
+    "sub r11, rax",
+    "vpblendvb ymm5, ymm5, ymm0, ymm4",
+    "vmovdqu ymmword ptr [r8], ymm5",
+    "4:",
+    "vmovmskps eax, ymm1",
+    "xor eax, 255",
+    "popcnt eax, eax",
+    "shl rax, 32",
+    "add r11, rax",
+    "5:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jnz 2b",
+    "6:",
+    "victory_safe_merge_newer_failed:",
+    "vzeroupper",
+    "mov rax, qword ptr [rsp + 40]",
+    "mov qword ptr [rax], r10",
+    "mov r10d, r11d",
+    "mov qword ptr [rax + 8], r10",
+    "shr r11, 32",
+    "mov qword ptr [rax + 16], r11",
+    "mov rax, r9",
+    "ret",
     ".globl victory_safe_changed",
     ".globl victory_safe_changed_at",
     ".globl victory_safe_changed_after",
@@ -249,6 +317,10 @@ unsafe extern "system" {
     fn victory_safe_merge_at();
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
+    fn victory_safe_merge_newer(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: *mut [u64; 3]) -> usize;
+    fn victory_safe_merge_newer_at();
+    fn victory_safe_merge_newer_after();
+    fn victory_safe_merge_newer_failed();
     fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
@@ -365,6 +437,59 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
     out
 }
 
+/// The aligned whole-block path of `merge`, also returning the exact byte
+/// prefix traversed before a fault. The assembly advances its remaining
+/// block count only after either finding equal card/held bytes or completing
+/// the title operation and updating held. The faulting block is NOT in the
+/// prefix (even if a faulting store partially changed title memory).
+///
+/// # Safety
+/// As `merge`: owned, disjoint inputs, safe-copy installed. Title and length
+/// must be 32-byte aligned, so no block crosses a kernel page (the aligned
+/// routine can also span several pages, without partial head/tail blocks).
+/// For cursor
+/// reuse, the card bytes must be immutable and held exclusively owned until
+/// all retries finish. This routine does not certify any title memory state.
+pub(crate) unsafe fn merge_aligned_progress(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> (Merged, usize) {
+    debug_assert!(title.addr().is_multiple_of(32) && len.is_multiple_of(32));
+    let blocks = len / 32;
+    let mut counts = [0u64; 2];
+    // SAFETY: caller owns the aligned whole blocks; the same fault-recovery
+    // entry and exit as the legacy merge are used.
+    let stuck = unsafe { victory_safe_merge(title, now, held, blocks, &mut counts) };
+    let completed = (blocks - stuck) * 32;
+    if stuck != 0 && take {
+        // SAFETY: exactly the same unfinished suffix the legacy path takes.
+        unsafe { std::ptr::copy_nonoverlapping(now.add(completed), held.add(completed), stuck * 32) };
+    }
+    (Merged { new: counts[0], dwords: counts[1], there: stuck == 0 }, completed)
+}
+
+/// Fused single-pass `LAND_NEWER` merge over 32-byte aligned whole blocks.
+///
+/// For each dword where `now != held`: if `title == held`, writes `now` to
+/// `title` and `held`; if `title != held` (a concurrent title write), keeps
+/// both `title` and `held` unchanged and counts it in the returned `kept`
+/// dword total. Blocks where `now == held` never read `title`.
+///
+/// # Safety
+/// As `merge_aligned_progress`: owned, disjoint, 32-byte aligned inputs,
+/// `len` a multiple of 32, and safe-copy installed.
+pub(crate) unsafe fn merge_newer(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> (Merged, u64) {
+    debug_assert!(title.addr().is_multiple_of(32) && len.is_multiple_of(32));
+    let blocks = len / 32;
+    let mut counts = [0u64; 3];
+    // SAFETY: caller owns the aligned whole blocks; faults on `title` exit
+    // through `victory_safe_merge_newer_failed`.
+    let stuck = unsafe { victory_safe_merge_newer(title, now, held, blocks, &mut counts) };
+    if stuck != 0 && take {
+        let completed = (blocks - stuck) * 32;
+        // SAFETY: the unfinished suffix of `now` and `held`.
+        unsafe { std::ptr::copy_nonoverlapping(now.add(completed), held.add(completed), stuck * 32) };
+    }
+    (Merged { new: counts[0], dwords: counts[1], there: stuck == 0 }, counts[2])
+}
+
 /// Whether the `len` bytes at `a` and `b` differ.
 ///
 /// # Safety
@@ -398,6 +523,36 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
     }
     // SAFETY: the bytes behind the blocks.
     (len / 32 * 32..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
+}
+
+/// The smallest enclosing range of 128-byte groups containing every
+/// difference between two immutable 4 KiB page slices. Like `differ`, stop
+/// the forward scan at the first differing group; also look from the end.
+/// No title-memory access: these are the completed fetch and its held bytes.
+///
+/// # Safety
+/// Both pointers cover 4096 bytes; inputs stay unchanged for this comparison.
+/// As for `differ`, the CPU supports AVX2.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn immutable_page_edges(a: *const u8, b: *const u8) -> Option<(usize, usize)> {
+    use std::arch::x86_64::*;
+    #[target_feature(enable = "avx2")]
+    unsafe fn differs(a: *const u8, b: *const u8, group: usize) -> bool {
+        let mut any = _mm256_setzero_si256();
+        for k in 0..4 {
+            let at = group * 128 + k * 32;
+            // SAFETY: every group is inside the two 4 KiB inputs.
+            let (x, y) = unsafe {
+                (_mm256_loadu_si256(a.add(at).cast()), _mm256_loadu_si256(b.add(at).cast()))
+            };
+            any = _mm256_or_si256(any, _mm256_xor_si256(x, y));
+        }
+        _mm256_testz_si256(any, any) == 0
+    }
+    // SAFETY: all group indices are in both pages, with AVX2 enabled.
+    let first = (0..32).find(|&i| unsafe { differs(a, b, i) })?;
+    let last = ((first + 1)..32).rev().find(|&i| unsafe { differs(a, b, i) }).unwrap_or(first);
+    Some((first * 128, (last + 1) * 128))
 }
 
 /// Puts `now` at `dst` where it differs from `was`, whole dwords (as `dst`
@@ -517,7 +672,11 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
         return Some(victory_safe_changed_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_safe_merge_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_merge_newer_at as *const () as usize, victory_safe_merge_newer_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_safe_merge_newer_failed as *const () as usize)
 }
 
 #[cfg(test)]
@@ -822,6 +981,99 @@ mod tests {
         }
     }
 
+    #[test]
+    fn aligned_retry_prefix_matches_legacy_after_real_faults() {
+        assert!(on());
+        for protection in [PAGE_NOACCESS, PAGE_READONLY] {
+            for recover in [false, true] {
+                let reference = Pages::new(4096);
+                let candidate = Pages::new(4096);
+                let mut now = [0u8; 4096];
+                now[2048..2080].fill(9);
+                now[4092..].fill(7);
+                let (mut held_a, mut held_b) = ([0u8; 4096], [0u8; 4096]);
+                // SAFETY: the test owns both pages and the independent
+                // immutable source/held arrays. The recovery handler is on.
+                unsafe {
+                    let mut old = 0;
+                    for p in [&reference, &candidate] {
+                        assert_ne!(VirtualProtect(p.0.cast(), 4096, protection, &mut old), 0);
+                    }
+                    let a = merge(reference.0, now.as_ptr(), held_a.as_mut_ptr(), 4096, false);
+                    let (b, prefix) = merge_aligned_progress(candidate.0, now.as_ptr(), held_b.as_mut_ptr(), 4096, false);
+                    assert_eq!(a, b);
+                    assert!(!b.there);
+                    assert_eq!(prefix, 2048);
+                    assert_eq!(held_a, held_b);
+
+                    if recover {
+                        for p in [&reference, &candidate] {
+                            assert_ne!(VirtualProtect(p.0.cast(), 4096, PAGE_READWRITE, &mut old), 0);
+                        }
+                        // A different CPU thread writes into the prefix
+                        // after the failed attempt, before retry. Neither
+                        // retry is entitled to replace that newer data.
+                        let bases = [reference.0 as usize, candidate.0 as usize];
+                        std::thread::scope(|scope| {
+                            scope.spawn(move || {
+                                for base in bases {
+                                    (base as *mut u32).write(0x1234_5678);
+                                }
+                            }).join().unwrap();
+                        });
+                    }
+                    let a = merge(reference.0, now.as_ptr(), held_a.as_mut_ptr(), 4096, true);
+                    let (b, next) = merge_aligned_progress(candidate.0.add(prefix), now.as_ptr().add(prefix), held_b.as_mut_ptr().add(prefix), 4096 - prefix, true);
+                    assert_eq!(a, b);
+                    assert_eq!(next, if recover { 4096 - prefix } else { 0 });
+                    assert_eq!(held_a, held_b);
+                    assert_eq!(held_b, now);
+                    for p in [&reference, &candidate] {
+                        assert_ne!(VirtualProtect(p.0.cast(), 4096, PAGE_READWRITE, &mut old), 0);
+                    }
+                    assert_eq!(std::slice::from_raw_parts(reference.0, 4096), std::slice::from_raw_parts(candidate.0, 4096));
+                    if recover {
+                        assert_eq!(candidate.0.cast::<u32>().read(), 0x1234_5678);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_progress_retains_successful_writes_before_failed_block() {
+        assert!(on());
+        let pages = Pages::new(8192);
+        let mut now = [0u8; 8192];
+        now[4092..4100].fill(7);
+        let mut held = [0u8; 8192];
+        let mut old = 0;
+        // SAFETY: both full pages belong to the fixture. The aligned helper
+        // never crosses a page within a 32-byte block. Page 2 fails a write.
+        unsafe {
+            assert_ne!(VirtualProtect(pages.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old), 0);
+            let (first, prefix) = merge_aligned_progress(pages.0, now.as_ptr(), held.as_mut_ptr(), 8192, false);
+            assert!(!first.there);
+            assert_eq!(first.dwords, 1);
+            assert_eq!(first.new, 1);
+            assert_eq!(prefix, 4096);
+            assert_eq!(&held[..4096], &now[..4096]);
+            assert_eq!(held[4096], 0);
+            // A title write over the already-landed dword must stay. The
+            // retry starts exactly at the failed block, not past it.
+            pages.0.add(4092).cast::<u32>().write(0x8877_6655);
+            assert_ne!(VirtualProtect(pages.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old), 0);
+            let (retry, bytes) = merge_aligned_progress(pages.0.add(prefix), now.as_ptr().add(prefix), held.as_mut_ptr().add(prefix), 8192 - prefix, true);
+            assert!(retry.there);
+            assert_eq!(retry.dwords, 1);
+            assert_eq!(retry.new, 1);
+            assert_eq!(bytes, 4096);
+            assert_eq!(held, now);
+            assert_eq!(pages.0.add(4092).cast::<u32>().read(), 0x8877_6655);
+            assert_eq!(pages.0.add(4096).cast::<u32>().read(), 0x0707_0707);
+        }
+    }
+
     /// [`merge`] beside threads that write other dwords of the same memory:
     /// none of their writes is lost or undone.
     #[test]
@@ -889,6 +1141,68 @@ mod tests {
                 b[at] = 8;
                 // SAFETY: as above.
                 assert!(unsafe { differ(a.as_ptr(), b.as_ptr(), len) }, "{len} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn immutable_page_edges_contain_every_difference() {
+        let held = [0u8; 4096];
+        let mut now = held;
+        // SAFETY: two complete, stable arrays.
+        assert_eq!(unsafe { immutable_page_edges(now.as_ptr(), held.as_ptr()) }, None);
+        for i in 0..4096 {
+            now[i] = 1;
+            assert_eq!(unsafe { immutable_page_edges(now.as_ptr(), held.as_ptr()) },
+                Some((i / 128 * 128, (i / 128 + 1) * 128)));
+            now[i] = 0;
+        }
+        now[127] = 1;
+        now[3968] = 2;
+        assert_eq!(unsafe { immutable_page_edges(now.as_ptr(), held.as_ptr()) }, Some((0, 4096)));
+    }
+
+    #[test]
+    fn immutable_page_edges_preserve_fault_and_take() {
+        assert!(on());
+        for protection in [PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE] {
+            for recover in [false, true] {
+                let reference = Pages::new(4096);
+                let candidate = Pages::new(4096);
+                let mut now = [0u8; 4096];
+                now[1025..1050].fill(9);
+                now[2040..2052].fill(7);
+                let (mut held_a, mut held_b) = ([0u8; 4096], [0u8; 4096]);
+                // SAFETY: owned page-aligned allocations, immutable source,
+                // and independent held arrays.
+                unsafe {
+                    let (lo, hi) = immutable_page_edges(now.as_ptr(), held_b.as_ptr()).unwrap();
+                    assert_eq!((lo, hi), (1024, 2176));
+                    let mut old = 0;
+                    for p in [&reference, &candidate] {
+                        assert_ne!(VirtualProtect(p.0.cast(), 4096, protection, &mut old), 0);
+                    }
+                    let a = merge(reference.0, now.as_ptr(), held_a.as_mut_ptr(), 4096, false);
+                    let b = merge(candidate.0.add(lo), now.as_ptr().add(lo), held_b.as_mut_ptr().add(lo), hi - lo, false);
+                    assert_eq!(a, b);
+                    assert_eq!(held_a, held_b);
+                    if recover {
+                        for p in [&reference, &candidate] {
+                            assert_ne!(VirtualProtect(p.0.cast(), 4096, PAGE_READWRITE, &mut old), 0);
+                            // A title write outside the interval must stay.
+                            p.0.cast::<u32>().write(0x1122_3344);
+                        }
+                    }
+                    let a = merge(reference.0, now.as_ptr(), held_a.as_mut_ptr(), 4096, true);
+                    let b = merge(candidate.0.add(lo), now.as_ptr().add(lo), held_b.as_mut_ptr().add(lo), hi - lo, true);
+                    assert_eq!(a, b);
+                    assert_eq!(held_a, held_b);
+                    assert_eq!(held_b, now);
+                    for p in [&reference, &candidate] {
+                        assert_ne!(VirtualProtect(p.0.cast(), 4096, PAGE_READWRITE, &mut old), 0);
+                    }
+                    assert_eq!(std::slice::from_raw_parts(reference.0, 4096), std::slice::from_raw_parts(candidate.0, 4096));
+                }
             }
         }
     }
@@ -1051,5 +1365,197 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn merge_newer_matches_reference_and_recovers_faults() {
+        assert!(on());
+        let page = 4096usize;
+        let title_ref = Pages::new(page);
+        let title_got = Pages::new(page);
+        let card = Pages::new(page);
+        let held_ref = Pages::new(page);
+        let held_got = Pages::new(page);
+
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+
+        for mode in 0..5 {
+            // SAFETY: all buffers are 4096 bytes and 4096-byte aligned.
+            unsafe {
+                let t_ref = std::slice::from_raw_parts_mut(title_ref.0.cast::<u32>(), page / 4);
+                let t_got = std::slice::from_raw_parts_mut(title_got.0.cast::<u32>(), page / 4);
+                let c = std::slice::from_raw_parts_mut(card.0.cast::<u32>(), page / 4);
+                let h_ref = std::slice::from_raw_parts_mut(held_ref.0.cast::<u32>(), page / 4);
+                let h_got = std::slice::from_raw_parts_mut(held_got.0.cast::<u32>(), page / 4);
+                for i in 0..page / 4 {
+                    let base = next();
+                    h_ref[i] = base;
+                    h_got[i] = base;
+                    match mode {
+                        0 => {
+                            // All equal
+                            c[i] = base;
+                            t_ref[i] = base;
+                        }
+                        1 => {
+                            // All card changed, no conflict
+                            c[i] = base ^ 0x00FF_00AA;
+                            t_ref[i] = base;
+                        }
+                        2 => {
+                            // All card changed, all conflict
+                            c[i] = base ^ 0x00FF_00AA;
+                            t_ref[i] = base ^ 0x1100_0000;
+                        }
+                        3 => {
+                            // Sparse random changes + conflicts
+                            let r = next() % 16;
+                            c[i] = if r < 3 { base ^ 0x01 } else { base };
+                            t_ref[i] = if r == 1 || r == 5 { base ^ 0x0100_0000 } else { base };
+                        }
+                        _ => {
+                            // Dense mixed changes + byte-level diffs inside dwords
+                            let r = next() % 4;
+                            c[i] = if r != 0 { base ^ (1 << (next() % 32)) } else { base };
+                            t_ref[i] = if r == 2 { base ^ (1 << (next() % 32)) } else { base };
+                        }
+                    }
+                    t_got[i] = t_ref[i];
+                }
+                // Compute scalar reference
+                let mut ref_blocks = 0u64;
+                let mut ref_dwords = 0u64;
+                let mut ref_kept = 0u64;
+                for blk in 0..page / 32 {
+                    let mut blk_wrote = false;
+                    for d in 0..8 {
+                        let i = blk * 8 + d;
+                        if c[i] != h_ref[i] {
+                            if t_ref[i] == h_ref[i] {
+                                t_ref[i] = c[i];
+                                h_ref[i] = c[i];
+                                ref_dwords += 1;
+                                blk_wrote = true;
+                            } else {
+                                ref_kept += 1;
+                            }
+                        }
+                    }
+                    ref_blocks += u64::from(blk_wrote);
+                }
+                let (got, got_kept) = merge_newer(title_got.0, card.0, held_got.0, page, false);
+                assert!(got.there, "mode {mode}: unexpected fault");
+                assert_eq!(got.new, ref_blocks, "mode {mode}: blocks");
+                assert_eq!(got.dwords, ref_dwords, "mode {mode}: dwords");
+                assert_eq!(got_kept, ref_kept, "mode {mode}: kept");
+                assert_eq!(t_got, t_ref, "mode {mode}: title bytes");
+                assert_eq!(h_got, h_ref, "mode {mode}: held bytes");
+            }
+        }
+
+        // Fault recovery: PAGE_READONLY on title must fail cleanly without crashing.
+        let mut old = 0;
+        // SAFETY: valid 4096-byte page allocations.
+        unsafe {
+            std::ptr::write_bytes(held_got.0, 0x11, page);
+            std::ptr::write_bytes(title_got.0, 0x11, page);
+            std::ptr::write_bytes(card.0, 0x22, page);
+            VirtualProtect(title_got.0.cast(), page, PAGE_READONLY, &mut old);
+            let (got, kept) = merge_newer(title_got.0, card.0, held_got.0, page, false);
+            assert!(!got.there);
+            assert_eq!((got.new, got.dwords, kept), (0, 0, 0));
+            assert_eq!(std::slice::from_raw_parts(held_got.0, page), &vec![0x11u8; page][..]);
+            let (got_take, _) = merge_newer(title_got.0, card.0, held_got.0, page, true);
+            assert!(!got_take.there);
+            assert_eq!(std::slice::from_raw_parts(held_got.0, page), &vec![0x22u8; page][..]);
+            VirtualProtect(title_got.0.cast(), page, PAGE_READWRITE, &mut old);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn merge_newer_bench() {
+        assert!(on());
+        const PAGES: usize = 2048;
+        const BYTES: usize = PAGES * 4096;
+        let title_a = Pages::new(BYTES);
+        let title_b = Pages::new(BYTES);
+        let card = Pages::new(BYTES);
+        let held_a = Pages::new(BYTES);
+        let held_b = Pages::new(BYTES);
+        // SAFETY: valid allocations of BYTES.
+        unsafe {
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng as u32
+            };
+            let ta = std::slice::from_raw_parts_mut(title_a.0.cast::<u32>(), BYTES / 4);
+            let tb = std::slice::from_raw_parts_mut(title_b.0.cast::<u32>(), BYTES / 4);
+            let c = std::slice::from_raw_parts_mut(card.0.cast::<u32>(), BYTES / 4);
+            let ha = std::slice::from_raw_parts_mut(held_a.0.cast::<u32>(), BYTES / 4);
+            let hb = std::slice::from_raw_parts_mut(held_b.0.cast::<u32>(), BYTES / 4);
+            // Realistic mix: 50% equal pages, 40% sparse-diff (4 blocks/page), 10% dense-diff + conflicts.
+            for p in 0..PAGES {
+                for d in 0..1024 {
+                    let i = p * 1024 + d;
+                    let v = next();
+                    ha[i] = v;
+                    hb[i] = v;
+                    ta[i] = v;
+                    tb[i] = v;
+                    c[i] = v;
+                }
+                if p % 10 < 4 {
+                    for b in [0usize, 32, 64, 96] {
+                        let i = p * 1024 + b * 8;
+                        c[i] ^= 0x1234;
+                    }
+                } else if p % 10 == 9 {
+                    for d in (0..1024).step_by(4) {
+                        let i = p * 1024 + d;
+                        c[i] ^= 0x5678;
+                        if d % 16 == 0 {
+                            ta[i] ^= 0xABCD;
+                            tb[i] ^= 0xABCD;
+                        }
+                    }
+                }
+            }
+            // Benchmark old path (differ + copy + vector_sparse + merge) vs fused merge_newer.
+            let mut seen = [0u8; 4096];
+            let mut patched = [0u8; 4096];
+            let t0 = std::time::Instant::now();
+            for p in 0..PAGES {
+                let off = p * 4096;
+                if differ(card.0.add(off), held_a.0.add(off), 4096) {
+                    assert!(copy(seen.as_mut_ptr(), title_a.0.add(off), 4096));
+                    let had = std::slice::from_raw_parts(held_a.0.add(off), 4096);
+                    let cd = std::slice::from_raw_parts(card.0.add(off), 4096);
+                    let kept = crate::land::newer_patch_bench(&seen, had, cd, &mut patched);
+                    let src = if kept == 0 { card.0.add(off) } else { patched.as_ptr() };
+                    let _ = merge(title_a.0.add(off), src, held_a.0.add(off), 4096, true);
+                }
+            }
+            let old_us = t0.elapsed().as_micros();
+
+            let t1 = std::time::Instant::now();
+            for p in 0..PAGES {
+                let off = p * 4096;
+                let _ = merge_newer(title_b.0.add(off), card.0.add(off), held_b.0.add(off), 4096, true);
+            }
+            let new_us = t1.elapsed().as_micros();
+            assert_eq!(ta, tb);
+            assert_eq!(ha, hb);
+            println!("merge_newer_bench ({PAGES} pages): old={old_us} us, fused={new_us} us ({:.2}x faster)", old_us as f64 / new_us.max(1) as f64);
+        }
     }
 }

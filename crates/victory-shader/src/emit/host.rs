@@ -337,6 +337,45 @@ impl Host {
         Ok((root, pso))
     }
 
+    /// For a piece vertex program with packed fetches, make the actual IA
+    /// layout from its original element records, not the expanded signature.
+    pub fn pipeline_piece(
+        &self, source: &Container, vs: &HostShader, ps: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        if !crate::pieces::packed_fetch()
+            || crate::pieces::packed_vertex_elements(source).map_err(|e| e.to_string())?.is_empty()
+        {
+            return self.pipeline(vs, ps);
+        }
+        self.pipeline_piece_topology(source, vs, ps, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, None)
+    }
+
+    fn pipeline_piece_topology(
+        &self, source: &Container, vs: &HostShader, ps: &HostShader,
+        topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE, gs: Option<&[u8]>,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        super::verify_packed_vertex_signature(source, &vs.dxil).map_err(|e| e.to_string())?;
+        let elements = crate::pieces::piece_vertex_layout(source).map_err(|e| e.to_string())?;
+        let names: Vec<CString> = elements.iter().map(|(e, _)| CString::new(e.name).unwrap()).collect();
+        let layout: Vec<_> = elements.iter().zip(&names).map(|((e, fmt), name)| {
+            let format = if e.matches_ia(name.as_bytes(), [*fmt, e.index, e.slot, e.offset], true, 0) {
+                DXGI_FORMAT_R10G10B10A2_UINT
+            } else {
+                DXGI_FORMAT(*fmt as i32)
+            };
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: e.index, Format: format, InputSlot: e.slot,
+                AlignedByteOffset: e.offset,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            }
+        }).collect();
+        let root = self.root_signature(vs, ps)?;
+        let pso = self.pipeline_layout(&root, &vs.dxil, gs, &ps.dxil, &layout, topology)?;
+        Ok((root, pso))
+    }
+
     /// A graphics pipeline with a geometry shader behind the vertex shader.
     pub fn geometry_pipeline(
         &self,
@@ -392,6 +431,13 @@ impl Host {
                 InstanceDataStepRate: 0,
             })
             .collect();
+        self.pipeline_layout(root, vs, gs, ps, &layout, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+    }
+
+    fn pipeline_layout(
+        &self, root: &ID3D12RootSignature, vs: &[u8], gs: Option<&[u8]>, ps: &[u8],
+        layout: &[D3D12_INPUT_ELEMENT_DESC], topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+    ) -> Result<ID3D12PipelineState, String> {
         let outputs = sig(ps, FourCC::OSG1)?;
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the descriptor never releases.
@@ -419,7 +465,7 @@ impl Host {
                 pInputElementDescs: layout.as_ptr(),
                 NumElements: layout.len() as u32,
             },
-            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            PrimitiveTopologyType: topology,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -695,6 +741,15 @@ pub struct Draw<'a> {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+enum RectCommand {
+    Direct,
+    Indexed,
+    Indirect,
+    IndirectIndexed,
+}
+
+#[cfg(test)]
 impl Host {
     /// Draws one triangle into an RGBA32F target and returns its texels.
     pub fn draw(
@@ -702,6 +757,20 @@ impl Host {
         root: &ID3D12RootSignature,
         pso: &ID3D12PipelineState,
         d: &Draw,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_topology(root, pso, d, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 3)
+    }
+
+    fn draw_topology(
+        &self, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, d: &Draw,
+        topology: D3D_PRIMITIVE_TOPOLOGY, vertex_count: u32,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_topology_form(root, pso, d, topology, vertex_count, None)
+    }
+
+    fn draw_topology_form(
+        &self, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, d: &Draw,
+        topology: D3D_PRIMITIVE_TOPOLOGY, vertex_count: u32, form: Option<RectCommand>,
     ) -> Result<Vec<[f32; 4]>, String> {
         let dev = &self.device;
         let (w, h) = d.size;
@@ -917,6 +986,9 @@ impl Host {
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            if topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST {
+                list.ClearRenderTargetView(rtv, &[-1.0; 4], None);
+            }
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 Width: w as f32,
                 Height: h as f32,
@@ -928,7 +1000,7 @@ impl Host {
                 bottom: h as i32,
                 ..Default::default()
             }]);
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.IASetPrimitiveTopology(topology);
             if let Some(vb) = &vb {
                 list.IASetVertexBuffers(
                     0,
@@ -939,12 +1011,62 @@ impl Host {
                     }]),
                 );
             }
-            if d.mesh_groups > 0 {
+            let signature_hold = if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
+                None
+            } else if let Some(form) = form {
+                // Test three vertices after a poison prefix. Indexed uses
+                // nonzero start index and base vertex; indirect also uses
+                // nonzero byte offsets in both the record and count buffer.
+                let upload = |words: &[u32]| -> Result<ID3D12Resource, String> {
+                    let bytes = std::mem::size_of_val(words);
+                    let r = make(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(bytes as u64),
+                        D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
+                    let mut p = std::ptr::null_mut();
+                    r.Map(0, None, Some(&mut p)).map_err(err)?;
+                    std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), p.cast::<u8>(), bytes);
+                    r.Unmap(0, None);
+                    Ok(r)
+                };
+                let indexed = matches!(form, RectCommand::Indexed | RectCommand::IndirectIndexed);
+                if indexed {
+                    let ib = upload(&[u32::MAX, 0, 1, 2])?;
+                    list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: ib.GetGPUVirtualAddress(), SizeInBytes: 16, Format: DXGI_FORMAT_R32_UINT,
+                    }));
+                    keep.push(ib);
+                }
+                match form {
+                    RectCommand::Direct => { list.DrawInstanced(3, 1, 1, 2); None }
+                    RectCommand::Indexed => { list.DrawIndexedInstanced(3, 1, 1, 1, 2); None }
+                    RectCommand::Indirect | RectCommand::IndirectIndexed => {
+                        let words = if indexed { vec![3, 1, 1, 1, 2] } else { vec![3, 1, 1, 2] };
+                        let stride = words.len() as u32 * 4;
+                        let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+                            Type: if indexed { D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED } else { D3D12_INDIRECT_ARGUMENT_TYPE_DRAW },
+                            ..Default::default()
+                        };
+                        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                            ByteStride: stride, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0,
+                        };
+                        let mut signature: Option<ID3D12CommandSignature> = None;
+                        dev.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut signature).map_err(err)?;
+                        let signature = signature.ok_or_else(|| "no command signature".to_string())?;
+                        let mut records = vec![u32::MAX];
+                        records.extend(&words);
+                        records.resize(records.len() + words.len(), 0);
+                        let args = upload(&records)?;
+                        let count = upload(&[0, 1])?;
+                        list.ExecuteIndirect(&signature, 2, &args, 4, Some(&count), 4);
+                        keep.extend([args, count]);
+                        Some(signature)
+                    }
+                }
             } else {
-                list.DrawInstanced(3, 1, 0, 0);
-            }
+                list.DrawInstanced(vertex_count, 1, 0, 0);
+                None
+            };
             list.ResourceBarrier(&[transition(
                 &target,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -1008,8 +1130,214 @@ impl Host {
                 out.extend_from_slice(row);
             }
             readback.Unmap(0, None);
+            drop(signature_hold);
             drop(keep);
             Ok(out)
+        }
+    }
+}
+
+#[cfg(test)]
+fn packed_vertex_fixture(interp: u8) -> (Vec<u8>, HostShader, HostShader) {
+    use super::barycentric_tests::element;
+    use super::bitcode::{Attr, Term};
+    use super::container::signature;
+    use crate::native::{HwStage, NativeProgram, RootParam, RootType, StageIo, Usage, VsFetch, VsOutput, VERTEX_BUFFERS};
+
+    assert!(crate::pieces::packed_fetch(), "set VICTORY_SHADER_PACKED_FETCH=1");
+    // Independent synthetic program: fetch POSITION and one packed attribute
+    // by the guest's vertex index plus base vertex, export both.
+    let words: [u32; 14] = [
+        0x3d << 26 | 2 << 18 | 8 << 6, 125 << 25, // s_load_dwordx4 s[8:11], s[0:1], 0
+        0xbf8c_0000,
+        0x25 << 25 | 2, // v_add_nc_u32 v0, s2, v0
+        0x38 << 26 | 0xe << 18 | 1 << 13, 0x80 << 24 | 2 << 16 | 4 << 8,
+        0x3a << 26 | 50 << 19 | 3 << 16 | 1 << 13 | 16, 0x80 << 24 | 2 << 16 | 8 << 8,
+        0xbf8c_0000,
+        0xf800_020f, 0x0b0a_0908, // exp param0, v8..v11
+        0xf800_08cf, 0x0706_0504, // exp pos0, v4..v7, done
+        0xbf81_0000,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Vs, wave64: false, vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Other(VERTEX_BUFFERS), table_offset_dwords: 0,
+            sgprs: 2, base_register: 0, user_data: 0, slot: u8::MAX,
+        }],
+        used: vec![],
+        io: StageIo::Vs {
+            inputs: vec![],
+            outputs: vec![VsOutput { usage: Usage::Generic, row: 0, param: 0, fp16: false, pack2: false }],
+            fetch: vec![
+                VsFetch { row: 0, slot: 0, offset: 0, bytes: 16, format: 2 },
+                VsFetch { row: 1, slot: 0, offset: 16, bytes: 4, format: 24 },
+            ],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    // Old piece draft: packed row absent from ISG1; recover its name/index
+    // and exact location from the independent synthetic VPP1 layout records.
+    let mut part = vec![0u8; 48 + 2 * 48];
+    part[..4].copy_from_slice(crate::pieces::MAGIC);
+    part[4] = 1;
+    let put = |buf: &mut [u8], at: usize, n: u32| buf[at..at+4].copy_from_slice(&n.to_le_bytes());
+    put(&mut part, 20, 2);
+    put(&mut part, 32, 96);
+    part[48..56].copy_from_slice(b"POSITION");
+    put(&mut part, 48 + 36, 2);
+    part[96..102].copy_from_slice(b"PACKED");
+    put(&mut part, 96 + 32, 3);
+    put(&mut part, 96 + 36, 24);
+    put(&mut part, 96 + 44, 16);
+    let position = element("POSITION", 0, 0);
+    let input = signature(std::slice::from_ref(&position), true);
+    let outputs = signature(&[element("TEXCOORD", 0, 0), element("SV_Position", 3, 1)], false);
+    let bytes = crate::dxbc::build(&[(FourCC::PIECES, &part), (FourCC::ISG1, &input), (FourCC::OSG1, &outputs)]);
+    let source = Container::parse(&bytes).unwrap();
+    let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = crate::structure::structure(&p).unwrap();
+    let io = crate::io::raise(&p, &native).unwrap();
+    let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let mut vs = super::emit(&source, &native, &p, &st, &io, &res).expect("translate packed vertex fetch");
+    super::verify_packed_vertex_signature(&source, &vs.dxil).unwrap();
+
+    let packed = crate::pieces::packed_vertex_elements(&source).unwrap();
+    let e = &packed[0];
+    assert!(e.matches_ia(b"PACKED", [24, 3, 0, 16], true, 0));
+    for words in [[25,3,0,16], [24,2,0,16], [24,3,1,16], [24,3,0,20]] {
+        assert!(!e.matches_ia(b"PACKED", words, true, 0));
+    }
+    assert!(!e.matches_ia(b"OTHER", [24,3,0,16], true, 0));
+    assert!(!e.matches_ia(b"PACKED", [24,3,0,16], false, 0));
+    assert!(!e.matches_ia(b"PACKED", [24,3,0,16], true, 1));
+    let mut wrong = element("PACKED", 0, 1);
+    wrong.index = 3; // float signature instead of the required uint4
+    let wrong_input = signature(&[position, wrong], true);
+    let wrong_bytes = crate::dxbc::build(&[(FourCC::PIECES, &part), (FourCC::ISG1, &wrong_input), (FourCC::OSG1, &outputs)]);
+    let wrong_source = Container::parse(&wrong_bytes).unwrap();
+    assert!(super::emit(&wrong_source, &native, &p, &st, &io, &res).is_err());
+    assert!(super::verify_packed_vertex_signature(&source, &wrong_bytes).is_err());
+
+    // Point rasterization, flat float passthrough to RGBA32F: no interpolation
+    // or normalized render target conversion between VS and readback.
+    let mut s = super::shader::Shader::new(true);
+    let mut varying = element("TEXCOORD", 0, 0);
+    varying.interp = interp;
+    varying.usage = 15;
+    s.inputs.push(varying);
+    let mut target = element("SV_Target", 16, 0);
+    target.usage = 15;
+    s.outputs.push(target);
+    let zero = s.m.i32(0);
+    let undef = s.m.undef(s.t.i32);
+    for col in 0..4 {
+        let col = s.m.i8(col);
+        let v = s.op(s.entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[zero, zero, col, undef]);
+        s.op(s.entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col, v]);
+    }
+    s.m.terminate(s.entry, Term::Ret);
+    let mut ps = stub_ps();
+    ps.dxil = s.finish();
+    let validator_path = super::validator::Validator::default_path().expect("DXIL validator installed");
+    let mut validator = super::validator::Validator::load(Some(&validator_path)).unwrap();
+    validator.validate(&mut vs.dxil).unwrap();
+    validator.validate(&mut ps.dxil).unwrap();
+
+    (bytes, vs, ps)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit D3D12 packed IA differential; set VICTORY_SHADER_PACKED_FETCH=1"]
+fn packed_vertex_ia_exhaustive() {
+    let (bytes, vs, ps) = packed_vertex_fixture(1);
+    let source = Container::parse(&bytes).unwrap();
+    const SIDE: u32 = 64;
+    let mut vertices = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..SIDE*SIDE {
+        let n = i % 1024;
+        let a = i / 1024;
+        let g = (n * 3 + 17) & 1023;
+        let b = (n * 5 + 29) & 1023;
+        let x = (2 * (i % SIDE) + 1) as f32 / SIDE as f32 - 1.0;
+        let y = 1.0 - (2 * (i / SIDE) + 1) as f32 / SIDE as f32;
+        // Draw copies raw vertex bytes, including packed words whose bits
+        // represent NaNs as f32. No floating arithmetic touches that word.
+        vertices.extend([x, y, 0.5, 1.0, f32::from_bits(n | g << 10 | b << 20 | a << 30)]);
+        expected.push([n as f32/1023.0, g as f32/1023.0, b as f32/1023.0, a as f32/3.0].map(f32::to_bits));
+    }
+    assert_ne!(std::env::var("VICTORY_WARP").as_deref(), Ok("1"), "hardware must not silently become WARP");
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let host = Host::new(warp).unwrap_or_else(|e| panic!("{backend}: {e}"));
+        let (root, pso) = host.pipeline_piece_topology(&source, &vs, &ps, D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, None).unwrap();
+        let draw = Draw {
+            roots: vec![(0, Root::Constants(vec![0; vs.user_data_dwords().max(1) as usize])),
+                (1, Root::Constants(vec![0; ps.user_data_dwords().max(1) as usize]))],
+            textures: &[], samplers: &[], vertices: &vertices, stride: 20,
+            size: (SIDE, SIDE), mesh_groups: 0,
+        };
+        let out = host.draw_topology(&root, &pso, &draw, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, SIDE*SIDE).unwrap();
+        assert_eq!(out.len(), expected.len());
+        for (i, (actual, want)) in out.iter().zip(&expected).enumerate() {
+            assert_eq!(actual.map(f32::to_bits), *want, "{backend} vertex {i}");
+        }
+        eprintln!("{backend}: {} packed IA vertices, all {} channel bits exact", out.len(), 4*out.len());
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit hardware and WARP packed VS-output rectangles; set VICTORY_SHADER_PACKED_FETCH=1"]
+fn packed_vertex_rectangles_direct_indexed_and_indirect() {
+    let (bytes, vs, ps) = packed_vertex_fixture(2);
+    let source = Container::parse(&bytes).unwrap();
+    let mut gs = super::rect_list_gs_with(&vs.dxil, Some(&ps.dxil), true).unwrap();
+    let path = super::validator::Validator::default_path().expect("DXIL validator installed");
+    super::validator::Validator::load(Some(&path)).unwrap().validate(&mut gs).unwrap();
+    let vertex = |(x, y): (f32, f32)| {
+        let r = if y < 0.0 { 1023 } else { 0 };
+        let g = if x > 0.0 { 1023 } else { 0 };
+        let a = if y < 0.0 { 3 } else { 0 };
+        [x, y, 0.5, 1.0, f32::from_bits(r | g << 10 | a << 30)]
+    };
+    assert_ne!(std::env::var("VICTORY_WARP").as_deref(), Ok("1"));
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let host = Host::new(warp).unwrap_or_else(|e| panic!("{backend}: {e}"));
+        let (root, pso) = host.pipeline_piece_topology(&source, &vs, &ps,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, Some(&gs)).unwrap();
+        for corners in [
+            [(-1.0, 1.0), (-1.0, -1.0), (1.0, 1.0)],
+            [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)],
+            [(-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)],
+        ] {
+            let mut vertices = vec![0.0; 5]; // skipped poison prefix
+            vertices.extend(corners.map(vertex).concat());
+            let draw = Draw {
+                roots: vec![(0, Root::Constants(vec![0; vs.user_data_dwords().max(1) as usize])),
+                    (1, Root::Constants(vec![0; ps.user_data_dwords().max(1) as usize]))],
+                textures: &[], samplers: &[], vertices: &vertices, stride: 20,
+                size: (8, 8), mesh_groups: 0,
+            };
+            let mut reference = None;
+            for form in [RectCommand::Direct, RectCommand::Indexed, RectCommand::Indirect, RectCommand::IndirectIndexed] {
+                let texels = host.draw_topology_form(&root, &pso, &draw,
+                    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 3, Some(form)).unwrap();
+                assert_eq!(texels.len(), 64);
+                for (i, actual) in texels.iter().enumerate() {
+                    let x = ((i % 8) as f32 + 0.5) / 8.0;
+                    let y = ((i / 8) as f32 + 0.5) / 8.0;
+                    let want = [y, x, 0.0, y];
+                    assert!(actual.iter().zip(want).all(|(a,b)| (a-b).abs() < 1e-4),
+                        "{backend} {form:?} {corners:?} pixel {i}: {actual:?} != {want:?}");
+                }
+                let bits: Vec<_> = texels.iter().map(|p| p.map(f32::to_bits)).collect();
+                if let Some(reference) = &reference {
+                    assert_eq!(&bits, reference, "{backend} {form:?}: command changed the rendered attributes");
+                } else {
+                    reference = Some(bits);
+                }
+            }
         }
     }
 }
@@ -1048,6 +1376,9 @@ pub enum View<'a> {
     Texture3D(u32, u32, u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// An initialized raw (stride 1) or structured buffer UAV. Read back
+    /// every supplied dword, including in-resource canaries.
+    InitializedBufferUav { data: &'a [u32], stride: u32 },
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1418,6 +1749,45 @@ impl Host {
                         )?;
                         uavs.push((b, None, n, rb));
                     }
+                    View::InitializedBufferUav { data, stride } => {
+                        if data.is_empty() || (stride != 1 && (stride < 4 || stride % 4 != 0)) {
+                            return Err("invalid initialized buffer UAV stride or size".into());
+                        }
+                        let n = u32::try_from(data.len()).map_err(|_| "too many UAV dwords")?;
+                        let bytes = u64::from(n) * 4;
+                        let element_bytes = if stride == 1 { 4 } else { stride };
+                        if bytes % u64::from(element_bytes) != 0 {
+                            return Err("initialized buffer UAV has partial element".into());
+                        }
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let up = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &up, 0, bytes);
+                        list.ResourceBarrier(&[transition(&b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        keep.push(up);
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: if stride == 1 { DXGI_FORMAT_R32_TYPELESS } else { DXGI_FORMAT_UNKNOWN },
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    NumElements: (bytes / u64::from(element_bytes)) as u32,
+                                    StructureByteStride: if stride == 1 { 0 } else { stride },
+                                    Flags: if stride == 1 { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE },
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, n, rb));
+                    }
                     View::TextureUav(w, h) => {
                         let t = make(
                             D3D12_HEAP_TYPE_DEFAULT,
@@ -1589,6 +1959,9 @@ impl Host {
                     return Err(format!("device removed: {}", err(e)));
                 }
                 std::thread::yield_now();
+            }
+            if fence.GetCompletedValue() == u64::MAX {
+                return Err("device removed before dispatch readback".into());
             }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {

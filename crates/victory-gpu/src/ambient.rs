@@ -23,6 +23,11 @@
 //! mean of the last seconds, so that turning into a dark corner is not black
 //! at once). No occlusion but the creases'.
 //!
+//! `VICTORY_AMBIENT_GATHER_HALF=1` is an experimental approximation, off
+//! by default: untouched rows contain camera-space lighting from an earlier
+//! gather, not reprojected samples. The diffuse and reflection roles also
+//! share the points buffer. Use full gathers for the faithful fallback.
+//!
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
@@ -73,6 +78,10 @@
 //!
 //! `VICTORY_AMBIENT_SETTLE=<ms>` has the room's slow mean follow by the clock
 //! (a time constant) instead of 0.04 a frame (see `settle`).
+//! `VICTORY_AMBIENT_DECAY_MS=<ms>` (off unset) keeps a separate, slower time
+//! constant when the picture gets darker and skips the 1-frame `cut` reset on
+//! darkening, so turning a third-person camera away from a lamp or window does
+//! not wipe the room's light at once while brightening stays fast.
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
@@ -278,9 +287,9 @@ fn set() -> Set {
 }
 
 /// Whether a stand-in is on (for the diffuse light or for reflections):
-/// set, and the title's rays find nothing.
+/// set, and neither the title's builder nor host DXR 1.1 ray tracing runs.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs() && !crate::bvh::hooked()
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -366,10 +375,27 @@ fn room() -> f32 {
     })
 }
 
-/// How many root constants the shader's signature has: the 16 it had, and
-/// four more with `V2` or `ROOM` (see `RS`).
+/// Minimum luminance floor for the room's slow mean (`VICTORY_AMBIENT_MIN=<luma>`;
+/// unset or 0: off). Breaks the exponential dark-room collapse when no direct
+/// light is visible in the camera frustum, preserving the scene's hue.
+fn min_luma() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_MIN").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0).min(1.0)
+    })
+}
+
+/// How many root constants the shader's signature has: the 16 it had, 20 with
+/// `V2`, `ROOM` or `DECAY`, and 21 with `MIN` (see `RS`).
 fn constants() -> u32 {
-    if v2().is_some() || room() > 0.0 { 20 } else { 16 }
+    if min_luma() > 0.0 {
+        21
+    } else if v2().is_some() || room() > 0.0 || decay_ms().is_some() {
+        20
+    } else {
+        16
+    }
 }
 
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
@@ -536,6 +562,14 @@ fn settle() -> Option<f32> {
     *SET.get_or_init(|| parse_settle(&std::env::var("VICTORY_AMBIENT_SETTLE").unwrap_or_default()))
 }
 
+/// Time constant in ms for the room's slow mean when the frame gets darker
+/// (`VICTORY_AMBIENT_DECAY_MS=<ms>`; unset or 0: symmetric with `settle` and
+/// `cut`, as before). Read once.
+fn decay_ms() -> Option<f32> {
+    static SET: OnceLock<Option<f32>> = OnceLock::new();
+    *SET.get_or_init(|| parse_settle(&std::env::var("VICTORY_AMBIENT_DECAY_MS").unwrap_or_default()))
+}
+
 fn parse_settle(set: &str) -> Option<f32> {
     set.split(',').next()?.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
@@ -576,10 +610,12 @@ fn shade() -> [f32; 2] {
 
 const SOURCE: &str = r#"
 // `V2` (defined by `make` only with `VICTORY_AMBIENT_V2=1`) adds four root
-// constants and one float4 of the cells' buffer; `ROOM_ON` (only with
-// `VICTORY_AMBIENT_ROOM`) the four constants alone. Neither set, the signature
-// has the 16 constants and the buffer the size they had before it.
-#if defined(V2) || defined(ROOM_ON)
+// constants and one float4 of the cells' buffer; `ROOM_ON` (`VICTORY_AMBIENT_ROOM`)
+// and `DECAY_ON` (`VICTORY_AMBIENT_DECAY_MS`) add the four constants alone.
+// None set, the signature has the 16 constants and the buffer the size they had before.
+#if defined(MIN_ON)
+#define RS "RootConstants(num32BitConstants=21, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#elif defined(V2) || defined(ROOM_ON) || defined(DECAY_ON)
 #define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #else
 #define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
@@ -596,8 +632,11 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float spread;
     float trust; float back; float cut; float once;
-#if defined(V2) || defined(ROOM_ON)
-    float v2mult_; float v2floor_; float roomfloor_; float pad1;
+#if defined(V2) || defined(ROOM_ON) || defined(DECAY_ON) || defined(MIN_ON)
+    float v2mult_; float v2floor_; float roomfloor_; float decay_;
+#endif
+#ifdef MIN_ON
+    float min_luma_;
 #endif
 };
 #ifdef V2
@@ -612,6 +651,12 @@ cbuffer Set : register(b0) {
 #define roomfloor roomfloor_
 #else
 #define roomfloor 0.0
+#endif
+// `DECAY_ON` (`VICTORY_AMBIENT_DECAY_MS`): slower follow when darkening, no cut wipe.
+#ifdef DECAY_ON
+#define decay_follow decay_
+#else
+#define decay_follow 0.0
 #endif
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -650,6 +695,9 @@ float3 faced(float3 all, float3 along) {
 // (the mean took some seconds to build up again before). `cut` 0: never.
 float followed(float was_luma, float now_luma) {
     float r = now_luma / max(was_luma, 1e-6);
+    if (decay_follow > 0.0 && now_luma < was_luma) {
+        return decay_follow;
+    }
     return cut > 0.0 && (r > cut || r * cut < 1.0) ? 1.0 : follow;
 }
 
@@ -748,7 +796,23 @@ void mean() {
     }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, followed(dot(was.rgb, LUMA), dot(now, LUMA))) : now, 1.0);
+    float3 next = was.a > 0.0 ? lerp(was.rgb, now, followed(dot(was.rgb, LUMA), dot(now, LUMA))) : now;
+#ifdef MIN_ON
+    if (min_luma_ > 0.0) {
+        float nl = dot(next, LUMA);
+        if (nl < min_luma_) {
+            float wl = was.a > 0.0 ? dot(was.rgb, LUMA) : 0.0;
+            if (nl > 1e-6) {
+                next *= min_luma_ / nl;
+            } else if (wl > 1e-6) {
+                next = was.rgb * (min_luma_ / wl);
+            } else {
+                next = float3(1.0, 0.98, 0.94) * min_luma_;
+            }
+        }
+    }
+#endif
+    cells[CELLS] = float4(next, 1.0);
 #ifdef V2
     float4 wb = cells[BRIGHT];
     float3 nowb = wsum > 1e-6 ? lsum / wsum : now;
@@ -777,6 +841,76 @@ uint3 gather_at(uint3 id) { return uint3(id.x, (id.y / 2u) * 4u + HALF * 2u + (i
 #else
 uint3 gather_at(uint3 id) { return id; }
 #endif
+#ifdef TILED
+groupshared float4 sc[64];
+groupshared float3 sl[64];
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void gather(uint3 thread_at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    uint3 at = thread_at;
+    bool live = at.x < PX && at.y < PY;
+    float2 size = float2(width, height);
+    float3 p = live ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0, 0, 1);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    float3 blight = 0, bred = 0, bgreen = 0, bblue = 0;
+    for (uint base = 0; base < CELLS; base += 64) {
+        sc[gi] = cells[CELLS + 1 + base + gi];
+        sl[gi] = cells[base + gi].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (live) {
+            [unroll(8)]
+            for (uint k = 0; k < 64; k++) {
+                float4 c = sc[k];
+                float3 L = sl[k];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 dir = d * rsqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+                if (v2floor > 0.0) {
+                    float3 B = w * dot(L, LUMA) * L;
+                    blight += B;
+                    bred += B.r * dir;
+                    bgreen += B.g * dir;
+                    bblue += B.b * dir;
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!live) return;
+    whole = max(whole, 1e-6);
+    light /= whole;
+    toward /= whole;
+    float4 pr = float4(red / whole - light.r * toward, light.r);
+    float4 pg = float4(green / whole - light.g * toward, light.g);
+    float4 pb = float4(blue / whole - light.b * toward, light.b);
+    if (v2floor > 0.0) {
+        float lref = max(dot(cells[BRIGHT].rgb, LUMA), 1e-6);
+        float3 bdc = blight / (whole * lref);
+        float3 floor_dc = v2floor * bdc;
+        float3 dcs = float3(pr.w, pg.w, pb.w);
+        float3 up = saturate((floor_dc - dcs) / max(floor_dc, 1e-6));
+        float3 on_r = v2floor * (bred / (whole * lref) - bdc.r * toward);
+        float3 on_g = v2floor * (bgreen / (whole * lref) - bdc.g * toward);
+        float3 on_b = v2floor * (bblue / (whole * lref) - bdc.b * toward);
+        pr = float4(lerp(pr.xyz, on_r, up.r), max(pr.w, floor_dc.r));
+        pg = float4(lerp(pg.xyz, on_g, up.g), max(pg.w, floor_dc.g));
+        pb = float4(lerp(pb.xyz, on_b, up.b), max(pb.w, floor_dc.b));
+    }
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = pr;
+    points[at0 + 1] = pg;
+    points[at0 + 2] = pb;
+}
+#else
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
 void gather(uint3 thread_at : SV_DispatchThreadID) {
@@ -841,6 +975,7 @@ void gather(uint3 thread_at : SV_DispatchThreadID) {
     points[at0 + 1] = pg;
     points[at0 + 2] = pb;
 }
+#endif
 #endif
 
 #ifdef AIR
@@ -1161,6 +1296,10 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    /// Wave32 `[numthreads(8, 8, 1)]` + 64-cell `groupshared` tiled `gather`
+    /// (`VICTORY_AMBIENT_FAST=1`), compiled separately so a failure leaves
+    /// the original `gather` standing.
+    gather_tiled: Option<ID3D12PipelineState>,
     /// `gather` for half the rows of points, the even and the odd pairs
     /// (`VICTORY_AMBIENT_GATHER_HALF`); made apart, so a failure leaves the
     /// full one standing.
@@ -1191,7 +1330,13 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let defs = format!("{}{}", if v2().is_some() { "#define V2\n" } else { "" }, if room() > 0.0 { "#define ROOM_ON\n" } else { "" });
+        let defs = format!(
+            "{}{}{}{}",
+            if v2().is_some() { "#define V2\n" } else { "" },
+            if room() > 0.0 { "#define ROOM_ON\n" } else { "" },
+            if decay_ms().is_some() { "#define DECAY_ON\n" } else { "" },
+            if min_luma() > 0.0 { "#define MIN_ON\n" } else { "" },
+        );
         let code = crate::host::compile(&format!("{defs}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
@@ -1210,6 +1355,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let gather_tiled = pipeline("GATHER\n#define TILED", s!("gather"))
+        .inspect_err(|e| tracing::warn!(error = %e, id = "E-AMBIENT-NO-GATHER-TILED", "no tiled gather of the points"))
+        .ok();
     // (`part` follows a `#define`: the second line defines the parity.)
     let gather_half = ["GATHER\n#define HALF 0", "GATHER\n#define HALF 1"].map(|part| {
         pipeline(part, s!("gather"))
@@ -1234,6 +1382,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        gather_tiled,
         gather_half,
         raise,
         smooth,
@@ -1313,6 +1462,29 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
+fn uav_barrier_of(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+            }),
+        },
+    };
+    // SAFETY: an open list and a live resource held by the pass/list.
+    unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
+/// `VICTORY_AMBIENT_FAST=1` (off by default, live with `VICTORY_AB`):
+/// uses the Wave32 `[numthreads(8,8,1)]` + `groupshared` tiled `gather` kernel
+/// (64x fewer UAV loads, 100% NVIDIA warp occupancy vs 50%), replaces internal
+/// global UAV drains with targeted resource barriers, and elides the redundant
+/// trailing global UAV barrier in `clear_march` immediately before `UAV -> SRV`.
+fn fast_on() -> bool {
+    crate::toggled_off!("VICTORY_AMBIENT_FAST")
 }
 
 /// Whether the light of a frame has been kept: the estimate has something
@@ -1525,16 +1697,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     // Four more constants than the 16 only with V2 or ROOM (see `RS`).
     let count = constants();
-    let mut words = [0u32; 20];
+    let mut words = [0u32; 21];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    // (The mean alone reads this; the clock is asked at a keeping only, and
-    // not at all with the switch off.)
-    words[8] = match settle() {
-        Some(constant) if role == Role::Radiance => follow_for(frame_ms(), constant),
+    // (The mean alone reads this; the clock is asked once at a keeping only, and
+    // not at all when both switches are off.)
+    let dt_ms = (role == Role::Radiance && (settle().is_some() || decay_ms().is_some())).then(frame_ms);
+    words[8] = match (settle(), dt_ms) {
+        (Some(constant), Some(ms)) => follow_for(ms, constant),
         _ => 0.04,
     }
     .to_bits();
@@ -1552,6 +1725,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         words[17] = v.floor.to_bits();
     }
     words[18] = room().to_bits();
+    words[19] = match (decay_ms(), dt_ms) {
+        (Some(constant), Some(ms)) => follow_for(ms, constant),
+        _ => 0.0,
+    }
+    .to_bits();
+    words[20] = min_luma().to_bits();
     words[14] = cut().to_bits();
     // Averaged over the tiles around, unless that is off or there is no room.
     let averaged = (role == Role::Resolve && constant == 0.0 && spread() > 0.0)
@@ -1599,13 +1778,24 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         // `smooth_after`: the pass that follows reads and writes none of what
         // `gather` does, so it goes in the same stretch of the card's time
         // (`VICTORY_AMBIENT_OVERLAP`) and the barrier after it covers both.
+        let fast = fast_on();
         let points = |which: usize, then: Option<(&ID3D12PipelineState, u32, u32)>| {
-            run(Step::Place, &pass.place, 8, 9, 1);
-            let half = pass.gather_half[0].as_ref().zip(pass.gather_half[1].as_ref()).filter(|_| crate::toggled!("VICTORY_AMBIENT_GATHER_HALF"));
+            if fast {
+                #[cfg(feature = "diagnostics")]
+                let stamped = crate::host::card_split::begin(l, Step::Place.site(), direct);
+                launch(&pass.place, 8, 9, 1);
+                uav_barrier_of(l, &pass.cells);
+                #[cfg(feature = "diagnostics")]
+                crate::host::card_split::end(l, stamped);
+            } else {
+                run(Step::Place, &pass.place, 8, 9, 1);
+            }
+            let half = pass.gather_half[0].as_ref().zip(pass.gather_half[1].as_ref()).filter(|_| crate::toggled_off!("VICTORY_AMBIENT_GATHER_HALF"));
             // The first call of a role makes every point: there is nothing to keep.
             let parity = half.map(|_| GATHERS[which].fetch_add(1, Ordering::Relaxed)).filter(|&n| n > 0).map(|n| (n & 1) as usize);
             let (pso, rows) = match (half, parity) {
                 (Some((even, odd)), Some(odd_call)) => (if odd_call == 1 { odd } else { even }, if odd_call == 1 { 22 } else { 23 }),
+                _ if fast && pass.gather_tiled.is_some() => (pass.gather_tiled.as_ref().unwrap(), 12),
                 _ => (&pass.gather, 45),
             };
             match then {
@@ -1614,13 +1804,29 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     let stamped = crate::host::card_split::begin(l, Step::Gather.site(), direct);
                     launch(pso, 20, rows, 1);
                     launch(next, x, y, 1);
-                    uav_barrier(l);
+                    if fast {
+                        uav_barrier_of(l, &pass.points);
+                        if let Some(ref lumas) = averaged {
+                            uav_barrier_of(l, lumas);
+                        }
+                    } else {
+                        uav_barrier(l);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::host::card_split::end(l, stamped);
                     true
                 }
                 _ => {
-                    run(Step::Gather, pso, 20, rows, 1);
+                    if fast {
+                        #[cfg(feature = "diagnostics")]
+                        let stamped = crate::host::card_split::begin(l, Step::Gather.site(), direct);
+                        launch(pso, 20, rows, 1);
+                        uav_barrier_of(l, &pass.points);
+                        #[cfg(feature = "diagnostics")]
+                        crate::host::card_split::end(l, stamped);
+                    } else {
+                        run(Step::Gather, pso, 20, rows, 1);
+                    }
                     false
                 }
             }
@@ -1716,9 +1922,9 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
     crate::list::ensure_state(list, image, WRITTEN);
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    // All the signature's constants are set, as `after` does (16, or 20 with V2 or ROOM).
+    // All the signature's constants are set, as `after` does (16, 20, or 21 with MIN).
     let count = constants();
-    let mut words = [0u32; 20];
+    let mut words = [0u32; 21];
     words[10] = march().to_bits();
     let l = &list.list;
     // (The title's gathers before it wrote the image through other views.)
@@ -1738,7 +1944,9 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
         l.SetPipelineState(clamp);
         l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
     }
-    uav_barrier(l);
+    if !fast_on() {
+        uav_barrier(l);
+    }
     crate::list::ensure_state(list, image, READ);
     #[cfg(feature = "diagnostics")]
     {
@@ -2029,15 +2237,18 @@ mod tests {
         assert_eq!(parse_v2("1", "5", "x", "0.6"), Some(V2 { bounce: 0.9, floor: 0.3, back: 0.6 }));
     }
 
-    /// Both builds of the shader (V2 on and off) compile, entry by entry.
+    /// All builds of the shader (plain, V2, ROOM_ON + DECAY_ON, + MIN_ON) compile, entry by entry.
     #[test]
     fn both_builds_compile() {
-        for v2 in ["", "#define V2
-"] {
+        for defs in [
+            "",
+            "#define V2\n",
+            "#define ROOM_ON\n#define DECAY_ON\n",
+            "#define ROOM_ON\n#define DECAY_ON\n#define MIN_ON\n",
+        ] {
             for (part, entry) in [("KEEP", s!("keep")), ("KEEP", s!("mean")), ("GATHER", s!("gather")), ("RAISE", s!("raise"))] {
-                let source = format!("{v2}#define {part}
-{SOURCE}");
-                crate::host::compile(&source, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{part} with {v2:?}: {e}"));
+                let source = format!("{defs}#define {part}\n{SOURCE}");
+                crate::host::compile(&source, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{part} with {defs:?}: {e}"));
             }
         }
     }

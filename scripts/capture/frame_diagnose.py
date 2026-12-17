@@ -40,6 +40,20 @@ GPU_MEMORY = re.compile(
     r"video memory as the system counts it, .*?: the card's own: budget (\d+) MB, in use (\d+) MB,"
     r".*?; the PC's shared with the card: budget (\d+) MB, in use (\d+) MB,"
 )
+HOST_MEMORY = re.compile(
+    r"^memory: (\d+) MB private \((\d+) MB of it in memory; the PC has "
+    r"(\d+) MB free and (\d+) MB left to commit\)"
+)
+# The last three counters are cumulative allocation traffic, not live bytes.
+HOST_MEMORY_OPTIONAL = {
+    "host_copy_span_mib": r"host copies of title memory: \d+ alive (\d+) MB",
+    "snapshot_reserved_mib": r"snapshot buffers kept: \d+ reserving (\d+) MB",
+    "texture_staging_live_mib": r"staging of textures: \d+ alive (\d+) MB",
+    "host_texture_live_mib": r"host textures: \d+ alive (\d+) MB",
+    "upload_created_total_mib": r"made so far: \d+ upload buffers (\d+) MB",
+    "shared_created_total_mib": r"\d+ shared buffers (\d+) MB",
+    "card_created_total_mib": r"\d+ card buffers (\d+) MB",
+}
 QPC = re.compile(r"^frame ends, qpc hz=(\d+):\s*(.*)$")
 QPC_UTC_ANCHOR = re.compile(
     r"^frame qpc utc anchor:\s+unix_ns=(\d+)\s+qpc_lo=(\d+)\s+qpc_hi=(\d+)\s+hz=(\d+)$"
@@ -50,9 +64,14 @@ THRESHOLDS = (16.667, 40.0, 50.0, 100.0)
 FRAME_COLUMNS = (
     "frame_index", "frame_ms", "block_id", "source_log_line",
     "block_log_at_utc", "previous_block_log_at_utc", "frame_at_utc",
-    "qpc_end_tick", "qpc_frequency_hz", "qpc_delta_from_previous_in_block_ms",
+    "qpc_end_tick", "qpc_frequency_hz", "qpc_delta_from_previous_in_block_ms", "qpc_interval_ms",
     "frame_at_utc_estimate", "utc_estimate_uncertainty_ms",
     "source_frame_ordinal_in_batch", "selection_method", "window_bracket_edge_ambiguous",
+)
+GAMEPLAY_COLUMNS = (
+    "frame_index", "frame_ms", "qpc_start_tick", "qpc_end_tick", "qpc_frequency_hz",
+    "frame_at_utc_estimate", "utc_estimate_uncertainty_ms", "selection_method",
+    "window_bracket_edge_ambiguous", "coverage_complete",
 )
 BLOCK_COLUMNS = (
     "block_id", "source_log_line", "previous_block_log_at_utc", "block_log_at_utc",
@@ -133,6 +152,44 @@ def sampled_gpu_memory(messages):
     }
 
 
+def sampled_host_memory(messages):
+    """Summarize the existing copystat samples, preserving missing and cumulative fields."""
+    fields = ("process_commit_mib", "process_working_set_mib",
+              "physical_available_mib", "commit_headroom_mib")
+    samples = []
+    for message in messages:
+        match = HOST_MEMORY.search(message)
+        if not match:
+            continue
+        row = dict(zip(fields, map(int, match.groups())))
+        for key, pattern in HOST_MEMORY_OPTIONAL.items():
+            hit = re.search(pattern, message)
+            row[key] = int(hit.group(1)) if hit else None
+        # New logs carry independent OS success flags. In older logs an
+        # all-zero pair is ambiguous; a single zero beside a nonzero is valid.
+        for (first, second), flag in ((fields[:2], "process_memory_ok"),
+                                      (fields[2:], "system_memory_ok")):
+            validity = re.search(rf"\b{flag}=([01])\b", message)
+            if (validity and validity.group(1) == "0") or (
+                validity is None and row[first] == row[second] == 0
+            ):
+                row[first] = row[second] = None
+        samples.append(row)
+    if not samples:
+        return None
+    result = {"sample_count": len(samples), "coverage": {}}
+    for key in (*fields, *HOST_MEMORY_OPTIONAL):
+        values = [row[key] for row in samples if row[key] is not None]
+        result["coverage"][key] = len(values)
+        if key.endswith("created_total_mib"):
+            result[key] = values[-1] if values else None
+        elif key in fields[2:]:
+            result[key.replace("_mib", "_min_sampled_mib")] = min(values, default=None)
+        else:
+            result[key.replace("_mib", "_peak_sampled_mib")] = max(values, default=None)
+    return result
+
+
 def ranked(values: list[float], quantile: float) -> float | None:
     """Match capture/report.py: sorted sample at floor(q * n), zero-indexed."""
     if not values:
@@ -142,19 +199,36 @@ def ranked(values: list[float], quantile: float) -> float | None:
 
 
 def stats(values: list[float]) -> dict[str, Any]:
+    # All ranks use the same ordered sample. Keep the original input order
+    # and the existing floor(q*n) convention; do not sort it four times.
+    order = sorted(values)
+    def rank(q: float) -> float | None:
+        return order[min(len(order) - 1, int(q * len(order)))] if order else None
     return {
         "count": len(values),
         "interval_throughput_fps": 1000 * len(values) / math.fsum(values) if values else None,
-        "p50_ms": ranked(values, .5),
-        "p95_ms": ranked(values, .95),
-        "p99_ms": ranked(values, .99),
-        "p99_9_ms": ranked(values, .999),
+        "p50_ms": rank(.5),
+        "p95_ms": rank(.95),
+        "p99_ms": rank(.99),
+        "p99_9_ms": rank(.999),
         "max_ms": max(values) if values else None,
         "over_16_667_ms": sum(v > THRESHOLDS[0] for v in values),
         "over_40_ms": sum(v > THRESHOLDS[1] for v in values),
         "over_50_ms": sum(v > THRESHOLDS[2] for v in values),
         "over_100_ms": sum(v > THRESHOLDS[3] for v in values),
     }
+
+
+def exact_qpc_interval(tick: int, previous: int | None, hz: int, rounded_ms: float) -> float | None:
+    """An observed adjacent QPC delta, never infer an interval from a rounded log.
+
+    The independent microsecond clock is printed to 0.1 ms; tolerate 0.1 ms
+    for rounding and the two successive clock reads, otherwise reject the join.
+    """
+    if previous is None or tick <= previous or hz <= 0:
+        return None
+    duration = (tick - previous) * 1000 / hz
+    return duration if abs(duration - rounded_ms) <= 0.1 else None
 
 
 def optional_integer(message: str, pattern: str) -> int | None:
@@ -236,7 +310,8 @@ def read_metadata(directory: Path, issues: list[str]) -> dict[str, Any]:
 
 
 def read_log(directory: Path, window: list[int] | None, issues: list[str]) -> tuple[
-    list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[tuple[float, float]], dict[str, Any] | None
+    list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[tuple[float, float]],
+    dict[str, Any] | None, dict[str, Any] | None
 ]:
     path = directory / "game.log"
     if not path.is_file():
@@ -246,6 +321,7 @@ def read_log(directory: Path, window: list[int] | None, issues: list[str]) -> tu
     perf_runs: list[dict[str, Any]] = []
     gpu_timing: list[tuple[float, float]] = []
     memory_messages: list[str] = []
+    host_memory_messages: list[str] = []
     previous_block: float | None = None
     pending_qpc: dict[str, Any] | None = None
     pending_anchor: dict[str, Any] | None = None
@@ -347,6 +423,8 @@ def read_log(directory: Path, window: list[int] | None, issues: list[str]) -> tu
         if selected:
             if "video memory as the system counts it," in message:
                 memory_messages.append(message)
+            if message.startswith("memory: "):
+                host_memory_messages.append(message)
             if hit.group("level") in {"WARN", "ERROR"}:
                 found = re.search(r'\bid="([^"]+)"', message)
                 warning_id = found.group(1) if found else "unlabeled_" + hit.group("level").lower()
@@ -358,7 +436,8 @@ def read_log(directory: Path, window: list[int] | None, issues: list[str]) -> tu
                 gpu_timing.append((at, float(timing.group(1))))
     if not blocks:
         raise ValueError("No usable 'frame times, ms:' batches in game.log; check VICTORY_FRAME_TIMES=1.")
-    return blocks, warnings, perf_runs, gpu_timing, sampled_gpu_memory(memory_messages)
+    return (blocks, warnings, perf_runs, gpu_timing, sampled_gpu_memory(memory_messages),
+            sampled_host_memory(host_memory_messages))
 
 
 def read_paging(directory: Path, issues: list[str]) -> list[dict[str, Any]]:
@@ -564,17 +643,114 @@ def gpu_dmon(directory: Path, issues: list[str]) -> dict[str, Any] | None:
     }
 
 
+def gameplay_qpc(directory: Path, blocks: list[dict[str, Any]], window: list[int] | None,
+                 rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Entire verified world interval, independent of the settled window.
+
+    Include the interval crossing world entry (conservative), and all complete
+    batches before inspection. Never substitute rounded durations for QPC.
+    Historical captures lack explicit boundaries and cannot qualify.
+    """
+    reasons = []
+    try:
+        start, required_end, cutoff = (
+            int((directory / name).read_text(encoding="utf-8-sig").strip())
+            for name in ("gameplay-start-ns", "gameplay-required-end-ns", "gameplay-before-inspection-ns")
+        )
+        explicit = True
+    except (OSError, ValueError):
+        explicit = False
+        reasons.append("explicit verified world/inspection boundaries missing")
+        try:
+            start = int((directory / "camera-start-unix").read_text().strip()) * 10**9
+            required_end = cutoff = window[1] * 10**9 if window else 0
+        except (OSError, ValueError):
+            return {"complete": False, "issues": reasons, **stats([])}
+    if not window or not 0 < start <= window[0] * 10**9 < window[1] * 10**9 <= required_end <= cutoff:
+        return {"complete": False, "issues": reasons + ["invalid gameplay boundaries"], **stats([])}
+    records = []
+    unanchored = []
+    preceding = None
+    ordinal = 0
+    for block in blocks:
+        ticks, hz, anchor = block.get("qpc_ticks"), block.get("qpc_hz"), block.get("qpc_utc_anchor")
+        if not ticks or not hz or len(ticks) != len(block["frames"]):
+            ordinal += len(block["frames"])
+            unanchored.append((ordinal, block.get("log_at")))
+            preceding = None
+            continue
+        if not anchor:
+            unanchored.append((ordinal + len(ticks), block.get("log_at")))
+        for tick, duration in zip(ticks, block["frames"]):
+            ordinal += 1
+            previous = preceding
+            preceding = (hz, tick)
+            if not anchor:
+                continue
+            ns = qpc_epoch_ns(tick, anchor)
+            uncertainty = (anchor["qpc_hi"] - anchor["qpc_lo"]) * 10**9 // (2 * hz)
+            interval = exact_qpc_interval(tick, previous[1] if previous and previous[0] == hz else None, hz, duration)
+            records.append((ordinal, ns, uncertainty, interval, hz, tick,
+                            previous[1] if interval is not None and previous else None))
+    # Retain the crossing interval at entry. Avoid inspection frames even
+    # when the estimated UTC bracket touches the inspection boundary.
+    chosen = [r for r in records if r[1] + r[2] >= start and r[1] + r[2] <= cutoff]
+    if not chosen:
+        return {"complete": False, "issues": reasons + ["no anchored gameplay intervals"], **stats([])}
+    first, last = chosen[0], chosen[-1]
+    before = next((r for r in reversed(records) if r[0] < first[0]), None)
+    if not before or before[1] + before[2] >= start or before[0] + 1 != first[0]:
+        reasons.append("world entry is not bracketed by consecutive anchored frames")
+    if last[1] - last[2] < required_end:
+        reasons.append("final QPC batch does not cover required gameplay end")
+    if any(r[3] is None for r in chosen) or len(chosen) != last[0] - first[0] + 1:
+        reasons.append("missing or invalid adjacent QPC intervals inside gameplay")
+    if any(o > last[0] and (at is None or at * 10**9 <= cutoff) for o, at in unanchored):
+        reasons.append("unanchored trailing gameplay batch before inspection")
+    # Cross-batch UTC projection must agree with monotonic QPC. A clock jump
+    # must not move an interval outside the gameplay selection unnoticed.
+    for a, b in zip(([before] if before else []) + chosen, chosen if before else chosen[1:]):
+        if a[4] != b[4] or b[5] <= a[5] or abs((b[1] - a[1]) - (b[5] - a[5]) * 10**9 / b[4]) > 5_000_000:
+            reasons.append("QPC/UTC discontinuity in gameplay")
+            break
+    values = [r[3] for r in chosen if r[3] is not None]
+    if len(values) < 100:
+        reasons.append("insufficient gameplay intervals")
+    complete = explicit and not reasons
+    if rows is not None:
+        for ordinal, ns, uncertainty, interval, hz, tick, previous_tick in chosen:
+            rows.append({
+                "frame_index": ordinal, "frame_ms": interval,
+                "qpc_start_tick": previous_tick, "qpc_end_tick": tick,
+                "qpc_frequency_hz": hz, "frame_at_utc_estimate": utc_text_ns(ns),
+                "utc_estimate_uncertainty_ms": uncertainty / 1e6,
+                "selection_method": "qpc_utc_estimate",
+                "window_bracket_edge_ambiguous": ns - uncertainty < start <= ns + uncertainty,
+                "coverage_complete": complete,
+            })
+    return {
+        **stats(values), "complete": complete,
+        "issues": reasons, "explicit_boundaries": explicit,
+        "start_unix_ns": start, "required_end_unix_ns": required_end,
+        "inspection_boundary_unix_ns": cutoff, "last_qpc_end_unix_ns": last[1],
+        "unobserved_tail_to_inspection_ms": max(0, cutoff - last[1]) / 10**6,
+        "required_end_gap_ms": max(0, required_end - last[1]) / 10**6,
+        "scope": "verified world entry through last anchored frame before inspection; includes crossing entry interval",
+    }
+
+
 def analyze(directory: Path, paging_utc_offset: int | None = None, date_order: str = "auto") -> dict[str, Any]:
     """Pure read-only analysis. The returned dictionary can be rendered or tested."""
     issues: list[str] = []
     metadata = read_metadata(directory, issues)
     window = metadata["window_epoch"]
-    blocks, warnings, runs, gpu_times, memory_samples = read_log(directory, window, issues)
+    blocks, warnings, runs, gpu_times, memory_samples, host_memory_samples = read_log(directory, window, issues)
     paging = read_paging(directory, issues)
     alignment = align_paging(paging, window, paging_utc_offset, date_order, issues)
     frames: list[dict[str, Any]] = []
     block_rows: list[dict[str, Any]] = []
     last_qpc: tuple[int, int] | None = None
+    previous_batch_qpc: tuple[int, int] | None = None
     frame_selection_counts = {
         "qpc_utc_estimate": 0,
         "batch_emission_fallback": 0,
@@ -590,6 +766,8 @@ def analyze(directory: Path, paging_utc_offset: int | None = None, date_order: s
         if ticks and last_qpc is not None and last_qpc[0] == hz and ticks[0] <= last_qpc[1]:
             issues.append(f"QPC not increasing across blocks at game.log:{block['source_log_line']}; omitted.")
             hz, ticks = None, None
+        preceding = previous_batch_qpc
+        previous_batch_qpc = (hz, ticks[-1]) if ticks else None
         if ticks:
             last_qpc = (hz, ticks[-1])
         anchor = block.get("qpc_utc_anchor") if ticks else None
@@ -694,6 +872,11 @@ def analyze(directory: Path, paging_utc_offset: int | None = None, date_order: s
                     1000 * (ticks[index] - ticks[index - 1]) / hz
                     if ticks and index > 0 else None
                 ),
+                "qpc_interval_ms": exact_qpc_interval(
+                    ticks[index], ticks[index - 1] if index else (
+                        preceding[1] if preceding and preceding[0] == hz else None
+                    ), hz, interval
+                ) if ticks else None,
                 "frame_at_utc_estimate": (
                     utc_text_ns(projected_ns) if projected_ns is not None else ""
                 ),
@@ -708,12 +891,14 @@ def analyze(directory: Path, paging_utc_offset: int | None = None, date_order: s
             "check window timestamps and VICTORY_FRAME_TIMES=1."
         )
     values = [r["frame_ms"] for r in frames]
+    exact_intervals = [r["qpc_interval_ms"] for r in frames if r["qpc_interval_ms"] is not None]
     aligned_window_rows = [
         r for r in paging
         if r["at_utc_epoch"] is not None
         and (window is None or window[0] <= r["at_utc_epoch"] < window[1])
     ]
     system_rows = aligned_window_rows if alignment["aligned_samples"] else paging
+    gameplay_rows: list[dict[str, Any]] = []
     summary = {
         "schema_version": 1, "capture": directory.name,
         "inputs": metadata, "selection": (
@@ -729,6 +914,12 @@ def analyze(directory: Path, paging_utc_offset: int | None = None, date_order: s
                      "uncertainty counts include QPC bracket only, not wall-clock drift",
         },
         "frame_statistics": stats(values),
+        "qpc_interval_statistics": {
+            **stats(exact_intervals),
+            "complete": len(exact_intervals) == len(frames),
+            "scope": "adjacent QPC end deltas, checked against rounded interval; no fallback",
+        },
+        "gameplay_qpc": gameplay_qpc(directory, blocks, window, gameplay_rows),
         "block_count": len(block_rows),
         "qpc": {
             "blocks_with_valid_ticks": sum(b["qpc_tick_count"] > 0 for b in block_rows),
@@ -758,6 +949,7 @@ def analyze(directory: Path, paging_utc_offset: int | None = None, date_order: s
         },
         "gpu_dmon": gpu_dmon(directory, issues),
         "gpu_memory_samples": memory_samples,
+        "host_memory_samples": host_memory_samples,
         "warning_counts_by_id": {
             key: sum(w["id"] == key for w in warnings)
             for key in sorted(set(w["id"] for w in warnings))
@@ -792,7 +984,7 @@ def analyze(directory: Path, paging_utc_offset: int | None = None, date_order: s
             "An ETW trace with timestamped faults, stacks, DXGI Presents and GPU timing is needed for causal attribution.",
         ])),
     }
-    return {"frames": frames, "blocks": block_rows, "summary": summary}
+    return {"frames": frames, "blocks": block_rows, "gameplay_frames": gameplay_rows, "summary": summary}
 
 
 def report(analysis: dict[str, Any]) -> str:
@@ -801,6 +993,7 @@ def report(analysis: dict[str, Any]) -> str:
     paging = summary["system_paging"]
     alignment = summary["paging_alignment"]
     fmt = lambda value: "unavailable" if value is None else f"{value:.1f}"
+    full = summary.get("gameplay_qpc", {})
     lines = [
         f"# Offline frame diagnosis: {summary['capture']}",
         "",
@@ -822,6 +1015,15 @@ def report(analysis: dict[str, Any]) -> str:
         f"QPC frames excluded outside window. "
         f"Brackets touching edge: {summary['frame_selection']['window_bracket_edge_ambiguous']} "
         f"(selected {summary['frame_selection']['selected_window_bracket_edge_ambiguous']}).",
+        "",
+        "## Whole gameplay QPC (including settle)",
+        "",
+        f"Coverage: {'complete' if full.get('complete') else 'not qualified'}. "
+        f"Intervals: {full.get('count', 0)}; p95 {fmt(full.get('p95_ms'))} ms; "
+        f"p99 {fmt(full.get('p99_ms'))} ms; max {fmt(full.get('max_ms'))} ms; "
+        f">50 ms: {full.get('over_50_ms', 0)}.",
+        f"Unobserved tail to inspection: {fmt(full.get('unobserved_tail_to_inspection_ms'))} ms.",
+        "Coverage issues: " + ("; ".join(full.get("issues", [])) or "none"),
         "",
         "## Temporal evidence",
         "",
@@ -890,6 +1092,18 @@ def report(analysis: dict[str, Any]) -> str:
         )
     else:
         lines.append("No DXGI segment-memory samples in the selected log scope; peak unavailable.")
+    host_samples = summary.get("host_memory_samples")
+    if host_samples:
+        lines.append(
+            f"Host memory log samples ({host_samples['sample_count']} observations, MiB): "
+            f"process commit peak {fmt(host_samples['process_commit_peak_sampled_mib'])}, "
+            f"process working set peak {fmt(host_samples['process_working_set_peak_sampled_mib'])}, "
+            f"physical available minimum {fmt(host_samples['physical_available_min_sampled_mib'])}, "
+            f"commit headroom minimum {fmt(host_samples['commit_headroom_min_sampled_mib'])}. "
+            "Sampled extrema, not continuous peaks; ownership counters are not additive."
+        )
+    else:
+        lines.append("No host memory log samples in the selected log scope; peak unavailable.")
     if memory:
         lines.append(
             "Post-window snapshot (GiB): "
@@ -907,12 +1121,13 @@ def write_outputs(analysis: dict[str, Any], directory: Path) -> None:
         raise ValueError(f"Output must be outside repository (asset policy): {directory}")
     directory.mkdir(parents=True, exist_ok=True)
     for filename, key, fields in (
-        ("frames.csv", "frames", FRAME_COLUMNS), ("blocks.csv", "blocks", BLOCK_COLUMNS)
+        ("frames.csv", "frames", FRAME_COLUMNS), ("blocks.csv", "blocks", BLOCK_COLUMNS),
+        ("gameplay_frames.csv", "gameplay_frames", GAMEPLAY_COLUMNS),
     ):
         with (directory / filename).open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fields)
             writer.writeheader()
-            writer.writerows(analysis[key])
+            writer.writerows(analysis.get(key, []))
     (directory / "summary.json").write_text(
         json.dumps(analysis["summary"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )

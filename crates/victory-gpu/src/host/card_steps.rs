@@ -324,16 +324,14 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         copy: false,
                     }));
                 }
-                for &i in &flight.order {
-                    for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
-                        out.push(Writer {
-                            shadow: None,
-                            from: at,
-                            to: at + rows.saturating_sub(1) * pitch + row,
-                            copy: false,
-                        });
-                    }
-                }
+                // These bytes are owed by the CPU landing, not by a
+                // shadow the card can read. Include both read-back kinds.
+                out.extend(flight.readback_ranges.iter().map(|&(from, to)| Writer {
+                    shadow: None,
+                    from,
+                    to,
+                    copy: false,
+                }));
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
             Late::Write(at, _, bytes) => out.push(Writer {
@@ -1518,33 +1516,57 @@ fn record(
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     let mut sources: Vec<&ID3D12Resource> = Vec::new();
     let mut dests: Vec<&ID3D12Resource> = Vec::new();
-    for (all, list) in [(reads, &mut sources), (writes, &mut dests)] {
+    let mut dest_set: Option<ByCopy<()>> = None;
+    for (is_dest, all, list) in [(false, reads, &mut sources), (true, writes, &mut dests)] {
+        let mut seen = (all.len() > 8).then(|| ByCopy::<()>::with_capacity_and_hasher(all.len(), Default::default()));
         for &(buffer, ..) in all {
-            if !list.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+            let fresh = match &mut seen {
+                Some(set) => set.insert(buffer.as_raw() as usize, ()).is_none(),
+                None => !list.iter().any(|b| b.as_raw() == buffer.as_raw()),
+            };
+            if fresh {
                 list.push(buffer);
             }
         }
+        if is_dest {
+            dest_set = seen;
+        }
     }
-    let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
+    let both = |b: &ID3D12Resource| match &dest_set {
+        Some(set) => set.contains_key(&(b.as_raw() as usize)),
+        None => dests.iter().any(|d| d.as_raw() == b.as_raw()),
+    };
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
+    let uav_sources: Vec<D3D12_RESOURCE_BARRIER> = if first {
+        sources
+            .iter()
+            .map(|b| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        // SAFETY: a borrowed COM pointer; the barrier does not release it.
+                        pResource: unsafe { std::mem::transmute_copy(*b) },
+                    }),
+                },
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // SAFETY: an open list; live buffers, and the callers' ranges lie in
     // them. The buffers start in the common state (the list is the first of
     // its call) and are promoted by their first use.
     unsafe {
         if first {
-            // What earlier lists' shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+            // What earlier lists' shaders wrote to the source buffers, first
+            // (scoped per-resource instead of a global GPU UAV drain).
+            if !uav_sources.is_empty() {
+                list.ResourceBarrier(&uav_sources);
+            }
         } else {
             list.ResourceBarrier(&[transition(between, constants, dest)]);
         }
@@ -1579,7 +1601,36 @@ struct Own {
 unsafe impl Send for Own {}
 
 /// Those that have landed: closed, their steps dropped.
-static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+static POOL: Mutex<idle_scratch::ColdSpare<Own>> = Mutex::new(idle_scratch::ColdSpare::new());
+
+/// `VICTORY_CARD_STEPS_IDLE_TRIM=1`: under host or local-memory pressure,
+/// release cold excess private card-step buffers instead of retaining the
+/// peak in-flight count forever. Keep two newest entries for normal reuse.
+fn idle_trim_on() -> bool {
+    crate::asked_for!("VICTORY_CARD_STEPS_IDLE_TRIM")
+}
+
+fn return_own(own: Own) {
+    let mut pool = lock(&POOL);
+    pool.give(own, if idle_trim_on() { coarse_ms() } else { 0 });
+}
+
+/// The relay returns these only after the exact flight completed. The
+/// buffer may also be retained by free dynamic descriptor slots until their
+/// sweep/overwrite; do not discard its reusable pool owner while those refs
+/// remain. No title allocation, command, or fence is changed.
+pub(super) fn trim_idle(pressure: bool) {
+    if !pressure || !idle_trim_on() { return; }
+    let gone = {
+        let mut pool = lock(&POOL);
+        pool.cold_where(coarse_ms(), true, 2, |own| references(&own.between) == 1)
+    };
+    if !gone.is_empty() {
+        let count = gone.len();
+        drop(gone);
+        tracing::info!(count, private_buffer_mib = count as u64 * (BETWEEN >> 20), "idle card-step pool backing detached (VICTORY_CARD_STEPS_IDLE_TRIM)");
+    }
+}
 
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
@@ -1680,6 +1731,12 @@ impl Taken {
         })
     }
 
+    /// Whether this does a copy whose destination is title memory (the
+    /// ranges [`Taken::copied`] names): what a landing is then owed.
+    pub(super) fn writes_copies(&self) -> bool {
+        !self.copied.is_empty()
+    }
+
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(mut self) {
         // The host copies its steps held go; its commands stay until the
@@ -1695,7 +1752,7 @@ impl Taken {
             self.own.list.reset();
             self.own.reset_done = true;
         }
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        return_own(self.own);
     }
 }
 
@@ -2338,7 +2395,7 @@ impl Host {
 
     /// A list of ours open for recording, and its buffer.
     fn own_list(&self) -> Option<Own> {
-        let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let pooled = lock(&POOL).take();
         if let Some(mut own) = pooled {
             if !std::mem::take(&mut own.reset_done) {
                 own.list.reset();
@@ -2907,6 +2964,21 @@ mod tests {
         assert!(holder(&writers, 104, 120).is_err());
     }
 
+    #[test]
+    fn flight_readbacks_are_not_card_sources() {
+        let flight = Flight {
+            number: 1, fence: 1, lists: Vec::new(), order: Vec::new(),
+            card: None, card_late: None, back: Vec::new(), own: Vec::new(),
+            _xess_snapshots: Vec::new(),
+            readback_ranges: vec![(100, 108), (200, 216)],
+        };
+        let writes = writers(&[Late::Run(Box::new(flight))]);
+        assert_eq!(writes.len(), 2);
+        assert_eq!(holder(&writes, 104, 108).err(), Some("a read-back or a value behind a flight is written there"));
+        assert_eq!(holder(&writes, 208, 216).err(), Some("a read-back or a value behind a flight is written there"));
+        assert!(writes.iter().all(|w| w.shadow.is_none() && !w.copy));
+    }
+
     /// Reads are all before writes, between two buffers and within one, and
     /// the buffers are usable in the lists that follow in the same call.
     #[test]
@@ -2959,7 +3031,7 @@ mod tests {
         a_bytes[33..133].copy_from_slice(&was[33..133]);
         assert_eq!(a_bytes, &was[..]);
         // As the landing does: its next use records anew.
-        POOL.lock().unwrap().push(own);
+        return_own(own);
         let own = host.own_list().unwrap();
         own.list.close();
     }

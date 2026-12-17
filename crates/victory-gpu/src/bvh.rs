@@ -226,26 +226,50 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
+/// The end is taken from all block records; 0 if the
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    if ib.checked_add(8).is_none() { return 0 }
+    let Some(second) = ib.checked_add(4) else { return 0 };
+    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(second)) else {
         return 0;
     };
+    packed_indices_len(d0, d1, |offset, bytes| {
+        ib.checked_add(12 + offset).is_some_and(|at| {
+            at.checked_add(bytes.len() as u64).is_some() && crate::host::read_into(at as *const u8, bytes)
+        })
+    })
+}
+
+/// Scan every block in bounded chunks, retaining the old maximum-placement
+/// fallback if any part is unreadable. A partial scan cannot bound the end.
+fn packed_indices_len(d0: u32, d1: u32, mut read_records: impl FnMut(u64, &mut [u8]) -> bool) -> u64 {
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
+    const MAX: u64 = 0x1FFFF;
     let mut furthest = 0u64;
     let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        for r in records.chunks_exact(16) {
+    // No records and no triangle words means there is no index payload.
+    // Retain the conservative bound for a nonempty or unreadable stream.
+    if blocks == 0 && d1 != 0 {
+        furthest = MAX;
+    }
+    for first in (0..blocks).step_by(4096) {
+        let bytes = &mut records[..((blocks - first).min(4096) * 16) as usize];
+        if !read_records(first * 16, bytes) {
+            furthest = MAX;
+            break;
+        }
+        for r in bytes.chunks_exact(16) {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
             furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
         }
-    } else {
-        furthest = 0x1FFFF;
+        if furthest == MAX {
+            break;
+        }
     }
     indices + 2 * furthest + 256 + 4
 }
@@ -270,24 +294,37 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
     (at != 0).then_some(at)
 }
 
+/// Write the size answer if the title supplied an output, including the zero
+/// answer used for an unavailable builder.
+fn write_prebuild_info(info: *mut u8, sizes: [u64; 3]) {
+    if !info.is_null() {
+        // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
+        unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
+    }
+}
+
+type ConsolePrebuild = extern "system" fn(usize, *const u8, *const u8, *mut u8);
+
+fn console_prebuild_or_zero(addr: usize, this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
+    if addr == 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::error!("BVH prebuild: console builder import unavailable"));
+        write_prebuild_info(info, [0; 3]);
+        return;
+    }
+    // SAFETY: the nonzero DLL address was published by the import resolver.
+    let console: ConsolePrebuild = unsafe { std::mem::transmute(addr) };
+    console(this, inputs, stream, info);
+}
+
 /// In place of `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo(inputs,
 /// stream, info)`: `info` (result, scratch and update scratch sizes, 24 bytes) is the host's
 /// answer for the D3D12 inputs at `inputs` (`crate::rt`), or without host ray tracing the
 /// DLL's own.
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     match crate::rt::prebuild(inputs as u64, stream as u64) {
-        Some(sizes) if !info.is_null() => {
-            // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
-            unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
-        }
-        Some(_) => {}
-        None => {
-            // SAFETY: the DLL's function as the title's import was bound (set before any call
-            // reaches this hook), called as the title calls it.
-            let console: extern "system" fn(usize, *const u8, *const u8, *mut u8) =
-                unsafe { std::mem::transmute(CONSOLE_PREBUILD.load(Ordering::Acquire)) };
-            console(this, inputs, stream, info);
-        }
+        Some(sizes) => write_prebuild_info(info, sizes),
+        None => console_prebuild_or_zero(CONSOLE_PREBUILD.load(Ordering::Acquire), this, inputs, stream, info),
     }
 }
 
@@ -358,16 +395,22 @@ pub fn window_at(global: usize) {
     WINDOW.store(global, Ordering::Release);
 }
 
+/// The streamed memory window `[base, base + size)` if set by the title.
+pub(crate) fn window_range() -> Option<(u64, u64)> {
+    let global = WINDOW.load(Ordering::Acquire) as u64;
+    if global == 0 {
+        return None;
+    }
+    let (Some(base), Some(size)) = (read::<u64>(global), read::<u64>(global + 8)) else { return None };
+    (base != 0 && size != 0).then_some((base, base.saturating_add(size)))
+}
+
 /// Whether any of `[at, at + len)` lies in the address range of streamed memory's window: the
 /// title rebases a structure view's address inside it (`xmem_bvh_tlas_srv_init`), and a
 /// prebuilt structure is named by its address there. False until the title has made its pool.
 pub(crate) fn meets_window(at: u64, len: u64) -> bool {
-    let global = WINDOW.load(Ordering::Acquire) as u64;
-    if global == 0 {
-        return false;
-    }
-    let (Some(base), Some(size)) = (read::<u64>(global), read::<u64>(global + 8)) else { return false };
-    base != 0 && size != 0 && at < base.saturating_add(size) && base < at.saturating_add(len.max(1))
+    let Some((base, end)) = window_range() else { return false };
+    at < end && base < at.saturating_add(len.max(1))
 }
 
 /// The addresses of the title's `g_mem_bvh_arena_q` and `g_mem_bvh_alloc_fail_count_q`.
@@ -416,4 +459,56 @@ pub(crate) fn alloc_failures() -> Option<u64> {
         return None;
     }
     Some(read::<u64>(at)?.max(read::<u64>(at + 8)?))
+}
+
+#[cfg(test)]
+mod packed_index_tests {
+    use super::packed_indices_len;
+
+    #[test]
+    fn packed_index_size_includes_later_blocks() {
+        let len = packed_indices_len(5000, 10000, |offset, bytes| {
+            bytes.fill(0);
+            if offset == 4096 * 16 {
+                let at = (4500 - 4096) * 16 + 4;
+                bytes[at..at + 4].copy_from_slice(&0xFFFFu32.to_le_bytes());
+            }
+            true
+        });
+        assert_eq!(len, 251342);
+    }
+
+    #[test]
+    fn unreadable_later_blocks_use_format_maximum() {
+        let len = packed_indices_len(5000, 10000, |offset, bytes| {
+            bytes.fill(0);
+            offset == 0
+        });
+        assert_eq!(len, 12 + 16 * 5000 + 4 * 10000 + 2 * 0x1FFFF + 260);
+    }
+
+    #[test]
+    fn empty_stream_has_no_furthest_placement() {
+        assert_eq!(packed_indices_len(0, 0, |_, _| panic!("no records")), 272);
+        assert_eq!(packed_indices_len(0, 5, |_, _| panic!("no records")), 272 + 20 + 2 * 0x1FFFF);
+        assert_eq!(packed_indices_len(1, 0, |_, _| false), 272 + 16 + 2 * 0x1FFFF);
+    }
+
+    #[test]
+    fn unbound_console_prebuild_writes_zero_and_accepts_null() {
+        let mut out = [u64::MAX; 3];
+        super::console_prebuild_or_zero(0, 0, std::ptr::null(), std::ptr::null(), out.as_mut_ptr().cast());
+        assert_eq!(out, [0; 3]);
+        super::console_prebuild_or_zero(0, 0, std::ptr::null(), std::ptr::null(), std::ptr::null_mut());
+    }
+
+    #[test]
+    fn bound_console_prebuild_forwards_abi() {
+        extern "system" fn fake(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
+            super::write_prebuild_info(info, [this as u64, inputs as u64, stream as u64]);
+        }
+        let mut out = [0; 3];
+        super::console_prebuild_or_zero(fake as *const () as usize, 7, 8usize as *const u8, 9usize as *const u8, out.as_mut_ptr().cast());
+        assert_eq!(out, [7u64, 8, 9]);
+    }
 }

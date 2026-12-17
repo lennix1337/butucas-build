@@ -324,6 +324,15 @@ pub(crate) enum Sample {
     OtherThread,
 }
 
+/// The actual reader identity. Reflex keeps its original thread policy;
+/// XeLL can use a full, verified title call path instead of the OS worker
+/// that happened to execute it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SamplerIdentity {
+    Thread(u32),
+    Callsite([usize; 3]),
+}
+
 /// The frames that are not over, oldest first, the last index given, and
 /// the simulation a reading opened that no origin wait has taken yet.
 pub(crate) struct Frames {
@@ -334,8 +343,8 @@ pub(crate) struct Frames {
     /// frame of its own), so indexes stay in the order the title presents
     /// its frames.
     open: Option<u32>,
-    /// The thread that opened the last simulation (0: none yet).
-    sampler: u32,
+    /// The reader that opened the last simulation, if any.
+    sampler: Option<SamplerIdentity>,
     /// Origin waits since the last simulation was opened (saturating; it
     /// starts above [`HOLD`], so any thread may open the first one).
     since_opened: u32,
@@ -390,7 +399,7 @@ impl Frames {
             last: 0,
             live: Vec::new(),
             open: None,
-            sampler: 0,
+            sampler: None,
             since_opened: u32::MAX,
             adopted_recently: 0,
             begun_at: None,
@@ -511,8 +520,15 @@ impl Frames {
     /// its origin wait ([`Frames::stale_after_us`]) is let go first, and the
     /// reading opens another.
     pub fn sample(&mut self, thread: u32, now: u64) -> Sample {
+        self.sample_from(thread, now, SamplerIdentity::Thread(thread))
+    }
+
+    /// Same one-open-simulation and submission gates as the thread-based
+    /// policy. A worker migration is accepted only if its reader identity
+    /// is identical. The physical thread remains in timing statistics.
+    pub(crate) fn sample_from(&mut self, thread: u32, now: u64, reader: SamplerIdentity) -> Sample {
         self.let_go_stale(now);
-        if self.sampler != 0 && self.sampler != thread && self.since_opened <= HOLD {
+        if self.sampler.is_some_and(|s| s != reader) && self.since_opened <= HOLD {
             self.counts.other_thread += 1;
             return Sample::OtherThread;
         }
@@ -538,7 +554,7 @@ impl Frames {
         }
         let index = self.push(0, 0, false, thread, now);
         self.open = Some(index);
-        self.sampler = thread;
+        self.sampler = Some(reader);
         self.since_opened = 0;
         self.counts.opened += 1;
         Sample::Open(index)
@@ -581,6 +597,10 @@ impl Frames {
             Some(at) => at,
             None => self.live.iter().rposition(|f| f.begun && f.started() && f.present == 0)?,
         };
+        self.submit_at(at, tagged.is_some(), thread, now)
+    }
+
+    fn submit_at(&mut self, at: usize, tagged: bool, thread: u32, now: u64) -> Option<(u32, Markers)> {
         let frame = &mut self.live[at];
         let first = !frame.submitted;
         if first {
@@ -605,9 +625,10 @@ impl Frames {
         }
         // Counted where it has an effect: this submission is the one that
         // ends the frame's simulation.
-        match tagged {
-            Some(_) => self.counts.submitted_by_token += 1,
-            None => self.counts.submitted_by_order += 1,
+        if tagged {
+            self.counts.submitted_by_token += 1;
+        } else {
+            self.counts.submitted_by_order += 1;
         }
         Some((frame.index, owed))
     }
@@ -640,6 +661,10 @@ impl Frames {
                 at
             }
         };
+        self.bind_present(at, present, thread);
+    }
+
+    fn bind_present(&mut self, at: usize, present: u64, thread: u32) {
         self.counts.presents_by_thread[usize::from(self.live[at].thread != thread)] += 1;
         self.live[at].present = present;
         let before = self.live.len();
@@ -707,6 +732,45 @@ impl Frames {
     /// The counts since they were last taken.
     pub fn take_counts(&mut self) -> Counts {
         std::mem::take(&mut self.counts)
+    }
+
+    /// XeLL does not accept an inferred submission or a repeated present as
+    /// evidence of a new simulation. Only a known, explicit title token binds.
+    /// Outer None means no exact token; inner None means no new markers.
+    pub(crate) fn exact_submit(&mut self, origin: u64, thread: u32, now: u64) -> Option<Option<(u32, Markers)>> {
+        let at = self.unpresented_origin(origin)?;
+        Some(self.submit_at(at, true, thread, now))
+    }
+
+    pub(crate) fn exact_title_present(&mut self, present: u64, origin: u64, thread: u32) -> bool {
+        let Some(at) = self.unpresented_origin(origin) else { return false };
+        self.counts.by_token += 1;
+        self.bind_present(at, present, thread);
+        true
+    }
+
+    fn unpresented_origin(&self, origin: u64) -> Option<usize> {
+        (origin != 0).then(|| self.live.iter().position(|f| f.origin == origin && f.present == 0)).flatten()
+    }
+
+    pub(crate) fn exact_presenting(&self, present: u64) -> Option<u32> {
+        self.live.iter().find(|f| f.present == present && present != 0).map(|f| f.index)
+    }
+
+    /// A submission or present raced ahead of the input sleep: its markers
+    /// cannot truthfully describe that frame's simulation.
+    pub(crate) fn sample_still_before_submit(&self, index: u32) -> bool {
+        self.live.iter().any(|f| f.index == index && !f.submitted && f.present == 0)
+    }
+
+    /// A fresh SDK context cannot inherit the previous one's title frame stages.
+    /// Preserve the title index to distinguish old in-flight bindings.
+    pub(crate) fn reset_preserving_index(&mut self) {
+        let last = self.last;
+        let counts = self.take_counts();
+        *self = Self::new();
+        self.last = last;
+        self.counts = counts;
     }
 }
 

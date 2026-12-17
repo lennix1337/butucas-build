@@ -68,6 +68,14 @@ struct Ticket {
     valid: AtomicBool,
 }
 
+impl Ticket {
+    // A resource address may be reused before the recording is closed.
+    // An invalidated target cannot stand for the replacement's writes.
+    fn names(&self, owner: usize) -> bool {
+        self.owner == owner && self.valid.load(Ordering::Acquire)
+    }
+}
+
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
@@ -160,7 +168,9 @@ impl Target {
         Some(Self { copy, layout, ticket })
     }
 
-    pub(crate) fn owner(&self) -> usize { self.ticket.owner }
+    pub(crate) fn names(&self, resource: This) -> bool {
+        self.ticket.names(resource as usize)
+    }
 }
 
 /// The readback resources and the allocation the pixels belong to.
@@ -502,5 +512,21 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn retired_recording_target_does_not_dedupe_a_reused_resource() {
+        const OWNER: usize = 0x1414;
+        let old = track(OWNER, 0x1414_0000, 0x1414_1000);
+        let mut wanted = vec![old.clone()];
+        assert!(wanted.iter().any(|target| target.names(OWNER)));
+        released(OWNER);
+        // This is the same predicate used when a list records a write.
+        assert!(!wanted.iter().any(|target| target.names(OWNER)));
+        let replacement = track(OWNER, 0x1414_0000, 0x1414_1000);
+        wanted.push(replacement.clone());
+        assert!(wanted.iter().any(|target| target.names(OWNER)));
+        assert!(!old.names(OWNER));
+        assert!(replacement.names(OWNER));
     }
 }

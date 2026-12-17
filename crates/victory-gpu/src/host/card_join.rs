@@ -54,6 +54,12 @@ cbuffer Runs : register(b0) {
 /// reported unchanged, and its stored hash is left as it is. With `check` the pieces are all
 /// read as before and bit 1 of the result says: found changed, and nothing had marked it.
 pub(super) fn compare_runs_marked(check: bool) -> String {
+    // VICTORY_STORE_MARKS_ZERO_EXIT=1: skip the hash reduction of groups that
+    // the existing marks path already reports unchanged, without reading bytes.
+    compare_runs_marked_impl(check, crate::asked_for!("VICTORY_STORE_MARKS_ZERO_EXIT"))
+}
+
+fn compare_runs_marked_impl(check: bool, zero_exit: bool) -> String {
     let mut text = CARD_COMPARE_RUNS.to_string();
     let mut swap = |from: &str, to: &str| {
         assert!(text.contains(from), "the compare shader has no `{from}`");
@@ -114,6 +120,17 @@ RWByteAddressBuffer marks : register(u2);");
 ",
         );
     } else {
+        if zero_exit {
+            // `was` is group-uniform after the existing group barrier: only
+            // thread zero loaded and cleared the mark. With zero the old
+            // path does no byte loads, stores exactly zero in differs, and
+            // never updates hashes. Its reduction and second barrier have
+            // no consumer. Leave the check shader and other groups alone.
+            swap(
+                "    uint was = marked ? seen : 1u;\n",
+                "    uint was = marked ? seen : 1u;\n    if (was == 0u) {\n        if (thread == 0u) differs.Store(out_at + id.x * 4u, 0u);\n        return;\n    }\n",
+            );
+        }
         // (No loads of an unmarked piece, and what it reports is that it is unchanged.)
         swap("    hi = (hi + 15u) & ~15u;
 ", "    hi = (hi + 15u) & ~15u;
@@ -199,6 +216,12 @@ pub(super) unsafe fn card_passes(
         return;
     }
     let which = usize::from(mode != 0);
+    if mode != 0 && super::card_work::compare_share_census() {
+        super::card_work::SHARED_COMPARE[2].fetch_add(
+            spans.iter().map(|(span, _)| u64::from(span.pieces)).sum::<u64>(),
+            Ordering::Relaxed,
+        );
+    }
     if !joined {
         for (span, at) in spans {
             // SAFETY: the caller's.
@@ -272,6 +295,37 @@ pub(super) unsafe fn card_passes(
 #[cfg(test)]
 mod stack_tests {
     use super::*;
+
+    #[test]
+    fn zero_mark_exit_preserves_other_shader_paths_and_compiles() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+
+        let old = compare_runs_marked_impl(false, false);
+        let early = compare_runs_marked_impl(false, true);
+        let branch = "    if (was == 0u) {\n        if (thread == 0u) differs.Store(out_at + id.x * 4u, 0u);\n        return;\n    }\n";
+        assert_eq!(early.matches(branch).count(), 1);
+        assert_eq!(early.replacen(branch, "", 1), old);
+        assert_eq!(compare_runs_marked_impl(true, true), compare_runs_marked_impl(true, false));
+        let before = early.find("GroupMemoryBarrierWithGroupSync();").unwrap();
+        let exit = early.find(branch).unwrap();
+        let reduction = early.find("parts[thread] = h;").unwrap();
+        assert!(before < exit && exit < reduction);
+
+        // Exercise the same FXC profile as make_card_work, without a device.
+        for source in [old, early] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: the source and output pointers live through the call.
+            let result = unsafe {
+                D3DCompile(source.as_ptr().cast(), source.len(), windows::core::s!("card compare test"),
+                    None, None, windows::core::s!("main"), windows::core::s!("cs_5_1"),
+                    0, 0, &mut code, Some(&mut errors))
+            };
+            assert!(result.is_ok(), "FXC rejected compare shader: {result:?}");
+            assert!(code.is_some());
+        }
+    }
 
     fn span(first: u32, pieces: u32) -> (crate::shadow::CardSpan, u32) {
         (crate::shadow::CardSpan { from: 0, to: 0, first, pieces, skew: 0, mark: u32::MAX }, first)

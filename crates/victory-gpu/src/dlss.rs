@@ -76,6 +76,31 @@ pub struct Inputs<'a> {
 
 #[cfg(dlss)]
 pub use sdk::{Feature, available};
+#[cfg(dlss)]
+pub use sdk::latewarp;
+
+/// Explicit native Frame Warp runtime admission. Call during application
+/// startup, before Streamline initialization or title-side SR discovery.
+/// This does not enable a present path or change frame-generation settings.
+pub fn latewarp_startup_from_env() -> Result<bool, String> {
+    #[cfg(dlss)]
+    {
+        sdk::latewarp::startup_from_env()
+    }
+    #[cfg(not(dlss))]
+    {
+        if std::env::var_os("VICTORY_FRAME_WARP_RUNTIME_DIR").is_some() {
+            Err("native Frame Warp needs a build with the NGX SDK".into())
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+/// Whether this executable was built with the native NGX SDK, without starting the GPU.
+pub const fn built_in() -> bool {
+    cfg!(dlss)
+}
 
 /// Without the SDK: never available.
 #[cfg(not(dlss))]
@@ -241,6 +266,8 @@ mod sdk {
 
     use super::{ActiveModel, CNN_PRESET, Create, Inputs, ModelTracker, checked_preset, quality};
 
+    pub mod latewarp;
+
     type Result32 = u32;
     const SUCCESS: Result32 = 1;
     /// `NVSDK_NGX_VERSION_API_MACRO`, the SDK version the headers are of.
@@ -335,30 +362,100 @@ mod sdk {
         s.encode_wide().chain([0]).collect()
     }
 
-    /// NGX is started on the host device and offers DLSS there; started once.
-    pub fn available() -> Result<(), String> {
-        static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
-        STARTED.get_or_init(start).clone()
+    /// NGX's feature search does not accept the extended-length local DOS
+    /// path returned by Windows canonicalize. Change only its spelling at
+    /// the SDK boundary; keep the canonical runtime path for file identity.
+    fn ngx_directory(path: &std::ffi::OsStr) -> std::ffi::OsString {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::path::{Component, Path, Prefix};
+        if matches!(Path::new(path).components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+            && Path::new(path).is_absolute()
+        {
+            let units: Vec<u16> = path.encode_wide().collect();
+            // VerbatimDisk is exactly the \\?\X: prefix. Preserve the
+            // remainder verbatim, including non-ASCII UTF-16 code units.
+            if units.starts_with(&[92, 92, 63, 92]) {
+                return std::ffi::OsString::from_wide(&units[4..]);
+            }
+        }
+        path.to_owned()
     }
 
-    fn start() -> Result<(), String> {
+    #[cfg(test)]
+    #[test]
+    fn ngx_directory_only_normalizes_absolute_verbatim_local_dos_paths() {
+        use std::ffi::OsStr;
+        assert_eq!(ngx_directory(OsStr::new(r"\\?\D:\VIctory-data\ext\nvidia-framewarp\310.7.0")), OsStr::new(r"D:\VIctory-data\ext\nvidia-framewarp\310.7.0"));
+        for unchanged in [r"D:\SDK\bin", r"\\?\UNC\server\share\bin", r"\\server\share\bin", r"\\?\Volume{abc}\bin", r"D:relative", r"relative\bin"] {
+            assert_eq!(ngx_directory(OsStr::new(unchanged)), OsStr::new(unchanged));
+        }
+    }
+
+    /// NGX is started on the host device and offers DLSS there; started once.
+    pub fn available() -> Result<(), String> {
+        static SR: OnceLock<Result<(), String>> = OnceLock::new();
+        SR.get_or_init(|| {
+            // An explicitly configured Frame Warp session needs its verified
+            // runtime path in the *first* native NGX initialization. Never
+            // implicitly initialize it on a title dispatch thread.
+            latewarp::require_startup()?;
+            crate::native_reflex::require_startup()?;
+            start_ngx(None)?;
+            sr_capabilities()
+        }).clone()
+    }
+
+    struct Started {
+        latewarp: Option<latewarp::Runtime>,
+        data: std::path::PathBuf,
+        directories: Vec<std::ffi::OsString>,
+    }
+
+    /// Both direct NGX features share the same device, project and first path list.
+    /// An explicit latewarp directory must be admitted before that first call;
+    /// NGX does not accept a second initialization to change its paths.
+    fn start_ngx(latewarp: Option<latewarp::Runtime>) -> Result<&'static Started, String> {
+        static STARTED: OnceLock<Result<Started, String>> = OnceLock::new();
+        let requested = latewarp.as_ref().map(|runtime| runtime.path.clone());
+        let started = STARTED.get_or_init(|| start(latewarp)).as_ref().map_err(Clone::clone)?;
+        if requested.as_ref().is_some_and(|path| started.latewarp.as_ref().map(|runtime| &runtime.path) != Some(path)) {
+            return Err("NGX already started without this latewarp directory; restart with the explicit path before SR".into());
+        }
+        Ok(started)
+    }
+
+    fn start(latewarp: Option<latewarp::Runtime>) -> Result<Started, String> {
         let host = crate::host::host().ok_or("there is no host GPU")?;
         // With frame generation on, NGX looks where Streamline's own start will (NGX keeps only the
         // folders its first start was given, `crate::fg`).
         let dir = std::env::var_os("VICTORY_DLSS_DIR")
             .or_else(|| crate::fg::ngx_folder().map(Into::into))
             .unwrap_or_else(|| env!("VICTORY_DLSS_DLL_DIR").into());
-        let dir = wide(&dir);
-        let paths = [dir.as_ptr()];
+        let mut directories = vec![ngx_directory(&dir)];
+        if let Some(path) = latewarp.as_ref().and_then(|runtime| runtime.path.parent()) {
+            directories.push(ngx_directory(path.as_os_str()));
+        }
+        let wide_dirs: Vec<_> = directories.iter().map(|dir| wide(dir)).collect();
+        let paths: Vec<_> = wide_dirs.iter().map(|dir| dir.as_ptr()).collect();
         let info = CommonInfo {
-            paths: PathList { path: paths.as_ptr(), length: 1 },
+            paths: PathList { path: paths.as_ptr(), length: paths.len() as u32 },
             internal: std::ptr::null_mut(),
-            logging: Logging { callback: Some(log), minimum: LOGGING_ON, others_off: false },
+            logging: Logging { callback: Some(log), minimum: if latewarp.is_some() { 2 } else { LOGGING_ON }, others_off: false },
         };
         // NGX writes its own logs there.
-        let data = std::env::temp_dir().join("victory-ngx");
-        let _ = std::fs::create_dir_all(&data);
-        let data = wide(data.as_os_str());
+        let base = std::env::temp_dir().join("victory-ngx");
+        let data = if latewarp.is_some() {
+            // Never accept a prior process's selected-snippet receipt.
+            std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+            let path = base.join(format!("latewarp-{}-{stamp}", std::process::id()));
+            std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+            path
+        } else {
+            let _ = std::fs::create_dir_all(&base);
+            base
+        };
+        let data_wide = wide(data.as_os_str());
         // SAFETY: NUL-terminated strings and a live device; NGX copies the
         // paths it keeps.
         let code = unsafe {
@@ -366,7 +463,7 @@ mod sdk {
                 PROJECT.as_ptr(),
                 ENGINE_CUSTOM,
                 c"1.0".as_ptr(),
-                data.as_ptr(),
+                data_wide.as_ptr(),
                 host.device.as_raw(),
                 &info,
                 VERSION_API,
@@ -375,6 +472,10 @@ mod sdk {
         if code != SUCCESS {
             return Err(format!("NGX did not start on the host GPU (code {code:#x})"));
         }
+        Ok(Started { latewarp, data, directories })
+    }
+
+    fn sr_capabilities() -> Result<(), String> {
         let mut caps = std::ptr::null_mut();
         // SAFETY: NGX was started; it owns the parameters it hands out here.
         let code = unsafe { NVSDK_NGX_D3D12_GetCapabilityParameters(&mut caps) };

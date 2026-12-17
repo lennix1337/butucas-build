@@ -56,14 +56,14 @@ const DIRECT: u32 = 0;
 #[cfg(windows)]
 enum Held {
     /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    Wait(crate::fence::OwnedFence, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::OwnedFence, u64),
 }
 
 /// The queues that hold something (their addresses).
@@ -348,8 +348,8 @@ pub(crate) fn release_held(all: bool) {
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::completed(fence.as_this()) < *value =>
                     {
                         break;
                     }
@@ -373,7 +373,7 @@ pub(crate) fn release_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order) => {
+                    Held::Run(mut lists, order) => {
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
@@ -415,6 +415,11 @@ pub(crate) fn release_held(all: bool) {
                             };
                             // They have run: their host lists are used again.
                             if ran {
+                                if crate::descriptor::stage_lifetime::enabled() {
+                                    for &i in &order {
+                                        lists[i].stage_completed();
+                                    }
+                                }
                                 crate::list::recycle(lists, &order);
                             }
                         }
@@ -433,8 +438,8 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.addr(), value) {
+                            crate::fence::set(fence.as_this(), value);
                         }
                     }
                 }
@@ -495,6 +500,7 @@ pub(crate) fn behind_line(frames: f64) {
     // the burning threads' CPU, in the builds whose split line (which says it in diagnostics builds) is not printed
     #[cfg(all(feature = "ab", not(feature = "diagnostics")))]
     crate::cores::burn_line(frames);
+    crate::switch::round4_line();
     if behind::on() {
         crate::list::thin::line(frames);
         behind::line(frames);
@@ -637,6 +643,7 @@ fn execute_tagged(this: This, count: u32, lists: *const This, token: u64) {
     #[cfg(windows)]
     if !this.is_null() && queue(this).kind == DIRECT {
         crate::streamline::title_submits(token);
+        crate::frame::xess_title_submits(token);
     }
     #[cfg(not(windows))]
     let _ = token;
@@ -649,7 +656,7 @@ fn execute_tagged(this: This, count: u32, lists: *const This, token: u64) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         if behind::on() && !this.is_null() {
-            behind::submit(this, lists);
+            behind::submit(this, lists, if queue(this).kind == DIRECT { token } else { 0 });
             return;
         }
         if cuts() && !this.is_null() {
@@ -818,7 +825,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::OwnedFence::retain(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -864,7 +871,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::OwnedFence::retain(fence), value));
             }
             behind
         };
@@ -914,9 +921,6 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
-    /// The qword at this address of a mapped host buffer the list keeps, as the list's work left
-    /// it (a host structure's compacted size).
-    Mapped(usize),
 }
 
 impl Written {
@@ -933,8 +937,6 @@ impl Written {
                 as_loaded(now, at as usize, gpu_load())
             }
             Written::SystemTimestamp => system_timestamp(),
-            // SAFETY: a mapped buffer the list keeps until its reset.
-            Written::Mapped(from) => unsafe { std::ptr::read_volatile(from as *const u64) },
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
@@ -1058,15 +1060,23 @@ extern "system" fn present(
     // thread, when the title has begun its next frame): by the frame token
     // of the first plane if the title gives one, else by order.
     #[cfg(windows)]
-    if crate::streamline::reflex_marking() {
-        let token = if planes > 0 {
+    let token = if crate::streamline::reflex_marking() || crate::xess::asked() || crate::fg_cam::warp_dispatch_receipts_enabled() || crate::native_reflex::admitted() {
+        if planes > 0 {
             // SAFETY: the title passes `planes` plane descriptions (null is
             // tolerated).
             unsafe { plane_parameters.as_ref() }.map_or(0, |plane| plane.token)
         } else {
             0
-        };
+        }
+    } else { 0 };
+    #[cfg(windows)]
+    if crate::streamline::reflex_marking() || crate::xess::asked() {
         crate::streamline::title_presents(frame, token);
+        crate::frame::xess_title_presents(frame, token);
+    }
+    #[cfg(windows)]
+    if crate::native_reflex::admitted() {
+        crate::frame::native_reflex_title_presents(frame, token);
     }
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1093,6 +1103,8 @@ extern "system" fn present(
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
+            crate::shader_cache::direct_cache_read_line();
+            crate::pipeline::reload_line();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
             // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
             // test in the pixel programs translated so far.
@@ -1173,11 +1185,20 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        let warp_copy = if crate::fg_cam::warp_dispatch_receipts_enabled() { texture.as_ref().map_or(0, |t| t.1.serial) } else { 0 };
+        crate::fg_cam::note_warp_title_present(frame, token, warp_copy);
+        #[cfg(feature = "diagnostics")]
+        if crate::draw::ui_probe_enabled() {
+            use windows::core::Interface;
+            let plane = |t: &(usize, std::sync::Arc<crate::resource::HostTexture>, u32)|
+                (t.1.texture.as_raw() as usize, t.1.serial, t.2);
+            crate::draw::ui_probe_present(frame, token, planes, texture.as_ref().map(plane), overlay.as_ref().map(plane));
+        }
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, spaces, deadline: crate::frame::flip_deadline() },
+            Shown { frame, resource, spaces, deadline: crate::frame::flip_deadline(), warp_origin: token, warp_copy },
         );
         called.end();
         crate::quality::frame();
@@ -1210,11 +1231,25 @@ extern "system" fn present(
                     (over_res, over_tex, over_state)
                 })
             });
+        let warp_copy = if crate::fg_cam::warp_dispatch_receipts_enabled() {
+            use windows::core::Interface;
+            crate::resource::made_copy(resource).filter(|c| c.texture.as_raw() == texture.as_raw()).map_or(0, |c| c.serial)
+        } else { 0 };
+        crate::fg_cam::note_warp_title_present(frame, token, warp_copy);
+        #[cfg(feature = "diagnostics")]
+        if crate::draw::ui_probe_enabled() {
+            use windows::core::Interface;
+            let plane = |resource, tex: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state|
+                crate::resource::made_copy(resource).filter(|c| c.texture.as_raw() == tex.as_raw())
+                    .map(|c| (tex.as_raw() as usize, c.serial, state));
+            crate::draw::ui_probe_present(frame, token, planes, plane(resource, texture, state),
+                overlay.as_ref().and_then(|(r, t, st)| plane(*r, t, *st)));
+        }
         show_planes(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, spaces, deadline: crate::frame::flip_deadline() },
+            Shown { frame, resource: resource as usize, spaces, deadline: crate::frame::flip_deadline(), warp_origin: token, warp_copy },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1288,6 +1323,10 @@ fn frame_ends() {
 struct Shown {
     frame: u64,
     resource: usize,
+    // Diagnostic-only title plane token and exact base allocation identity.
+    // Neither proves the pixel content nor a physical scanout.
+    warp_origin: u64,
+    warp_copy: u64,
     /// The title's colour space number for each plane (`hdr::UNKNOWN_SPACE`
     /// when absent or with `VICTORY_HDR` off).
     spaces: [u32; 2],
@@ -1307,6 +1346,11 @@ fn show_planes(
         return;
     };
     crate::frame::set_present_deadline(what.deadline);
+    crate::fg_cam::warp_physical_present_diagnostic(what.frame, what.warp_origin, what.warp_copy);
+    if what.warp_copy != 0 && crate::fg_cam::warp_provenance_row() {
+        tracing::info!(frame = what.frame, origin_token = what.warp_origin, base_copy = what.warp_copy,
+            "warp diagnostic host present input (not scanout or content proof)");
+    }
     let shown = host.present_planes_with(texture, state, overlay, what.spaces, what.frame);
     crate::frame::set_present_deadline(None);
     #[cfg(feature = "diagnostics")]

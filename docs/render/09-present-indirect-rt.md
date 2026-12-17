@@ -23,7 +23,7 @@ on the way.
 
 Five things live here, each with its own entry point, and they share one frame:
 
-- **A. The clock and the present.** `frame.rs`, `queue.rs`, `host.rs` (the presenter), `compose.rs`, `hdr.rs`,
+- **A. The clock and the present.** `frame.rs`, `queue.rs`, `host/meter_window.rs`, `host/present.rs` (the presenter), `compose.rs`, `hdr.rs`,
   `host/send_thread.rs`, `frames.rs`.
 - **B. Upscaling and frame generation.** NVIDIA DLSS in place of the title's FidelityFX upscale (`dlss.rs`,
   `streamline.rs`), DLSS Frame Generation (`fg.rs`, `fg_sl.rs`), Reflex.
@@ -33,6 +33,19 @@ Five things live here, each with its own entry point, and they share one frame:
   recorded into lists.
 - **E. Ray tracing.** The title's own builder and traversal run as translated shaders on title memory by address
   (`memory.rs`); the host does not use DXR beyond a probe of sizes (`rt_host.rs`). Off in the launcher.
+
+`VICTORY_DRAW_BIND_LEAN=1` also reuses the pipeline already checked by the
+indirect call and borrows cached signatures for common command strides.
+Merged runs still own their signature and buffer; the argument clamps and
+resource holds are unchanged.
+
+RT native build recording reserves its checked scratch upper bound before
+publishing a new map generation or recording input passes. Failed reservation
+refuses the affected tickets without removing a newer generation. Rehydrate
+and fallback backing decisions recheck their captured generation under MAP.
+Preflight capacity can exceed actual admitted scratch; unused/oversized new
+allocations are not retained as spares. This is not a proof of full
+record-to-submit publication or completion ordering.
 
 ## 2. Where it sits
 
@@ -63,15 +76,15 @@ Present, in the order a frame meets them:
    `VICTORY_SUBMIT_FRAMES` presents. Without the line, it calls `queue.rs::show_planes` itself.
 2. `queue/behind.rs` (thread `victory-submit`, `Lane::serve`) runs the job: it calls `shadow::next_frame`, then
    `queue.rs::show_planes`.
-3. `host.rs::Host::present_planes_with` (the presenter; `present_planes` and `present` are thin wrappers that pass
+3. `host/present.rs::Host::present_planes_with` (the presenter; `present_planes` and `present` are thin wrappers that pass
    unknown colour spaces).
 4. `compose.rs::Composer::record` and `Composer::record_ui` (two planes, HDR10); `hdr.rs` answers every HDR question.
 5. `host/panel.rs` and `host/menu.rs` draw the numbers panel (F3) and the F1 menu on the back buffer after the
    composite.
-6. `host.rs::Host::execute_own` (the copy list, sent as a flight of its own) or `Host::execute` (no slot).
+6. `host/submit.rs::Host::execute_own` (the copy list, sent as a flight of its own) or `Host::execute` (no slot).
 7. `host/send_thread.rs::queue_present` (thread `victory-send` calls `Present`) or the presenting thread calls
    `Present` itself.
-8. `host.rs::Meter::frame` then `frames.rs::presented` (release) or `copystat::presented` (diagnostics): the
+8. `host/meter_window.rs::Meter::frame` then `frames.rs::presented` (release) or `copystat::presented` (diagnostics): the
    frame-rate lines.
 
 Upscaling and frame generation:
@@ -113,7 +126,7 @@ Ray tracing and memory by address:
 - `memory.rs::needs_size_sync`, `memory.rs::record_synced_sizes` (called from `queue/behind.rs`).
 
 Other passes of ours recorded into lists (not described here, see the part named): the card compare and the steps'
-fills (`host.rs::make_card_work`, `host/card_steps.rs`; [05-submission.md](05-submission.md)), the keep-awake dispatch
+fills (`host/card_work.rs::make_card_work`, `host/card_steps.rs`; [05-submission.md](05-submission.md)), the keep-awake dispatch
 (`host/awake.rs`), the in-place heap probes (`inplace.rs`).
 
 ## 3. Threads
@@ -147,14 +160,14 @@ Who waits for whom:
 | Back buffer | swap chain buffers, `BUFFERS = 2`, flip-discard, no sync interval; size is the base plane's size; format `R8G8B8A8_UNORM` with two planes, `R10G10B10A2_UNORM` in HDR10, else `swap_format(plane format)` | one hop, on the card: a pixel-shader draw of both planes into it (`Composer::record`), or `CopyResource` for one plane in SDR |
 | The copy list | `Presenter.copy` (one list, used when no slot) and `Presenter.ahead` (a list per present in the air, each with the fence it flew at; one is reused when `flown <= FINISHED`) | recorded and sent by the presenting thread; the list is a flight of its own (`execute_own`) so it is landed with the others |
 | The composer's descriptors | one shader-visible heap of two SRVs per slot (`compose_slot = slot + 1`, 0 for the single list) | CPU writes the two SRVs at each present into the slot's own heap; reuse is safe because the slot is chosen by the fence |
-| An interface plane of another size (2160p plane, 1080p output) | the composer's pixel shader scales it into the back buffer | with `VICTORY_FRAME_GEN_UI` one more draw scales it into `UiScaler.target` (RGBA8, back buffer size), which is tagged for frame generation. No CPU copy |
+| An interface plane of another size (2160p plane, 1440p output) | the composer's pixel shader scales it into the back buffer | with `VICTORY_FRAME_GEN_UI` one more SDR draw scales it into `UiScaler.target` (RGBA8, back buffer size). Both DLSS-G tag paths use the scaled target in place of the original interface. No CPU copy |
 | The numbers panel | a box of text in a buffer in the card's memory, remade twice a second | copied onto the back buffer by `panel.draw` (diagnostics builds also record its time). Drawn after the composite, so saved frames and the recorder see the title's own picture |
 
 No byte of the picture crosses the bus at a present. The only CPU work is descriptor writes and list recording.
 
 Key structures:
 
-- `host.rs::Presenter`: `swap_chain`, `width/height/format` (a change calls `ResizeBuffers`), `copy`, `ahead`,
+- `host/meter_window.rs::Presenter`: `swap_chain`, `width/height/format` (a change calls `ResizeBuffers`), `copy`, `ahead`,
   `composer: Option<Composer>`, `panel`, `menu`, `meter`, `hwnd`.
 - `queue.rs::Shown`: `frame` (the present's number), `resource`, `spaces: [u32; 2]` (the title's colour space for each
   plane; `hdr::UNKNOWN_SPACE` unless `VICTORY_HDR` is asked).
@@ -182,8 +195,14 @@ Key structures:
   DLSS-G was told), `started`, counters for the five-second line.
 - `fg::Tagged`: a ring of 8 frame numbers whose upscale was tagged. A tag is used once by `present_start` (`take`);
   `tag_planes` only looks (`contains`).
-- Streamline copies depth and motion in the list that tags them ("valid now"), so what the title does with them next
-  does not matter.
+- The NGX/`fg.rs` integration tags depth and motion in the list ("valid now"). The `streamline.rs` path
+  freezes the exact evaluated depth and motion into private GPU copies and tags those at the ordered present
+  ("valid until present"). It shares the bounded XeSS snapshot allocator: three pairs for direct ordered
+  DLSS-G, held by the recording, submission ledger and present. The SDK completion receipt governs reuse
+  and eviction; a successful presenting-queue read with no fence may reuse an identical pair on that queue
+  but cannot destroy it. No source is admitted with an unproven resource identity, state, format or queue.
+  A HUDless recording likewise owns its copy until its last GPU submission retires; repeats extend the
+  write fence and invalidate that target's tag for the ordered present.
 - The optional separate HUDless and UI tags must both match the back-buffer
   dimensions (DLSS-G programming guide, section 5.1). If either needs scaling,
   both tags are cleared: an extent crops rather than scales. The actual
@@ -200,6 +219,14 @@ Key structures:
   index, so it releases the token lock before sleeping and lets the preceding frame's markers finish.
 - Frame generation is ready only when both `slSetConstants` and the resource tags succeed for the frame.
   Successful tags cannot replace rejected camera constants. Either failure retains its warning.
+  The latest actual submission wins, even when recording IDs arrive in reverse order. A missing or repeated
+  recording invalidates the previous candidate. Repeated/regressed present indices bypass generation, and
+  an SDK refusal to switch OFF on invalid inputs cancels the present. The HUDless selection consumes all
+  preceding submitted copies, checks the target identity and dimensions, and retains the target until selection.
+- With `VICTORY_SLFG_CAMERA=1`, the title's dispatch thread samples the camera window through the existing
+  `fg::sample_view` reader. FG uses a proven current view and the actual projection of the previous accepted
+  frame only when the title's previous view agrees with it. Missing/mismatched views, cuts, skipped presents
+  and extent changes reset the history; Super Resolution does not use these views. Off pending live validation.
 
 ### 4.3 Argument clamp
 
@@ -361,8 +388,8 @@ empty (`VICTORY_INDIRECT_REST=1`: and takes the rest, so later ones run empty to
    constant, shade strength and radius, depth size, slow-mean follow rate, most, air bound, spread, trust, back share,
    cut, once, V2 numbers, room); UAV barrier; bind our root signature, depth SRV, image UAV and three UAV buffers
    (cells, points, averaged luma).
-5. By role: `Radiance` runs keep and mean and sets `KEPT`. `Resolve` runs place and gather (half the groups on
-   alternate calls unless `VICTORY_AMBIENT_GATHER_HALF=0`), smooth, typical, raise. `Air` and `Probes` run the clamp
+5. By role: `Radiance` runs keep and mean and sets `KEPT`. `Resolve` runs place and gather (all points by
+   default; the experimental `VICTORY_AMBIENT_GATHER_HALF=1` retains unreprojected rows), smooth, typical, raise. `Air` and `Probes` run the clamp
    over the volume. `Miss` runs place, gather and reflect afresh from this frame's depth. `MissBound` runs the bound.
    A UAV barrier follows each.
 6. The list's pipeline and roots are forgotten, so the title's next draw binds again.
@@ -414,6 +441,9 @@ Clock and present:
 | `VICTORY_PANEL` | not set | the numbers panel (F3 toggles) | once |
 | `VICTORY_FPS_LINE` | not set (launcher 2) | the frame rate: 2 letters half seen through, one blended draw in the right corner (`host/fps.rs`); 1 or not set the box at the left; 0 none | menu |
 | `VICTORY_SCREEN_SWAP` | not set (launcher 1) | while the window covers its monitor, the swap chain has the monitor's size and the composer scales the picture into it (black around it with `KEEP_ASPECT`), so the system flips our buffers instead of composing them: display p95 31.3 to 26.5 ms, latency to the screen 15 to 8.5 ms (gfs1 against gsc1) | once |
+| `VICTORY_MONITOR` | not set (primary) | Windows device name or one-based monitor enumeration index; window placement, borderless origin/backdrop and HDR output selection follow it. Missing names fall back to the primary. | once |
+| `VICTORY_VSYNC` | off | interval 1, flags 0 on native presents on either calling thread; SDK frame-generation paths keep interval 0. No tearing flag or timing change when off. | once |
+| `VICTORY_DISPLAY_WIDE=host` | not set | read the selected monitor's physical mode, accept only the existing Series X patch's 1440-high sizes (2560–7680 wide, multiple of 8), and resolve the setting to that size before the title starts. Other sizes fail rather than change quality or claim an unsupported native output. | at start |
 | `VICTORY_CAPTION` | not set (set by `victory play` from the title's manifest) | the window's caption; the frame rate is added to it | once |
 | `VICTORY_KEEP_ASPECT` | not set (the panel 1) | a full screen window of the picture's shape with a black window behind (`lifecycle.rs`) | once |
 | `VICTORY_ADAPTER` | not set | the card, by a part of its name (`host.rs` `chosen_adapter`) | once |
@@ -428,11 +458,19 @@ Upscaling, frame generation, Reflex:
 | `VICTORY_DLSS_CNN` | not set | NGX path (`dlss.rs`) when `VICTORY_DLSS_PRESET` is unset: switches to CNN Preset E (`5`), A/B-toggleable in-run | every upscale (`toggled_off!`) |
 | `VICTORY_DLSS_DIR`, `VICTORY_DLSS_SDK` | not set | where `nvngx_dlss.dll` and the SDK are | once |
 | `VICTORY_FRAME_GEN` | set, 0 | DLSS-G on the NGX path (`fg.rs`); any value but 0 turns it on; needs `VICTORY_DLSS=ngx` | once |
-| `VICTORY_FRAME_GEN_UI` | set, 1 | the interface scaled to the back buffer's size on the card and tagged (only with FRAME_GEN) | once |
+| `VICTORY_FRAME_GEN_UI` | set, 1 | the interface scaled to the back buffer's size on the card and tagged (with either DLSS-G path) | once |
 | `VICTORY_FRAME_GEN_FRAMES` | not set (1) | frames generated per rendered one, 1..5, at most the card's | once |
 | `VICTORY_STREAMLINE_SDK` | not set | SDK folder for `fg.rs` | at run |
 | `VICTORY_STREAMLINE_DIR` | set if `third_party/streamline/bin/x64/sl.interposer.dll` exists | the Streamline path's folder | once |
 | `VICTORY_FRAMEGEN`, `VICTORY_FRAMEGEN_X` | not set | the Streamline path's frame generation, and frames shown per rendered (2..6; 0: ready but off) | once; `_X` live from the F1 menu |
+| `VICTORY_XESS_FG`, `VICTORY_XESS_DIR` | XeSS 2x selection | Intel XeSS-FG and XeLL from SDK 3.0.2 on a native DXGI proxy, with standalone NGX SR or XeSS SR; mutually exclusive with both NVIDIA FG paths, Streamline and Reflex | once; restart to change provider |
+| `VICTORY_XESS_SR` | independent SR provider | Intel XeSS SR, using SDK-supported input ranges and the selected render resolution; mutually exclusive with DLSS SR | once |
+| `VICTORY_XESS_ADAPTIVE` | off | 2x FG starts after 12 base intervals at 40 FPS or higher; stops after four below 35 FPS or a gap of at least 250 ms; resets on failure/resize | once |
+| `VICTORY_XESS_UI` | auto | auto uses verified HUD-less inputs; interpolate interpolates the full image without the HUD copy | once |
+| `VICTORY_XESS_DEFER_TAG` | off | experimental until-next-present tagging only for private depth/motion snapshots retained through the present and a subsequent queue fence | once |
+| `VICTORY_XESS_CALLSITE` | 1 | XeLL input-job identity uses three consecutive title return addresses instead of the OS worker thread; validated title-image bounds, thread fallback on failed unwind | once |
+| `VICTORY_XESS_CORRELATION_TRACE` | off | bounded world-only input, submission, presentation and SDK-result diagnostics | once |
+| `VICTORY_SLFG_CAMERA` | not set | experimental camera reprojection for Streamline DLSS-G using the title's verified camera window | once |
 | `VICTORY_FRAMEGEN_HUDLESS` | not set | 0: no colour-without-interface copy (Series X) | once |
 | `VICTORY_REFLEX` | not set | Streamline path: Reflex by itself (on, boost) | once |
 | `VICTORY_STREAMLINE_PRESENT` | not set | the swap chain is Streamline's proxy even without frame generation | once |
@@ -442,11 +480,19 @@ Upscaling, frame generation, Reflex:
 `VICTORY_FRAME_GEN` and `VICTORY_FRAMEGEN` are two different paths with two Streamlines. They cannot be on together
 (`fg::setup_problem` warns).
 
+XeSS-FG is an independent, experimental 2x provider. A successful SR dispatch records private GPU-only depth/motion snapshots before restoring title resource states. The pool allows three reusable pairs (four with deferred tagging), bounded at 48 MiB logical bytes per pair; a 1280x720 pair is about 10.55 MiB. Sole-owner idle pairs are trimmed under memory pressure after ten seconds, and when the proxy is inactive. Allocation sizes and DXGI adapter usage are logged separately. Deferred tagging may avoid an extra SDK copy, but the SDK's internal traffic is not measured. Exact submitted frames, valid cameras and generation-bound XeLL markers are required; camera discontinuities, missing inputs and UI changes reset history. Missing inputs present the base frame without interpolation. FG SDK failure disables the proxy and falls back to native DXGI. The independent native SR backend serializes SDK calls on one executor, validates actual input sizes, and retains the feature until list retirement. A temporal recording/submission mismatch or SR execution failure stops the run instead of submitting potentially invalid output; select DLSS SR if this occurs. SDK runtime installation: `scripts/xess/fetch.ps1`; the DLLs are not tracked. Counters distinguish rendered presents and SDK-reported generated frames, not measured scanouts or input latency. Hardware smoke tests cover SR and both FG tagging modes; gameplay quality and performance require a live comparison.
+
+The recording lease of a detached host list is released when its GPU flight lands, before the allocator burial lag. The presenter transfers its tag-list leases to the actual asynchronous flight, or releases them after a synchronous submission has completed. A submitted note and the deferred SDK session still independently retain the pair. The callsite capture on 2026-12-09 reported 53 busy refusals with three 45 MiB allocations. Deferred mode permits a fourth pair: the previous session lease, an earlier lease waiting on a later present-list fence, a queued frame and a new recording may coexist. The old executable's deferred 720p capture reported 168 busy refusals and three pairs totaling 33.75 MiB of driver-reported allocation (31.64 MiB logical). A fourth pair at that size adds 11.25 MiB of allocation (10.55 MiB logical); the 48 MiB logical per-pair bound stays unchanged. Non-deferred mode still uses three pairs. Neither the retirement change nor the fourth slot guarantees that arbitrary GPU lag can be absorbed without refusal; their effect on gameplay busy counts requires a comparable capture.
+
+XeLL correlation captures on 2026-12-09 confirmed that the same input job migrates across eight OS workers. The thread-only reader rejected the same job after migration; the exact title-callsite identity preserves reader separation and the existing sleep/marker ordering. The quick-build follow-up reached 224/228 and 233/239 ready frames in late correlation windows and 97 SDK-generated frames for 114 rendered presents in its best batch, versus 6–16 generated per roughly 120 rendered previously. Missing or discontinuous camera/source history still causes legitimate bypasses; this is not continuous 2x or a measured display scanout rate. Reflex retains its existing thread-based identity.
+
 Argument clamp:
 
 | Name | Launcher | What it changes | Read |
 |---|---|---|---|
 | `VICTORY_INDIRECT_BATCH` | set, 2 | 0: one clamp per execution (or windows). 1: batches. 2: a dispatch does not end a batch until the title waits or draws. Unset reads as 1 | once (`draw.rs::batches`) |
+| `VICTORY_INDIRECT_BATCH_FAST_RETURN` | not set (off) | Skips window bookkeeping after a successful batch has cleared the window; leaves recorded commands, scratch ownership and refresh unchanged | asked_for |
+| `VICTORY_INDIRECT_PATH_CENSUS` | not set (off) | Counts host indirect recordings and maximum record counts by argument backing, including merged runs; not a GPU completion receipt | asked_for |
 | `VICTORY_INDIRECT_WINDOW` | set, 1 | clamp a window of records a pass at a time | once (only the value 1) |
 | `VICTORY_INDIRECT_MERGE` | not set | join adjacent one-record executions into one (the counters run with it off) | once |
 | `VICTORY_INDIRECT_WIDE` | not set | on by default; 0 keeps 65,535 groups in x. Only an AMD card gets 2^20 | at pipeline make |
@@ -468,7 +514,8 @@ Ambient stand-in (all in the `ambient.rs` header; all off or neutral unless said
 | `VICTORY_AMBIENT_SPECULAR` (+ `_NODEPTH`, `_ALPHA`, `_CAP`) | not set | estimate (or bound) for reflection rays that found nothing | once |
 | `VICTORY_AMBIENT_ROOM`, `_PROBES`, `_ONCE`, `_V2` (+ `_V2_BOUNCE/FLOOR/BACK`) | not set | least light as a share of the mean; hold the transparency volume; one bounce only; brighter estimate for window-lit rooms | once |
 | `VICTORY_AMBIENT_SPREAD` (12), `_TRUST` (1.5), `_BACK` (0.5), `_CUT` (1.6), `_MOST` (4), `_SHADE` | not set | tile smoothing, bound on the title's own light, back-facing share, cut detection, ceiling, crease shade | once |
-| `VICTORY_AMBIENT_GATHER_HALF`, `VICTORY_AMBIENT_OVERLAP` | not set | `toggled!`: on unless 0, so on today. Half the points a call; the smoothing in the gather's stretch of card time | `toggled!` (live in `ab`) |
+| `VICTORY_AMBIENT_GATHER_HALF` | set, 0 | experimental: half the points a call, retaining camera-space rows without reprojection | `toggled_off!` (live in `ab`) |
+| `VICTORY_AMBIENT_OVERLAP` | not set | the smoothing in the gather's stretch of card time | `toggled!` (live in `ab`) |
 
 Ray tracing and memory by address:
 
@@ -477,6 +524,7 @@ Ray tracing and memory by address:
 | `VICTORY_BVH_BUILDER` | set, 0 | 1: the title's builder and traversal run; the ambient stand-in steps aside | once (`make::builder_asked`) |
 | `VICTORY_RT_NATIVE` | not set | 1: asks for the builder too, and interposes the title's builder DLL (counts) | once |
 | `VICTORY_RT_HOST` | not set | `probe`: interposes the builder DLL and asks the host's prebuild of what the title asks to be built (`rt_host.rs`); builds nothing. `build`: also records host bottom-level builds that nothing reads ([rt-host-plan.md](../rt-host-plan.md)) | once |
+| `VICTORY_RT_HOST_BLAS_LEASE_BUILD` | not set (off) | With `VICTORY_RT_HOST_LEASE_FALLBACK`, admits new full BLAS builds for known undersized guest allocations. Compatible updates retain existing backing and capacity; unknown placement and new TLAS leases are excluded. | asked_for |
 | `VICTORY_BVH_QUARANTINE` | not set | the builder's stores stay out of title memory | once |
 | `VICTORY_BVH_ONE_ARENA`, `_FAST_MEM`, `_SIZES_SYNC`, `_FAULTS_ALL` | set (1, 1, 1, 16384) only with the builder | one reserved arena with direct dirty uploads; read-only fast path for trace shaders; sync compaction bursts; fault page budget | `switch::on` at make; `SIZES_SYNC` is `toggled_off!` |
 | `VICTORY_CARD_ROOM_FOR_ARENA` | set, 1 | the texture queue leaves room for the arena; has effect only with `BVH_ONE_ARENA` too | once |
@@ -574,6 +622,7 @@ Ray tracing and memory by address:
 
 ### Ray tracing
 
+- BLAS geometry-range reuse requires the exact native resource and address, sufficient capacity and a non-array BLAS range. `VICTORY_RT_COMPACT_PAYLOAD=1` (off) can limit compaction's auxiliary geometry copy/new allocation to the source generation's checked 16-byte-rounded logical payload, rather than older allocation capacity; TLAS arrays and unknown payloads retain the old extent. The source range cannot be shared indefinitely because later builds may overwrite it.
 - **The builder is all or none.** A half-working builder wrote garbage bounds into title memory and crashed the title.
 - **Structures and scratch stay on the card.** Only what the builder stores in title buffers of at most 256 KiB comes
   back. Title memory must not go over an arena's page: of a page the title wrote, only the dwords that changed since
@@ -677,8 +726,9 @@ All on the RTX 4070 SUPER box. A run name is the one findings.md gives.
 - `dlss.rs` header says the NGX path is `VICTORY_DLSS=1`; the code is `ngx` and `1` is Streamline (`dlss::ngx_asked`).
 - `VICTORY_CARD_ROOM_FOR_ARENA=1` is set in the launcher but does nothing while the builder (and `BVH_ONE_ARENA`) is
   off.
-- `AMBIENT_GATHER_HALF` and `AMBIENT_OVERLAP` are on by default (`toggled!`) and not in the launcher; findings.md has
-  no run of them (a plan item asks to measure them in replay).
+- `AMBIENT_GATHER_HALF` is now off in code and the launcher: its retained rows are not reprojected and the
+  points buffer is shared by two roles. `AMBIENT_OVERLAP` remains on by default. A live lighting comparison
+  is still required; see the v11 long-session findings.
 - `fg::present_end` sleeps for Reflex with the `Control` lock held, on the thread that presented (inferred:
   `victory-submit` when the line is on).
 - On a card that is not AMD the title's tile lists above 65,535 groups lose their tail (`indirect.rs::widest`).
@@ -701,8 +751,80 @@ SDK skips. `VICTORY_FG_PRESENT_TRACE=1` (off, read once) annotates the two
 skip messages with latest marker and host Present observations; it does not
 identify the SDK's internal frame, add locks, or change pacing.
 
+### 2026-12-14: RT + DLSS-G device hang follow-up
+
+The latest local session recorded 14 out-of-order SDK skips, a worst frame of 146.1 ms (paging), and
+1.4–2.4 GiB of free physical RAM in critical windows. The GPU reported DEVICE_HUNG before the Streamline
+failure cascade; the Windows driver event reported an MMU fault. There is no identified faulting GPU address
+or command. Eight RT compaction placement warnings are a separate lead, not proof of the crash's cause.
+The relay now records a bounded ordered sample of outstanding flights and pipelines on its fatal fence paths.
+The submission/token/HUDless changes above are correctness fixes; live RT + FG validation remains outstanding.
+The private snapshot and HUDless recording lease changes address the pre-present content and repeated-list
+ownership defects in code; their SDK receipts, refusal rate, memory cost and visual result still need live
+qualification. The RT descriptor ownership transition must also be audited at the actual host overwrite,
+rather than removing an older owner merely because a guest descriptor changed.
+
+Reflex 2 Frame Warp: NVIDIA's announcement states the public SDK is forthcoming and Frame Warp is
+currently incompatible with DLSS Frame Generation. The installed Streamline 2.14.16 SDK has no
+Latewarp header or plugin. The independent native NGX feature-15 probe qualified the signed NVIDIA
+310.7.0 runtime on RTX 4070 SUPER / driver 621.24: 1280x720 synthetic RGBA8 and R32F inputs,
+ordinary depth, direct-queue completion, zero differing RGB pixels for passthrough and identity,
+858763/921600 differing pixels for rotation, zero untouched output pixels. This establishes
+feature execution, not the geometry of the warped picture, latency, or FG compatibility.
+The second native probe used 2560x1440 RGBA8 and reversed Z. Half-size 1280x720 R32F
+and R32G8X24_TYPELESS (a D32S8 depth/stencil resource) produced zero RGB differences
+against full-size R32F with constant depth and the same yaw, zero untouched pixels
+and no debug-layer errors. Unequal depth extents work for these synthetic inputs;
+general scene fidelity has not been established.
+
+`dlss::latewarp` is the reusable native backend (parameter contract from the MIT-licensed
+[reflex2-warp-lab](https://github.com/chasmlol/reflex2-warp-lab), independent Rust implementation).
+Its explicit preparation must occur before the first native NGX initialization: the existing
+SR directory remains first, the authenticated runtime directory is appended and its exact
+file is pinned against replacement. SR capability discovery is separate from the shared
+NGX startup; Latewarp never initializes or shuts down another context. The backend checks
+feature requirements on the host adapter LUID and the loaded module path via a balanced
+full-path module reference. A fresh verbose NGX log must also report the secure-load
+selection of the same qualified path and version before and after creation (NGX can
+consider OTA caches); a missing or unexpected receipt refuses admission. The existing
+VIctory ProjectID rather than the standalone probe's sample application ID still needs
+device qualification.
+No DLL, private SDK, or runtime path is embedded in the tree.
+
+The backend records into an open native direct list with full-size RGBA8 HUDless/output,
+full-size R32F depth or reversed-Z half-size R32F/R32G8X24_TYPELESS depth, distinct backing,
+actual subrect extents, four finite row-vector camera matrices and explicit depth direction;
+the inputs remain in non-pixel shader resource state,
+output in UAV. An idle feature moves into its recording together with the input/output
+COM owners and matrices; only completion of every execution or permanent discard of an
+unsubmitted list may retire it. At retirement the NGX matrix and resource pointers are
+cleared while their owners are still alive. A lost recording is quarantined and subsequent recording
+refused. The caller restores bindings, certifies the rendered and latest camera identities
+and states, and must not resubmit an already retired recording. Other depth extent
+relations, HDR formats and UI masks need independent qualification before admission is expanded.
+No extra transfer or wait is introduced by the backend. Native Reflex scheduling/markers,
+late pose production and final UI composition still require proof; direct NGX feature
+execution alone is not full Reflex 2. There is no production Present caller or launcher
+toggle; FG/Streamline sessions are refused.
+
+The diagnostics-only ignored Rust device test
+`dlss::sdk::latewarp::smoke::latewarp_d3d12_smoke` uses the actual host device and
+shared NGX context. In a fresh process with `VICTORY_LATEWARP_TEST_DIR` set to the
+qualified local DLL directory, `VICTORY_D3D12_DEBUG=1`, and all FG/Streamline/Reflex,
+software WARP and asynchronous residency options off, run only this test:
+`cargo test -p victory-gpu --locked --features diagnostics --lib dlss::sdk::latewarp::smoke::latewarp_d3d12_smoke -- --ignored --exact --nocapture --test-threads=1`.
+It requires shared SR capability, exact identity/rotation/identity-again RGB readbacks,
+fresh output sentinels, physical fence receipts and a clean D3D12 error queue.
+This is not yet a recorded Rust-backend hardware result.
+
 With `VICTORY_RESIDENCY_PRIORITY=1` (default off), newly created committed
 HUDless FG copies receive a HIGH WDDM residency hint. SDK-owned allocations
 and synthetic check textures are not tagged by this path. This changes no
 copy, fence, or tag lifetime and does not guarantee that a resource stays
 resident.
+
+The native RT path now refuses updates with an incompatible host geometry
+layout, stale source generation, different backing/address or insufficient
+ticket extent. This is not proof of unchanged index contents or guest
+allocation ownership. Overlapping same-batch AS destinations are ordered
+with a UAV barrier; no new cross-queue assumption is made.

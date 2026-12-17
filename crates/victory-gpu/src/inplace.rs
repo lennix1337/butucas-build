@@ -286,6 +286,45 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
+/// Most physical pages have only one title address. Keep that address in
+/// the map entry itself; allocate a vector only for multiple views. Preserve
+/// insertion order and duplicates just as the previous Vec did.
+enum PageAliases {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl PageAliases {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(at) => std::slice::from_ref(at),
+            Self::Many(pages) => pages,
+        }
+    }
+
+    fn push(&mut self, at: usize) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, at]),
+            Self::Many(pages) => pages.push(at),
+        }
+    }
+
+    /// Returns the remaining count. The caller removes an empty map entry.
+    fn remove(&mut self, at: usize) -> usize {
+        match self {
+            Self::One(first) => usize::from(*first != at),
+            Self::Many(pages) => {
+                pages.retain(|&shown| shown != at);
+                let count = pages.len();
+                if count == 1 {
+                    *self = Self::One(pages[0]);
+                }
+                count
+            }
+        }
+    }
+}
+
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
@@ -293,13 +332,16 @@ struct Views {
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
     /// (`crate::watch` guards them all).
-    pages: BTreeMap<(usize, u64), Vec<usize>>,
+    pages: BTreeMap<(usize, u64), PageAliases>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed. Keyed (a tree), not
     /// scanned: a title's 6 GiB in 2 MiB sections is 3,000 of them
     /// (`VICTORY_SECTION_MB`), looked up on every landing and fault.
     sections: BTreeMap<usize, (u64, bool)>,
+    /// Observational only: alias-pool section lifetimes and creation mode.
+    /// Never consulted by whole_of, beside, or the placement path.
+    pool_sections: BTreeMap<usize, (u64, bool, Option<std::sync::Arc<crate::PoolCommit>>)>,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: BTreeMap<usize, usize>,
@@ -318,6 +360,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: BTreeMap::new(),
+    pool_sections: BTreeMap::new(),
     whole: BTreeMap::new(),
     slots: BTreeMap::new(),
 });
@@ -338,7 +381,27 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.remove(&section);
     v.slots.remove(&section);
+    v.pool_sections.remove(&section);
     v.sections.insert(section, (bytes, committed));
+}
+
+/// HLE's explicit alias-pool section creation, for observations only.
+/// Kept outside `sections`: these handles must not become eligible for
+/// opening a whole view or placement because of the diagnostic.
+pub fn title_memory_pool_section(section: usize, bytes: u64, committed: bool) -> Option<std::sync::Arc<crate::PoolCommit>> {
+    let enabled = crate::land::pool_commit::on();
+    if !enabled
+        && !crate::land::fault_sample::origins_on()
+        && !crate::lazy::aliased::pool_reserved_on()
+        && !cfg!(test)
+    {
+        return None;
+    }
+    let audit = if !committed && enabled {
+        usize::try_from(bytes).ok().and_then(crate::PoolCommit::new)
+    } else { None };
+    views_mut().pool_sections.insert(section, (bytes, committed, audit.clone()));
+    audit
 }
 
 /// The runtime made a placeholder of the section's size at `slot` for the
@@ -404,6 +467,7 @@ pub fn title_memory_section_gone(section: usize) {
     let (whole, slotted) = {
         let mut v = views_mut();
         v.sections.remove(&section);
+        v.pool_sections.remove(&section);
         (v.whole.remove(&section), v.slots.remove(&section).is_some())
     };
     if let Some(base) = whole.filter(|&base| base != 0) {
@@ -429,9 +493,19 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
+            let page = at + k * K64;
+            let twice = match v.pages.entry((section, offset + (k * K64) as u64)) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(PageAliases::One(page));
+                    false
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let shown = entry.get_mut();
+                    let twice = shown.as_slice().len() == 1;
+                    shown.push(page);
+                    twice
+                }
+            };
             v.pages_twice += usize::from(twice);
         }
     }
@@ -460,9 +534,8 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             let key = (section, offset + (k * K64) as u64);
             if let Some(pages) = v.pages.get_mut(&key) {
                 let page = base + k * K64;
-                let before = pages.len();
-                pages.retain(|&shown| shown != page);
-                let after = pages.len();
+                let before = pages.as_slice().len();
+                let after = pages.remove(page);
                 if after == 0 {
                     v.pages.remove(&key);
                 }
@@ -488,6 +561,7 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
             let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
                 continue;
             };
+            let shown = shown.as_slice();
             if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
                 out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
             }
@@ -507,7 +581,7 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     if within >= bytes || !within.is_multiple_of(K64) {
         return Vec::new();
     }
-    v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+    v.pages.get(&(section, offset + within as u64)).map(|pages| pages.as_slice().to_vec()).unwrap_or_default()
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +
@@ -523,9 +597,9 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
     let mut at = offset - offset % K64 as u64;
     while at < end {
         if let Some(shown) = v.pages.get(&(section, at))
-            && shown.len() <= crate::watch::MANY_VIEWS
+            && shown.as_slice().len() <= crate::watch::MANY_VIEWS
         {
-            pages.extend(shown.iter().copied());
+            pages.extend_from_slice(shown.as_slice());
         }
         match at.checked_add(K64 as u64) {
             Some(next) => at = next,
@@ -620,6 +694,80 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionCreation {
+    Unknown,
+    RegularReserve,
+    RegularCommit,
+    PoolReserve,
+    PoolCommit,
+}
+
+fn section_creation(v: &Views, section: usize, offset: u64, len: usize) -> SectionCreation {
+    let Some(end) = offset.checked_add(len as u64) else { return SectionCreation::Unknown };
+    match (v.sections.get(&section), v.pool_sections.get(&section)) {
+        (Some(&(bytes, committed)), None) if end <= bytes => {
+            if committed { SectionCreation::RegularCommit } else { SectionCreation::RegularReserve }
+        }
+        (None, Some((bytes, committed, _))) if end <= *bytes => {
+            if *committed { SectionCreation::PoolCommit } else { SectionCreation::PoolReserve }
+        }
+        _ => SectionCreation::Unknown,
+    }
+}
+
+/// Post-access observation for the landing census, never an absence proof.
+/// An error means the registry could not be read immediately. For a single
+/// section run, also report its explicit creation class and number of
+/// recorded view entries for the first physical 64 KiB page. An unregistered
+/// section is not proof that it belongs to the alias pool.
+pub(crate) fn try_observe_cover(at: usize, len: usize) -> Result<(Cover, SectionCreation, Option<usize>), CoverReadError> {
+    let v = VIEWS.try_read().map_err(|e| match e {
+        std::sync::TryLockError::WouldBlock => CoverReadError::Contended,
+        std::sync::TryLockError::Poisoned(_) => CoverReadError::Poisoned,
+    })?;
+    Ok(observe_cover_in(&v, at, len))
+}
+
+pub(crate) enum CoverReadError {
+    Contended,
+    Poisoned,
+}
+
+/// Only a post-access ledger observation. No mapping or writer lease.
+pub(crate) fn try_observe_pool_commit(at: usize, len: usize) -> Option<crate::land::pool_commit::Observation> {
+    let v = VIEWS.try_read().ok()?;
+    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else { return None };
+    if section_creation(&v, section, offset, len) != SectionCreation::PoolReserve { return None; }
+    let (_, _, audit) = v.pool_sections.get(&section)?;
+    Some(audit.as_ref().map_or(crate::land::pool_commit::Observation::Unknown, |a| {
+        usize::try_from(offset).ok().map_or(crate::land::pool_commit::Observation::Unknown, |o| a.observe(o, len))
+    }))
+}
+
+/// Whether `[at, at + len)` is a contiguous run of a `SEC_RESERVE` alias-pool section.
+pub(crate) fn is_pool_reserve(at: usize, len: usize) -> bool {
+    let v = views();
+    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
+        return false;
+    };
+    section_creation(&v, section, offset, len) == SectionCreation::PoolReserve
+}
+
+fn observe_cover_in(v: &Views, at: usize, len: usize) -> (Cover, SectionCreation, Option<usize>) {
+    let cover = cover_in(&v.views, at, len);
+    let (registered, aliases) = match cover {
+        Cover::Run(section, offset) => {
+            let registered = section_creation(v, section, offset, len);
+            let page = offset / K64 as u64 * K64 as u64;
+            let aliases = v.pages.get(&(section, page)).map(|p| p.as_slice().len());
+            (registered, aliases)
+        }
+        _ => (SectionCreation::Unknown, None),
+    };
+    (cover, registered, aliases)
 }
 
 /// The whole stretch of views around `[at, at + len)` that follow one
@@ -775,7 +923,7 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
             let offset = offset + within as u64;
             if let Some(&whole) = v.whole.get(&section) {
                 let mut shown = [0; 8];
-                let all = v.pages.get(&(section, offset))?;
+                let all = v.pages.get(&(section, offset))?.as_slice();
                 shown.get_mut(..all.len())?.copy_from_slice(all);
                 return (whole != 0).then(|| (whole + offset as usize, shown));
             }
@@ -828,6 +976,73 @@ pub(crate) struct Rig {
 /// At most one MiB of completed readback storage per rig; larger fetches
 /// are never retained.
 const FETCH_KEEP: usize = 1 << 20;
+
+/// A completed, read-only mapping owned independently of the fetching rig.
+/// It cannot be returned to the rig's reuse cache while a landing reads it.
+struct MappedFetchPart {
+    back: ID3D12Resource,
+    data: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+impl MappedFetchPart {
+    fn map(back: ID3D12Resource, len: usize) -> windows::core::Result<Self> {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the readback's GPU copy has completed; the resource is
+        // owned here and is not available to any later GPU copy.
+        unsafe { back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: len }), Some(&mut data))? };
+        let Some(data) = std::ptr::NonNull::new(data.cast::<u8>()) else {
+            // SAFETY: the Map succeeded, but did not supply a usable pointer.
+            unsafe { back.Unmap(0, Some(&D3D12_RANGE::default())) };
+            return Err(windows::core::Error::empty());
+        };
+        Ok(Self { back, data, len })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the mapping stays live until Drop and is not written.
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for MappedFetchPart {
+    fn drop(&mut self) {
+        // SAFETY: paired with the successful Map; no slice outlives self.
+        unsafe { self.back.Unmap(0, Some(&D3D12_RANGE::default())) };
+    }
+}
+
+/// All parts come from one submitted and completed snapshot, including the
+/// optional OOM remainder. Hold this through both CPU destination copies.
+pub(crate) struct MappedFetch {
+    parts: [Option<MappedFetchPart>; 2],
+    keep: Option<usize>,
+}
+
+impl MappedFetch {
+    pub(crate) fn slices(&self, offset: usize, len: usize) -> [&[u8]; 2] {
+        packed_slices(self.parts.each_ref().map(|p| p.as_ref().map_or(&[][..], MappedFetchPart::bytes)), offset, len)
+    }
+
+    /// Unmap every part before making a completed small buffer reusable.
+    pub(crate) fn recycle(self) -> Option<(ID3D12Resource, usize)> {
+        let cached = self.keep.zip(self.parts[0].as_ref()).map(|(cap, p)| (p.back.clone(), cap));
+        drop(self);
+        cached
+    }
+}
+
+fn packed_slices(parts: [&[u8]; 2], offset: usize, len: usize) -> [&[u8]; 2] {
+    let split = parts[0].len();
+    let end = offset.checked_add(len).expect("checked packed range");
+    assert!(end <= split + parts[1].len());
+    [
+        &parts[0][offset.min(split)..end.min(split)],
+        &parts[1][offset.saturating_sub(split)..end.saturating_sub(split)],
+    ]
+}
+
+type FetchParts = [Option<(ID3D12Resource, usize)>; 2];
 
 impl Drop for Rig {
     fn drop(&mut self) {
@@ -918,22 +1133,11 @@ impl Rig {
         resource: &ID3D12Resource,
         ranges: &[(u64, usize)],
         after: Option<(&ID3D12Fence, u64)>,
-        mut make: impl FnMut(&Self, usize) -> windows::core::Result<ID3D12Resource>,
+        make: impl FnMut(&Self, usize) -> windows::core::Result<ID3D12Resource>,
     ) -> windows::core::Result<Vec<Vec<u8>>> {
-        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
-        let invalid = || windows::core::Error::from_hresult(E_INVALIDARG);
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
         let oom = |_| windows::core::Error::from_hresult(E_OUTOFMEMORY);
-        // SAFETY: a live resource; its description is immutable.
-        let width = unsafe { resource.GetDesc() }.Width;
-        let total = ranges
-            .iter()
-            .try_fold(0usize, |at, &(offset, size)| {
-                if offset.checked_add(size as u64).is_none_or(|end| end > width) {
-                    return None;
-                }
-                at.checked_add(size).filter(|&end| end <= isize::MAX as usize)
-            })
-            .ok_or_else(invalid)?;
+        let total = Self::fetch_size(resource, ranges)?;
         let mut out = Vec::new();
         out.try_reserve_exact(ranges.len()).map_err(oom)?;
         for &(_, size) in ranges {
@@ -944,6 +1148,86 @@ impl Rig {
         if total == 0 {
             return Ok(out);
         }
+        let (parts, keep) = self.fetch_packed_with(resource, ranges, total, after, make)?;
+        let mut start = 0;
+        for (back, len) in parts.iter().flatten() {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: the completed list wrote the mapping's bytes; output
+            // capacity was reserved above, and each segment is in bounds.
+            unsafe {
+                back.Map(0, None, Some(&mut data))?;
+                let all = std::slice::from_raw_parts(data.cast::<u8>(), *len);
+                for (i, _, at, size) in fetch_spans(ranges, start, *len) {
+                    out[i].extend_from_slice(&all[at..at + size]);
+                }
+                back.Unmap(0, None);
+            }
+            start += len;
+        }
+        // Only a successful, waited and unmapped fetch may be cached.
+        if let Some(cap) = keep {
+            self.readback = parts.into_iter().next().flatten().map(|(back, _)| (back, cap));
+        }
+        Ok(out)
+    }
+
+    /// Transfer the completed readback to its CPU consumer rather than
+    /// allocating another payload of the same size in private memory.
+    pub(crate) fn fetch_many_mapped(
+        &mut self, resource: &ID3D12Resource, ranges: &[(u64, usize)], after: Option<(&ID3D12Fence, u64)>,
+    ) -> windows::core::Result<MappedFetch> {
+        self.fetch_many_mapped_with(resource, ranges, after, |rig, size| {
+            rig.committed(D3D12_HEAP_TYPE_READBACK, size as u64, D3D12_RESOURCE_STATE_COPY_DEST)
+        })
+    }
+
+    fn fetch_many_mapped_with(
+        &mut self, resource: &ID3D12Resource, ranges: &[(u64, usize)], after: Option<(&ID3D12Fence, u64)>,
+        make: impl FnMut(&Self, usize) -> windows::core::Result<ID3D12Resource>,
+    ) -> windows::core::Result<MappedFetch> {
+        let total = Self::fetch_size(resource, ranges)?;
+        if total == 0 {
+            return Ok(MappedFetch { parts: [None, None], keep: None });
+        }
+        let (parts, keep) = self.fetch_packed_with(resource, ranges, total, after, make)?;
+        let mut mapped = [None, None];
+        for (out, part) in mapped.iter_mut().zip(parts) {
+            if let Some((back, len)) = part {
+                // On failure, previously mapped parts are unmapped by Drop;
+                // no caller has been given any bytes yet.
+                *out = Some(MappedFetchPart::map(back, len)?);
+            }
+        }
+        Ok(MappedFetch { parts: mapped, keep })
+    }
+
+    /// A concurrent demand may have populated the cache while the previous
+    /// snapshot was in CPU use. Keep at most one completed buffer as before.
+    pub(crate) fn recycle_fetch(&mut self, cached: (ID3D12Resource, usize)) {
+        if self.readback.is_none() {
+            self.readback = Some(cached);
+        }
+    }
+
+    fn fetch_size(resource: &ID3D12Resource, ranges: &[(u64, usize)]) -> windows::core::Result<usize> {
+        use windows::Win32::Foundation::E_INVALIDARG;
+        // SAFETY: a live resource; its description is immutable.
+        let width = unsafe { resource.GetDesc() }.Width;
+        ranges.iter().try_fold(0usize, |at, &(offset, size)| {
+            if offset.checked_add(size as u64).is_none_or(|end| end > width) {
+                return None;
+            }
+            at.checked_add(size).filter(|&end| end <= isize::MAX as usize)
+        }).ok_or_else(|| windows::core::Error::from_hresult(E_INVALIDARG))
+    }
+
+    /// Shared submission/lifetime path. Both CPU consumers get the same
+    /// snapshot; no readback is mapped or consumed before the one fence.
+    fn fetch_packed_with(
+        &mut self, resource: &ID3D12Resource, ranges: &[(u64, usize)], total: usize,
+        after: Option<(&ID3D12Fence, u64)>, mut make: impl FnMut(&Self, usize) -> windows::core::Result<ID3D12Resource>,
+    ) -> windows::core::Result<(FetchParts, Option<usize>)> {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
         // Reuse a completed small readback; after OOM on a larger request,
         // that buffer reduces the new allocation to the exact remainder.
         // Its capacity is 64 KiB aligned, so splitting adds no minimum heap
@@ -998,26 +1282,7 @@ impl Rig {
             // than releasing an in-flight resource before that fatal path.
             crate::host::fail(format_args!("demand readback of {total} bytes could not finish ({e}, VICTORY_LAZY_LANDING)"));
         }
-        let mut start = 0;
-        for (back, len) in parts.iter().flatten() {
-            let mut data = std::ptr::null_mut();
-            // SAFETY: the completed list wrote the mapping's bytes; output
-            // capacity was reserved above, and each segment is in bounds.
-            unsafe {
-                back.Map(0, None, Some(&mut data))?;
-                let all = std::slice::from_raw_parts(data.cast::<u8>(), *len);
-                for (i, _, at, size) in fetch_spans(ranges, start, *len) {
-                    out[i].extend_from_slice(&all[at..at + size]);
-                }
-                back.Unmap(0, None);
-            }
-            start += len;
-        }
-        // Only a successful, waited and unmapped fetch may be cached.
-        if let Some(cap) = keep {
-            self.readback = parts.into_iter().next().flatten().map(|(back, _)| (back, cap));
-        }
-        Ok(out)
+        Ok((parts, keep))
     }
 
     /// The GPU writes `bytes` at `offset` of `resource` (a copy).
@@ -1614,10 +1879,44 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn page_aliases_preserve_vec_order_duplicates_and_removal() {
+        assert!(std::mem::size_of::<PageAliases>() <= std::mem::size_of::<Vec<usize>>());
+        let mut aliases = PageAliases::One(0);
+        let mut old = vec![0];
+        for at in [7, 0, 19, 7, 31] {
+            aliases.push(at);
+            old.push(at);
+            assert_eq!(aliases.as_slice(), old);
+        }
+        for at in [100, 7, 0, 19] {
+            old.retain(|&shown| shown != at);
+            assert_eq!(aliases.remove(at), old.len());
+            assert_eq!(aliases.as_slice(), old);
+        }
+        assert!(matches!(aliases, PageAliases::One(31)));
+        assert_eq!(aliases.remove(31), 0);
+    }
+
+    #[test]
     fn readback_spans_preserve_packed_order_across_a_split() {
         let ranges = [(80, 3), (7, 0), (20, 8), (1, 2)];
         assert_eq!(fetch_spans(&ranges, 0, 6).collect::<Vec<_>>(), vec![(0, 80, 0, 3), (2, 20, 3, 3)]);
         assert_eq!(fetch_spans(&ranges, 6, 7).collect::<Vec<_>>(), vec![(2, 23, 0, 5), (3, 1, 5, 2)]);
+    }
+
+    #[test]
+    fn mapped_snapshot_slices_match_owned_payload_at_every_boundary() {
+        let bytes: Vec<u8> = (0..97).map(|i| (i * 31) as u8).collect();
+        for split in 0..=bytes.len() {
+            let (a, b) = bytes.split_at(split);
+            for from in 0..=bytes.len() {
+                for to in from..=bytes.len() {
+                    let [first, second] = packed_slices([a, b], from, to - from);
+                    assert_eq!(first.len() + second.len(), to - from);
+                    assert!(first.iter().chain(second).copied().eq(bytes[from..to].iter().copied()));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1749,6 +2048,51 @@ pub(crate) mod tests {
         // SAFETY: release even a wrongly enqueued wait before assertions.
         unsafe { pending.Signal(1) }.unwrap();
         assert_eq!(recovered.unwrap(), vec![changed[..2 * K64].to_vec()]);
+
+        // The mapped consumer gets the very same exact OOM-split snapshot.
+        // A second fetch must not recycle either live mapped part, even if
+        // the source is overwritten and the rig's fence advances.
+        let before = rig.done;
+        let mut attempts = Vec::new();
+        let mapped = rig.fetch_many_mapped_with(&source, &ranges, None, |rig, size| {
+            attempts.push(size);
+            if attempts.len() == 1 {
+                return Err(windows::core::Error::from_hresult(E_OUTOFMEMORY));
+            }
+            rig.committed(D3D12_HEAP_TYPE_READBACK, size as u64, D3D12_RESOURCE_STATE_COPY_DEST)
+        }).unwrap();
+        assert_eq!(attempts, vec![total.next_multiple_of(K64), total - 2 * K64]);
+        assert_eq!(rig.done, before + 1);
+        assert!(rig.readback.is_none(), "live mapping must not enter reuse cache");
+        writer.store(&source, 0, &bytes).unwrap();
+        let next = rig.fetch_many_mapped(&source, &prime, None).unwrap();
+        assert_eq!(next.slices(0, 2 * K64), [&bytes[..2 * K64], &[]]);
+        let mut packed = 0;
+        for &(offset, size) in &ranges {
+            let [a, b] = mapped.slices(packed, size);
+            assert!(a.iter().chain(b).copied().eq(changed[offset as usize..offset as usize + size].iter().copied()));
+            packed += size;
+        }
+        rig.recycle_fetch(next.recycle().unwrap());
+        let cached = rig.readback.as_ref().unwrap().0.as_raw();
+        rig.recycle_fetch(mapped.recycle().unwrap());
+        assert_eq!(rig.readback.as_ref().unwrap().0.as_raw(), cached, "at most one idle readback");
+        assert_eq!(rig.readback.as_ref().unwrap().1, 2 * K64);
+        let before = rig.done;
+        let invalid = rig.fetch_many_mapped_with(&source, &[(u64::MAX, 2)], None, |_, _| panic!("invalid mapped range allocated"));
+        assert_eq!(invalid.err().unwrap().code(), E_INVALIDARG);
+        let empty = rig.fetch_many_mapped_with(&source, &[(0, 0)], None, |_, _| panic!("empty mapped range allocated")).unwrap();
+        assert_eq!(empty.slices(0, 0), [&[][..], &[][..]]);
+        assert!(empty.recycle().is_none());
+        let mut tries = 0;
+        let failure = rig.fetch_many_mapped_with(&source, &ranges, None, |_, _| {
+            tries += 1;
+            Err(windows::core::Error::from_hresult(E_OUTOFMEMORY))
+        });
+        assert_eq!(failure.err().unwrap().code(), E_OUTOFMEMORY);
+        assert_eq!(tries, 2);
+        assert_eq!(rig.done, before);
+        assert_eq!(rig.readback.as_ref().unwrap().0.as_raw(), cached);
     }
 
     /// Views as the runtime tells them: a range inside one view, or over
@@ -1821,6 +2165,38 @@ pub(crate) mod tests {
         assert_eq!(stretch_in(&views, at + 5 * K64, 2 * K64), None, "into the other section");
         assert_eq!(stretch_in(&views, at + 6 * K64, K64), Some((at + 6 * K64, K64, 8, 16 * K64 as u64)));
         assert_eq!(stretch_in(&views, at + 7 * K64, K64), None, "the gap");
+    }
+
+    #[test]
+    fn pool_section_observation_is_separate_and_handle_reuse_is_clean() {
+        let section = 0x7ff1_0042_1234usize;
+        let at = 0x7ff2_0040_0000usize;
+        let observe = || observe_cover_in(&views(), at + 4096, 4096);
+        let _ = title_memory_pool_section(section, K64 as u64, false);
+        {
+            let mut v = views_mut();
+            assert!(!v.sections.contains_key(&section));
+            assert!(!v.whole.contains_key(&section));
+            v.views.insert(at, (K64, section, 0));
+            v.pages.insert((section, 0), PageAliases::One(at));
+            assert!(matches!(try_observe_cover(at, 4096), Err(CoverReadError::Contended)));
+        }
+        assert_eq!(observe(), (Cover::Run(section, 4096), SectionCreation::PoolReserve, Some(1)));
+        {
+            let mut v = views_mut();
+            v.views.remove(&at);
+            v.pages.remove(&(section, 0));
+        }
+        title_memory_section_gone(section);
+        assert!(!views().pool_sections.contains_key(&section));
+        let _ = title_memory_pool_section(section, K64 as u64, true);
+        assert_eq!(section_creation(&views(), section, 0, 4096), SectionCreation::PoolCommit);
+        assert_eq!(section_creation(&views(), section, K64 as u64, 1), SectionCreation::Unknown);
+        title_memory_section_gone(section);
+        title_memory_section(section, K64 as u64, false);
+        assert_eq!(section_creation(&views(), section, 0, 4096), SectionCreation::RegularReserve);
+        title_memory_section_gone(section);
+        assert_eq!(section_creation(&views(), section, 0, 4096), SectionCreation::Unknown);
     }
 
     /// What the runtime forgets when memory is mapped anew.

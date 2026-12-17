@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_shader::emit::sites::{self, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS};
 use victory_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_STRIDES, StaticSampler, USER_DATA_SPACE, USER_MEMORY_BASE,
+    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_RT_MARKS, SLOT_STRIDES, StaticSampler, USER_DATA_SPACE, USER_MEMORY_BASE,
     USER_VIEW_ADDRESS, UserData,
 };
 use victory_shader::native::RootType;
@@ -202,10 +202,23 @@ fn rt_interface(host: &mut HostShader, path: &std::path::Path, bound: &[Binding]
     if bound.iter().any(|b| b.kind == 4 && b.space == ROOT_CBV_SPACE && b.lower == u32::from(SLOT_STRIDES)) {
         add(&mut host.root_srvs, SLOT_STRIDES);
     }
+    // Host-RT store marks: root UAV u251 bound to `marks::address()`, reading per-slot
+    // `(origin + 1, skew)` words from `SLOT_STRIDES` at `VIEW_ADDRESSES`.
+    if bound.iter().any(|b| b.kind == 7 && b.space == ROOT_CBV_SPACE && b.lower == u32::from(SLOT_RT_MARKS)) {
+        if !crate::marks::loaded() {
+            return Err("it writes store marks (u251), which requires VICTORY_STORE_MARKS=1".into());
+        }
+        add(&mut host.root_uavs, SLOT_RT_MARKS);
+    }
     // The root constants cover the block the code declares: a dword nothing names reads 0.
     if dwords > 0 && !user.iter().any(|u| u.index >= dwords - 1) {
         user.push(UserData { index: dwords - 1, slot: 0, root: RootType::Other(USER_RTAS), dword: 0 });
     }
+    // RT replacements are precompiled without root or promoted table CBVs;
+    // clear both so TablePlan keeps their CBVs in the descriptor heap while
+    // non-RT shaders keep `VICTORY_ROOT_CBV=1`.
+    host.root_cbvs.clear();
+    host.table_cbvs.clear();
     host.user_data = user;
     let mut samplers = Vec::new();
     for w in lines("interface").unwrap_or_default() {
@@ -251,7 +264,7 @@ fn unfit(host: &HostShader, bytes: &[u8], dwords: u32, rt: bool) -> Option<Strin
     if null != NULL_SLOT
         || raw != 0
         || victory_shader::emit::index_tables() != 0
-        || victory_shader::emit::root_cbv()
+        || (!rt && victory_shader::emit::root_cbv())
         || victory_shader::emit::constants_raw()
     {
         return Some(format!("the view heap is not the one the sources are written for (null slot {null}, raw twins at {raw})"));

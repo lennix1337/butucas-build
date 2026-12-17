@@ -32,6 +32,7 @@ pub use victory_gpu::frame::measured_fps_address;
 pub use victory_gpu::quality::{settings_apply_at, settings_entry, title_at};
 
 pub mod modules;
+pub mod pagefile;
 mod registry;
 pub mod runtime;
 

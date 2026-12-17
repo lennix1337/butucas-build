@@ -229,6 +229,112 @@ fn run_cases(
     run_cases_on(shader, cases, &[("hardware", false), ("warp", true)], check);
 }
 
+/// Compare both actual translated variants without changing the process's
+/// cache or other concurrent tests.
+fn compact_perm_shader(body: &[u32], compact: bool) -> HostShader {
+    let was = lower::TEST_PERM_COMPACT.replace(Some(compact));
+    let shader = build_valu_cs(body);
+    lower::TEST_PERM_COMPACT.set(was);
+    shader
+}
+
+fn perm_reference(a: u32, b: u32, selector: u32) -> u32 {
+    let mut value = 0;
+    for lane in 0..4 {
+        let s = selector >> (8 * lane) & 255;
+        let byte = match s {
+            0..=3 => b >> (s * 8) & 255,
+            4..=7 => a >> ((s - 4) * 8) & 255,
+            8..=11 => {
+                let word = if s < 10 { b } else { a };
+                let bit = if s.is_multiple_of(2) { 15 } else { 31 };
+                if (word >> bit) & 1 != 0 { 255 } else { 0 }
+            }
+            12 => 0,
+            _ => 255,
+        };
+        value |= byte << (8 * lane);
+    }
+    value
+}
+
+#[test]
+fn compact_permutation_all_selector_codes_and_signs() {
+    let body = vop3(0x344, 0, vgpr(1), vgpr(2), vgpr(3));
+    let mut cases = Vec::new();
+    // Each of the 256 selectors occupies each of the four byte positions;
+    // the other positions vary too. Exercise every sign combination.
+    for selector in 0..=255u32 {
+        for signs in 0..16u32 {
+            let a = 0x4567_1234 | ((signs & 1) << 15) | ((signs & 2) << 30);
+            let b = 0x2345_6789 | ((signs & 4) << 13) | ((signs & 8) << 28);
+            let s = u32::from_le_bytes([selector as u8, selector.wrapping_add(11) as u8,
+                selector.wrapping_add(127) as u8, selector.wrapping_add(251) as u8]);
+            cases.push([a, b, s, 0]);
+        }
+    }
+    for compact in [false, true] {
+        let shader = compact_perm_shader(&body, compact);
+        let container = crate::Container::parse(&shader.dxil).unwrap();
+        let flags = container.part(crate::FourCC::SFI0).unwrap().data;
+        assert_eq!(u64::from_le_bytes(flags.try_into().unwrap()) & 0x8000, 0);
+        run_cases(&shader, &cases, |host, _, [a,b,s,_], got| {
+            assert_eq!(got, perm_reference(a,b,s), "{host} compact={compact}, selector={s:#x}");
+        });
+    }
+}
+
+#[test]
+fn compact_permutation_literal_and_ssa_constant_selectors() {
+    let cases = [[0x817f34ab, 0xfe0156cd, 0, 0], [0x01234567, 0x76543210, 0, 0]];
+    for s in [0x03020100, 0x07060504, 0x05040100, 0x0a0a0a0a,
+        0x0b09080c, 0x0c0c0c0c, 0x0c0d0e0f, 0x80ff0c03] {
+        let mut literal = vop3(0x344, 0, vgpr(1), vgpr(2), 255).to_vec();
+        literal.push(s);
+        let mut ssa = vec![s_mov_b32(12, 255), s];
+        ssa.extend(vop3(0x344, 0, vgpr(1), vgpr(2), sgpr(12)));
+        for body in [&literal, &ssa] {
+            let shader = compact_perm_shader(body, true);
+            run_cases(&shader, &cases, |host, _, [a,b,_,_], got| {
+                assert_eq!(got, perm_reference(a,b,s), "{host} selector={s:#x}");
+            });
+        }
+    }
+}
+
+#[test]
+fn compact_relative_reads_preserve_oob_and_non_power_of_two() {
+    // v[2 + m0], six registers. Each defined leaf has a distinct value.
+    // v6 is intentionally unwritten: the local translator's defined
+    // substitute for an uninitialized VGPR is zero, not LLVM undef.
+    let body = [vop1(1,5,133), vop1(1,7,135),
+        s_mov_b32(124,0), vop1(0x43,0,vgpr(2))];
+    let cases: Vec<_> = [0,1,2,3,4,5,6,7,8,31,256,u32::MAX]
+        .into_iter().map(|m0| [m0,0x12345678,0xffffffff,0x80000000]).collect();
+    for compact in [false,true] {
+        let shader = compact_perm_shader(&body, compact);
+        run_cases(&shader, &cases, |host, _, [m0,a,b,c], got| {
+            let expected = [a,b,c,5,0,7].get(m0 as usize).copied().unwrap_or(0);
+            assert_eq!(got, expected, "{host}, compact={compact}, m0={m0:#x}");
+        });
+    }
+}
+
+#[test]
+fn compact_permutation_unwritten_source_matches_the_defined_zero_substitute() {
+    // v5 was not initialized by native_cs. Its zero substitute must not
+    // contaminate selected data or sign bytes from the defined other source.
+    let body = vop3(0x344, 0, vgpr(5), vgpr(2), vgpr(3));
+    let cases = [[0,0x8000_8000,0x0b090a08,0], [0,0x1234abcd,0xff040100,0],
+        [0,0xffffffff,0x08090c0a,0]];
+    for compact in [false,true] {
+        let shader = compact_perm_shader(&body, compact);
+        run_cases(&shader, &cases, |host, _, [_,b,s,_], got| {
+            assert_eq!(got, perm_reference(0,b,s), "{host}, compact={compact}");
+        });
+    }
+}
+
 fn run_cases_on(
     shader: &HostShader,
     cases: &[[u32; 4]],
@@ -526,6 +632,19 @@ fn normalized_buffer_formats_load_correctly_rounded_quotients() {
             assert_eq!(got, want, "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x}");
         });
     }
+}
+
+#[test]
+fn packed_buffer_alpha_has_all_four_exact_values() {
+    let mut body = buffer_store_dword(1, 8, 0).to_vec();
+    body.extend(mtbuf(3, 0, 8, 50)); // xyzw, 2_10_10_10_UNORM
+    body.push(vop1(1, 0, vgpr(3)));
+    let shader = build_valu_cs(&body);
+    let cases: Vec<[u32; 4]> = (0..4).map(|a| [(a << 30) | 0x1555_5555, 0, 0, 0]).collect();
+    run_cases(&shader, &cases, |backend, _, [a, ..], got| {
+        let want = ((a >> 30) as f32 / 3.0).to_bits();
+        assert_eq!(got, want, "{backend}: packed alpha {a:#010x}");
+    });
 }
 
 /// A title truncates `x * (2^n - 1)` back to the code it stored (the
@@ -1396,6 +1515,80 @@ fn signed_64_bit_operands_sign_extend_their_literal() {
     // s_ashr_i64 s[6:7], -100, 4; v_mov_b32 v0, s7: the high dword.
     let ashr = [sop2(0x23, 6, 255, 0x84), MINUS_100, vop1(0x001, 0, sgpr(7))];
     check("s_ashr_i64", &ashr, &[([0; 4], u32::MAX)]);
+}
+
+/// Integer half sources select a word of the f32 bit pattern, not a rounded f16.
+#[test]
+fn integer_half_inline_float_sources() {
+    const ONE: u16 = 242;
+    let check = |body: &[u32], expected: u32| {
+        let mut words = vec![vop1(0x001, 0, 128)];
+        words.extend_from_slice(body);
+        let shader = build_valu_cs(&words);
+        run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+            assert_eq!(got, expected, "{backend}: {body:x?}");
+        });
+    };
+    let [lo, hi] = vop3(0x303, 0, ONE, 128, 0);
+    check(&[lo, hi], 0);
+    check(&[lo | 1 << 11, hi], 0x3f80);
+    for opcode in [0x050, 0x051] {
+        check(&[vop1(opcode, 0, ONE)], 0);
+    }
+    for opcode in [0x373, 0x375] {
+        let [lo, hi] = vop3(opcode, 0, ONE, 129, 128);
+        check(&[lo, hi], 0);
+        check(&[lo | 1 << 11, hi], 0x3f80);
+    }
+}
+
+/// An inline float constant of a 64-bit operand is a double, not the f32's
+/// bits extended: `s_mov_b64 s[6:7], 1.0` sets s7 to 0x3FF00000 and s6 to 0,
+/// and so does a vector 64-bit operand (`v_lshlrev_b64 v[6:7], 0, 1.0`).
+/// Inline integers still sign-extend.
+#[test]
+fn a_64_bit_operand_reads_an_inline_float_as_a_double() {
+    const fn s_mov_b64(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x04 << 8 | src0 as u32
+    }
+    const ONE: u8 = 242;
+    const MINUS_ONE: u8 = 193;
+    let check = |name: &str, body: &[u32], want: u32| {
+        let shader = build_valu_cs(body);
+        run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+            assert_eq!(got, want, "{backend}: {name}");
+        });
+    };
+    let high = [s_mov_b64(6, ONE), vop1(0x001, 0, sgpr(7))];
+    check("s7 of 1.0", &high, 0x3FF0_0000);
+    let low = [s_mov_b64(6, ONE), vop1(0x001, 0, sgpr(6))];
+    check("s6 of 1.0", &low, 0);
+    let minus = [s_mov_b64(6, MINUS_ONE), vop1(0x001, 0, sgpr(7))];
+    check("s7 of -1", &minus, u32::MAX);
+    // v_lshlrev_b64 v[6:7], 0, 1.0
+    let [lo, hi] = vop3(0x2FF, 6, 0x80, u16::from(ONE), 0);
+    let vector = [lo, hi, vop1(0x001, 0, vgpr(7))];
+    check("v7 of 1.0", &vector, 0x3FF0_0000);
+    let [lo, hi] = vop3(0x2FF, 6, 0x80, u16::from(MINUS_ONE), 0);
+    let minus_vector = [lo, hi, vop1(0x001, 0, vgpr(7))];
+    check("v7 of -1", &minus_vector, u32::MAX);
+}
+
+/// The doubles behind the inline float codes are the hardware's bits; 1/(2 pi)
+/// is cut short, not rounded (the nearest double is one above).
+#[test]
+fn inline_doubles_are_the_hardware_bits() {
+    let doubles = [0.5f64, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0];
+    for (c, d) in (240u8..).zip(doubles) {
+        assert_eq!(lower::inline64(c), Some(d.to_bits()), "inline {c}");
+    }
+    assert_eq!(lower::inline64(248), Some(0x3FC4_5F30_6DC9_C882));
+    let nearest = (1.0 / std::f64::consts::TAU).to_bits();
+    assert_eq!(lower::inline64(248).map(|b| b + 1), Some(nearest));
+    assert_eq!(lower::inline64(128), Some(0));
+    assert_eq!(lower::inline64(192), Some(64));
+    assert_eq!(lower::inline64(208), Some(u64::MAX - 15));
+    assert_eq!(lower::inline64(255), None);
 }
 
 #[test]

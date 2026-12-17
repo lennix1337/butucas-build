@@ -166,6 +166,7 @@ pub(super) fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    snapshot_probe::log();
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(

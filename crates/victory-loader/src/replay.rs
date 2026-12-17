@@ -36,7 +36,9 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::detour::{DetourError, detour};
 
@@ -294,12 +296,27 @@ unsafe extern "C" {
 /// # Safety
 /// `[target, end)` is mapped code that starts at an instruction.
 unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> {
-    // SAFETY: by contract.
-    let code = unsafe { std::slice::from_raw_parts(target as *const u8, end - target) };
-    let mut decoder = Decoder::with_ip(64, code, target as u64, DecoderOptions::NONE);
+    let code_len = end.checked_sub(target)?;
+    if target == 0 || code_len < 5 {
+        return None;
+    }
+    // SAFETY: by contract, `[target, end)` is mapped code.
+    let code = unsafe { std::slice::from_raw_parts(target as *const u8, code_len) };
+    displaced_in(code, target as u64)
+}
+
+/// [`displaced`] on the bytes `code` of the function at `target`.
+fn displaced_in(code: &[u8], target: u64) -> Option<(Vec<u8>, Vec<usize>)> {
+    if code.len() < 5 {
+        return None;
+    }
+    let mut decoder = Decoder::with_ip(64, code, target, DecoderOptions::NONE);
     let mut len = 0;
     let mut relative = Vec::new();
     while len < 5 {
+        if !decoder.can_decode() {
+            return None;
+        }
         let ins = decoder.decode();
         if ins.is_invalid() {
             return None;
@@ -320,14 +337,16 @@ unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> 
         }
         len += ins.len();
     }
+    let displaced_end = target.checked_add(len as u64)?;
     while decoder.can_decode() {
         let ins = decoder.decode();
         if ins.is_invalid() {
             break;
         }
         if matches!(ins.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
-            let to = ins.near_branch_target() as usize;
-            if to > target && to < target + len {
+            // A branch to the entry itself lands inside the displaced bytes too.
+            let to = ins.near_branch_target();
+            if to >= target && to < displaced_end {
                 return None;
             }
         }
@@ -402,8 +421,11 @@ pub fn replayed() -> usize {
 pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, DetourError)> {
     // One stub per function: `mov r11, entry; mov rax, thunk; jmp rax`.
     const STUB: usize = 24;
-    let entries: &'static [Entry] = Vec::leak(functions.iter().map(|&(.., dirty)| Entry { original: AtomicUsize::new(0), dirty }).collect());
-    let bytes = (functions.len() * STUB).max(1);
+    if functions.is_empty() { return Vec::new(); }
+    let Some(bytes) = functions.len().checked_mul(STUB) else {
+        return functions.iter().map(|&(target, ..)| (target, DetourError::NoRoom(target))).collect();
+    };
+    let entries: Box<[Entry]> = functions.iter().map(|&(.., dirty)| Entry { original: AtomicUsize::new(0), dirty }).collect();
     // SAFETY: a fresh allocation of ours.
     let stubs = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
     let mut failed = Vec::new();
@@ -421,8 +443,17 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (stubs + i * STUB) as *mut u8, STUB) };
     }
     let mut old = 0u32;
-    // SAFETY: the allocation above.
-    unsafe { VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old) };
+    // SAFETY: the fresh allocation has not been published to any detour.
+    let ready = unsafe {
+        VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old) != 0
+            && FlushInstructionCache(GetCurrentProcess(), stubs as *const _, bytes) != 0
+    };
+    if !ready {
+        // SAFETY: no detour points to this allocation yet.
+        unsafe { VirtualFree(stubs as *mut _, 0, MEM_RELEASE) };
+        return functions.iter().map(|&(target, ..)| (target, DetourError::Protect(target))).collect();
+    }
+    let entries = Box::leak(entries);
     for (i, &(target, end, _)) in functions.iter().enumerate() {
         // SAFETY: a whole function of mapped code, by contract; the detour
         // displaces whole instructions with no branch among them and none
@@ -443,6 +474,44 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displaced_rejects_inverted_null_and_too_short_ranges() {
+        // SAFETY: invalid or short ranges return `None` before any slice is made.
+        unsafe {
+            assert_eq!(displaced(0, 16), None);
+            assert_eq!(displaced(0x1000, 0x0ff0), None);
+            assert_eq!(displaced(0x1000, 0x1004), None);
+        }
+        assert_eq!(displaced_in(&[0x90; 4], 0x1000), None);
+    }
+
+    #[test]
+    fn displaced_rejects_internal_branches_into_entry_and_interior_only() {
+        let target = 0x1_4000_1000u64;
+        // `sub rsp, 0x28` (4 bytes) and `test rcx, rcx` (3): 7 displaced bytes.
+        let prologue = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9];
+        let with = |tail: &[u8]| [&prologue[..], tail].concat();
+        // `jne` and `jmp` back to the entry, and `jne` into the interior (`target + 4`).
+        assert_eq!(displaced_in(&with(&[0x75, 0xF7, 0xC3]), target), None);
+        assert_eq!(displaced_in(&with(&[0xEB, 0xF7, 0xC3]), target), None);
+        assert_eq!(displaced_in(&with(&[0x75, 0xFB, 0xC3]), target), None);
+        // A branch to the byte right after the displaced prefix is safe to detour.
+        assert_eq!(displaced_in(&with(&[0x90, 0x75, 0xFD, 0xC3]), target), Some((prologue.to_vec(), Vec::new())));
+    }
+
+    #[test]
+    fn displaced_tracks_rip_relative_and_direct_call_offsets_and_guards_overflow() {
+        let target = 0x1_4000_2000u64;
+        // `mov rax, [rip + 0x10]; ret`: 7 bytes, disp32 at offset 3.
+        let rip_rel = [0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0xC3];
+        assert_eq!(displaced_in(&rip_rel, target), Some((rip_rel[..7].to_vec(), vec![3])));
+        // `call rel32; ret`: 5 bytes, rel32 at offset 1.
+        let direct_call = [0xE8, 0x20, 0x00, 0x00, 0x00, 0xC3];
+        assert_eq!(displaced_in(&direct_call, target), Some((direct_call[..5].to_vec(), vec![1])));
+        // `target + len` past `u64::MAX` is refused, not wrapped.
+        assert_eq!(displaced_in(&rip_rel, u64::MAX - 4), None);
+    }
 
     #[test]
     fn added_passes_follow_the_outer_call_snapshot() {

@@ -10,9 +10,34 @@
 #[global_allocator]
 static HEAP: victory_hle::memcensus::Watch<mimalloc::MiMalloc> = victory_hle::memcensus::Watch(mimalloc::MiMalloc);
 
-/// Process counters read through mimalloc for the memory census (`VICTORY_MEM_CENSUS=1`), not allocator retention.
+/// Process counters and mimalloc's own OS reservation/commit accounting for
+/// `VICTORY_MEM_CENSUS=1`. These are distinct, overlapping quantities.
 #[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
 fn heap_probe() -> String {
+    // libmimalloc-sys 0.1.49, mimalloc v3, mimalloc-stats.h (MI_STAT_VERSION
+    // 5). The unused suffix is 535 words of other counters and size bins.
+    // The API checks both size and version before copying the structure.
+    #[repr(C)]
+    struct StatCount {
+        total: i64,
+        peak: i64,
+        current: i64,
+    }
+    #[repr(C)]
+    struct Stats {
+        size: usize,
+        version: usize,
+        pages: StatCount,
+        reserved: StatCount,
+        committed: StatCount,
+        rest: [u64; 535],
+    }
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<Stats>() == 4368);
+    #[repr(C)]
+    struct SubprocessId {
+        id: *mut std::ffi::c_void,
+    }
     unsafe extern "C" {
         fn mi_process_info(
             elapsed: *mut usize,
@@ -24,19 +49,40 @@ fn heap_probe() -> String {
             peak_commit: *mut usize,
             faults: *mut usize,
         );
+        fn mi_subproc_main() -> SubprocessId;
+        fn mi_subproc_stats_get_exclusive(subprocess: SubprocessId, stats: *mut Stats) -> bool;
     }
     let mut v = [0usize; 8];
     let p = v.as_mut_ptr();
     // SAFETY: eight words for the eight outputs; the function only writes them.
     unsafe { mi_process_info(p, p.add(1), p.add(2), p.add(3), p.add(4), p.add(5), p.add(6), p.add(7)) };
-    format!(
-        "{} MB resident ({} MB at the peak), {} MB committed ({} MB at the peak), {} page faults",
+    let mut text = format!(
+        "whole process: {} MB resident ({} MB at the peak), {} MB committed ({} MB at the peak), {} page faults",
         v[3] >> 20,
         v[4] >> 20,
         v[5] >> 20,
         v[6] >> 20,
         v[7]
-    )
+    );
+    // The OS allocation paths update reserved/committed in the subprocess
+    // stats directly, even with MI_STAT=0 in release. The exclusive getter
+    // copies those counters without visiting heaps or merging/resetting the
+    // calling thread's stats. This is a non-atomic accounting sample, not
+    // live allocation bytes, and cannot by itself identify reclaimable pages.
+    // SAFETY: Stats is plain integer data, with the v5 header initialized.
+    let mut stats: Stats = unsafe { std::mem::zeroed() };
+    stats.size = size_of::<Stats>();
+    stats.version = 5;
+    // SAFETY: both functions are the public v3 API; the main subprocess
+    // remains alive, and the getter validates the caller's layout header.
+    let ok = unsafe { mi_subproc_stats_get_exclusive(mi_subproc_main(), &raw mut stats) };
+    use std::fmt::Write;
+    if ok {
+        let _ = write!(text, "; mimalloc main subprocess: reserved_bytes={} committed_bytes={} reserved_peak_bytes={} committed_peak_bytes={} snapshot=non_atomic", stats.reserved.current, stats.committed.current, stats.reserved.peak, stats.committed.peak);
+    } else {
+        text.push_str("; mimalloc main subprocess stats unavailable (ABI size/version check)");
+    }
+    text
 }
 
 /// Only tests whether mimalloc registered the page of an arbitrary address; no live-block or
@@ -260,6 +306,17 @@ enum Command {
         /// asks so before every start).
         #[arg(long)]
         if_needed: bool,
+        /// Load the known compute PSOs from immutable driver library segments.
+        /// A missing or refused PSO is reported, never compiled or stored.
+        #[arg(long, conflicts_with = "if_needed")]
+        verify_library: bool,
+        /// Reconcile known PSOs with the persisted library without scanning the title.
+        /// Does not certify shader preload readiness; missing PSOs may be built.
+        #[arg(long, conflicts_with_all = ["if_needed", "verify_library", "paths"])]
+        library_only: bool,
+        /// Probe explicit critical compute PSOs using the bounded live policy.
+        #[arg(long, conflicts_with_all = ["if_needed", "verify_library", "library_only", "paths"])]
+        runtime_critical: bool,
     },
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
@@ -312,6 +369,10 @@ enum Command {
         folder: PathBuf,
         exe: PathBuf,
     },
+    /// Verify this binary contains the native Frame Warp qualification path.
+    /// Does not initialize the GPU or certify gameplay support.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    FrameWarpCapability,
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -358,6 +419,47 @@ fn write_profile() {
     });
 }
 
+/// Identify the actual running binary even if a release label is unchanged.
+/// No executable path or account/host name goes into the header.
+fn run_header() -> String {
+    let binary = (|| -> std::io::Result<_> {
+        let file = std::fs::File::open(std::env::current_exe()?)?;
+        let bytes = file.metadata()?.len();
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(file)?;
+        Ok(format!("{bytes} bytes, BLAKE3 {}", hash.finalize().to_hex()))
+    })().unwrap_or_else(|_| "binary fingerprint unavailable".into());
+    let processors = std::thread::available_parallelism().map_or(0, |n| n.get());
+    format!("victory        {} ({binary})\nsystem         {} {}, {processors} available logical processors", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)
+}
+
+#[cfg(windows)]
+fn write_capture_preload_receipt(path: &std::ffi::OsStr, ready: bool) -> Result<()> {
+    use std::io::Write;
+    anyhow::ensure!(ready, "capture preload readiness is not certified");
+    // The capture owns a new directory. Never replace an old receipt.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(b"VICTORY_PRELOAD_READY_V1\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn capture_preload_receipt_requires_readiness_and_fresh_path() {
+    let dir = std::env::temp_dir().join(format!("victory-capture-preload-{}-{}",
+        std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("receipt.txt");
+    assert!(write_capture_preload_receipt(path.as_os_str(), false).is_err());
+    assert!(!path.exists());
+    write_capture_preload_receipt(path.as_os_str(), true).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"VICTORY_PRELOAD_READY_V1\n");
+    assert!(write_capture_preload_receipt(path.as_os_str(), true).is_err());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
+
 fn main() -> Result<()> {
     #[cfg(all(feature = "mimalloc", not(feature = "diagnostics"), windows))]
     {
@@ -389,7 +491,7 @@ fn main() -> Result<()> {
             if preload || auto_preload {
                 play::preload(&ready.exe, !preload);
             }
-            victory_core::logging::init("info");
+            victory_core::logging::init_with_header("info", &run_header());
             // (After the log starts, to be seen in it; the mask also moves the threads that exist.)
             victory_gpu::cpus::limit_from_env();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
@@ -403,7 +505,11 @@ fn main() -> Result<()> {
         }
         return done;
     }
-    victory_core::logging::init("info");
+    if matches!(&cli.command, Command::Run { execute: true, .. }) {
+        victory_core::logging::init_with_header("info", &run_header());
+    } else {
+        victory_core::logging::init("info");
+    }
     match cli.command {
         Command::Inspect {
             file,
@@ -437,11 +543,8 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("VICTORY_INDEX_TABLES").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_index_tables(n);
             }
-            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
-                victory_shader::emit::set_host_max_wave(n);
-            }
             if let Some(file) = warm {
+                translate::configure_host(0, false);
                 return translate::warm(paths, &file, jobs);
             }
             translate::run(paths, validate, pipelines, list, jobs)
@@ -449,28 +552,75 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, list_no_host, worker } => {
-            warm::run(jobs, limit, again, used, list_no_host, worker)
+            if !worker { warm::reserve_library()?; }
+            warm::run(jobs, limit, again, used, list_no_host, worker).map(|_| ())
         }
         #[cfg(windows)]
-        Command::Preload { paths, if_needed } => {
-            if if_needed && warm::preloaded()? {
+        Command::Preload { paths, if_needed, verify_library, library_only, runtime_critical } => {
+            if runtime_critical {
+                anyhow::ensure!(!victory_gpu::bvh::on(),
+                    "runtime-critical is a standalone probe without the title's RT host hooks; use actual startup for this mode");
+                let cfg = victory_core::Config::load()?;
+                victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+                let ((loaded, requested), (retained, graphics_requested)) = victory_gpu::pipeline::prepare_critical();
+                println!("critical compute: {loaded}/{requested} PSOs retained in this standalone probe");
+                if graphics_requested != 0 {
+                    println!("critical graphics: {retained}/{graphics_requested} PSOs retained in this standalone probe");
+                }
+                anyhow::ensure!((requested != 0 || graphics_requested != 0) && loaded == requested
+                    && retained == graphics_requested, "critical live preparation incomplete");
+                return Ok(());
+            }
+            warm::reserve_library()?;
+            if verify_library {
+                anyhow::ensure!(warm::verify_compute_library()?, "compute pipeline library verification incomplete");
+                return Ok(());
+            }
+            if library_only {
+                anyhow::ensure!(warm::into_library(None)?, "pipeline library reconciliation incomplete");
+                return Ok(());
+            }
+            let preload_all = std::env::var_os("VICTORY_PRELOAD_ALL").is_some_and(|v| v == "1");
+            // A capture may require an explicit receipt from this invocation,
+            // rather than treating the player's best-effort exit 0 as proof.
+            let capture_receipt = std::env::var_os("VICTORY_PRELOAD_READY_RECEIPT");
+            let (shaders_ready, pipelines_ready) = if if_needed { warm::preload_status(preload_all)? } else { (false, false) };
+            if shaders_ready && pipelines_ready {
                 println!("Shaders already preloaded for this build, its settings and this driver.");
+                if let Some(path) = capture_receipt {
+                    write_capture_preload_receipt(&path, true)?;
+                }
                 return Ok(());
             }
             play::explain_preload();
-            println!("Step 1 of 3: translating the title's shaders.");
-            translate::precompile(paths, None)?;
+            if !shaders_ready {
+                println!("Step 1 of 3: translating the title's shaders.");
+                translate::precompile(paths, None)?;
+            } else {
+                println!("Step 1 of 3: existing shader translations are current; updating learned pipelines.");
+            }
             // By default preload only compiles pipelines earlier runs actually
             // drew (`used = true`, ~1-3 min instead of compiling 90k-150k unused
             // known pipelines for 80+ min); new areas compile lazily in the
             // game's background workers. `VICTORY_PRELOAD_ALL=1` restores full
             // warming of every known pipeline.
-            let preload_all = std::env::var_os("VICTORY_PRELOAD_ALL").is_some_and(|v| v == "1");
-            println!("Step 2 of 3: making the pipelines earlier runs used.");
-            warm::run(None, None, false, !preload_all, false, false)?;
+            if preload_all {
+                println!("Step 2 of 3: making every known pipeline.");
+            } else {
+                println!("Step 2 of 3: making the pipelines earlier runs used.");
+            }
+            let warmed = warm::run(None, None, false, !preload_all, false, false)?;
             println!("Step 3 of 3: storing the loading pipelines where the game starts from.");
-            warm::into_library(None)?;
-            warm::mark_preloaded()
+            let stored = warm::into_library(None)?;
+            if !warmed || !stored {
+                eprintln!("Pipeline preload incomplete: shader translations are retained, but pipeline readiness is not certified. See the preceding counts and errors.");
+            }
+            warm::mark_preloaded(preload_all, warmed && stored)?;
+            if let Some(path) = capture_receipt {
+                let ready = warmed && stored && warm::preload_status(preload_all)? == (true, true);
+                write_capture_preload_receipt(&path, ready)?;
+            }
+            Ok(())
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
@@ -493,6 +643,12 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
         Command::CheckTitle { folder, exe } => title_check::run(&folder, &exe),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        Command::FrameWarpCapability => {
+            anyhow::ensure!(victory_gpu::dlss::built_in(), "Frame Warp qualification requires native NGX");
+            println!("victory-frame-warp-qualification-v1");
+            Ok(())
+        }
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output

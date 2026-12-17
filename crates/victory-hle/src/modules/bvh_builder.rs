@@ -34,6 +34,7 @@
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -241,14 +242,71 @@ fn host_import(name: &str, original: usize) -> Option<usize> {
     let i = NAMES.iter().position(|n| *n == name)?;
     match i {
         BUILD => Some(victory_gpu::bvh::build as *const () as usize),
-        COPY => Some(victory_gpu::bvh::copy as *const () as usize),
-        REHYDRATE => Some(victory_gpu::bvh::rehydrate as *const () as usize),
+        COPY => Some(host_copy as *const () as usize),
+        REHYDRATE => Some(host_rehydrate as *const () as usize),
         PREBUILD => {
             HOST_PREBUILD.store(original, Relaxed);
             Some(victory_gpu::bvh::prebuild as *const () as usize)
         }
         _ => None,
     }
+}
+
+/// The console builder records a copy only for COMPACT (1). In particular,
+/// cloning an existing host structure for a console no-op could overwrite
+/// another live structure at the supplied destination.
+fn compact_mode(mode: u32) -> bool {
+    mode == 1
+}
+
+extern "system" fn host_copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
+    if compact_mode(mode) {
+        victory_gpu::bvh::copy(this, list, dest, source, mode);
+    }
+}
+
+const INVALID_ARGUMENT: i32 = 0x8007_0057_u32 as i32;
+
+/// The console DLL checks every destination and CPU source header before it
+/// records any rehydration work. The optional CPU address array overrides
+/// the source address in the build description. The host rebuilds from
+/// geometry, but must still reject a batch the console would reject.
+fn rehydrate_headers(descs: u64, cpu: u64, count: u32, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> bool {
+    if count == 0 {
+        return true;
+    }
+    // The host recorder takes at most BATCH_MOST entries; never report
+    // successful rehydration of a silently truncated batch.
+    if descs == 0 || count > BATCH_MOST {
+        return false;
+    }
+    let mut word = [0u8; 8];
+    for n in 0..u64::from(count) {
+        let Some(d) = descs.checked_add(n * size_of::<BuildDesc>() as u64).filter(|at| at.checked_add(8).is_some()) else { return false };
+        if !read(d, &mut word) || u64::from_le_bytes(word) == 0 {
+            return false;
+        }
+        let source_at = if cpu != 0 { cpu.checked_add(n * 8) } else { d.checked_add(32) };
+        let Some(source_at) = source_at.filter(|at| at.checked_add(8).is_some()) else { return false };
+        if !read(source_at, &mut word) {
+            return false;
+        }
+        let source = u64::from_le_bytes(word);
+        let mut header = [0u8; 4];
+        if source == 0 || source.checked_add(4).is_none() || !read(source, &mut header)
+            || u32::from_le_bytes(header) & 0x0100_0000 == 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+extern "system" fn host_rehydrate(this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
+    if !rehydrate_headers(descs as u64, cpu as u64, count, |at, bytes| victory_gpu::read_title_bytes(at as *const u8, bytes)) {
+        return INVALID_ARGUMENT;
+    }
+    victory_gpu::bvh::rehydrate(this, list, count, descs, cpu)
 }
 
 /// Keeps `original` as the title's `name` and gives ours, if we have one.
@@ -403,6 +461,9 @@ extern "system" fn construct(this: *mut c_void, device: *mut c_void, flag: u8) -
 
 extern "system" fn destroy(this: *mut c_void) {
     let Some(f) = original(DESTROY) else { return };
+    if on() {
+        SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     let started = Instant::now();
     // SAFETY: the title's own destructor, on the title's object.
     unsafe { std::mem::transmute::<*const (), Destroy>(f)(this) };
@@ -473,13 +534,82 @@ extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u3
 /// batches are of 16).
 const BATCH_MOST: u32 = 4096;
 
-/// By a built structure's address: the title address its build was told to
-/// store the compacted size at (the first fact of its `PostbuildDesc`s that
-/// is of kind 0). Read again when the structure is copied.
-static SIZE_SLOTS: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
+/// A compacted-size slot is a hint, not a receipt that its GPU write has
+/// landed. Forget associations when either address is reused by a later
+/// observed build; a nonzero value in a recycled slot is not its identity.
+struct SizeSlots {
+    by_source: BTreeMap<u64, u64>,
+    by_slot: BTreeMap<u64, u64>,
+}
+
+impl SizeSlots {
+    const fn new() -> Self {
+        Self { by_source: BTreeMap::new(), by_slot: BTreeMap::new() }
+    }
+
+    fn clear(&mut self) {
+        self.by_source.clear();
+        self.by_slot.clear();
+    }
+
+    fn forget(&mut self, source: u64) -> Option<u64> {
+        let slot = self.by_source.remove(&source)?;
+        self.by_slot.remove(&slot);
+        Some(slot)
+    }
+
+    fn record(&mut self, source: u64, slot: Option<u64>) {
+        let _ = self.forget(source);
+        let Some(slot) = slot else { return };
+        if let Some(previous) = self.by_slot.get(&slot).copied() {
+            let _ = self.forget(previous);
+        }
+        if self.by_source.len() >= SLOTS_MOST {
+            self.clear();
+        }
+        self.by_source.insert(source, slot);
+        self.by_slot.insert(slot, source);
+    }
+
+    fn compact(&mut self, dest: u64, source: u64, mode: i32) -> Option<u64> {
+        // Only COMPACT records work in the console builder. A no-op must
+        // neither consume a size association nor declare an extent.
+        if !compact_mode(mode as u32) {
+            return None;
+        }
+        let _ = self.forget(dest);
+        // A later copy of the same source falls back to the ordinary page
+        // preparation path; the size slot may have rotated by then.
+        self.forget(source)
+    }
+}
+
+static SIZE_SLOTS: Mutex<SizeSlots> = Mutex::new(SizeSlots::new());
 /// Slots kept at most; past it all are let go (a copy whose slot is not
 /// known is sized by the GPU side's guess, as without this).
 const SLOTS_MOST: usize = 1 << 16;
+
+/// The observed compaction batches ask for one 8-byte size. Unknown
+/// postbuild output layouts could overwrite a prior slot, so discard the
+/// hints rather than interpreting a partial description as a proof.
+fn size_slot(desc: &BatchedDesc, read: impl FnOnce(u64, &mut [u8]) -> bool) -> Result<Option<u64>, ()> {
+    if desc.postbuild_count == 0 {
+        return Ok(None);
+    }
+    if desc.postbuild_count != 1 || desc.postbuild == 0 || desc.postbuild.checked_add(size_of::<PostbuildDesc>() as u64).is_none() {
+        return Err(());
+    }
+    let mut bytes = [0; size_of::<PostbuildDesc>()];
+    if !read(desc.postbuild, &mut bytes) {
+        return Err(());
+    }
+    let dest = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let kind = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if kind != 0 || dest < 1 << 32 || !dest.is_multiple_of(8) || dest.checked_add(8).is_none() {
+        return Err(());
+    }
+    Ok(Some(dest))
+}
 
 /// Tells the GPU side how long each structure and each scratch memory of a
 /// batch is, before the builder's dispatches for it are recorded
@@ -490,28 +620,29 @@ const SLOTS_MOST: usize = 1 << 16;
 fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) {
     let Some(sizes) = original(PREBUILD) else { return };
     if batch.is_null() {
+        SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         return;
     }
+    let mut incomplete = count > BATCH_MOST;
     for n in 0..count.min(BATCH_MOST) as usize {
         // SAFETY: `count` descriptions at `batch`, as the title says.
         let desc = unsafe { batch.add(n).read_unaligned() };
         let build = desc.build;
         if build.dest == 0 {
+            incomplete = true;
             continue;
         }
         // Where the compacted size is to be stored, for the copy to come.
-        let asked = peek(desc.postbuild as *const u8, (desc.postbuild_count as usize).min(4) * size_of::<PostbuildDesc>());
-        let slot = asked
-            .chunks_exact(size_of::<PostbuildDesc>())
-            // SAFETY: sixteen readable bytes, read unaligned as plain integers.
-            .map(|c| unsafe { c.as_ptr().cast::<PostbuildDesc>().read_unaligned() })
-            .find(|fact| fact.kind == 0 && fact.dest != 0);
-        if let Some(fact) = slot {
+        let slot = size_slot(&desc, |at, bytes| victory_gpu::read_title_bytes(at as *const u8, bytes));
+        {
             let mut slots = SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-            if slots.len() >= SLOTS_MOST {
-                slots.clear();
+            match slot {
+                Ok(slot) => slots.record(build.dest, slot),
+                Err(()) => {
+                    slots.clear();
+                    incomplete = true;
+                }
             }
-            slots.insert(build.dest, fact.dest);
         }
         let mut needs = PrebuildInfo::default();
         // SAFETY: the title's own function, as the title calls it (no stream
@@ -522,6 +653,9 @@ fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) {
             // (An update has a scratch size of its own; the larger covers both.)
             victory_gpu::structure_extent(build.scratch, needs.scratch.max(needs.update_scratch));
         }
+    }
+    if incomplete {
+        SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -540,14 +674,18 @@ extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, dest: u6
     }
     // The copy's length is the compacted size the title read back from the
     // slot its build named (`SIZE_SLOTS`); the GPU side reads it there.
-    let slot = SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&source).copied().unwrap_or(0);
+    let slot = if on() {
+        SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).compact(dest, source, mode)
+    } else {
+        None
+    };
     // (Only the builder's programs are sized by it.)
-    let sized = if on() { victory_gpu::structure_copied(dest, source, slot) } else { None };
+    let sized = slot.and_then(|slot| victory_gpu::structure_copied(dest, source, slot));
     if traced() && COUNTS.ever[COPY].load(Relaxed) <= 64 {
         tracing::info!(
             dest = format_args!("{dest:#x}"),
             source = format_args!("{source:#x}"),
-            slot = format_args!("{slot:#x}"),
+            slot = format_args!("{:#x}", slot.unwrap_or(0)),
             whole = ?victory_gpu::structure_extent_from(source),
             compacted = ?sized,
             "ray tracing trace: a copy's length, from the size the title read (none: what its slot held was not a size of this structure)"
@@ -594,6 +732,26 @@ extern "system" fn rehydrate_batched(
 ) -> i32 {
     // (E_NOTIMPL: the title is told the structures were not unpacked.)
     let Some(f) = original(REHYDRATE) else { return 0x8000_4001_u32 as i32 };
+    if on() {
+        // Rehydrating replaces the structure at its destination. Never
+        // associate that replacement with an earlier build's size request.
+        if count > BATCH_MOST || (count != 0 && descs.is_null()) {
+            SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        } else {
+            for n in 0..count as usize {
+                let Some(at) = (descs as usize).checked_add(n * size_of::<BuildDesc>()) else {
+                    SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    break;
+                };
+                let mut bytes = [0; 8];
+                if !victory_gpu::read_title_bytes(at as *const u8, &mut bytes) {
+                    SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    break;
+                }
+                let _ = SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).forget(u64::from_le_bytes(bytes));
+            }
+        }
+    }
     if first(REHYDRATE) {
         let shown = (count as usize).min(4);
         // SAFETY: `count` descriptions at `descs`, as the title says; null is skipped.
@@ -636,6 +794,129 @@ extern "system" fn set_morton(this: *mut c_void, wide: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_console_compaction_mode_records_a_copy() {
+        for mode in 0..16 {
+            assert_eq!(compact_mode(mode), mode == 1);
+        }
+        assert!(!compact_mode(u32::MAX));
+        assert_eq!(host_import(NAMES[COPY], 1), Some(host_copy as *const () as usize));
+    }
+
+    #[test]
+    fn host_rehydration_checks_the_entire_batch_and_cpu_source_override() {
+        const DESCS: u64 = 0x1000;
+        const CPU: u64 = 0x2000;
+        const PACKED: u64 = 0x3000;
+        const UNPACKED: u64 = 0x4000;
+        let mut words = BTreeMap::<u64, Vec<u8>>::new();
+        words.insert(DESCS, 1u64.to_le_bytes().to_vec());
+        words.insert(DESCS + 32, PACKED.to_le_bytes().to_vec());
+        words.insert(DESCS + 48, 2u64.to_le_bytes().to_vec());
+        words.insert(DESCS + 48 + 32, UNPACKED.to_le_bytes().to_vec());
+        words.insert(CPU, PACKED.to_le_bytes().to_vec());
+        words.insert(CPU + 8, PACKED.to_le_bytes().to_vec());
+        words.insert(PACKED, 0x0100_0006u32.to_le_bytes().to_vec());
+        words.insert(UNPACKED, 6u32.to_le_bytes().to_vec());
+        let check = |words: &BTreeMap<u64, Vec<u8>>, cpu, count| {
+            rehydrate_headers(DESCS, cpu, count, |at, out| {
+                let Some(bytes) = words.get(&at).filter(|v| v.len() == out.len()) else { return false };
+                out.copy_from_slice(bytes);
+                true
+            })
+        };
+        assert!(check(&words, 0, 1));
+        assert!(!check(&words, 0, 2)); // a later invalid source refuses the whole batch
+        assert!(check(&words, CPU, 2)); // the CPU array, not the GPU source, is checked
+        words.insert(CPU + 8, 0u64.to_le_bytes().to_vec());
+        assert!(!check(&words, CPU, 2));
+        words.insert(CPU + 8, PACKED.to_le_bytes().to_vec());
+        words.insert(DESCS + 48, 0u64.to_le_bytes().to_vec());
+        assert!(!check(&words, CPU, 2));
+        words.insert(DESCS + 48, 2u64.to_le_bytes().to_vec());
+        words.remove(&PACKED);
+        assert!(!check(&words, CPU, 2));
+        assert!(rehydrate_headers(0, 0, 0, |_, _| panic!("empty batch")));
+        assert!(!rehydrate_headers(0, 0, 1, |_, _| panic!("null descriptions")));
+        assert!(!rehydrate_headers(DESCS, 0, BATCH_MOST + 1, |_, _| panic!("truncated batch")));
+        assert!(!rehydrate_headers(u64::MAX, 0, 1, |_, _| panic!("overflow")));
+        assert_eq!(host_rehydrate(0, 0, BATCH_MOST + 1, std::ptr::null(), std::ptr::null()), INVALID_ARGUMENT);
+        assert_eq!(host_import(NAMES[REHYDRATE], 1), Some(host_rehydrate as *const () as usize));
+    }
+
+    #[test]
+    fn compact_slots_match_a_one_use_reference_across_reuse_and_noops() {
+        // The reference keeps a simple list of associations, independently
+        // of the two production indexes. Exercise reuse in a short
+        // address domain, including copying over an existing source.
+        let mut slots = SizeSlots::new();
+        let mut reference: Vec<(u64, u64)> = Vec::new();
+        for n in 0..1024 {
+            let source = 1 + (n / 7) % 5;
+            let slot = 100 + (n / 11) % 3;
+            let dest = 1 + (n / 13) % 5;
+            match n % 7 {
+                0..=2 => {
+                    slots.record(source, Some(slot));
+                    reference.retain(|&(a, b)| a != source && b != slot);
+                    reference.push((source, slot));
+                }
+                3 => {
+                    slots.record(source, None);
+                    reference.retain(|&(a, _)| a != source);
+                }
+                4 => assert_eq!(slots.compact(dest, source, 0), None),
+                5 => {
+                    reference.retain(|&(a, _)| a != dest);
+                    let expected = reference.iter().find(|&&(a, _)| a == source).map(|&(_, b)| b);
+                    reference.retain(|&(a, _)| a != source);
+                    assert_eq!(slots.compact(dest, source, 1), expected);
+                }
+                _ => {
+                    slots.clear();
+                    reference.clear();
+                }
+            }
+            assert_eq!(slots.by_source.len(), reference.len());
+            assert_eq!(slots.by_slot.len(), reference.len());
+            for &(a, b) in &reference {
+                assert_eq!(slots.by_source.get(&a), Some(&b));
+                assert_eq!(slots.by_slot.get(&b), Some(&a));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_slot_is_read_as_a_whole_bounded_description() {
+        let mut desc = BatchedDesc {
+            build: BuildDesc {
+                dest: 1 << 32,
+                inputs: Inputs { kind: 1, flags: 0, count: 0, layout: 0, descs: 0 },
+                source: 0,
+                scratch: 0,
+            },
+            postbuild_count: 1,
+            unused: 0,
+            postbuild: (1 << 32) + 4090,
+            rest: [0; 2],
+        };
+        let at = (1u64 << 32) + 8192;
+        let mut raw = [0u8; 16];
+        raw[..8].copy_from_slice(&at.to_le_bytes());
+        assert_eq!(size_slot(&desc, |p, out| {
+            assert_eq!(p, desc.postbuild);
+            out.copy_from_slice(&raw);
+            true
+        }), Ok(Some(at)));
+        assert_eq!(size_slot(&desc, |_, _| false), Err(()));
+        raw[8] = 1;
+        assert_eq!(size_slot(&desc, |_, out| { out.copy_from_slice(&raw); true }), Err(()));
+        desc.postbuild_count = 2;
+        assert_eq!(size_slot(&desc, |_, _| panic!("ambiguous output")), Err(()));
+        desc.postbuild_count = 0;
+        assert_eq!(size_slot(&desc, |_, _| panic!("no output")), Ok(None));
+    }
 
     struct Fixed;
     impl ImportResolver for Fixed {

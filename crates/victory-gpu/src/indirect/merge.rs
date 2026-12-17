@@ -208,21 +208,26 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
 pub(crate) struct Held {
     pub(crate) signature: ID3D12CommandSignature,
     pub(crate) buffer: ID3D12Resource,
+    pub(crate) straight_backing: bool,
+    pub(crate) workload_owner: Option<[u8;32]>,
+    pub(crate) workload_stride: u32,
     #[cfg(feature = "diagnostics")]
     pub(crate) stats: Option<super::stats::Identity>,
 }
 
 impl Held {
     /// Records the execution of `run`.
-    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &Run) {
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &Run) -> bool {
         if crate::draw::null_gpu(true) {
-            return;
+            return false;
         }
         // SAFETY: an open list with the run's binding set (nothing was
         // recorded since: everything that records records this first); the
         // run's records are in `buffer`, which `self` holds; the signature
         // is cached for the process.
         unsafe { list.ExecuteIndirect(&self.signature, run.records, &self.buffer, run.at, None, 0) };
+        super::straight::recorded(self.straight_backing, run.records);
+        true
     }
 }
 

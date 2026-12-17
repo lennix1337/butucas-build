@@ -12,21 +12,39 @@
 # short names, VICTORY_GPU_TIMING_LITE), TIMING=1 (the card timed per command,
 # the whole run), PROFILE=1 (a CPU profile, wpr), TIMELINE=1 (3 frames at
 # 85 s). FRAME_DIAGNOSE=1: QPC boundaries per release frame, analyzed offline.
+# LIVE_LADDER=1: acquire focus once after the first rendered sample, wait
+# for world draws, verify focus and camera acknowledgement, then settle
+# for 30s of rotating gameplay. Observed focus loss rejects the run.
+# STRICT_PRELOAD=1: require a fresh certified pipeline receipt before gameplay.
+# Only for LIVE_LADDER; never infer readiness from the player's exit code.
 # ETW_HARDFAULT=1|CpuGpu: short, opt-in, elevated hard-fault/CPU/DXGI trace in the
 # end of the measured window; ETW_SECONDS=20 bounds duration and memory pressure.
 # MIN_FPS (5): a run whose world stays under it is stopped.
+# EARLY_TELEMETRY=1: bounded low-rate GPU and host counter sampling from
+# launch, including runs rejected before a measurement window. No ETW.
 # RELEASE=1: the release build players run, with only its frame lines
 # (`VICTORY_FRAME_TIMES`), not the diagnostics build.
 # Usage: [RELEASE=1] [QUICK=1] [PANEL=1] [TIMING=1|lite|lists] [PROFILE=1] [TIMELINE=1] [MEASURE=20] capture.sh <name> [VAR=value ...]
 # PANEL=1: measure the player's saved launcher choices (panel.ps1 -Print).
 # Explicit VAR=value arguments still win; without PANEL, old captures are unchanged.
+# REFERENCE_SHA256: explicit archived release control, not a build of the
+# current checkout. The copied executable must match this exact digest.
+# CAPTURE_ROOT: absolute Git Bash path on a data volume for new captures
+# and the fixed runner. The machine-wide lock/queue stay on D: for all roots.
 # The whole script is read before it runs (the braces): a checkout
 # edited or rebuilt while a run waits does not change that run.
 {
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 name=${1:-run}; shift || true
-D=/d/VIctory-data/profile/$name-$(date +%m%d-%H%M); mkdir -p "$D"
+root=${CAPTURE_ROOT:-/d/VIctory-data/profile}
+# Paths enter a Windows single-quoted process identity query later. Refuse
+# shell metacharacters and relative paths rather than changing its meaning.
+[[ "$root" =~ ^/[a-zA-Z]/[a-zA-Z0-9_./-]+$ && "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo 'NOT RUN: invalid capture root or name'; exit 2; }
+case "/$root/" in */../*|*/./*) echo 'NOT RUN: ambiguous capture root'; exit 2;; esac
+mkdir -p "$root" || exit 2
+D=$root/$name-$(date +%m%d-%H%M)
+mkdir "$D" || { echo 'NOT RUN: capture directory exists or cannot be created'; exit 2; }
 W=$(cygpath -w "$D")
 L=/d/VIctory-data/data/last-diag.log
 # Capture the panel's actual saved choices. The shell's default launch path does
@@ -51,6 +69,23 @@ if [ "${PANEL:-0}" = 1 ]; then
     set -- "${panel_vars[@]}" "$@"
 fi
 MEASURE=${MEASURE:-20}
+# Reuse the proven world/focus/deadline gates, but mark this run as a
+# distinct diagnostic before any launch. It is never a ladder control.
+case "${DIAGNOSTIC_MOVE:-0}" in
+    0) ;;
+    1) [ "${LIVE_LADDER:-0}" = 1 ] || { echo 'NOT RUN: DIAGNOSTIC_MOVE requires world-gated release capture'; exit 2; }
+       printf 'scope=movement-diagnostic-not-control\n' > "$D/diagnostic-movement.txt" ;;
+    *) echo 'NOT RUN: invalid DIAGNOSTIC_MOVE'; exit 2 ;;
+esac
+if [ "${LIVE_LADDER:-0}" = 1 ]; then
+    [ "${RELEASE:-0}" = 1 ] && [ "${FRAME_DIAGNOSE:-0}" = 1 ] && [ "${NAVIGATE:-1}" = 1 ] && [ -z "${KEYS:-}" ] || {
+        echo "$name: NOT RUN, LIVE_LADDER requires a release/quick QPC capture and automatic navigation only"
+        exit 2
+    }
+    MEMORY_SERIES=1
+    KEYS_UNTIL=${WORLD_TIMEOUT:-270}
+    GAME_MAX_S=${GAME_MAX_S:-200}
+fi
 if [ -n "${GAME_MAX_S:-}" ]; then
     [[ "$GAME_MAX_S" =~ ^[0-9]+$ ]] && [ "$GAME_MAX_S" -ge 20 ] && [ "$GAME_MAX_S" -le 200 ] ||
         { echo "$name: NOT RUN, GAME_MAX_S must be between 20 and 200 seconds"; exit 2; }
@@ -95,6 +130,7 @@ fi
 # Preserve the exact scripted camera/input path beside the measured window:
 # a screenshot alone cannot prove that the same camera motion was requested.
 printf '%s\n' "$KEYS" > "$D/scripted-keys.txt"
+printf '%s\n' "$@" > "$D/requested-settings.txt"
 # One game at a time on this PC: wait for another run (another
 # session's or worktree's) to end rather than closing it. The lock keeps
 # two waiting runs from starting together.
@@ -104,13 +140,23 @@ printf '%s\n' "$KEYS" > "$D/scripted-keys.txt"
 # The build Cargo made: CARGO_TARGET_DIR when it is set (worktrees share one).
 T=$(cygpath -u "${CARGO_TARGET_DIR:-$HERE/../../target}")
 newer=$(cd "$HERE/../.." && find crates -name '*.rs' -newer "$T/$BUILD/victory.exe" | head -1)
-if [ -n "$newer" ]; then
+if [ -n "${REFERENCE_SHA256:-}" ]; then
+    [ "${LIVE_LADDER:-0}" = 1 ] && [ "$BUILD" = release ] && [[ "$REFERENCE_SHA256" =~ ^[a-fA-F0-9]{64}$ ]] || {
+        echo "$name: NOT RUN, REFERENCE_SHA256 requires a live release control and an exact SHA-256"
+        exit 2
+    }
+elif [ -n "$newer" ]; then
     echo "$name: NOT RUN, $T/$BUILD/victory.exe is older than $newer (rebuild it)"
     exit 2
 fi
 cp "$T/$BUILD/victory.exe" "$D/" || { echo "$name: NOT RUN, no $T/$BUILD/victory.exe"; exit 2; }
 cp "$T/$BUILD/victory.pdb" "$D/" 2>/dev/null
 sha256sum "$D/victory.exe" > "$D/binary-sha256.txt"
+if [ -n "${REFERENCE_SHA256:-}" ]; then
+    actual=$(awk '{print $1}' "$D/binary-sha256.txt")
+    [ "$actual" = "${REFERENCE_SHA256,,}" ] || { echo "$name: NOT RUN, archived reference SHA-256 mismatch"; exit 2; }
+    printf 'archived_reference=true\nsha256=%s\ncurrent_checkout_build=false\n' "$actual" > "$D/archived-reference.txt"
+fi
 printf 'profile=%s\npanel=%s\nmeasure_seconds=%s\nstart_after_seconds=%s\n' \
     "$BUILD" "${PANEL:-0}" "$MEASURE" "${AT:-0}" > "$D/capture-mode.txt"
 LOCK=/d/VIctory-data/capture.lock
@@ -122,6 +168,7 @@ Q=/d/VIctory-data/capture.queue; mkdir -p "$Q"
 me="$(date +%s%N)-$$"; : > "$Q/$me"
 LOCKED=0
 watchdog_pid=""
+early_telemetry_pids=()
 ETW_STARTED=0
 ETW_STATUS="$D/etw-hardfault-status.txt"
 etw_stop() {
@@ -157,12 +204,23 @@ stop_watchdog() {
         watchdog_pid=""
     fi
 }
+stop_early_telemetry() {
+    local pid
+    for pid in "${early_telemetry_pids[@]}"; do
+        # Only signal a still-running job of this shell, not an old PID
+        # whose sampler already completed.
+        if jobs -pr | grep -Fxq "$pid"; then kill "$pid" 2>/dev/null || true; fi
+        wait "$pid" 2>/dev/null || true
+    done
+    early_telemetry_pids=()
+}
 cleanup() {
     # The deadline belongs to this run, not a later capture using runner/victory.exe.
     stop_watchdog
     # An early abort can bypass stop(): close only the original PID/start-ticks
     # pair. Before the runner starts, kill_mine may not yet be defined.
     if declare -F kill_mine >/dev/null; then kill_mine; fi
+    if declare -F stop_early_telemetry >/dev/null; then stop_early_telemetry; fi
     # A successful WPR start belongs to this capture and must be stopped even
     # on a crash or Ctrl+C. Never cancel a WPR session we did not start.
     if [ "$ETW_STARTED" = 1 ]; then etw_stop || true; fi
@@ -198,26 +256,40 @@ rm -f "${Q:?}/${me:?}"
 # we hold the lock: its run is over, yet its desktop task can start it again
 # after the run closed it (gputime-1127-1951 held leave1 for 20 minutes so).
 # Games started from anywhere else are someone's and are waited for.
-powershell -NoProfile -Command "Get-Process victory -ErrorAction SilentlyContinue | Where-Object Path -like 'D:\VIctory-data\profile\*' | Stop-Process -Force" >/dev/null 2>&1
+if [ "${LIVE_LADDER:-0}" = 1 ]; then
+    if tasklist | grep -qi 'victory.exe'; then
+        echo "$name: NOT RUN, another victory process exists; no process stopped"
+        exit 2
+    fi
+else
+    powershell -NoProfile -Command "Get-Process victory -ErrorAction SilentlyContinue | Where-Object Path -like 'D:\VIctory-data\profile\*' | Stop-Process -Force" >/dev/null 2>&1
+fi
 while tasklist | grep -qi "victory.exe"; do sleep 5; done
 # SAVE_FROM=<folder> SAVE_TO=<folder>: the run starts from a copy of that save. Copied here, under
 # the lock: runs that did it while they waited wiped each other's copy and did not run (ntm0 and
 # ntm2 of 30/11).
 if [ -n "${SAVE_FROM:-}" ]; then
-    for _ in $(seq 15); do rm -rf "${SAVE_TO:?}" 2>/dev/null && break; sleep 2; done
+    if [ "${LIVE_LADDER:-0}" = 1 ]; then
+        [ ! -e "${SAVE_TO:?}" ] || { echo "$name: NOT RUN, save destination already exists"; exit 3; }
+    else
+        for _ in $(seq 15); do rm -rf "${SAVE_TO:?}" 2>/dev/null && break; sleep 2; done
+    fi
     mkdir -p "$SAVE_TO" && cp -r "$SAVE_FROM"/. "$SAVE_TO"/ && diff -rq "$SAVE_FROM" "$SAVE_TO" >/dev/null ||
         { echo "$name: NOT RUN, the save was not copied"; exit 3; }
 fi
 # A build running beside the game slows it: wait for the PC to be quiet
 # (1 minute at most, then measured anyway and said; agents build all the time).
 for _ in $(seq 12); do tasklist | grep -qiE "^(rustc|cargo|link)\.exe" || break; sleep 5; done
-tasklist | grep -qiE "^(rustc|cargo|link)\.exe" && echo "$name: a build was running during the run"
+if tasklist | grep -qiE "^(rustc|cargo|link)\.exe"; then
+    echo "$name: a build was running during the run"
+    [ "${LIVE_LADDER:-0}" != 1 ] || exit 2
+fi
 # The game runs from one path for every run (the copy made when the run was asked
 # for, copied there now, under the lock): the driver keeps its compiled shaders per
 # program path, so a fresh path each run measured a cold driver cache, the driver's
 # compiler threads taking ~0.75 of a core through the measure (prof2-1128-0019).
 # FRESH_PATH=1 runs the copy in $W as before (a cold driver cache on purpose).
-R=/d/VIctory-data/profile/runner; RW='D:\VIctory-data\profile\runner'
+R=$root/runner; RW=$(cygpath -w "$R")
 if [ "${FRESH_PATH:-0}" = 1 ]; then RW=$W; else mkdir -p "$R" && cp "$D/victory.exe" "$R/victory.exe"; fi
 # A scrolling log window covers the game in screenshots and adds unrelated
 # changes to a screen recording. Keep the file log, with no window by default.
@@ -255,6 +327,9 @@ alive() {
         game_started_ticks="$ticks"
         printf '%s\n' "$game_pid" > "$D/game.pid"
         printf '%s\n' "$game_started_ticks" > "$D/game.started-ticks"
+        if [ "${MEMORY_SERIES:-0}" = 1 ]; then
+            python -B -I "$HERE/memory_series.py" "$game_pid" "$game_started_ticks" > "$D/memory-series.csv" 2> "$D/memory-series-errors.txt" &
+        fi
     fi
     [ "$id" = "$game_pid" ] && [ "$ticks" = "$game_started_ticks" ]
 }
@@ -291,6 +366,19 @@ if [ $BUILD = release ] || [ $BUILD = quick ]; then
     # The gameplay gate reads draws/frame from this target. A custom census
     # log filter must not silently remove the proof that the world was entered.
     log_filter=${CAPTURE_LOG:-warn}
+    if [ "${LIVE_LADDER:-0}" = 1 ]; then
+        log_filter="$log_filter,victory_hle::modules::gameinput=info"
+        extra+=("VICTORY_CAPTURE_CAMERA_TRIGGER=$W\\camera.trigger")
+        if [ "${DIAGNOSTIC_MOVE:-0}" = 1 ]; then
+            extra+=(VICTORY_CAPTURE_MOVE_DIAG=1 VICTORY_CAMERA_MOTION_DIAG=1)
+            log_filter="$log_filter,victory_gpu::fg_cam=info"
+        else
+            extra+=(VICTORY_CAPTURE_MOVE_DIAG=0)
+        fi
+        if [ "${HITCH_DIAG:-0}" = 1 ]; then
+            extra+=(VICTORY_HITCH_FLIGHT_50=1 VICTORY_FLIGHT_ON_SEVERE_DROP=1 VICTORY_FLIGHT_QPC_ANCHOR=1 "VICTORY_HITCH_GAMEPLAY_MARKER=$W\\gameplay-start-ns")
+        fi
+    fi
     case ",$log_filter," in
         *,victory_gpu::frames=info,*) ;;
         *) log_filter="$log_filter,victory_gpu::frames=info" ;;
@@ -306,6 +394,22 @@ fi
 # switches were not the last ones preloaded; work already cached is skipped.
 # PRELOAD=0 never, PRELOAD=1 always.
 PS=$R/preloaded
+preload_extra=()
+require_preload_receipt() {
+    [ "${STRICT_PRELOAD:-0}" != 1 ] || {
+        [ -f "$D/preload-ready.txt" ] && printf 'VICTORY_PRELOAD_READY_V1\n' | cmp -s - "$D/preload-ready.txt"
+    }
+}
+case "${STRICT_PRELOAD:-0}" in
+    0) ;;
+    1) [ "${LIVE_LADDER:-0}" = 1 ] && [ "${PRELOAD:-1}" = 1 ] && [ ! -e "$D/preload-ready.txt" ] || {
+           echo "$name: NOT RUN, strict preload requires a live ladder and a fresh forced preload"
+           exit 2
+       }
+       PRELOAD=1
+       preload_extra+=("VICTORY_PRELOAD_READY_RECEIPT=$W\\preload-ready.txt") ;;
+    *) echo "$name: NOT RUN, invalid STRICT_PRELOAD"; exit 2 ;;
+esac
 key=$( { sha256sum "$D/victory.exe" | cut -c1-64; printf '%s\n' "$@" | LC_ALL=C sort; } | sha256sum | cut -c1-64)
 if [ "${PRELOAD:-auto}" = 1 ] || { [ "${PRELOAD:-auto}" = auto ] && [ "$key" != "$(cat "$PS" 2>/dev/null)" ]; }; then
     p0=$(date +%s)
@@ -315,31 +419,36 @@ if [ "${PRELOAD:-auto}" = 1 ] || { [ "${PRELOAD:-auto}" = auto ] && [ "$key" != 
         rm -f "$D/preload.done"
         {
             printf '@echo off\r\ncd /d "%s"\r\n' "$(cygpath -w "$HERE/../..")"
-            for v in "$@" "${extra[@]}" VICTORY_PRELOAD_ONLY=1; do printf 'set "%s"\r\n' "$v"; done
+            for v in "$@" "${extra[@]}" "${preload_extra[@]}" VICTORY_PRELOAD_ONLY=1; do printf 'set "%s"\r\n' "$v"; done
             printf 'call %s >nul 2>&1\r\necho %%errorlevel%% > "%s"\r\n' "$run" "$(cygpath -w "$D/preload.done")"
         } > "$D/preload.cmd"
         if desk preload "$D/preload.cmd"; then
             while [ ! -s "$D/preload.done" ] && [ $(( $(date +%s) - p0 )) -lt 900 ]; do sleep 5; done
         fi
-        if [ "$(tr -dc 0-9 < "$D/preload.done" 2>/dev/null)" = 0 ]; then
+        if [ "$(tr -dc 0-9 < "$D/preload.done" 2>/dev/null)" = 0 ] && require_preload_receipt; then
             echo "$key" > "$PS"
             echo "$name: preloaded on the desktop in $(( $(date +%s) - p0 )) s"
         else
-            echo "$name: the preload on the desktop failed or timed out after $(( $(date +%s) - p0 )) s (see last-preload.log); measured anyway"
+            echo "$name: the preload on the desktop failed, timed out or lacked its required receipt after $(( $(date +%s) - p0 )) s (see last-preload.log)"
+            [ "${LIVE_LADDER:-0}" != 1 ] || exit 2
         fi
     else
-        if ( cd "$HERE/../.." && env "$@" "${extra[@]}" VICTORY_PRELOAD_ONLY=1 cmd //c "$run" >/dev/null 2>&1 ); then
+        if ( cd "$HERE/../.." && env "$@" "${extra[@]}" "${preload_extra[@]}" VICTORY_PRELOAD_ONLY=1 cmd //c "$run" >/dev/null 2>&1 ) && require_preload_receipt; then
             echo "$key" > "$PS"
             echo "$name: preloaded in $(( $(date +%s) - p0 )) s"
         else
-            echo "$name: the preload failed after $(( $(date +%s) - p0 )) s (see last-preload.log); measured anyway"
+            echo "$name: the preload failed or lacked its required receipt after $(( $(date +%s) - p0 )) s (see last-preload.log)"
+            [ "${LIVE_LADDER:-0}" != 1 ] || exit 2
         fi
     fi
 fi
 # The preload above is this script's (PRELOAD=0 never): the launcher's own one at the start is not wanted.
 extra+=(VICTORY_PRELOAD_AUTO=0)
-# Memory is cleaned before the game starts (scripts/clean-memory.ps1: the
-# runner's leftovers ended, working sets trimmed, the modified list written and
+# The capture runner alone owns optional pre-launch cleaning. In particular,
+# CLEAN=0 must not be undone by the nested player launcher.
+extra+=(VICTORY_CLEAN_MEMORY=0)
+# Memory is cleaned before the game starts (scripts/clean-memory.ps1: an
+# active matching runner blocks cleanup; working sets trimmed, the modified list written and
 # the low-priority standby purged). base-a-1128-1329, right after a 656 s
 # preload, paged hard (10,371 pages read a second against 1,380 in live-main,
 # 1.1 to 2.0 GiB free, an 8.7 s streaming freeze, p95 60.5 ms); base-b of the
@@ -347,9 +456,17 @@ extra+=(VICTORY_PRELOAD_AUTO=0)
 settle0=$(date +%s)
 if [ "${CLEAN:-1}" != 0 ]; then
     powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HERE/../clean-memory.ps1")" -Runner "$(cygpath -w "$R/victory.exe")" 2>/dev/null | tr -d '\r' | sed "s/^/$name: /"
+    if [ "${PIPESTATUS[0]}" != 0 ]; then echo "$name: NOT RUN, memory cleanup refused"; exit 2; fi
 fi
 powershell -NoProfile -Command "\$c=(Get-Counter '\Memory\Available MBytes','\Memory\Committed Bytes','\Memory\Commit Limit','\Memory\Standby Cache Normal Priority Bytes','\Memory\Standby Cache Reserve Bytes').CounterSamples; 'memory at the start: {0:N1} GB available, {1:N1} of {2:N1} GB committed, {3:N1} GB standby (settled in $(( $(date +%s) - settle0 )) s)' -f (\$c[0].CookedValue/1024), (\$c[1].CookedValue/1GB), (\$c[2].CookedValue/1GB), ((\$c[3].CookedValue+\$c[4].CookedValue)/1GB)" 2>/dev/null | tr -d '\r' | tee "$D/memstart.txt" | sed "s/^/$name: /"
 t0=$(date +%s)
+if [ "${EARLY_TELEMETRY:-0}" = 1 ] && [ -n "${GAME_MAX_S:-}" ]; then
+    printf 'start_unix=%s\nmax_samples=%s\n' "$t0" "$GAME_MAX_S" > "$D/early-telemetry.txt"
+    nvidia-smi dmon -s putcm -o DT -c "$GAME_MAX_S" > "$D/gpu-early.txt" 2>&1 &
+    early_telemetry_pids+=("$!")
+    typeperf '\Memory\Pages Input/sec' '\Memory\Available MBytes' '\Memory\Committed Bytes' '\Processor(_Total)\% Processor Time' '\System\Processor Queue Length' '\Processor Information(_Total)\% Processor Performance' -si 1 -sc "$GAME_MAX_S" > "$D/host-early.csv" 2>&1 &
+    early_telemetry_pids+=("$!")
+fi
 : > "$L.start"   # the log is rewritten by the run; its age tells it is this run's
 if [ "$SESSION" = 0 ]; then
     # The task's shell has none of this one's variables: they go in the file.
@@ -414,35 +531,21 @@ gameplay_recent() {
         { if ($2 >= w) { n++ } else { n = 0 } }
         END { print (n >= s ? "world" : "wait") }'
 }
-note=""
-while :; do
-    sleep 2
-    within_game_deadline
-    el=$(( $(date +%s) - t0 ))
-    alive || [ $el -lt 20 ] || stop "the game is gone (crash?)"
-    # The first world lines still stream (fuse-1127-2112 rose 20.6, 27.2,
-    # 28.2 and pd-1127-2049 went on to 32-35 fps), so WORLD_SETTLE (6, some
-    # 30 s) world lines pass first, then three in a row within 10%.
-    world=$(worlds | gameplay_status)
-    if [ "$world" = steady ]; then note=" (gameplay verified by recent draws)"; break; fi
-    [ "$el" -lt "${WORLD_TIMEOUT:-270}" ] || stop "no verified gameplay (recent draws/frame below ${WORLD_DRAWS:-1000} or not steady); refusing measurement"
-done
-# AT=<s>: the measure starts no earlier than that many seconds after the game
-# started (the runs at ~240 s were 4-5 ms faster than those at ~120 s, the same
-# build: pd-1127-2049 against lt-capped-1127-2126).
-while [ $(( $(date +%s) - t0 )) -lt "${AT:-0}" ]; do within_game_deadline; alive || stop "the game is gone (crash?)"; sleep 2; done
-# The player can return to the menu during AT's delay. Never measure such a
-# window merely because gameplay was seen earlier in this process.
-[ "$(worlds | gameplay_recent)" = world ] || stop "recent gameplay draws were not verified immediately before measurement"
-if [ -n "${GAME_MAX_S:-}" ] && [ $(( $(date +%s) - t0 + MEASURE + 8 )) -ge "$GAME_MAX_S" ]; then
-    stop "insufficient time for complete measurement before game deadline (${GAME_MAX_S}s)"
-fi
-fps=$(samples | tail -3 | sort -n | sed -n 2p)
-awk -v f="${fps:-0}" -v m="${MIN_FPS:-5}" 'BEGIN {exit !(f < m)}' && stop "median ${fps:-0} fps (under ${MIN_FPS:-5})"
-# Verify a single focus sample before opening the window. This is NOT proof
-# that the window remains focused throughout the measured interval. A desktop
-# session may have stolen focus after the previous gameplay check.
-alive || stop "the verified game process exited before the measurement"
+gameplay_entered() {
+    # Two successive world samples: enough to start rotation, not enough
+    # to measure. The 30s of subsequent rotation must settle separately.
+    awk -v w="${WORLD_DRAWS:-1000}" '
+        { if ($2 >= w) { n++ } else { n = 0 } }
+        END { print (n >= 2 ? "world" : "wait") }'
+}
+gameplay_retained() {
+    # Once world entry is proven, tolerate one low-draw sample during rotation
+    # (a camera can face a low-complexity view). Two consecutive lows revoke
+    # the gate. The offline receipt still checks draw and pipeline evidence.
+    awk -v w="${WORLD_DRAWS:-1000}" '
+        { if ($2 >= w) { seen = 1; low = 0 } else { low++ } }
+        END { print (seen && low < 2 ? "world" : "wait") }'
+}
 focus_pid() {
     powershell -NoProfile -Command '
         Add-Type -Namespace Capture -Name Foreground -MemberDefinition @"
@@ -457,6 +560,182 @@ focus_pid() {
         Write-Output $process
     ' 2>/dev/null | tr -d '\r\n'
 }
+ladder_focus_since=""
+ladder_worlds_before=0
+ladder_focus_fail() {
+    printf 'focus_failure=%s\n' "$1" >> "$D/focus-status.txt"
+    # Do not leave an apparently admitted window if focus was lost inside it.
+    if [ -f "$D/window" ]; then
+        cp "$D/window" "$D/window-rejected-focus" 2>/dev/null || true
+        rm -f "$D/window"
+    fi
+    stop "$1"
+}
+ladder_focus_acquire() {
+    [ -z "$ladder_focus_since" ] || ladder_focus_fail "repeated ladder focus acquisition refused"
+    within_game_deadline
+    alive || ladder_focus_fail "game identity lost before focus acquisition"
+    local before after
+    before=$(focus_pid)
+    {
+        echo "sample_unix=$(date +%s)"
+        echo "game_pid=$game_pid"
+        echo "game_started_ticks=$game_started_ticks"
+        echo "foreground_pid_before=$before"
+        echo "continuous_focus_verified=false"
+    } > "$D/focus-status.txt"
+    if [ "${CAPTURE_NO_ACTIVATE:-0}" = 1 ]; then
+        [ "$before" = "$game_pid" ] || ladder_focus_fail "game did not obtain foreground naturally; activation disabled"
+    else
+    # One bounded helper invocation, which also checks the owned main window
+    # and exact PID/creation ticks. Even if already foreground, validate it.
+    timeout 10s powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HERE/focus-window.ps1")" \
+        -GamePid "$game_pid" -CaptureDir "$W" > "$D/focus-reacquire.txt" 2>&1 ||
+        ladder_focus_fail "could not acquire owned game window (see focus-reacquire.txt)"
+    fi
+    within_game_deadline
+    after=$(focus_pid)
+    alive || ladder_focus_fail "game identity lost during focus acquisition"
+    echo "foreground_pid_acquired=$after" >> "$D/focus-status.txt"
+    [ "$after" = "$game_pid" ] || ladder_focus_fail "game window not foreground after acquisition"
+    ladder_focus_since=$(date +%s%N)
+    [[ "$ladder_focus_since" =~ ^[0-9]{19}$ ]] || ladder_focus_fail "invalid focus acquisition clock"
+    # Do not admit the old, background world samples. Require two new
+    # release samples after acquisition before starting the camera.
+    ladder_worlds_before=$(worlds | wc -l)
+    echo "focus_acquired_unix_ns=$ladder_focus_since" >> "$D/focus-status.txt"
+}
+ladder_focus_history() {
+    # Reuse the existing 1 Hz memory sampler, without repeatedly activating
+    # the game or starting a PowerShell process inside the measured window.
+    # Ignore pre-acquisition rows; compare creation ticks as strings (AWK
+    # floats cannot distinguish adjacent FILETIME ticks). A partial final
+    # CSV row is not evidence. At measurement require a fresh valid sample.
+    local require_recent=${1:-0} state
+    [ -n "$ladder_focus_since" ] || ladder_focus_fail "ladder focus not acquired"
+    state=$(awk -F, -v since="$ladder_focus_since" -v pid="$game_pid" -v ticks="$game_started_ticks" \
+        -v now="$(date +%s)" -v recent="$require_recent" '
+        { sub(/\r$/, "") }
+        NR == 1 { header = ($1 == "unix_ns" && $2 == "pid" && $3 == "creation_ticks" && $14 == "foreground_pid"); next }
+        header && NF == 14 && $1 ~ /^[0-9]+$/ && length($1) == 19 && $14 ~ /^[0-9]+$/ && ("x" $1) >= ("x" since) {
+            if (("x" $2) != ("x" pid) || ("x" $3) != ("x" ticks) || ("x" $14) != ("x" pid)) lost = 1
+            last = $1 / 1000000000
+        }
+        END { if (lost) print "lost"; else if (recent && (!last || now - last > 4 || last - now > 2)) print "missing"; else print "ok" }' \
+        "$D/memory-series.csv" 2>/dev/null) || state=missing
+    [ "$state" != lost ] || ladder_focus_fail "observed foreground or process identity loss after acquisition"
+    if [ "$require_recent" = 1 ]; then
+        [ "$state" = ok ] || ladder_focus_fail "no recent owned foreground sample"
+    fi
+}
+ladder_focus_verify() {
+    local phase=$1 after
+    within_game_deadline
+    ladder_focus_history "${2:-0}"
+    alive || ladder_focus_fail "game identity lost at $phase"
+    after=$(focus_pid)
+    alive || ladder_focus_fail "game identity lost at $phase"
+    printf 'foreground_pid_at_%s=%s\n' "$phase" "$after" >> "$D/focus-status.txt"
+    [ "$after" = "$game_pid" ] || ladder_focus_fail "game window not foreground at $phase"
+}
+note=""
+while :; do
+    sleep 2
+    within_game_deadline
+    el=$(( $(date +%s) - t0 ))
+    alive || [ $el -lt 20 ] || stop "the game is gone (crash?)"
+    # The first world lines still stream (fuse-1127-2112 rose 20.6, 27.2,
+    # 28.2 and pd-1127-2049 went on to 32-35 fps), so WORLD_SETTLE (6, some
+    # 30 s) world lines pass first, then three in a row within 10%.
+    if [ "${LIVE_LADDER:-0}" = 1 ]; then
+        if [ -z "$ladder_focus_since" ] && [ -n "$(samples | head -1)" ] && [ -n "$game_pid" ]; then
+            ladder_focus_acquire
+        fi
+        if [ -n "$ladder_focus_since" ]; then
+            ladder_focus_history
+            [ "$(worlds | tail -n +$((ladder_worlds_before + 1)) | gameplay_entered)" = world ] && break
+        fi
+    else
+        world=$(worlds | gameplay_status)
+        if [ "$world" = steady ]; then note=" (gameplay verified by recent draws)"; break; fi
+    fi
+    [ "$el" -lt "${WORLD_TIMEOUT:-270}" ] || stop "no verified gameplay (recent draws/frame below ${WORLD_DRAWS:-1000} or not steady); refusing measurement"
+done
+if [ "${LIVE_LADDER:-0}" = 1 ]; then
+    # Record the verified world boundary before camera activation or focus
+    # checks can hide a slow frame. Keep the settled window independently.
+    date +%s%N > "$D/gameplay-start-ns"
+    ladder_focus_verify camera_start
+    if [ "${DIAGNOSTIC_MOVE:-0}" = 1 ]; then
+        owned=$(owned_query) || stop "movement baseline process identity missing"
+        move_shot="\$p=$owned | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1; if (\$p) { Add-Type -AssemblyName System.Drawing; Add-Type -Namespace S -Name W -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool PrintWindow(IntPtr h, IntPtr d, uint f); [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr h, out RECT r); public struct RECT { public int L, T, R, B; }'; \$r=New-Object S.W+RECT; [void][S.W]::GetWindowRect(\$p.MainWindowHandle,[ref]\$r); \$i=New-Object System.Drawing.Bitmap (\$r.R-\$r.L),(\$r.B-\$r.T); \$g=[System.Drawing.Graphics]::FromImage(\$i); \$d=\$g.GetHdc(); \$ok=[S.W]::PrintWindow(\$p.MainWindowHandle,\$d,2); \$g.ReleaseHdc(\$d); if (!\$ok -or \$p.HasExited -or \$p.StartTime.ToUniversalTime().Ticks -ne $game_started_ticks) { exit }; \$i.Save('$W\movement-before.tmp',[System.Drawing.Imaging.ImageFormat]::Png); [System.IO.File]::Move('$W\movement-before.tmp','$W\movement-before.png') }"
+        if [ "$SESSION" = 0 ]; then
+            printf '%s\r\n' "$move_shot" > "$D/movement-before.ps1"
+            printf '@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File "%s\\movement-before.ps1" >nul 2>&1\r\n' "$W" > "$D/movement-before.cmd"
+            desk movement-before "$D/movement-before.cmd" || stop "movement baseline screenshot launch failed"
+        else
+            powershell -NoProfile -Command "$move_shot" >/dev/null 2>&1
+        fi
+        baseline_deadline=$(( $(date +%s) + 10 ))
+        until [ -s "$D/movement-before.png" ]; do
+            within_game_deadline
+            alive || stop "game exited before movement baseline screenshot"
+            [ "$(date +%s)" -lt "$baseline_deadline" ] || stop "movement baseline screenshot missing"
+            sleep 1
+        done
+        ladder_focus_verify camera_start
+        [ "$(worlds | gameplay_retained)" = world ] || stop "world lost before movement trigger"
+    fi
+    # The game process itself acknowledges input activation. This is a fresh
+    # run directory; no previous trigger can admit an unrelated process.
+    printf '%s\n' "$game_pid" > "$D/camera.trigger"
+    camera_deadline=$(( $(date +%s) + 15 ))
+    until grep -q 'capture camera trigger activated' "$L"; do
+        within_game_deadline
+        alive || stop "game exited before camera acknowledgement"
+        ladder_focus_history
+        [ "$(date +%s)" -lt "$camera_deadline" ] || stop "camera activation not acknowledged"
+        sleep 1
+    done
+    ladder_focus_verify camera_ack
+    camera_at=$(date +%s)
+    printf '%s\n' "$camera_at" > "$D/camera-start-unix"
+    echo "$name: world verified, camera activated; settling rotating gameplay for 30s"
+    while [ "$(date +%s)" -lt "$((camera_at + 30))" ]; do
+        within_game_deadline
+        alive || stop "game exited during rotating-gameplay settle"
+        ladder_focus_history
+        [ "$(worlds | gameplay_retained)" = world ] || stop "world lost during camera settle"
+        sleep 2
+    done
+    note=" (world verified; camera acknowledged; 30s rotating settle)"
+fi
+# AT=<s>: the measure starts no earlier than that many seconds after the game
+# started (the runs at ~240 s were 4-5 ms faster than those at ~120 s, the same
+# build: pd-1127-2049 against lt-capped-1127-2126).
+while [ $(( $(date +%s) - t0 )) -lt "${AT:-0}" ]; do within_game_deadline; alive || stop "the game is gone (crash?)"; sleep 2; done
+# The player can return to the menu during AT's delay. Never measure such a
+# window merely because gameplay was seen earlier in this process.
+if [ "${LIVE_LADDER:-0}" = 1 ]; then
+    [ "$(worlds | gameplay_retained)" = world ] || stop "recent gameplay draws were not verified immediately before measurement"
+    ladder_focus_verify before_fps_gate 1
+else
+    [ "$(worlds | gameplay_recent)" = world ] || stop "recent gameplay draws were not verified immediately before measurement"
+fi
+if [ -n "${GAME_MAX_S:-}" ] && [ $(( $(date +%s) - t0 + MEASURE + 8 )) -ge "$GAME_MAX_S" ]; then
+    stop "insufficient time for complete measurement before game deadline (${GAME_MAX_S}s)"
+fi
+fps=$(samples | tail -3 | sort -n | sed -n 2p)
+awk -v f="${fps:-0}" -v m="${MIN_FPS:-5}" 'BEGIN {exit !(f < m)}' && stop "median ${fps:-0} fps (under ${MIN_FPS:-5})"
+# Verify a single focus sample before opening the window. This is NOT proof
+# that the window remains focused throughout the measured interval. A desktop
+# session may have stolen focus after the previous gameplay check.
+alive || stop "the verified game process exited before the measurement"
+if [ "${LIVE_LADDER:-0}" = 1 ]; then
+    ladder_focus_verify window 1
+    [ $(( $(date +%s) - t0 + MEASURE + 8 )) -lt "$GAME_MAX_S" ] ||
+        stop "insufficient time for complete measurement before game deadline (${GAME_MAX_S}s)"
+else
 focused_before=$(focus_pid)
 {
     echo "sample_unix=$(date +%s)"
@@ -464,13 +743,13 @@ focused_before=$(focus_pid)
     echo "foreground_pid_before=$focused_before"
     echo "continuous_focus_verified=false"
 } > "$D/focus-status.txt"
-if [ "$focused_before" != "$game_pid" ]; then
+if [ "${CAPTURE_NO_ACTIVATE:-0}" != 1 ] && [ "$focused_before" != "$game_pid" ]; then
     # One non-invasive activation attempt; never start an unrelated process.
     powershell -NoProfile -Command "(New-Object -ComObject WScript.Shell).AppActivate([int]$game_pid)" >/dev/null 2>&1 || true
     sleep 1
 fi
 focused_after=$(focus_pid)
-if [ "$focused_after" != "$game_pid" ]; then
+if [ "${CAPTURE_NO_ACTIVATE:-0}" != 1 ] && [ "$focused_after" != "$game_pid" ]; then
     # A simple COM AppActivate is insufficient on some Windows builds when
     # the operator's browser stays foreground. Reacquire only the capture's
     # verified runner PID; always re-check GetForegroundWindow afterwards.
@@ -480,6 +759,7 @@ if [ "$focused_after" != "$game_pid" ]; then
 fi
 echo "foreground_pid_at_window=$focused_after" >> "$D/focus-status.txt"
 [ "$focused_after" = "$game_pid" ] || stop "game window not foreground at measurement start (see focus-status.txt)"
+fi
 from=$(date +%s)
 echo "$from $((from + MEASURE))" > "$D/window"
 # ETW_HARDFAULT is a short trace of sampled CPU, wait stacks, per-process hard
@@ -552,14 +832,39 @@ built=""
 while [ $(date +%s) -lt $((from + MEASURE + 1)) ]; do
     within_game_deadline
     alive || stop "game exited during measurement (window incomplete)"
+    if [ "${LIVE_LADDER:-0}" = 1 ]; then
+        ladder_focus_history 1
+        [ "$(worlds | gameplay_retained)" = world ] || stop "world lost during ladder measurement"
+    fi
     [ "$etw_requested" = 1 ] && [ "$(date +%s)" -ge "$((from + etw_after))" ] && etw_start
     [ -z "$built" ] && tasklist | grep -qiE "^(rustc|link)\.exe" && built=" (a build ran during the measure)"
+    if [ "${LIVE_LADDER:-0}" = 1 ] && [ -n "$built" ]; then
+        stop "a build ran during the ladder window; refusing comparison"
+    fi
     sleep 2
 done
 if [ "$ETW_STARTED" = 1 ]; then etw_stop || true; fi
 # Keep the final picture and memory sample tied to the same process as the
 # completed frame window, not another process at the runner's reused path.
 alive || stop "game exited at the measurement boundary (window incomplete)"
+if [ "${LIVE_LADDER:-0}" = 1 ]; then
+    ladder_focus_history 1
+    date +%s%N > "$D/gameplay-required-end-ns"
+    # Frame timing is emitted in batches. Allow the last gameplay interval
+    # to be published before PrintWindow can stall the title. The offline
+    # receipt verifies actual QPC coverage, not merely a new log line.
+    last_anchor=$(grep 'frame qpc utc anchor:' "$L" | tail -1)
+    flush_until=$(( $(date +%s) + 6 ))
+    while [ "$(date +%s)" -lt "$flush_until" ]; do
+        within_game_deadline
+        alive || stop "game exited before final gameplay timing batch"
+        ladder_focus_history
+        [ "$(worlds | gameplay_retained)" = world ] || stop "world lost before final gameplay timing batch"
+        [ "$(grep 'frame qpc utc anchor:' "$L" | tail -1)" = "$last_anchor" ] || break
+        sleep 1
+    done
+    date +%s%N > "$D/gameplay-before-inspection-ns"
+fi
 owned=$(owned_query) || stop "game identity missing for final measurements"
 # The picture of the game's window and the memory counters come after the measure: a copy
 # taken inside the window stalls the present for a second or more and spoils the frame times.
@@ -583,6 +888,7 @@ kill_mine
 # The ordinary wait also includes the deadline subshell: cancel it before
 # waiting for GPU counters and other capture helpers to finish.
 stop_watchdog
+stop_early_telemetry
 wait
 copy_flights
 # The elevated wpr is not ours to wait for: its trace lands some seconds on.

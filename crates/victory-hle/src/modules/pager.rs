@@ -15,11 +15,11 @@
 //! pager keeps them, under its own lock. A block a storage read still writes rests until the read is done.
 //!
 //! Every hand-out is from free space and every release is checked against what is live; a mismatch is refused and
-//! said (`E-HLE-PAGER-BREACH`). `VICTORY_STREAM_BUDGET_MB` lowers the title's pool budget and its category budgets
-//! in the same ratio (off without it).
+//! said (`E-HLE-PAGER-BREACH`). `VICTORY_STREAM_BUDGET_MB` lowers the title's pool budget and its large category
+//! budgets in the same ratio, retaining small category budgets up to the pool limit (off without it).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, PAGE_READWRITE};
@@ -35,6 +35,8 @@ const MAX_ORDER: usize = 20;
 
 /// The pool budget `VICTORY_STREAM_BUDGET_MB` asks for, in bytes; 0 for the title's own.
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Nonzero only if the requested budget actually lowered the title's pool.
+static LOWERED: AtomicU64 = AtomicU64::new(0);
 /// The arena's start and length, from [`open`].
 static ARENA: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
@@ -45,7 +47,7 @@ pub fn configure(title: Title) {
     ASKED.store(asked.unwrap_or(0).saturating_mul(1 << 20), Relaxed);
 }
 
-/// The budget asked for takes the place of the title's, with the category budgets lowered in its ratio. Only lower:
+/// The budget asked for takes the place of the title's, with the large category budgets lowered in its ratio. Only lower:
 /// one at or above the title's leaves the title's. Called from [`open`]: the title's init has set the budgets and
 /// no hand-out comes before the pager's init returns. A budget is a multiple of 64 KiB, as the title counts its use.
 fn lower_budget() {
@@ -66,12 +68,40 @@ fn lower_budget() {
         // init and nothing reads them before a hand-out.
         unsafe {
             let own_category = at.read_volatile();
-            at.write_volatile(((u128::from(own_category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF);
+            let budget = category_budget(own_category, asked, own);
+            if budget != own_category {
+                at.write_volatile(budget);
+            }
         }
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    LOWERED.store(asked, Relaxed);
     println!("stream pager:  the title's pool budget lowered from {} MB to {} MB", own >> 20, asked >> 20);
+}
+
+/// Small categories keep their own limits: proportionally lowering them
+/// can starve the map screen even when the pool itself has room.
+fn category_budget(category: u64, asked: u64, own: u64) -> u64 {
+    if category <= 16 << 20 {
+        category.min(asked)
+    } else {
+        ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lowered_pool_preserves_small_category_budgets() {
+    const MIB: u64 = 1 << 20;
+    let (own, asked) = (4000 * MIB, 2000 * MIB);
+    for category in [0, MIB, 8 * MIB, 16 * MIB] {
+        assert_eq!(category_budget(category, asked, own), category);
+    }
+    assert_eq!(category_budget(16 * MIB, 8 * MIB, own), 8 * MIB);
+    for category in [17 * MIB, 100 * MIB, 257 * MIB + 65536] {
+        assert_eq!(category_budget(category, asked, own), (category / 2) & !0xFFFF);
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of `xmem_pager_init`): hand-outs come from it from now on.
@@ -419,10 +449,11 @@ impl State {
         if kind == Kind::Gpu {
             victory_core::finals::end(address, bytes as usize);
         }
+        // Invalidate the piece and finish any certified deferred read before
+        // decommit or reuse. Lock order: pager, then pieces.
+        victory_gpu::pieces::released(address, PAGE << b.order);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released.
-        victory_gpu::pieces::released(address, PAGE << b.order);
         Some(b)
     }
 
@@ -782,11 +813,19 @@ const COUNTS: usize = 16;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
+static STARVED_SAID: AtomicBool = AtomicBool::new(false);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
     COUNT[i].fetch_add(n, Relaxed);
+}
+
+/// A few refusals at startup are normal; warn only for a lowered pool and
+/// at least ten thousand budget refusals in a reporting interval. Arena
+/// exhaustion and map allocation failures are counted separately.
+fn starved_by_lowered_budget(lowered: u64, refused_budget: u64) -> bool {
+    lowered != 0 && refused_budget >= 10_000
 }
 
 /// The allocator's line, once a minute, written by the hand-out that finds it due.
@@ -800,6 +839,11 @@ fn line() {
         *last = Some(std::time::Instant::now());
     }
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+    let lowered = LOWERED.load(Relaxed);
+    if starved_by_lowered_budget(lowered, c[REFUSED_BUDGET]) && !STARVED_SAID.swap(true, Relaxed) {
+        tracing::warn!(id = "E-HLE-PAGER-BUDGET-STARVED", budget_mb = lowered >> 20, refused = c[REFUSED_BUDGET],
+            "stream pager: the lowered streaming budget refused thousands of resource maps in the reporting interval; models or textures may remain missing or lower-detail. If memory permits, raise VICTORY_STREAM_BUDGET_MB or leave it unset for the title's budget");
+    }
     let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
     println!(
         "stream pager:  last minute: blocks {}/{} given back {}/{} (cpu/gpu), slot runs {}/{} given back {}/{}, small pages {} new {} emptied {} made, \
@@ -808,6 +852,17 @@ fn line() {
         c[SMALL_PAGES], c[SMALL_EMPTIED], c[MADE_SMALL], c[TRIMS], c[REFUSED_BUDGET], c[REFUSED_MAPS], c[REFUSED_ROOM], c[RESTED],
         counted >> 20, COMMITTED.load(Relaxed) >> 20, BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+#[test]
+fn starvation_warning_requires_applied_budget_and_budget_refusals() {
+    let lowered = 2600u64 << 20;
+    assert!(!starved_by_lowered_budget(0, 1_000_000));
+    assert!(!starved_by_lowered_budget(lowered, 0));
+    assert!(!starved_by_lowered_budget(lowered, 9_999));
+    assert!(starved_by_lowered_budget(lowered, 10_000));
+    assert!(starved_by_lowered_budget(lowered, 28_000_000));
 }
 
 /// Offsets in the image of the title functions the read-back's destination calls.
@@ -873,7 +928,12 @@ pub extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
         }
     }
     const MEM_RESERVE: u32 = 0x2000;
-    let arena = super::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
+    const MEM_TOP_DOWN: u32 = 0x0010_0000;
+    // With host ray tracing on, place the streamed-memory window at the top of the 40-bit range
+    // (~992 GiB) so it stays far clear of NVIDIA/D3D12 low GPU virtual addresses (which otherwise
+    // collide with `victory_gpu::rt::blocks::structure_buffer`'s `meets_window` check).
+    let reserve_kind = if victory_gpu::bvh::on() { MEM_RESERVE | MEM_TOP_DOWN } else { MEM_RESERVE };
+    let arena = super::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, reserve_kind, 0x21, PAGE_READWRITE);
     if arena.is_null() {
         tracing::error!(id = "E-HLE-PAGER-ARENA", size, "stream pager: the arena could not be reserved; the title's windows stay unset");
         return 0;
@@ -881,7 +941,7 @@ pub extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
     open(arena as usize, size);
     if victory_gpu::pieces::wanted() && victory_gpu::pieces::INTEGRATED {
         // The pieces' addresses: a range beside the arena, reserved and never backed.
-        let range = super::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
+        let range = super::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, reserve_kind, 0x21, PAGE_READWRITE);
         if range.is_null() {
             victory_gpu::pieces::not_reserved(size);
         } else {

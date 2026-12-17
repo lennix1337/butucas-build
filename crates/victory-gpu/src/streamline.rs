@@ -55,7 +55,8 @@
 pub(crate) mod abi;
 mod hudless;
 pub mod plan;
-mod reflex;
+pub(crate) mod reflex;
+mod xess_inputs;
 pub(crate) mod targets;
 
 use hudless::{Tag, Use};
@@ -65,7 +66,7 @@ pub use reflex::Reflex;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -353,6 +354,8 @@ struct Calls {
     framegen_on: bool,
     framegen_times: u32,
     fg_previous_sizes: Option<plan::FgSizes>,
+    fg_previous_view: Option<plan::FgView>,
+    fg_last_index: Option<u32>,
     simulating: Option<u32>,
 }
 
@@ -362,6 +365,8 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     framegen_on: false,
     framegen_times: 0,
     fg_previous_sizes: None,
+    fg_previous_view: None,
+    fg_last_index: None,
     simulating: None,
 });
 
@@ -386,10 +391,19 @@ static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_STATE_OK: AtomicU64 = AtomicU64::new(0);
 static FG_STATE_FAILED: AtomicU64 = AtomicU64::new(0);
+static FG_SNAPSHOT_OK: AtomicU64 = AtomicU64::new(0);
+static FG_SNAPSHOT_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
+
+/// Native NGX cannot share ownership with an initialized or planned Streamline
+/// instance, even if feature initialization subsequently failed.
+#[cfg(dlss)]
+pub(crate) fn native_ngx_owner_conflict() -> bool {
+    SL.get().is_some() || PLAN.get().is_some()
+}
 
 /// Loads Streamline from `asked.dir` and asks for what `asked` names; call
 /// once, before the host device is made (`crate::host::host`) and before the
@@ -709,7 +723,7 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
 
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
 /// without going online.
-fn verify_signature(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -1284,10 +1298,40 @@ pub(crate) fn frame_begins(origin: u64) {
 /// lock of its own here, whoever waits for it stands too, which the sleeps'
 /// longest in the ten-second line would show.
 pub fn input_sampling() {
+    note_input_sampling();
     // With the title's tick hooked the simulation opens at the tick, not at a reading.
     if !TICK_HOOKED.load(Relaxed) {
         open_simulation();
     }
+}
+
+/// How many readings each thread offered to [`input_sampling`], whatever the switches say, for the tests of the
+/// title's pad reading (a test of one thread is not counted over by tests running beside it). Off until a test
+/// asks ([`count_input_samplings`]): the title's reading path pays one load, and nothing grows.
+static COUNT_INPUT_SAMPLINGS: AtomicBool = AtomicBool::new(false);
+static INPUT_SAMPLINGS: Mutex<Vec<(std::thread::ThreadId, u64)>> = Mutex::new(Vec::new());
+
+#[doc(hidden)]
+pub fn count_input_samplings() {
+    COUNT_INPUT_SAMPLINGS.store(true, Relaxed);
+}
+
+fn note_input_sampling() {
+    if !COUNT_INPUT_SAMPLINGS.load(Relaxed) {
+        return;
+    }
+    let id = std::thread::current().id();
+    let mut counts = lock(&INPUT_SAMPLINGS);
+    match counts.iter_mut().find(|(t, _)| *t == id) {
+        Some((_, n)) => *n += 1,
+        None => counts.push((id, 1)),
+    }
+}
+
+#[doc(hidden)]
+/// The count of readings `thread` has offered to [`input_sampling`].
+pub fn input_samplings(thread: std::thread::ThreadId) -> u64 {
+    lock(&INPUT_SAMPLINGS).iter().find(|(t, _)| *t == thread).map_or(0, |(_, n)| *n)
 }
 
 /// [`input_sampling`]'s sleep and markers; the index of the simulation opened, if one was.
@@ -1412,7 +1456,7 @@ fn reflex_present_begins(present: u64) -> Option<Presenting> {
     // What the frame still owes (all of it, if the title began no frame for
     // this present), the end of its submissions, the present's start.
     reflex_reach(index, reflex::Stage::PresentStart);
-    Some(Presenting { frame: index, title_present: present, hudless: None })
+    Some(Presenting { frame: index, title_present: present, hudless: None, history: None, _inputs: None })
 }
 
 /// Reflex by itself, about every ten seconds, on the presenting thread
@@ -1573,10 +1617,21 @@ pub fn upscale(up: &Upscale) -> Taken {
         up.list,
         Box::new(move |host| {
             targets::upscaled(host, &up, id);
-            if framegen {
-                note(host, &up, id);
+            if dlss {
+                let evaluated = evaluate(host, &up, id, framegen);
+                if framegen && !evaluated {
+                    note(host, &up, id, None);
+                }
+                evaluated
+            } else {
+                // The title's own upscale follows this external recording.
+                // Capture its exact prepared inputs before it can reuse them.
+                if framegen {
+                    let snapshot = if framegen_wanted() != 0 { native_fg_snapshot(host, &up) } else { None };
+                    note(host, &up, id, snapshot);
+                }
+                false
             }
-            dlss && evaluate(host, &up, id)
         }),
     );
     if !asked {
@@ -1618,46 +1673,65 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
 
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
-fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
-    let (Some(depth), Some(motion)) =
-        (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
-    else {
-        return;
-    };
-    let mut pending = pending();
-    pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera });
-    drop(pending);
+fn note(host: &crate::host::HostList, up: &Upscale, id: u64, snapshot: Option<SnapshotLease>) {
+    let mut notes = lock(&FG_NOTES);
+    notes.discard(host.upscale_id());
+    if let Some(snapshot) = snapshot {
+        FG_SNAPSHOT_OK.fetch_add(1, Relaxed);
+        notes.note(id, Noted { depth: Source::Snapshot(snapshot.clone(), 0), motion: Source::Snapshot(snapshot, 1), camera: up.camera });
+    } else if framegen_wanted() != 0 {
+        FG_SNAPSHOT_REFUSED.fetch_add(1, Relaxed);
+    }
+    // Even a rejected note must invalidate an earlier upscale when this
+    // list submits; an older pair is not a substitute for this dispatch.
     host.mark_upscale(id);
+}
+
+fn native_fg_snapshot(host: &crate::host::HostList, up: &Upscale) -> Option<SnapshotLease> {
+    if !crate::queue::line_on() || host.engine != crate::host::two_queues::Engine::Direct || crate::host::async_compute::tracking() {
+        return None;
+    }
+    let input = |i: usize| {
+        let (resource, state) = up.resources[i];
+        // The native FSR dispatch follows; never substitute a guessed state.
+        let state = plan::host_state(state).filter(|s| s & 0xc0 != 0)?;
+        crate::external::prepare_input(host, resource)?;
+        let (texture, actual) = crate::external::host_texture(host, resource, state)?;
+        if !crate::external::state_covers(actual, state) { return None; }
+        Some(texture)
+    };
+    let (depth, motion) = (input(DEPTH)?, input(MOTION)?);
+    xess_inputs::snapshot_fg(host, (up.resources[DEPTH].0, &depth), (up.resources[MOTION].0, &motion), up.camera)
 }
 
 /// The inputs of an upscaling for frame generation.
 struct Noted {
-    id: u64,
     depth: Source,
     motion: Source,
     camera: plan::Camera,
 }
 
-/// A texture frame generation reads at the present, and the state it is in
-/// then: a title texture's host copy (in the state the lists submitted so
-/// far left it in), or one of the check's ([`check`]) in a fixed state.
+/// A private snapshot of the exact upscale input, or a stand-in of the
+/// self-check which no subsequent title work can modify.
 #[derive(Clone)]
 enum Source {
-    Host(Arc<crate::resource::HostTexture>),
+    Snapshot(SnapshotLease, usize),
     Fixed(ID3D12Resource, u32),
 }
 
 impl Source {
     fn tagged(&self) -> abi::Resource {
         match self {
-            Source::Host(t) => abi::Resource::texture(t.texture.as_raw(), t.state.load(Relaxed)),
+            Source::Snapshot(s, i) => {
+                let (t, state) = s.resource(*i);
+                abi::Resource::texture(t.as_raw(), state)
+            }
             Source::Fixed(t, state) => abi::Resource::texture(t.as_raw(), *state),
         }
     }
 
     fn covers(&self, size: [u32; 2]) -> bool {
-        let resource = match self { Source::Host(t) => &t.texture, Source::Fixed(t, _) => t };
+        let resource = match self { Source::Snapshot(s, i) => s.resource(*i).0, Source::Fixed(t, _) => t };
         // SAFETY: this retained resource lives through the query.
         let desc = unsafe { resource.GetDesc() };
         !size.contains(&0) && u64::from(size[0]) <= desc.Width && size[1] <= desc.Height
@@ -1667,34 +1741,115 @@ impl Source {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Source {}
 
-static PENDING: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
-/// The latest upscaling submitted, and the one the last present tagged.
-static SUBMITTED: Mutex<Option<Noted>> = Mutex::new(None);
-static PRESENTED_ID: AtomicU64 = AtomicU64::new(0);
+// Recording IDs identify notes, but different list workers can record in
+// a different order from submission. Consume the last actual submission
+// once at the ordered present, including a rejected or repeated recording.
+struct FgNotes<T> {
+    pending: Vec<(u64, T)>,
+    latest: Option<T>,
+}
 
-fn pending() -> std::sync::MutexGuard<'static, Vec<Noted>> {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+impl<T> FgNotes<T> {
+    const fn new() -> Self {
+        Self { pending: Vec::new(), latest: None }
+    }
+
+    fn note(&mut self, id: u64, note: T) {
+        if self.pending.len() == 16 {
+            self.pending.remove(0);
+        }
+        self.pending.push((id, note));
+    }
+
+    fn discard(&mut self, id: u64) {
+        if id != 0 {
+            self.pending.retain(|(pending, _)| *pending != id);
+        }
+    }
+
+    fn submitted(&mut self, id: u64) {
+        self.latest = self.pending.iter().position(|(pending, _)| *pending == id)
+            .map(|i| self.pending.remove(i).1);
+    }
+
+    fn take(&mut self) -> Option<T> {
+        self.latest.take()
+    }
+}
+
+static FG_NOTES: Mutex<FgNotes<Noted>> = Mutex::new(FgNotes::new());
+
+#[test]
+fn fg_notes_follow_submission_not_recording_order() {
+    let mut notes = FgNotes::new();
+    notes.note(10, 10);
+    notes.note(11, 11);
+    notes.submitted(11);
+    notes.submitted(10);
+    assert_eq!(notes.take(), Some(10));
+    assert_eq!(notes.take(), None);
+    notes.note(12, 12);
+    notes.submitted(12);
+    notes.submitted(12);
+    assert_eq!(notes.take(), None);
+    notes.note(13, 13);
+    notes.note(14, 14);
+    notes.discard(14);
+    notes.submitted(13);
+    notes.submitted(14);
+    assert_eq!(notes.take(), None);
 }
 
 /// A host list that recorded upscaling `id` is submitted (in submission
 /// order, before the present that follows it).
 pub(crate) fn submitted(id: u64) {
-    let noted = {
-        let mut pending = pending();
-        let at = pending.iter().position(|n| n.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(noted) = noted {
-        let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        if latest.as_ref().is_none_or(|l| l.id < noted.id) {
-            *latest = Some(noted);
-        }
+    if crate::xess::asked() {
+        xess_inputs::submitted(id);
+        return;
     }
+    lock(&FG_NOTES).submitted(id);
+}
+
+/// A recording reset without submitting its note. Already submitted
+/// inputs belong to the ordered present, independently of the recording.
+pub(crate) fn upscale_discarded(id: u64) {
+    if id != 0 && !crate::xess::asked() {
+        lock(&FG_NOTES).discard(id);
+    }
+}
+
+pub(crate) use xess_inputs::{note as note_xess, repeated as xess_repeated, take as xess_inputs};
+pub(crate) use xess_inputs::{SnapshotLease, XessListLease, memory_bytes as xess_snapshot_bytes};
+
+pub(crate) fn xess_snapshot_teardown() {
+    HUDLESS_WANTED.store(false, Release);
+    xess_inputs::teardown();
+}
+
+/// The existing host sweep already queried local VRAM/host pressure.
+pub(crate) fn xess_trim_idle(pressure: bool) {
+    if crate::xess::asked() {
+        xess_inputs::trim(pressure, !crate::xess::latency_ready());
+    } else if framegen_live() {
+        xess_inputs::trim(pressure, framegen_wanted() == 0);
+    }
+}
+
+/// Detached recordings cannot be executed again after their last GPU
+/// submission retires. Both FG backends use the existing early lease path.
+pub(crate) fn snapshot_leases_enabled() -> bool {
+    crate::xess::asked() || FG_READY.load(Acquire)
+}
+
+/// A native XeSS proxy and its latency context are ready. Avoid sampling
+/// the title camera or copying GPU data if the selected SDK did not start.
+pub fn xess_inputs_ready() -> bool {
+    crate::xess::asked() && crate::xess::latency_ready()
 }
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
 /// title's list is now). Whether it recorded anything.
-fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
+fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, framegen: bool) -> bool {
     let Some(plan) = PLAN.get() else { return false };
     let camera = up.camera;
     let fail = |why: &str| {
@@ -1719,13 +1874,13 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             return fail("an input could not be prepared");
         }
         let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
-        let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
+        let Some((texture, actual)) = crate::external::host_texture(host, resource, wanted) else {
             return fail("a texture has no host copy");
         };
-        if legal != wanted {
+        if !crate::external::state_covers(actual, wanted) {
             return fail("a texture cannot be in the state DLSS needs");
         }
-        textures[i] = Some((texture, legal));
+        textures[i] = Some((texture, actual));
     }
     // (Two timestamps of the card around it, one frame in four: what DLSS costs live, told in the flight line.)
     let mut timed = crate::host::stamps::probe(&host.list);
@@ -1736,6 +1891,14 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    if framegen {
+        let snapshot = if framegen_wanted() != 0 {
+            textures[DEPTH].as_ref().zip(textures[MOTION].as_ref()).and_then(|((depth, _), (motion, _))| {
+                xess_inputs::snapshot_fg(host, (up.resources[DEPTH].0, depth), (up.resources[MOTION].0, motion), camera)
+            })
+        } else { None };
+        note(host, up, id, snapshot);
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
@@ -1997,7 +2160,7 @@ pub(crate) fn interface_composite() -> &'static [&'static str] {
 /// generation runs on our swap chain and `VICTORY_FRAMEGEN_HUDLESS` is not 0.
 #[inline]
 pub(crate) fn hudless_wanted() -> bool {
-    HUDLESS_WANTED.load(Relaxed)
+    HUDLESS_WANTED.load(Relaxed) && (crate::xess::asked() || framegen_wanted() != 0)
 }
 
 static HUDLESS_WANTED: AtomicBool = AtomicBool::new(false);
@@ -2018,6 +2181,9 @@ struct HudlessSlot {
     size: [u32; 2],
     format: i32,
     texture: ID3D12Resource,
+    // XeSS must not mistake a reused COM address for the earlier target.
+    // Keep its identity through selection, even if its drawing list retires.
+    target_hold: Option<ID3D12Resource>,
     usage: Use<ID3D12Fence>,
 }
 
@@ -2055,6 +2221,11 @@ pub(crate) fn before_target_draw(
     pipeline: &crate::pipeline::host::HostPipeline,
     triangle: bool,
 ) {
+    // Repeated execution and the present's read of a HUDless copy are
+    // ordered only on the presenting direct queue.
+    if !crate::queue::line_on() || list.engine != crate::host::two_queues::Engine::Direct || crate::host::async_compute::tracking() {
+        return;
+    }
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
@@ -2085,18 +2256,23 @@ pub(crate) fn before_target_draw(
         return;
     }
     let began = std::time::Instant::now();
+    // A fixed-rest texture may ignore ensure_state's request for COPY_SOURCE.
+    let Some(source) = crate::resource::made_copy(target) else { return };
+    const COPY_SOURCE: u32 = 0x800;
+    if source.texture.as_raw() != texture.as_raw() || source.rest.is_some_and(|s| s & COPY_SOURCE == 0)
+        || crate::host::legal_state(texture, COPY_SOURCE) != COPY_SOURCE { return; }
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
     let Some(copy) = hudless_texture(texture, id, shown) else { return };
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
-    const COPY_SOURCE: u32 = 0x800;
-    crate::list::ensure_state(list, target, COPY_SOURCE);
+    crate::list::ensure_state_copy(list, source, COPY_SOURCE);
     // SAFETY: an open list; the source is in the copy source state in it,
     // ours stays a copy's destination; same size, one level, formats of one
     // family.
     unsafe { list.list.CopyResource(&copy, texture) };
     list.keep(&copy);
     list.keep(texture);
+    list.hold_xess_snapshot(XessListLease::hudless(id));
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Relaxed);
     spent(T_COPY, began);
@@ -2144,7 +2320,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64, shown: usize) -> Option<ID3
         match texture(&host.device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST) {
             Ok(texture) => {
                 crate::residency::set_committed(&host.device, &texture, crate::residency::Priority::Critical);
-                *slot = Some(HudlessSlot { size, format: format.0, texture, usage: Use::default() });
+                *slot = Some(HudlessSlot { size, format: format.0, texture, target_hold: None, usage: Use::default() });
             }
             Err(e) => {
                 once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
@@ -2153,7 +2329,8 @@ fn hudless_texture(target: &ID3D12Resource, id: u64, shown: usize) -> Option<ID3
         }
     }
     let slot = slot.as_mut()?;
-    slot.usage.tag = Tag::Recording { id, target: shown };
+    slot.target_hold = Some(target.clone());
+    slot.usage.begin(id, shown);
     Some(slot.texture.clone())
 }
 
@@ -2175,49 +2352,91 @@ fn reusable_hudless(slots: &mut [Option<HudlessSlot>; 2], completed: u64) -> Opt
 /// queue signal after its copy, not the fence covering Streamline's reads.
 pub(crate) fn hudless_submitted(id: u64, fence: u64, order: usize) {
     for slot in lock(&HUD_TEXTURES).iter_mut().flatten() {
-        if let Tag::Recording { id: pending, target } = slot.usage.tag
-            && pending == id
-        {
-            slot.usage.copy_fence = fence;
-            slot.usage.tag = Tag::Submitted { target, order };
+        if slot.usage.recording.is_some_and(|(pending, _)| pending == id) {
+            let _ = slot.usage.submitted(id, fence, order);
             break;
         }
     }
 }
 
-/// A list was reset or dropped before it was submitted.
+/// The recording can no longer execute (reset, drop, or a detached list
+/// whose final GPU submission finished). Submitted tags retain their fence.
 pub(crate) fn hudless_discarded(id: u64) {
     if id != 0 {
         for slot in lock(&HUD_TEXTURES).iter_mut().flatten() {
             slot.usage.discard(id);
+            if matches!(slot.usage.tag, Tag::Available) {
+                slot.target_hold = None;
+            }
         }
     }
 }
 
-/// The first copy of this source submitted since its last present. Consume
-/// the other copies of the same source even if this present needs no tag.
-fn hudless_for(resource: &ID3D12Resource, tag: bool) -> Option<(usize, ID3D12Resource)> {
+/// The first matching copy submitted since the preceding ordered present.
+/// Consume all other submitted copies, including those of another target.
+fn hudless_for(resource: &ID3D12Resource, tag: bool, size: [u32; 2]) -> Option<(usize, ID3D12Resource)> {
     let shown = resource.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(shown, Relaxed);
     }
     let mut slots = lock(&HUD_TEXTURES);
+    let poisoned = slots.iter().flatten().any(|slot| slot.usage.repeated == Some(shown));
     let choice = slots.iter().enumerate().filter_map(|(i, slot)| {
-        let usage = &slot.as_ref()?.usage;
+        let slot = slot.as_ref()?;
+        let usage = &slot.usage;
         match usage.tag {
-            Tag::Submitted { target, order } if target == shown => Some((usage.copy_fence, order, i)),
+            Tag::Submitted { target, order } if target == shown && slot.size == size => Some((usage.copy_fence, order, i)),
             _ => None,
         }
-    }).min().filter(|_| tag).map(|(_, _, i)| i);
+    }).min().filter(|_| tag && !poisoned).map(|(_, _, i)| i);
     for (i, slot) in slots.iter_mut().enumerate() {
-        if let Some(slot) = slot
-            && matches!(slot.usage.tag, Tag::Submitted { target, .. } if target == shown)
-        {
-            slot.usage.tag = if Some(i) == choice { Tag::Presenting } else { Tag::Available };
+        if let Some(slot) = slot {
+            slot.usage.repeated = None;
+            if matches!(slot.usage.tag, Tag::Submitted { .. }) {
+                slot.usage.tag = if Some(i) == choice { Tag::Presenting } else { Tag::Available };
+                slot.target_hold = None;
+            }
         }
     }
     let i = choice?;
     Some((i, slots[i].as_ref()?.texture.clone()))
+}
+
+// XeSS RV_ONLY_NOW copies the tagged resource in the present list; it never
+// reads this slot again after that list's GPU work is complete. The list's
+// existing flight lifetime is the lease, including synchronous presents.
+struct XessHudlessLease(usize);
+
+impl Drop for XessHudlessLease {
+    fn drop(&mut self) {
+        if let Some(slot) = &mut lock(&HUD_TEXTURES)[self.0]
+            && matches!(slot.usage.tag, Tag::Presenting)
+        {
+            slot.usage.tag = Tag::Available;
+        }
+    }
+}
+
+/// A Series X colour copy for the active XeSS presenter. Like the SDK's
+/// other RV_ONLY_NOW inputs it must be tagged before this list is closed.
+/// The slot rests in COPY_DEST. XeFG brackets its tag in exact COPY_SOURCE
+/// and restores COPY_DEST before the present list closes.
+pub(crate) fn xess_hudless(list: &crate::host::HostList, planes: &Planes<'_>, tag: bool) -> Option<ID3D12Resource> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let wanted = *ON.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_HUDLESS").as_deref() != Ok("0"))
+        && crate::xess::ui_auto() && planes.overlay.is_none() && !planes.hdr_blend;
+    HUDLESS_WANTED.store(wanted && tag, Release);
+    let selected = hudless_for(planes.base.0, tag && wanted, planes.size);
+    let (index, resource) = selected?;
+    let lease = XessHudlessLease(index);
+    // SAFETY: selected owns the texture through this query.
+    let desc = unsafe { resource.GetDesc() };
+    if desc.Width != u64::from(planes.size[0]) || desc.Height != planes.size[1] {
+        return None;
+    }
+    list.keep(&resource);
+    list.hold(Box::new(lease));
+    Some(resource)
 }
 
 /// The planes a present shows (Series S: the scene and the interface over
@@ -2254,6 +2473,33 @@ pub(crate) struct Presenting {
     frame: u32,
     title_present: u64,
     hudless: Option<usize>,
+    // A candidate belongs to this Present only. A missing token or failed
+    // Present must not leave it as the next frame's predecessor.
+    history: Option<(plan::FgSizes, Option<plan::FgView>)>,
+    // Keep the host texture owners, not only SDK COM references, through Present.
+    _inputs: Option<(Source, Source)>,
+}
+
+fn fg_index_advances(last: &mut Option<u32>, index: u32) -> bool {
+    if last.is_some_and(|previous| {
+        let delta = index.wrapping_sub(previous);
+        delta == 0 || delta >= (1 << 31)
+    }) {
+        return false;
+    }
+    *last = Some(index);
+    true
+}
+
+#[test]
+fn fg_index_rejects_repeats_and_regressions() {
+    let mut last = None;
+    assert!(fg_index_advances(&mut last, u32::MAX - 1));
+    assert!(fg_index_advances(&mut last, u32::MAX));
+    assert!(fg_index_advances(&mut last, 0));
+    assert!(!fg_index_advances(&mut last, 0));
+    assert!(!fg_index_advances(&mut last, u32::MAX));
+    assert!(fg_index_advances(&mut last, 1));
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
@@ -2262,22 +2508,22 @@ pub(crate) struct Presenting {
 /// since the last present). With Reflex by itself (`VICTORY_REFLEX`) the
 /// markers are the frame's own, those it still owes, with or without frame
 /// generation.
-pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presenting> {
+pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Presenting>, ()> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
-        return reflex_present_begins(frame);
+        return Ok(reflex_present_begins(frame));
     }
     // The tagged textures' states are those the submissions before this
     // present left: only the line of submissions orders the two.
     if !crate::queue::line_on() && !CHECKING.load(Relaxed) {
         HUDLESS_WANTED.store(false, Relaxed);
         once!(warn, "DLSS Frame Generation: the line of submissions did not start; frame generation stays off");
-        return reflex_present_begins(frame);
+        return Ok(reflex_present_begins(frame));
     }
     // Where the interface is no plane of its own (Series X): the copy of
     // this texture taken in front of the title's interface composite.
     let copy_wanted = planes.overlay.is_none() && !planes.hdr_blend && hudless_wanted();
-    let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
-    let (set_options, marker) = (functions.dlssg_set_options?, functions.pcl_set_marker?);
+    let (sl, functions) = (SL.get().ok_or(())?, FUNCTIONS.get().ok_or(())?);
+    let (set_options, marker) = (functions.dlssg_set_options.ok_or(())?, functions.pcl_set_marker.ok_or(())?);
     let began = std::time::Instant::now();
     // The index the frame's tokens are made from: the present's number, or
     // with Reflex by itself the index the frame got where its simulation
@@ -2288,17 +2534,41 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let title_present = frame;
     let marking = reflex_marking();
     let frame = if marking {
-        let index = lock(&REFLEX_FRAMES).presenting(frame);
-        // The simulation's markers left at their own times (the sleep, the
-        // title's first submission); here, where the present begins, the
-        // submissions end. A frame that never submitted, or a present the
-        // title began no frame for, is given what it still owes first, in
-        // order.
-        reflex_reach(index, reflex::Stage::SubmitEnd);
-        index
+        lock(&REFLEX_FRAMES).presenting(frame)
     } else {
         frame as u32
     };
+    // A repeated/regressed token cannot carry new FG inputs or markers.
+    // Disable by viewport (no token needed) before the native present.
+    // Keep the last accepted index and clear temporal history.
+    {
+        let mut calls = calls();
+        if !fg_index_advances(&mut calls.fg_last_index, frame) {
+            let _ = lock(&FG_NOTES).take();
+            let _ = hudless_for(planes.base.0, false, planes.size);
+            calls.fg_previous_sizes = None;
+            calls.fg_previous_view = None;
+            let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+            let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+            let off = disable_for_resize(&mut calls.framegen_on, || {
+                // SAFETY: disabling this viewport does not require a token.
+                unsafe { set_options(&viewport, &options) }
+            });
+            if off {
+                calls.framegen_times = 0;
+                FG_PER.store(1, Relaxed);
+                FG_OFF.fetch_add(1, Relaxed);
+            }
+            drop(calls);
+            if marking { let _ = lock(&REFLEX_FRAMES).presented(frame); }
+            once!(warn, frame, title_present, off, "DLSS Frame Generation: repeated or regressed present token; generation skipped");
+            return if off { Ok(None) } else { Err(()) };
+        }
+    }
+    if marking {
+        // Complete earlier markers only for the new ordered token.
+        reflex_reach(frame, reflex::Stage::SubmitEnd);
+    }
     let mark = |m: u32, token: *mut abi::FrameToken| {
         let began = std::time::Instant::now();
         fg_trace_marker(m, frame);
@@ -2307,35 +2577,32 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         spent(T_MARKERS, began);
     };
     let mut calls = calls();
-    let fresh = {
-        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        latest
-            .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
-    };
-    // Consume submitted inputs even when this present has no usable token.
-    // Never reuse a skipped frame's tags on a later present.
-    if let Some((id, ..)) = &fresh {
-        PRESENTED_ID.store(*id, Relaxed);
-    }
+    // Consume even when the present has no usable token.
+    let fresh = lock(&FG_NOTES).take();
     let previous_sizes = calls.fg_previous_sizes.take();
+    let previous_view = calls.fg_previous_view.take();
     // Take the token last, after CALLS and the submitted inputs: an
     // upscaling cannot replace it while this thread waits for either.
     let Some(kept) = frame_token(sl.get_new_frame_token, frame) else {
-        if copy_wanted {
-            let _ = hudless_for(planes.base.0, false);
-        }
+        let _ = hudless_for(planes.base.0, false, planes.size);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
-        if disable_for_resize(&mut calls.framegen_on, || {
+        let off = disable_for_resize(&mut calls.framegen_on, || {
             // SAFETY: filled options for the presenting thread; no frame token required.
             unsafe { set_options(&viewport, &options) }
-        }) {
+        });
+        if off {
             calls.framegen_times = 0;
             FG_PER.store(1, Relaxed);
         }
-        return None;
+        drop(calls);
+        if marking {
+            let _ = lock(&REFLEX_FRAMES).presented(frame);
+        }
+        if !off {
+            once!(warn, "DLSS Frame Generation: token unavailable and SDK refused OFF; present cancelled");
+        }
+        return if off { Ok(None) } else { Err(()) };
     };
     let token = kept.token;
     if !marking {
@@ -2351,24 +2618,26 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut hudless_slot = None;
     let mut tagged_sizes = None;
-    let fresh = fresh.filter(|_| wanted != 0).and_then(|(_, depth, motion, camera)| {
+    let mut tagged_view = None;
+    let mut inputs = None;
+    let fresh = fresh.filter(|_| wanted != 0).and_then(|Noted { depth, motion, camera }| {
         let plan = PLAN.get()?;
         if !depth.covers(camera.render) || !motion.covers(camera.motion_size()) || planes.size.contains(&0) {
             return None;
         }
         let sizes = [camera.render, camera.motion_size(), camera.output, planes.size];
         let mut constants = camera.fg_constants(plan.asked.jitter, plan.asked.mvec)?;
-        constants.reset = abi::boolean(plan::fg_reset(previous_sizes, sizes, camera.reset));
-        Some((depth, motion, camera, constants, sizes))
+        let view = plan::fg_camera(&mut constants, camera.view, camera.dispatch_view, previous_view, plan::fg_reset(previous_sizes, sizes, camera.reset), title_present, slfg_dispatch_camera_certified());
+        Some((depth, motion, camera, constants, sizes, view))
     });
-    let on = if let Some((depth, motion, camera, constants, sizes)) = fresh {
+    let on = if let Some((depth, motion, camera, constants, sizes, view)) = fresh {
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         let constants_ready = code == 0;
         if code != 0 {
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
-        let hudless = if copy_wanted { hudless_for(planes.base.0, constants_ready && wanted != 0) } else { None };
+        let hudless = hudless_for(planes.base.0, copy_wanted && constants_ready && wanted != 0, planes.size);
         let mut resources = vec![
             (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
             (motion.tagged(), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
@@ -2402,6 +2671,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
                 once!(warn, output = ?planes.size, planes = ?sizes, "frame generation: separate planes do not match the back buffer; the interface is interpolated with the scene");
             }
             tags.extend(optional);
+        } else {
+            // Frame-local absence is explicit. Omitting either optional
+            // tag can retain a previous frame's COM reference or input.
+            if hudless.is_none() {
+                tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
+            }
+            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
         }
         // SAFETY: tags of live textures in the states they are in at the
         // present (the line of submissions sends the present after them).
@@ -2409,11 +2685,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             // SAFETY: tags of retained resources for this frame.
             unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) }
         } else { code };
+        hudless_slot = hudless.as_ref().map(|(slot, _)| *slot);
         if constants_ready && code != 0 {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
         } else if code == 0 {
-            hudless_slot = hudless.as_ref().map(|(slot, _)| *slot);
             tagged_sizes = Some(sizes);
+            tagged_view = view;
         }
         once!(
             info,
@@ -2435,12 +2712,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         );
         // Tags alone do not make a frame valid: DLSS-G must receive the
         // camera constants for that same frame (the SDK guide, section 8).
+        inputs = Some((depth, motion));
         constants_ready && code == 0
     } else {
-        if copy_wanted {
-            // Consume this frame's copy even though none is tagged.
-            let _ = hudless_for(planes.base.0, false);
-        }
+        // Consume this frame's copies even though none is tagged.
+        let _ = hudless_for(planes.base.0, false, planes.size);
         false
     };
     if (!on || wanted == 0) && calls.framegen_on {
@@ -2500,12 +2776,32 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             if !on {
                 FG_PER.store(1, Relaxed);
             }
+        } else if !on && calls.framegen_on {
+            once!(warn, code, "DLSS Frame Generation: invalid inputs and SDK refused OFF; present cancelled");
+            drop(calls);
+            if marking {
+                let _ = lock(&REFLEX_FRAMES).presented(frame);
+            }
+            return Err(());
+        }
+    }
+    let history = if calls.framegen_on && on {
+        tagged_sizes.map(|sizes| (sizes, tagged_view))
+    } else { None };
+    if history.is_some() {
+        if let Some((Source::Snapshot(snapshot, _), _)) = &inputs {
+            snapshot.fg_tagged();
+        }
+    } else if let Some(i) = hudless_slot.take() {
+        // No generated present will read this selected copy (OFF accepted
+        // or ON refused while already OFF). Retain its write ownership.
+        if let Some(slot) = &mut lock(&HUD_TEXTURES)[i]
+            && matches!(slot.usage.tag, Tag::Presenting)
+        {
+            slot.usage.tag = Tag::Available;
         }
     }
     if calls.framegen_on {
-        if on {
-            calls.fg_previous_sizes = tagged_sizes;
-        }
         FG_ON.fetch_add(1, Relaxed);
         // What it takes of the card's memory: before its first present and
         // some seconds of presents later.
@@ -2527,11 +2823,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     if marking {
         reflex_reach(frame, reflex::Stage::PresentStart);
     } else {
-        let token = frame_token(sl.get_new_frame_token, frame)?;
+        let token = frame_token(sl.get_new_frame_token, frame).ok_or(())?;
         mark(abi::PRESENT_START, token.token);
     }
     spent(T_BEFORE, began);
-    Some(Presenting { frame, title_present, hudless: hudless_slot })
+    Ok(Some(Presenting { frame, title_present, hudless: hudless_slot, history, _inputs: inputs }))
 }
 
 fn requested_framegen() -> u32 {
@@ -2630,10 +2926,68 @@ fn framegen_wanted() -> u32 {
     }
 }
 
+static SLFG_CERTIFIED_READY: AtomicBool = AtomicBool::new(false);
+
+fn slfg_dispatch_camera() -> bool {
+    static CERTIFIED: OnceLock<bool> = OnceLock::new();
+    *CERTIFIED.get_or_init(|| std::env::var_os("VICTORY_SLFG_CAMERA").is_some_and(|v| v == "1")
+        && std::env::var_os("VICTORY_SLFG_DISPATCH_CAMERA").is_some_and(|v| v == "1"))
+}
+
+fn slfg_dispatch_camera_certified() -> bool {
+    slfg_dispatch_camera() && SLFG_CERTIFIED_READY.load(Acquire)
+}
+
+/// VICTORY_SLFG_CAMERA=1: sample the existing title camera reader at dispatch.
+/// Keep the previous Streamline behaviour unless explicitly enabled.
+pub fn sample_fg_view(camera: &mut plan::Camera, image_base: usize, stream: u64, dispatch: u64, flags: u32, tls_index: Option<u32>) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_SLFG_CAMERA").as_deref() == Ok("1"))
+        || !framegen_live() || framegen_wanted() == 0 {
+        return;
+    }
+    let ordered = camera.planes_in_order();
+    // The sample must use the same depth convention as the submitted FG projection.
+    let mut sample = crate::fg::Camera {
+        render: ordered.render, jitter: ordered.jitter, motion_scale: ordered.motion_scale,
+        near: ordered.near, far: ordered.far, fov: ordered.fov_y,
+        depth_inverted: ordered.depth_inverted(),
+        depth_infinite: !ordered.far.is_finite() || ordered.far >= 1e30,
+        jittered: ordered.flags & plan::FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0,
+        reset: ordered.reset, view: None,
+    };
+    // The selected post-processing record need not be the global updater's
+    // current view. Only use it when the independent record proof succeeds.
+    if slfg_dispatch_camera() && crate::fg_cam::has_certified_dispatch_facts(image_base) {
+        SLFG_CERTIFIED_READY.store(true, Release);
+        let direct = (|| {
+            if stream == 0 || !sample.depth_inverted || sample.depth_infinite || sample.render.contains(&0)
+                || !(sample.fov.is_finite() && sample.fov > 0.01 && sample.fov < 3.1) { return None; }
+            let rva = usize::try_from(victory_core::title::number("camera.window.rva")?).ok()?;
+            let len = usize::try_from(victory_core::title::number("camera.window.len")?).ok()?.clamp(64, 0x4000);
+            let (p, _) = crate::fg::projection(sample.fov, sample.render[0] as f32 / sample.render[1] as f32, sample.near, sample.far, true, false);
+            let evidence = crate::fg_cam::DispatchEvidence { image_base, dispatch, presents: 0, flags, tls_index,
+                parameters: [sample.near, sample.far, sample.fov], reset: sample.reset };
+            let current = crate::fg_cam::sl_certified_dispatch_view(&evidence, &p, sample.jitter, sample.render, image_base.checked_add(rva)?, len)?;
+            Some(plan::DispatchView { current, dispatch, stream })
+        })();
+        camera.dispatch_view = direct;
+        return;
+    }
+    crate::fg::sample_view(&mut sample, image_base);
+    camera.view = sample.view;
+}
+
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
+}
+
+/// The present-time tag path is active. Do not advance the framegen cycle
+/// here: only the actual Present consumes that setting.
+pub(crate) fn wants_present_ui() -> bool {
+    framegen_live() && framegen_wanted() != 0 && (crate::queue::line_on() || CHECKING.load(Relaxed))
 }
 
 /// Asks frame generation off (0) or for `times` frames shown for each one rendered (2..6),
@@ -2708,7 +3062,7 @@ fn foreground_now() -> &'static str {
 /// the next frame's first marker is not sent here, and about every ten
 /// seconds its state is logged.
 pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
-    let Some(Presenting { frame, hudless, .. }) = presenting else { return };
+    let Some(Presenting { frame, hudless, history, _inputs, .. }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let Some(marker) = functions.pcl_set_marker else { return };
     let began = std::time::Instant::now();
@@ -2744,6 +3098,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
     };
     if !present_ok {
         calls.fg_previous_sizes = None;
+        calls.fg_previous_view = None;
     }
     // (Frame generation's state: only while it is on, so only with its
     // functions found.)
@@ -2757,7 +3112,20 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
         let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
         spent(T_STATE, asked);
         record_sdk_query(code, state.num_frames_actually_presented);
+        // The aggregate frame count is not a receipt for this particular
+        // Present. Reject a known host/SDK failure; a successful status does
+        // not assert that any particular generated frame reached scanout.
+        if let Some((sizes, view)) = fg_history_after_present(history, present_ok, (code == 0).then_some(state.status)) {
+            calls.fg_previous_sizes = Some(sizes);
+            calls.fg_previous_view = view;
+        }
         if code == 0 {
+            if present_ok && state.status == 0 && let Some((Source::Snapshot(snapshot, _), _)) = &_inputs {
+                // SAFETY: successful SDK GetState, borrowed D3D12 fence
+                // for this present. The receipt retains its own reference.
+                let fence = unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }.cloned();
+                snapshot.fg_completed(fence, state.last_present_inputs_processing_completion_fence_value);
+            }
             hudless_presented(hudless, present_ok, &state);
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             let before = FG_STATUS.swap(state.status, Relaxed);
@@ -2771,6 +3139,10 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
         }
     }
     spent(T_AFTER, began);
+}
+
+fn fg_history_after_present<T>(history: Option<T>, present_ok: bool, sdk_status: Option<u32>) -> Option<T> {
+    history.filter(|_| present_ok && sdk_status == Some(0))
 }
 
 /// Use the SDK's completion fence for the inputs to the just-presented
@@ -2834,10 +3206,12 @@ pub(crate) fn resizing() -> bool {
     }
     // Copies waiting for a tag on the old buffers will not be presented.
     calls.fg_previous_sizes = None;
+    calls.fg_previous_view = None;
     // Keep their write fence and leave Streamline's in-flight slots alone.
     for slot in lock(&HUD_TEXTURES).iter_mut().flatten() {
         if matches!(slot.usage.tag, Tag::Submitted { .. }) {
             slot.usage.tag = Tag::Available;
+            slot.target_hold = None;
         }
     }
     true
@@ -2879,7 +3253,7 @@ fn shut_down() -> Option<String> {
     for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED, &REFLEX_READY, &RR_READY] {
         ready.store(false, Release);
     }
-    *lock(&SUBMITTED) = None;
+    *lock(&FG_NOTES) = FgNotes::new();
     // SAFETY: initialised; nothing of it is in use or called from here on.
     let code = unsafe { (sl.shutdown)() };
     if code == 0 {
@@ -2935,6 +3309,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         fov_y: 1.0,
         reset: true,
         flags: plan::FFX_HIGH_DYNAMIC_RANGE | plan::FFX_DEPTH_INVERTED | plan::FFX_AUTO_EXPOSURE,
+        view: None,
+        dispatch_view: None,
     };
     let device = &host.device;
     let made = (|| -> windows::core::Result<_> {
@@ -2974,9 +3350,20 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         // Streamline's proxy of our swap chain after each upscaling, more of
         // them than Streamline waits for a present.)
         let hooked = present && asked.present_hook && !framegen;
+        // With `VICTORY_REFLEX` and no frame generation the frame's markers
+        // and sleep are tried too, as the title's frames go (the same order
+        // as with frame generation below): Reflex by itself has its own
+        // check on the PC without the title.
+        let reflexed = hooked && reflex_marking();
         for round in 0..if hooked { 120 } else { 3 } {
-            if hooked && round > 0 {
-                host.present_planes(&base, 0, None, round);
+            if reflexed {
+                frame_begins(round + 1);
+                title_submits(round + 1);
+                input_sampling();
+                title_presents(round + 1, round + 1);
+            }
+            if hooked && (round > 0 || reflexed) {
+                host.present_planes(&base, 0, None, round + 1);
             }
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             let list = match host.new_list() {
@@ -3017,6 +3404,9 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         } else {
             "DLSS ran three times on stand-in textures; the device is fine".into()
         });
+        if reflexed && let Some(line) = reflex_line(true) {
+            lines.push(line);
+        }
     }
     if present && framegen {
         CHECKING.store(true, Relaxed);
@@ -3041,9 +3431,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             title_submits(frame);
             input_sampling();
             title_presents(frame, frame);
-            let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
-            *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted {
-                id,
+            lock(&FG_NOTES).latest = Some(Noted {
                 depth: Source::Fixed(depth.clone(), SHADER_READ),
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
@@ -3056,7 +3444,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                         size: output,
                         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM.0,
                         texture: copy.clone(),
-                        usage: Use { copy_fence: 0, tag: Tag::Submitted { target: base.as_raw() as usize, order: 0 } },
+                        target_hold: None,
+                        usage: Use { copy_fence: 0, tag: Tag::Submitted { target: base.as_raw() as usize, order: 0 }, ..Default::default() },
                     });
                 }
             }
@@ -3147,11 +3536,15 @@ pub(crate) fn line(frames: f64) {
         );
         if fg_intervals_enabled() {
             let foreground_at_line_end = foreground_now();
+            let (snapshot_allocation_bytes, snapshot_logical_bytes) = xess_inputs::memory_bytes();
+            let snapshots_recorded = FG_SNAPSHOT_OK.swap(0, Relaxed);
+            let snapshots_refused = FG_SNAPSHOT_REFUSED.swap(0, Relaxed);
             tracing::info!(
                 target: "victory_gpu::streamline::fg_stats",
                 foreground_at_line_end, base_fg_on_attempts = on, base_fg_off_attempts = off,
                 sdk_frames_reported = shown,
                 queries_ok, queries_failed,
+                snapshots_recorded, snapshots_refused, snapshot_allocation_bytes, snapshot_logical_bytes,
                 "FG frame-rate interval (SDK reported, not display scanout)"
             );
         }
@@ -3231,7 +3624,16 @@ mod token_tests {
 
 #[cfg(test)]
 mod fg_telemetry_tests {
-    use super::{foreground_from_process, sdk_reported_frames};
+    use super::{fg_history_after_present, foreground_from_process, sdk_reported_frames};
+
+    #[test]
+    fn history_is_committed_only_after_successful_present_and_status() {
+        assert_eq!(fg_history_after_present(Some(7), true, Some(0)), Some(7));
+        assert_eq!(fg_history_after_present(Some(7), false, Some(0)), None);
+        assert_eq!(fg_history_after_present(Some(7), true, Some(8)), None);
+        assert_eq!(fg_history_after_present(Some(7), true, None), None);
+        assert_eq!(fg_history_after_present(None::<u32>, true, Some(0)), None);
+    }
 
     #[test]
     fn sdk_queries_keep_zero_distinct_from_failure_and_missing() {

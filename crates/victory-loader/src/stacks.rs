@@ -9,13 +9,13 @@ use windows_sys::Wdk::System::Threading::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
+    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, ReadProcessMemory,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
@@ -129,6 +129,24 @@ pub fn dump_stacks() {
     }
 }
 
+/// Read the NT_TIB's stack bounds through the kernel, not a raw dereference:
+/// a thread that is terminating can lose its TEB even after a successful query.
+fn read_stack_bounds(teb: *const usize) -> Option<(usize, usize)> {
+    if teb.is_null() {
+        return None;
+    }
+    let address = (teb as usize).checked_add(size_of::<usize>())?;
+    let mut bounds = [0usize; 2];
+    let mut read = 0;
+    // SAFETY: the kernel validates the remote address and writes only the
+    // local fixed-size buffer. No allocation while another thread is suspended.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), address as *const c_void, bounds.as_mut_ptr().cast(),
+            size_of::<[usize; 2]>(), &mut read)
+    } != 0;
+    (ok && read == size_of::<[usize; 2]>() && bounds[1] < bounds[0]).then_some((bounds[0], bounds[1]))
+}
+
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
@@ -161,9 +179,6 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
         unsafe { ResumeThread(thread) };
         return (frames, (0, 0, 0));
     }
-    // SAFETY: the TEB of a suspended thread of this process: its NT_TIB
-    // holds the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
@@ -171,7 +186,9 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // the resume allocates or takes a lock the thread could hold besides
     // the unwinder's own.
     unsafe {
-        if GetThreadContext(thread, &mut context.0) != 0 {
+        if GetThreadContext(thread, &mut context.0) != 0
+            && let Some((high, low)) = read_stack_bounds(info.teb)
+        {
             unwind_into(context.0, low, high, &mut frames);
         }
         ResumeThread(thread);
@@ -211,6 +228,24 @@ pub(crate) fn name_of(thread: HANDLE) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_bounds_are_checked_without_dereferencing_bad_tebs() {
+        assert_eq!(read_stack_bounds(std::ptr::null()), None);
+        assert_eq!(read_stack_bounds(usize::MAX as *const usize), None);
+        let tib = [0usize, 0x8000, 0x4000];
+        assert_eq!(read_stack_bounds(tib.as_ptr()), Some((0x8000, 0x4000)));
+        let invalid = [0usize, 0x4000, 0x8000];
+        assert_eq!(read_stack_bounds(invalid.as_ptr()), None);
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        // SAFETY: this test owns the inaccessible page and releases it below.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS) };
+        assert!(!page.is_null());
+        let bounds = read_stack_bounds(page.cast());
+        // SAFETY: page was allocated above.
+        assert_ne!(unsafe { VirtualFree(page, 0, MEM_RELEASE) }, 0);
+        assert_eq!(bounds, None);
+    }
 
     #[test]
     fn another_threads_stack_unwinds_to_its_start() {

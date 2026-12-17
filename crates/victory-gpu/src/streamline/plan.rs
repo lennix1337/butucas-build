@@ -81,7 +81,7 @@ impl Mode {
     /// The render size the title makes of `output` at this scale (it
     /// truncates, as the title's own sizing code does).
     pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
-        output.map(|v| (v as f32 * self.scale()) as u32)
+        if self == Self::Dlaa { output } else { output.map(|v| (v as f32 * self.scale()) as u32) }
     }
 }
 
@@ -181,6 +181,16 @@ pub fn output_state(ffx_state: u32) -> u32 {
 
 /// What an upscaling says of the camera, and of how to read its inputs.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DispatchView {
+    /// The independently certified view of the exact upscaling dispatch.
+    pub current: crate::fg_cam::Mat,
+    /// Monotonically increasing dispatch number within the created context.
+    pub dispatch: u64,
+    /// Unique context lifetime identity (not a reused address).
+    pub stream: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub jitter: [f32; 2],
     /// Multiplies the motion vectors into render pixels (FidelityFX).
@@ -193,6 +203,10 @@ pub struct Camera {
     pub reset: bool,
     /// The context's creation flags (`FFX_*` above).
     pub flags: u32,
+    /// Views sampled on the dispatching thread, before its title memory can change.
+    pub view: Option<crate::fg_cam::Views>,
+    /// Exact current view from a certified dispatch record; no inferred previous view.
+    pub dispatch_view: Option<DispatchView>,
 }
 
 impl Camera {
@@ -300,6 +314,61 @@ pub type FgSizes = [[u32; 2]; 4];
 
 pub fn fg_reset(previous: Option<FgSizes>, current: FgSizes, title_reset: bool) -> bool {
     title_reset || previous != Some(current)
+}
+
+/// Camera and projection of the last frame accepted by FG, not merely dispatched.
+#[derive(Clone, Copy)]
+pub(crate) struct FgView {
+    view: crate::fg_cam::Mat,
+    projection: abi::Float4x4,
+    inverse_projection: abi::Float4x4,
+    dispatch: Option<(u64, u64)>,
+    present: u64,
+}
+
+pub(crate) fn fg_camera(constants: &mut abi::Constants, view: Option<crate::fg_cam::Views>, dispatch: Option<DispatchView>, previous: Option<FgView>, reset: bool, present: u64, require_certified: bool) -> Option<FgView> {
+    use crate::fg_cam::{invert, mul, pose, same};
+    let certified = dispatch.map(|d| (d.stream, d.dispatch));
+    // An updater pair can have the same projection as another selected
+    // postfx record. On a certified read refusal, its identity is unknown.
+    let legacy = if require_certified { None } else { view.filter(|v| v.told_apart).map(|v| v.current) };
+    let current = dispatch.map(|d| d.current).or(legacy).and_then(|matrix| {
+        let (pos, right, up, fwd) = pose(&matrix)?;
+        if ![pos, right, up, fwd].iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        constants.camera_pos = pos;
+        constants.camera_right = right;
+        constants.camera_up = up;
+        constants.camera_fwd = fwd;
+        Some(FgView { view: matrix, projection: constants.camera_view_to_clip, inverse_projection: constants.clip_to_camera_view, dispatch: certified, present })
+    });
+    let mut cut = reset || current.is_some() != previous.is_some() || (require_certified && current.is_none());
+    if let (Some(now), Some(prev)) = (current, previous) {
+        // Certified dispatch history is tied to consecutive accepted presents
+        // and the same context incarnation. Never mix it with updater history.
+        cut |= prev.present.checked_add(1) != Some(present);
+        cut |= match (now.dispatch, prev.dispatch) {
+            (Some((stream, dispatch)), Some((old_stream, old_dispatch))) =>
+                stream != old_stream || old_dispatch.checked_add(1) != Some(dispatch),
+            (None, None) => !view.is_some_and(|v| same(&v.previous, &prev.view)),
+            _ => true,
+        };
+        if !cut {
+            let transforms = invert(&now.view).zip(invert(&prev.view)).map(|(now_inv, prev_inv)| {
+                (mul(&mul(&now.inverse_projection, &mul(&now_inv, &prev.view)), &prev.projection),
+                 mul(&mul(&prev.inverse_projection, &mul(&prev_inv, &now.view)), &now.projection))
+            });
+            if let Some((to, from)) = transforms.filter(|(a, b)| a.iter().chain(b).flatten().all(|v| v.is_finite())) {
+                constants.clip_to_prev_clip = to;
+                constants.prev_clip_to_clip = from;
+            } else {
+                cut = true;
+            }
+        }
+    }
+    constants.reset = abi::boolean(cut);
+    current
 }
 
 pub const IDENTITY: abi::Float4x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -420,6 +489,8 @@ mod tests {
         }
         assert_eq!(Mode::Quality.render_size(out), [1706, 960]);
         assert_eq!(Mode::Balanced.render_size(out), [1484, 835]);
+        assert_eq!(Mode::Dlaa.render_size([2559, 1439]), [2559, 1439]);
+        assert_eq!(Mode::Dlaa.render_size([16_777_217, u32::MAX - 1]), [16_777_217, u32::MAX - 1]);
         // Series S: a 1280x720 scene for a 1920x1080 output is quality.
         let s = |mode: u32| optimal_1440p(mode).map(|[w, h]| [w * 3 / 4, h * 3 / 4]);
         assert_eq!(pick_mode([1280, 720], [1920, 1080], s), Some(abi::DLSS_MAX_QUALITY));
@@ -469,6 +540,8 @@ mod tests {
             fov_y: 1.0,
             reset: true,
             flags,
+            view: None,
+            dispatch_view: None,
         }
     }
 
@@ -548,6 +621,76 @@ mod tests {
         assert_eq!(endless.planes_in_order(), endless);
         (endless.near, endless.far) = (0.15, 0.0);
         assert_eq!(endless.planes_in_order(), endless);
+    }
+
+    #[test]
+    fn fg_view_history_resets_on_missing_or_skipped_camera() {
+        use crate::fg_cam::{Views, mul, same};
+        let mut old = IDENTITY;
+        old[3][0] = 2.0;
+        let mut now = IDENTITY;
+        now[3][0] = 3.0;
+        let camera = camera(FFX_DEPTH_INVERTED);
+        let make = || camera.fg_constants([1.0; 2], [1.0; 2]).unwrap();
+        let mut first = make();
+        let previous = fg_camera(&mut first, Some(Views { current: old, previous: old, told_apart: true }), None, None, false, 1, false);
+        assert_eq!(first.reset, abi::TRUE);
+        assert_eq!(first.clip_to_prev_clip, IDENTITY);
+        let mut next = make();
+        let views = Views { current: now, previous: old, told_apart: true };
+        let current = fg_camera(&mut next, Some(views), None, previous, false, 2, false);
+        assert_eq!(next.reset, abi::FALSE);
+        assert_ne!(next.clip_to_prev_clip, IDENTITY);
+        assert!(same(&mul(&next.clip_to_prev_clip, &next.prev_clip_to_clip), &IDENTITY));
+        let mut skipped = make();
+        fg_camera(&mut skipped, Some(Views { previous: IDENTITY, ..views }), None, previous, false, 2, false);
+        assert_eq!(skipped.reset, abi::TRUE);
+        assert_eq!(skipped.clip_to_prev_clip, IDENTITY);
+        let mut missing = make();
+        assert!(fg_camera(&mut missing, None, None, current, false, 3, false).is_none());
+        assert_eq!(missing.reset, abi::TRUE);
+    }
+
+    #[test]
+    fn certified_fg_history_requires_exact_consecutive_dispatch_and_present() {
+        use crate::fg_cam::{mul, same, Views};
+        let mut old = IDENTITY;
+        old[3][0] = 2.0;
+        let mut now = IDENTITY;
+        now[3][0] = 3.0;
+        let mut c = camera(FFX_DEPTH_INVERTED);
+        let mut first = c.fg_constants([1.0; 2], [1.0; 2]).unwrap();
+        let previous = fg_camera(&mut first, None, Some(DispatchView { current: old, stream: 7, dispatch: 10 }), None, false, 30, true);
+        assert_eq!(first.reset, abi::TRUE);
+        c.fov_y *= 0.9;
+        let make = || c.fg_constants([1.0; 2], [1.0; 2]).unwrap();
+        let d = DispatchView { current: now, stream: 7, dispatch: 11 };
+        let mut next = make();
+        assert!(fg_camera(&mut next, None, Some(d), previous, false, 31, true).is_some());
+        assert_eq!(next.reset, abi::FALSE);
+        assert_ne!(next.clip_to_prev_clip, IDENTITY);
+        assert!(same(&mul(&next.clip_to_prev_clip, &next.prev_clip_to_clip), &IDENTITY));
+        for (dispatch, present, reset) in [(d, 32, false), (DispatchView { dispatch: 12, ..d }, 31, false),
+            (DispatchView { stream: 8, ..d }, 31, false), (d, 31, true)] {
+            let mut k = make();
+            fg_camera(&mut k, None, Some(dispatch), previous, reset, present, true);
+            assert_eq!(k.reset, abi::TRUE);
+            assert_eq!(k.clip_to_prev_clip, IDENTITY);
+        }
+        let mut mixed = make();
+        fg_camera(&mut mixed, Some(Views { current: now, previous: old, told_apart: true }), None, previous, false, 31, false);
+        assert_eq!(mixed.reset, abi::TRUE);
+
+        // An equal-projection global pair is not proof of which record
+        // postfx selected. Even consecutive misses must reset FG history.
+        let pair = Some(Views { current: now, previous: old, told_apart: true });
+        let mut refused = make();
+        assert!(fg_camera(&mut refused, pair, None, previous, false, 31, true).is_none());
+        assert_eq!(refused.reset, abi::TRUE);
+        let mut again = make();
+        assert!(fg_camera(&mut again, pair, None, None, false, 32, true).is_none());
+        assert_eq!(again.reset, abi::TRUE);
+        assert_eq!(again.clip_to_prev_clip, IDENTITY);
     }
 
     #[test]

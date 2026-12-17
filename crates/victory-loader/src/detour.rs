@@ -64,6 +64,8 @@ pub enum DetourError {
     Reach(usize),
     #[error("the code at {0:#x} cannot be made writable")]
     Protect(usize),
+    #[error("the instruction cache for code at {0:#x} cannot be flushed")]
+    Flush(usize),
 }
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are
@@ -283,43 +285,54 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
 /// branch enters but at their first; `stub` may run in their place; no
 /// thread is executing those bytes (stubs go in before the title runs).
 pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    // SAFETY: forwarded from the caller.
+    unsafe { call_stub_in(&PAGES, target, old, stub) }
+}
+
+unsafe fn call_stub_in(pool: &Mutex<Vec<(usize, usize)>>, target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
     if !(5..=MAX_DISPLACED).contains(&old.len()) {
         return Err(DetourError::Length(old.len()));
     }
-    if stub.len() > SLOT {
+    if stub.is_empty() || stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));
     }
-    let at = {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
-        let index = match pages.iter().position(serves) {
-            Some(index) => index,
-            None => {
-                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
-                pages.push((page as usize, 0));
-                pages.len() - 1
-            }
-        };
-        let (page, used) = pages[index];
-        // SAFETY: our page, executable whenever code in it can run.
-        unsafe {
-            let mut was = 0u32;
-            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
-                return Err(DetourError::Protect(page));
-            }
-            std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
-            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
-            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let mut pages = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+    let index = match pages.iter().position(serves) {
+        Some(index) => index,
+        None => {
+            let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+            pages.push((page as usize, 0));
+            pages.len() - 1
         }
-        pages[index].1 = used + SLOT;
-        page + used
     };
+    let (page, used) = pages[index];
+    let at = page + used;
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
     let mut new = vec![0x90u8; old.len()];
     new[0] = 0xE8;
     new[1..5].copy_from_slice(&to.to_le_bytes());
-    // SAFETY: as this function's contract.
-    unsafe { patch(target, old, &new) }
+    // SAFETY: our page; no slot is published until the target patch succeeds.
+    unsafe {
+        let mut was = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+            return Err(DetourError::Protect(page));
+        }
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), at as *mut u8, stub.len());
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was) == 0 {
+            return Err(DetourError::Protect(page));
+        }
+        if FlushInstructionCache(GetCurrentProcess(), at as *const _, stub.len()) == 0 {
+            return Err(DetourError::Flush(at));
+        }
+        patch(target, old, &new)?;
+    }
+    pages[index].1 = used + SLOT;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -341,6 +354,45 @@ mod tests {
             file: HANDLE, attributes: *const std::ffi::c_void, protect: u32,
             size_high: u32, size_low: u32, name: *const u16,
         ) -> HANDLE;
+    }
+
+    #[test]
+    fn call_stub_rejects_empty_and_mismatched_input_before_allocating() {
+        let bytes = [0x90u8; 5];
+        let target = bytes.as_ptr() as usize;
+        let pool = Mutex::new(Vec::new());
+        // SAFETY: readable input; both paths must reject before any write.
+        unsafe {
+            assert!(matches!(call_stub_in(&pool, target, &bytes, &[]), Err(DetourError::Length(0))));
+            assert!(matches!(call_stub_in(&pool, target, &[0xCC; 5], &[0xC3]), Err(DetourError::OtherCode(at)) if at == target));
+        }
+        assert!(pool.into_inner().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[test]
+    fn refused_call_stub_target_leaves_slot_unused() {
+        let bytes = [0x90u8; 5];
+        let pool = Mutex::new(Vec::new());
+        // SAFETY: own section and views; no executing code.
+        unsafe {
+            let mapping = create_file_mapping(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, PAGE as u32, std::ptr::null());
+            assert!(!mapping.is_null());
+            let rw = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, PAGE);
+            assert!(!rw.Value.is_null());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), rw.Value.cast::<u8>(), bytes.len());
+            assert_ne!(UnmapViewOfFile(rw), 0);
+            let ro = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, PAGE);
+            assert!(!ro.Value.is_null());
+            let target = ro.Value as usize;
+            assert!(matches!(call_stub_in(&pool, target, &bytes, &[0xC3]), Err(DetourError::Protect(at)) if at == target));
+            assert_eq!(std::slice::from_raw_parts(target as *const u8, bytes.len()), &bytes);
+            for (page, used) in pool.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                assert_eq!(used, 0);
+                assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
+            }
+            assert_ne!(UnmapViewOfFile(ro), 0);
+            assert_ne!(CloseHandle(mapping), 0);
+        }
     }
 
     #[test]

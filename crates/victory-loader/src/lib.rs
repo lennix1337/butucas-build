@@ -30,6 +30,8 @@ mod pool_check;
 #[cfg(windows)]
 mod hooks;
 #[cfg(windows)]
+pub mod ownership_observer;
+#[cfg(windows)]
 pub mod cb_align;
 #[cfg(windows)]
 pub mod descriptor_sites;
@@ -100,7 +102,38 @@ pub use windows::{
     BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
 };
 
+/// The flat file name of a title DLL, accepting only leading current-directory
+/// components. Used for mapping, binding and missing-package diagnostics.
+#[must_use]
+pub fn title_dll_name(mut name: &str) -> Option<&str> {
+    while let Some(rest) = name.strip_prefix("./").or_else(|| name.strip_prefix(".\\")) {
+        name = rest;
+    }
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(['.', ' '])
+        || name.bytes().any(|b| matches!(b, b'/' | b'\\' | b':' | 0))
+    {
+        return None;
+    }
+    Some(name)
+}
+
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+
+#[cfg(test)]
+mod title_dll_name_tests {
+    use super::title_dll_name;
+
+    #[test]
+    fn title_names_are_flat_and_current_directory_aliases_collapse() {
+        assert_eq!(title_dll_name("Bink2Scarlett.dll"), Some("Bink2Scarlett.dll"));
+        assert_eq!(title_dll_name("./.\\own.dll"), Some("own.dll"));
+        for name in ["", ".", "..", "./", "../a.dll", "..\\a.dll", "sub/a.dll",
+            "sub\\a.dll", "/a.dll", "\\a.dll", "C:a.dll", "a.dll:stream",
+            "a.dll.", "a.dll ", "a\0.dll"] {
+            assert_eq!(title_dll_name(name), None, "{name:?}");
+        }
+    }
+}

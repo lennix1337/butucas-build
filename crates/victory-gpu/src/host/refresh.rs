@@ -525,6 +525,22 @@ pub(super) fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usi
 /// each list's part beside the submitting thread (renderer port #6).
 const WIDE_PLAN_STEPS: usize = 4096;
 
+/// Only the legacy fallback needs the step count. Stop taking list locks
+/// as soon as the original threshold is met; the lengths are nonnegative.
+pub(super) fn wide_plan_needed(summarized: bool, enabled: impl FnOnce() -> bool, lists: usize, lengths: impl Iterator<Item = usize>) -> bool {
+    if summarized || !enabled() || lists < 2 {
+        return false;
+    }
+    let mut remaining = WIDE_PLAN_STEPS;
+    for len in lengths {
+        if len >= remaining {
+            return true;
+        }
+        remaining -= len;
+    }
+    false
+}
+
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
 pub(super) struct ListFront {
@@ -576,6 +592,74 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
     });
     let copies = fold_touches(touches);
     ListFront { copies, shadows, textures: staged }
+}
+
+/// Close-time front fold with the owner indices already bound. The first
+/// touch orders `copies`, while the first refresh (even after a write)
+/// orders `shadows`, exactly as `list_front`. Keep the two orderings separate.
+/// One lookup on a new touch replaces both the refreshed and fold maps;
+/// repeated adjacent touches reuse the last index. Oversized lists use the
+/// legacy fold, without retaining unbounded plan metadata.
+pub(super) fn list_front_bound(steps: &[Step], textures: bool, limit: usize) -> Option<(ListFront, Vec<u16>)> {
+    let (front, indices, _) = list_front_fold(steps, textures, limit, false)?;
+    Some((front, indices))
+}
+
+/// On lists without refresh sets, the same owner index also names the
+/// full refresh envelope (including refreshes after the first write).
+/// This is independent of the front's before-write envelope.
+pub(super) fn list_front_fold(steps: &[Step], textures: bool, limit: usize, full_spans: bool) -> Option<(ListFront, Vec<u16>, Vec<super::summary::Span>)> {
+    let limit = limit.min(u16::MAX as usize);
+    let mut front = ListFront::default();
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut indices = Vec::new();
+    let mut spans = Vec::new();
+    let mut last = usize::MAX;
+    for step in steps {
+        let (key, refresh) = match step {
+            Step::Refresh(shadow, from, len) => (Arc::as_ptr(shadow) as usize, Some((shadow, *from, *from + *len))),
+            Step::GpuWrite(shadow, ..) => (Arc::as_ptr(shadow) as usize, None),
+            Step::Texture(staging) if textures => {
+                front.textures.push(staging.clone());
+                continue;
+            }
+            Step::RefreshSet(_) if full_spans => return None,
+            _ => continue,
+        };
+        let i = if front.copies.get(last).is_some_and(|c| c.0 == key) {
+            last
+        } else {
+            *at.entry(key).or_insert_with(|| {
+                front.copies.push((key, usize::MAX, 0, false));
+                indices.push(u16::MAX);
+                front.copies.len() - 1
+            })
+        };
+        if front.copies.len() > limit {
+            return None;
+        }
+        last = i;
+        let c = &mut front.copies[i];
+        if let Some((shadow, from, to)) = refresh {
+            if indices[i] == u16::MAX {
+                indices[i] = u16::try_from(front.shadows.len()).ok()?;
+                front.shadows.push((key, shadow.clone()));
+                if full_spans {
+                    spans.push((super::summary::Owner::Front(u32::from(indices[i])), from, to));
+                }
+            }
+            if full_spans {
+                let s = &mut spans[usize::from(indices[i])];
+                (s.1, s.2) = (s.1.min(from), s.2.max(to));
+            }
+            if !c.3 {
+                (c.1, c.2) = (c.1.min(from), c.2.max(to));
+            }
+        } else {
+            c.3 = true;
+        }
+    }
+    Some((front, indices, spans))
 }
 
 /// Touches of one list, per copy in the order of their first touch: the span
@@ -732,6 +816,87 @@ fn join_fronts_flat(fronts: &[&ListFront], parts: &[usize]) -> Vec<(Arc<Shadow>,
     spans
 }
 
+/// The already-owned full-span index is also an owner index for the front.
+struct IndexedFrontPlace {
+    owner: usize,
+    from: usize,
+    to: usize,
+    given: u32,
+}
+
+thread_local! {
+    // Only transient indices, never Arc owners, generations or freshness.
+    static INDEXED_FRONT_ROOM: std::cell::Cell<Option<(Vec<usize>, Vec<IndexedFrontPlace>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fold current front touches using the already-built full-refresh owner
+/// index. The dense places are appended in FIRST TOUCH order, not the
+/// full-span index's first-refresh order. A missing write-only key can
+/// never emit a span; a missing key with any valid range makes the caller
+/// redo the unchanged legacy fold. Do not publish any result on failure.
+fn indexed_front_fold<'a, T>(
+    lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
+    parts: &[usize],
+    owners: usize,
+    mut index: impl FnMut(usize) -> Option<usize>,
+    mut emit: impl FnMut(usize, usize, usize) -> T,
+) -> Option<Vec<T>> {
+    let (mut positions, mut places) = INDEXED_FRONT_ROOM.take().unwrap_or_default();
+    positions.resize(owners, usize::MAX);
+    let mut part = 1u32;
+    for (n, copies) in lists.enumerate() {
+        if parts.contains(&n) {
+            part += 1;
+        }
+        for &(key, from, to, written) in copies {
+            let Some(owner) = index(key) else {
+                if from < to {
+                    return None;
+                }
+                continue;
+            };
+            let pos = positions.get_mut(owner)?;
+            if *pos == usize::MAX {
+                *pos = places.len();
+                places.push(IndexedFrontPlace { owner, from: usize::MAX, to: 0, given: 0 });
+            }
+            let p = &mut places[*pos];
+            if p.given != part && from < to {
+                (p.from, p.to) = (p.from.min(from), p.to.max(to));
+            }
+            if written {
+                p.given = part;
+            }
+        }
+    }
+    let out = places.drain(..).filter(|p| p.from < p.to).map(|p| emit(p.owner, p.from, p.to)).collect();
+    positions.clear();
+    if positions.capacity() <= JOIN_ROOM_MOST && places.capacity() <= JOIN_ROOM_MOST {
+        INDEXED_FRONT_ROOM.set(Some((positions, places)));
+    }
+    Some(out)
+}
+
+/// The current ListFront's nonempty ranges have a matching owner in its
+/// shadows, by list_front/list_front_fold construction. Batch::copy_spans
+/// independently holds the same Arc allocation by pointer. Reusing that
+/// owner does not use its older range, watch state or summary generation.
+/// Every current touch still participates in the original part/write fold.
+pub(super) fn join_fronts_from_spans(
+    summaries: &[Arc<super::summary::Summary>],
+    parts: &[usize],
+    owners: &[(Arc<Shadow>, usize, usize)],
+    at: &ByCopy<usize>,
+) -> Option<Vec<(Arc<Shadow>, usize, usize)>> {
+    indexed_front_fold(
+        summaries.iter().map(|s| s.front.copies()),
+        parts,
+        owners.len(),
+        |key| at.get(&key).copied(),
+        |i, from, to| (owners[i].0.clone(), from, to),
+    )
+}
+
 /// [`join_fronts_flat`] of summaries whose refreshes were partly done ahead
 /// ([`super::front_ahead`]): the spans still to do, and those done (copy,
 /// from, to). A span is done if every list's part of it is.
@@ -825,7 +990,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
 pub(super) struct Batch {
     refreshes: Vec<(Arc<Shadow>, usize, usize)>,
     index: ByCopy<usize>,
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<super::AddressHash>>,
     pub(super) due: Vec<Arc<Staging>>,
     pub(super) placed: Vec<(Arc<Shadow>, usize, Vec<u8>)>,
     pub(super) fills: Vec<(usize, usize, usize)>,
@@ -841,6 +1006,13 @@ pub(super) struct Batch {
     /// copy (by address) is in it.
     pub(super) spans: Vec<(Arc<Shadow>, usize, usize)>,
     spans_at: ByCopy<usize>,
+    /// Raw union is recoverable for this submission: no lazy-watch fold
+    /// and any marked widening has its original bounds saved below.
+    raw_retry_spans: bool,
+    /// Only indices actually widened by the marked front plan. The Arc
+    /// owner, index and first-touch order in spans never change.
+    raw_retry_bounds: ByCopy<(usize, usize)>,
+    raw_retry_marked: bool,
     /// Room for the submission's one asking's ranges.
     pub(super) ranges: Vec<(usize, usize)>,
     /// With `VICTORY_WATCH_LAZY` ([`watch_lazy`]): per copy whose span has
@@ -885,11 +1057,54 @@ thread_local! {
 /// they were refreshed.
 fn keep_outside(ahead: &mut ByCopy<(usize, usize)>, ranges: &[(usize, usize)]) -> usize {
     let before = ahead.len();
-    if ranges.is_empty() {
+    if ranges.is_empty() || before == 0 {
         return 0;
     }
-    ahead.retain(|_, &mut (from, to)| !ranges.iter().any(|&(a, b)| from < b && a < to));
+    if ranges.len() > 8 {
+        let mut sorted: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
+        if sorted.is_empty() {
+            return 0;
+        }
+        sorted.sort_unstable();
+        let mut w = 0usize;
+        for i in 0..sorted.len() {
+            let (a, b) = sorted[i];
+            if w > 0 && a <= sorted[w - 1].1 {
+                sorted[w - 1].1 = sorted[w - 1].1.max(b);
+            } else {
+                sorted[w] = (a, b);
+                w += 1;
+            }
+        }
+        sorted.truncate(w);
+        ahead.retain(|_, &mut (from, to)| !super::touches(&sorted, from, to));
+    } else {
+        ahead.retain(|_, &mut (from, to)| !ranges.iter().any(|&(a, b)| from < b && a < to));
+    }
     before - ahead.len()
+}
+
+// Bound the extra metadata even for unusually large submissions. If the
+// cap is crossed, discard the journal and fall back to the original walk.
+const RETRY_BOUNDS_MOST: usize = 1024;
+
+fn widen_retry_bounds(
+    raw: &mut ByCopy<(usize, usize)>,
+    recoverable: &mut bool,
+    index: usize,
+    old: (usize, usize),
+    extra: (usize, usize),
+) -> (usize, usize) {
+    let widened = (old.0.min(extra.0), old.1.max(extra.1));
+    if *recoverable && widened != old && !raw.contains_key(&index) {
+        if raw.len() >= RETRY_BOUNDS_MOST {
+            *recoverable = false;
+            raw.clear();
+        } else {
+            raw.insert(index, old);
+        }
+    }
+    widened
 }
 
 impl Batch {
@@ -912,6 +1127,9 @@ impl Batch {
         self.marks = (0, 0);
         self.spans.clear();
         self.spans_at.clear();
+        self.raw_retry_spans = false;
+        self.raw_retry_bounds.clear();
+        self.raw_retry_marked = false;
         self.ranges.clear();
         self.lazy.clear();
         self.declared.clear();
@@ -935,6 +1153,9 @@ impl Batch {
         self.lazy.clear();
         // With `VICTORY_WATCH_LAZY`: what each copy's lists read, as well.
         let lazy = watch_lazy::on();
+        self.raw_retry_spans = !lazy;
+        self.raw_retry_bounds.clear();
+        self.raw_retry_marked = false;
         // A set that comes again adds nothing to the spans.
         let mut once = sets::Once::default();
         // (Most come several times on end.)
@@ -943,21 +1164,26 @@ impl Batch {
             // With `VICTORY_LIST_SUMMARY`: the list's own spans per copy,
             // made when it closed; their union is what the walk makes.
             if let Some(sum) = list.summary() {
-                for (shadow, from, to) in &sum.spans {
+                let mut take = |shadow: &Arc<Shadow>, from: usize, to: usize| {
                     let key = Arc::as_ptr(shadow) as usize;
                     if lazy {
-                        self.lazy.entry(key).or_default().push((*from, *to));
+                        self.lazy.entry(key).or_default().push((from, to));
                     }
                     let at = match self.spans_at.entry(key) {
                         std::collections::hash_map::Entry::Occupied(at) => *at.get(),
                         std::collections::hash_map::Entry::Vacant(place) => {
                             place.insert(self.spans.len());
-                            self.spans.push((shadow.clone(), *from, *to));
+                            self.spans.push((shadow.clone(), from, to));
                             self.spans.len() - 1
                         }
                     };
                     let span = &mut self.spans[at];
-                    (span.1, span.2) = (span.1.min(*from), span.2.max(*to));
+                    (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                };
+                if lazy {
+                    sum.spans.visit_list(&sum.front, take);
+                } else {
+                    sum.spans.visit(&sum.front, &mut once, &mut take);
                 }
                 last = (0, 0);
                 continue;
@@ -1040,10 +1266,51 @@ impl Batch {
         super::stale_of(self.stale_candidates(), scanning)
     }
 
+    /// The retry may reuse the closed lists' ranges, never their old
+    /// freshness, pending-writer or merge results. The caller re-asks
+    /// after each landing; stale_from_spans takes a new pending snapshot.
+    pub(super) fn retry_stale(&self, runs: &[&HostList]) -> Vec<(Arc<Shadow>, usize, usize)> {
+        if self.can_retry_spans(crate::toggled_off!("VICTORY_STALE_RETRY_SPANS")) {
+            #[cfg(feature = "diagnostics")]
+            let _span = crate::timeline::span("stale retry: indexed recheck");
+            let scanning = std::time::Instant::now();
+            let candidates = self.stale_candidates_for(true);
+            let receipt = crate::flight::on().then(|| (candidates.len(), candidates.iter().filter(|(shadow, _, _)| {
+                self.spans_at.get(&(Arc::as_ptr(shadow) as usize)).is_some_and(|i| self.raw_retry_bounds.contains_key(i))
+            }).count()));
+            let stale = super::stale_of(candidates, scanning);
+            // Receipt only after the real recheck has returned. Never a
+            // freshness claim, nor a claim that a fence was skipped.
+            if let Some((count, restored)) = receipt {
+                crate::tally!("stale_retry.indexed_completed", 1);
+                crate::tally!("stale_retry.marked_completed", usize::from(self.raw_retry_marked));
+                crate::tally!("stale_retry.candidates", count);
+                crate::tally!("stale_retry.original_bounds_used", restored);
+                crate::tally!("stale_retry.still_stale", stale.len());
+            }
+            stale
+        } else {
+            #[cfg(feature = "diagnostics")]
+            let _span = crate::timeline::span("stale retry: list recheck");
+            let stale = super::stale_under_flights(runs);
+            crate::tally!("stale_retry.list_completed", 1);
+            stale
+        }
+    }
+
+    fn can_retry_spans(&self, enabled: bool) -> bool {
+        enabled && self.raw_retry_spans && self.marks.1 == 0
+    }
+
     /// The spans of [`Batch::stale_from_spans`] before `stale_of` looks at
     /// them: those of the copies that have a declared range, in span order.
     /// On the submitting thread; a few dozen copies at most.
     pub(super) fn stale_candidates(&self) -> Vec<(Arc<Shadow>, usize, usize)> {
+        self.stale_candidates_for(false)
+    }
+
+    fn stale_candidates_for(&self, retry: bool) -> Vec<(Arc<Shadow>, usize, usize)> {
+        debug_assert!(!retry || self.can_retry_spans(true));
         let mut kept: Vec<usize> = match crate::shadow::pending_copies() {
             Some(listed) => listed.iter().filter_map(|key| self.spans_at.get(key).copied()).collect(),
             None => (0..self.spans.len()).collect(),
@@ -1061,7 +1328,13 @@ impl Batch {
             crate::fresh::count(crate::fresh::UNDER_LEFT, (all - kept.len()) as u64);
             crate::fresh::count(crate::fresh::UNDER, kept.len() as u64);
         }
-        kept.into_iter().filter(|&i| self.spans[i].0.writes_pending()).map(|i| self.spans[i].clone()).collect()
+        kept.into_iter().filter(|&i| self.spans[i].0.writes_pending()).map(|i| {
+            let (shadow, from, to) = &self.spans[i];
+            let (from, to) = if retry && !self.raw_retry_bounds.is_empty() {
+                self.raw_retry_bounds.get(&i).copied().unwrap_or((*from, *to))
+            } else { (*from, *to) };
+            (shadow.clone(), from, to)
+        }).collect()
     }
 
     /// Notes a fill of upload memory to be done with the others
@@ -1359,6 +1632,14 @@ impl Batch {
     pub(super) fn plan_front(&mut self, runs: &[&HostList], parts: &[usize]) {
         let early = super::front_ahead::early_on();
         let marked = self.marks.1 != 0;
+        // A marked plan can widen spans before marks are voided. Preserve
+        // only changed bounds if the opt-in retry extension is enabled.
+        // Sample the switches before the plan; otherwise keep old fallback.
+        if marked {
+            self.raw_retry_marked = true;
+            self.raw_retry_spans &= crate::toggled_off!("VICTORY_STALE_RETRY_SPANS")
+                && crate::toggled_off!("VICTORY_STALE_RETRY_MARKS");
+        }
         if !(early || marked) || !refresh_front() {
             return;
         }
@@ -1367,7 +1648,8 @@ impl Batch {
         };
         let mut todo = if early {
             summaries.iter().for_each(|s| s.early.close());
-            let (todo, done) = join_fronts_early(&summaries, parts);
+            let (todo, done) = super::summary::join_prepared(&summaries, parts, true)
+                .unwrap_or_else(|| join_fronts_early(&summaries, parts));
             summaries.iter().for_each(|s| s.early.forget());
             super::front_ahead::found(done.len(), todo.len());
             for (key, from, to) in done {
@@ -1375,8 +1657,10 @@ impl Batch {
             }
             todo
         } else {
-            let fronts: Vec<&ListFront> = summaries.iter().map(|s| &s.front).collect();
-            join_fronts(&fronts, parts)
+            super::summary::join_prepared(&summaries, parts, false).map(|(todo, _)| todo).unwrap_or_else(|| {
+                let fronts: Vec<&ListFront> = summaries.iter().map(|s| &s.front).collect();
+                join_fronts(&fronts, parts)
+            })
         };
         if marked {
             // The copies a pass took after the title made these calls are left
@@ -1387,6 +1671,7 @@ impl Batch {
             let all = todo.len();
             let look = crate::fresh::look();
             let (ahead, at, spans) = (&mut self.ahead, &self.spans_at, &mut self.spans);
+            let (raw, recoverable) = (&mut self.raw_retry_bounds, &mut self.raw_retry_spans);
             todo.retain_mut(|(shadow, from, to)| {
                 if look.fresh(&shadow.taken, shadow.id(), mark, *from, *to).is_some() {
                     ahead.insert(Arc::as_ptr(shadow) as usize, (*from, *to));
@@ -1397,10 +1682,11 @@ impl Batch {
                 // pass's. (Not of memory the kernel is asked about by range.)
                 if let Some((a, b)) = shadow.taken.span()
                     && !shadow.asked_ahead()
-                    && let Some(span) = at.get(&(Arc::as_ptr(shadow) as usize)).and_then(|&i| spans.get_mut(i))
+                    && let Some(&i) = at.get(&(Arc::as_ptr(shadow) as usize))
+                    && let Some(span) = spans.get_mut(i)
                 {
                     (*from, *to) = ((*from).min(a), (*to).max(b));
-                    (span.1, span.2) = (span.1.min(*from), span.2.max(*to));
+                    (span.1, span.2) = widen_retry_bounds(raw, recoverable, i, (span.1, span.2), (*from, *to));
                 }
                 shadow.taken.set(pass, *from, *to);
                 true
@@ -1459,11 +1745,16 @@ impl Batch {
         let _walk = lean::walking(lean::Walk::RefreshFront);
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
-        let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
         // With `VICTORY_LIST_SUMMARY`, the lists' folds made when they closed
         // (all of them, or the walk below): the same spans the serial walk
         // makes, for any number of steps. Runs on the submitting thread.
         let summaries: Option<Vec<_>> = runs.iter().map(|list| list.summary()).collect();
+        let wide_plan = wide_plan_needed(
+            summaries.is_some(),
+            crate::watch::port_guard_plan,
+            runs.len(),
+            runs.iter().map(|list| list.deferred().copies.len()),
+        );
         let spans = if let Some(summaries) = summaries {
             let textures = wide_textures();
             if textures {
@@ -1479,11 +1770,28 @@ impl Batch {
             match self.planned.take() {
                 Some(todo) => todo,
                 None => {
-                    let fronts: Vec<&ListFront> = summaries.iter().map(|s| &s.front).collect();
-                    join_fronts(&fronts, parts)
+                    super::summary::join_prepared(&summaries, parts, false)
+                        .map(|(todo, _)| todo)
+                        .or_else(|| {
+                            if !crate::toggled_off!("VICTORY_FRONT_SPAN_INDEX") || !join_flat() || self.spans.is_empty() {
+                                return None;
+                            }
+                            let joined = join_fronts_from_spans(&summaries, parts, &self.spans, &self.spans_at);
+                            if joined.is_some() {
+                                crate::tally!("front_span_index.joins", 1);
+                                crate::tally!("front_span_index.owner_walks_omitted", summaries.iter().map(|s| s.front.shadows().len()).sum::<usize>());
+                            } else {
+                                crate::tally!("front_span_index.fallback", 1);
+                            }
+                            joined
+                        })
+                        .unwrap_or_else(|| {
+                            let fronts: Vec<&ListFront> = summaries.iter().map(|s| &s.front).collect();
+                            join_fronts(&fronts, parts)
+                        })
                 }
             }
-        } else if crate::watch::port_guard_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
+        } else if wide_plan {
             let textures = wide_textures();
             let deferred: Vec<_> = runs.iter().map(|list| list.deferred_mutex()).collect();
             let fronts = crate::shadow::wide_map(deferred.len(), |n| {
@@ -1902,6 +2210,48 @@ mod tests {
     use crate::host::split;
 
     #[test]
+    fn retry_requires_unmodified_raw_spans_and_no_marks() {
+        let mut batch = Batch::default();
+        assert!(!batch.can_retry_spans(true));
+        batch.raw_retry_spans = true;
+        assert!(batch.can_retry_spans(true));
+        assert!(!batch.can_retry_spans(false));
+        batch.marks = (1, 2);
+        assert!(!batch.can_retry_spans(true));
+        // If originals were not retained, voiding marks is insufficient.
+        batch.raw_retry_spans = false;
+        batch.marks = (0, 0);
+        assert!(!batch.can_retry_spans(true));
+    }
+
+    #[test]
+    fn marked_retry_preserves_first_raw_bounds_until_cap_or_fallback() {
+        let mut batch = Batch::default();
+        batch.raw_retry_spans = true;
+        batch.raw_retry_marked = true;
+        batch.marks = (1, 2);
+        let raw = &mut batch.raw_retry_bounds;
+        let ok = &mut batch.raw_retry_spans;
+        assert_eq!(widen_retry_bounds(raw, ok, 3, (100, 200), (120, 180)), (100, 200));
+        assert!(raw.is_empty());
+        assert_eq!(widen_retry_bounds(raw, ok, 3, (100, 200), (90, 210)), (90, 210));
+        assert_eq!(widen_retry_bounds(raw, ok, 3, (90, 210), (80, 220)), (80, 220));
+        assert_eq!(raw.get(&3), Some(&(100, 200)));
+        assert_eq!(widen_retry_bounds(raw, ok, 7, (300, 400), (250, 350)), (250, 400));
+        assert_eq!(raw.get(&7), Some(&(300, 400)));
+        assert!(!batch.can_retry_spans(true));
+        batch.marks = (0, 0);
+        assert!(batch.can_retry_spans(true));
+        let raw = &mut batch.raw_retry_bounds;
+        let ok = &mut batch.raw_retry_spans;
+        for i in 10..10 + RETRY_BOUNDS_MOST {
+            widen_retry_bounds(raw, ok, i, (100, 200), (90, 210));
+        }
+        assert!(!*ok && raw.is_empty());
+        assert!(!batch.can_retry_spans(true));
+    }
+
+    #[test]
     fn parallel_refresh_is_default_on_multicore_and_can_be_overridden() {
         assert!(wide_refresh_enabled(None, Some(4)));
         assert!(wide_refresh_enabled(None, Some(16)));
@@ -1910,6 +2260,28 @@ mod tests {
         assert!(wide_refresh_enabled(Some("1"), Some(1)));
         assert!(!wide_refresh_enabled(Some("0"), Some(16)));
         assert!(wide_refresh_enabled(Some("auto"), Some(4)));
+    }
+
+    #[test]
+    fn legacy_wide_plan_only_reads_lengths_until_needed() {
+        let lengths = [0, WIDE_PLAN_STEPS - 1, 1, usize::MAX];
+        let calls = std::cell::Cell::new(0);
+        let counted = || lengths.iter().copied().inspect(|_| calls.set(calls.get() + 1));
+        assert!(!wide_plan_needed(true, || panic!("summaries already available"), lengths.len(), counted()));
+        assert!(!wide_plan_needed(false, || false, lengths.len(), counted()));
+        assert!(!wide_plan_needed(false, || true, 0, counted()));
+        assert!(!wide_plan_needed(false, || true, 1, counted()));
+        assert_eq!(calls.get(), 0);
+        assert!(wide_plan_needed(false, || true, lengths.len(), counted()));
+        assert_eq!(calls.get(), 3);
+        assert!(!wide_plan_needed(false, || true, 2, [0, WIDE_PLAN_STEPS - 1].into_iter()));
+        assert!(wide_plan_needed(false, || true, 2, [WIDE_PLAN_STEPS, 0].into_iter()));
+        assert!(wide_plan_needed(false, || true, 2, [usize::MAX, usize::MAX].into_iter()));
+        for a in [0, 1, WIDE_PLAN_STEPS - 1, WIDE_PLAN_STEPS, WIDE_PLAN_STEPS + 1] {
+            for b in [0, 1, WIDE_PLAN_STEPS - 1, WIDE_PLAN_STEPS, WIDE_PLAN_STEPS + 1] {
+                assert_eq!(wide_plan_needed(false, || true, 2, [a, b].into_iter()), a + b >= WIDE_PLAN_STEPS);
+            }
+        }
     }
 
     #[test]
@@ -1949,6 +2321,28 @@ mod tests {
             let got = join_keys(folds.iter().map(|f| f.as_slice()), &parts);
             assert_eq!(got, want, "parts {parts:?}");
         }
+    }
+
+    #[test]
+    fn indexed_front_fold_keeps_first_touch_not_owner_order_and_rejects_missing_range() {
+        let folds = [
+            vec![(20, usize::MAX, 0, true), (90, usize::MAX, 0, true), (10, 30, 40, false)],
+            vec![(20, 100, 110, false), (10, 20, 35, false)],
+            vec![(20, 200, 210, true), (10, 50, 60, false)],
+            vec![(20, 190, 220, false), (10, 0, 12, false)],
+        ];
+        // Full-span order is reversed from the front's first-touch order.
+        let keys = [10, 20, 30];
+        let run = |keys: &[usize]| indexed_front_fold(
+            folds.iter().map(Vec::as_slice), &[2], keys.len(),
+            |key| keys.iter().position(|&k| k == key),
+            |i, from, to| (keys[i], from, to),
+        );
+        assert_eq!(run(&keys).unwrap(), join_keys(folds.iter().map(Vec::as_slice), &[2]));
+        assert_eq!(run(&keys).unwrap(), vec![(20, 200, 210), (10, 0, 60)]);
+        assert!(run(&[10, 30]).is_none());
+        // Failed fold must not contaminate reused scratch.
+        assert_eq!(run(&keys).unwrap(), vec![(20, 200, 210), (10, 0, 60)]);
     }
 
     #[test]

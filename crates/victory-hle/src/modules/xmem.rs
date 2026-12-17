@@ -34,6 +34,7 @@ use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
 
+mod late_commit;
 mod ledger;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -104,9 +105,11 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
-/// `VICTORY_MEM_CENSUS=1`: record only the origin of successful large XMem reservations.
+/// `VICTORY_MEM_CENSUS=1` or `VICTORY_RAM_LEDGER=brief`: record only the origin of successful large XMem reservations.
 /// An AllocationBase match says nothing about who owns or may reclaim its committed pages.
 static LARGE_RESERVATIONS: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const BRIEF_RESERVATIONS_MOST: usize = 128;
+static BRIEF_RESERVATIONS_OVERFLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
@@ -118,7 +121,7 @@ fn reservation_tag_on() -> bool {
     if TEST_RESERVATION_TAG.with(std::cell::Cell::get) {
         return true;
     }
-    victory_gpu::memcensus::on()
+    victory_gpu::memcensus::on() || ledger::brief()
 }
 
 fn note_large_reservation(at: *mut c_void, size: usize, kind: u32, asked_kind: u32, flags: u64, protect: u32) {
@@ -132,7 +135,20 @@ fn note_large_reservation(at: *mut c_void, size: usize, kind: u32, asked_kind: u
     if queried == 0 || info.AllocationBase != at || !matches!(info.State, MEM_RESERVE | MEM_COMMIT) {
         return;
     }
-    LARGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize, size);
+    {
+        let mut tags = LARGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if !victory_gpu::memcensus::on() && ledger::brief() && tags.len() >= BRIEF_RESERVATIONS_MOST && !tags.contains_key(&(at as usize)) {
+            BRIEF_RESERVATIONS_OVERFLOW.store(true, Ordering::Relaxed);
+            return;
+        }
+        tags.insert(at as usize, size);
+    }
+    if ledger::brief() {
+        ledger::start();
+        if !victory_gpu::memcensus::on() {
+            return;
+        }
+    }
     let mut frames = [std::ptr::null_mut::<c_void>(); 8];
     // SAFETY: the stack array holds all eight addresses the API can write.
     let count = unsafe { RtlCaptureStackBackTrace(2, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
@@ -155,7 +171,7 @@ fn note_large_release(at: *mut c_void, kind: u32, success: BOOL) {
         return;
     }
     let bytes = LARGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(at as usize));
-    if let Some(requested_bytes) = bytes {
+    if let Some(requested_bytes) = bytes.filter(|_| victory_gpu::memcensus::on()) {
         tracing::info!(
             event = "xmem large reservation released",
             allocation_base = format_args!("{at:p}"),
@@ -204,6 +220,10 @@ fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, p
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
     }
+    // The shortcut below: a commit inside a placeholder reservation is counted and said.
+    if late_commit::is_commit_of(base as usize, kind) {
+        late_commit::committing(base as usize, size, kind);
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -224,8 +244,8 @@ fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, p
     // A reservation of 64 KiB pages takes physical pages later
     // (`XMemMapPhysicalPages`); on the host only a placeholder can.
     // shortcut: committing part of such a reservation later would fail
-    // (the title's 23 calls never do); replace that part of the
-    // placeholder then.
+    // (the title's 23 calls never do; `late_commit` counts any that does);
+    // replace that part of the placeholder then.
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
@@ -301,6 +321,9 @@ fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, p
     let at = if let Some(at) = front {
         at
     } else {
+        let _mutation = victory_gpu::invalidate_pool_commit_range(base as usize, size);
+        let _writer = (!base.is_null() && kind & MEM_COMMIT != 0)
+            .then(|| victory_gpu::PoolCommit::begin_commit_writer(None));
         unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
@@ -346,6 +369,9 @@ fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, p
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && placeholder {
+        late_commit::reserved(at as usize, size);
     }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
@@ -553,7 +579,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             // and after.
             let span = victory_gpu::free_span(address as usize, 0);
             victory_gpu::forget_readable(span);
-            let freed = VirtualFree(address, 0, MEM_RELEASE);
+            let freed = audited_virtual_free(address, 0, MEM_RELEASE);
             note_large_release(address, MEM_RELEASE, freed);
             victory_gpu::forget_readable(span);
             return;
@@ -645,8 +671,18 @@ pub fn alias_pool_pages(count: usize) {
         // The pool's pages are never marked in `Section`'s committed bits
         // (`commit` returns at once for the pool), so none is left unset here
         // for a later `commit` to trust.
-        if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        // This receipt records the physical page before committing it. The
+        // audit does not authorize or change the legacy handler operation.
+        let premark = victory_gpu::premark_pool_commit_fault(page);
+        let lazy_reserved = victory_gpu::lazy_is_reserved(page);
+        let protect = if lazy_reserved { PAGE_NOACCESS } else { PAGE_READWRITE };
+        let committed = unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, protect) };
+        premark.finish(committed as usize == page);
+        if committed.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if lazy_reserved {
+            victory_gpu::lazy_pool_committed_range(page, page + 0x1000);
         }
         let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {
@@ -674,6 +710,7 @@ struct Section {
     pages: usize,
     /// Of the alias pool ([`alias_pool_pages`]).
     pool: bool,
+    pool_commit: Option<Arc<victory_gpu::PoolCommit>>,
     /// Where the section's whole view goes when it is made, if a placeholder
     /// was made for it beside those of the allocation's other sections
     /// ([`contiguous`]); 0: the host picks the address. Set before the
@@ -712,8 +749,13 @@ impl Section {
             if self.slot != 0 {
                 return victory_gpu::title_memory_section_window(self.handle as usize);
             }
+            let _mutation = self.pool_commit.as_ref().map(|_| victory_gpu::begin_pool_mapping_mutation());
             // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
+            let base = unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize;
+            if base != 0 && let Some(audit) = &self.pool_commit {
+                victory_gpu::publish_pool_commit_view(base, self.pages * PAGE, audit, 0);
+            }
+            base
         });
         if base == 0 {
             return None;
@@ -729,7 +771,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !commit_backing(base + page * PAGE, run * PAGE, self.pool_commit.as_deref().map(|audit| (audit, page * PAGE))) {
                 return None;
             }
             prefault(base + page * PAGE, run * PAGE);
@@ -795,6 +837,10 @@ impl Drop for Section {
         if let Some(&base) = self.window.get()
             && base != 0
         {
+            let _mutation = self.pool_commit.as_ref().map(|_| victory_gpu::begin_pool_mapping_mutation());
+            if self.pool_commit.is_some() {
+                victory_gpu::unpublish_pool_commit_view(base, self.pages * PAGE);
+            }
             // SAFETY: our view; whoever writes through it holds the section.
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -913,6 +959,19 @@ impl Shown {
                 if at.is_empty() {
                     self.pages.remove(&key);
                 }
+            }
+        }
+    }
+
+    /// Where the title sees the page at `slice`, in the old enumeration order.
+    fn each_at(&self, slice: &Slice, mut f: impl FnMut(usize)) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        for &at in self.pages.get(&(section, slice.index)).into_iter().flatten() {
+            f(at);
+        }
+        for &(base, len, of, index) in &self.long {
+            if of == section && (index..index + len / PAGE).contains(&slice.index) {
+                f(base + (slice.index - index) * PAGE);
             }
         }
     }
@@ -1236,14 +1295,18 @@ fn make_section(pages: usize, pool: bool) -> Option<Arc<Section>> {
     ledger::start();
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    if !pool {
+    let pool_commit = if pool {
+        victory_gpu::title_memory_pool_section(handle as usize, size as u64, on_wine())
+    } else {
         victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    }
+        None
+    };
     SECTIONS_MADE.fetch_add(1, Ordering::Relaxed);
     Some(Arc::new(Section {
         handle,
         pages,
         pool,
+        pool_commit,
         slot: 0,
         window: std::sync::OnceLock::new(),
         committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -1275,6 +1338,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
+    pool_audited: bool,
 }
 
 impl View {
@@ -1282,6 +1346,7 @@ impl View {
     fn map(slice: &Slice, n: usize) -> Option<View> {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
+        let _mutation = slice.section.pool_commit.as_ref().map(|_| victory_gpu::begin_pool_mapping_mutation());
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
             MapViewOfFile(
@@ -1296,8 +1361,11 @@ impl View {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, id = "E-HLE-XMEM-PHYSICAL-PAGES-MAPPED-WRITE", "physical pages not mapped for a write");
             return None;
         }
-        let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        let view = View { at, len, pool_audited: slice.section.pool_commit.is_some() };
+        if let Some(audit) = &slice.section.pool_commit {
+            victory_gpu::publish_pool_commit_view(at.Value as usize, len, audit, slice.index * PAGE);
+        }
+        if !commit_backing(at.Value as usize, len, slice.section.pool_commit.as_deref().map(|audit| (audit, slice.index * PAGE))) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, id = "E-HLE-XMEM-PHYSICAL-PAGES-COMMITTED-WRITE", "physical pages not committed for a write");
             return None;
         }
@@ -1315,6 +1383,10 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        let _mutation = self.pool_audited.then(victory_gpu::begin_pool_mapping_mutation);
+        if self.pool_audited {
+            victory_gpu::unpublish_pool_commit_view(self.at.Value as usize, self.len);
+        }
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(self.at) };
     }
@@ -1376,6 +1448,7 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    let _writing = pages_guard(pages, offset, data.len());
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
@@ -1410,6 +1483,7 @@ pub(crate) fn fill_physical<E>(
     len: usize,
     f: &mut dyn FnMut(&mut [u8], usize) -> Result<(), E>,
 ) -> Result<bool, E> {
+    let _writing = pages_guard(pages, offset, len);
     let Some(runs) = runs(pages, offset, len) else {
         return Ok(false);
     };
@@ -1438,6 +1512,9 @@ pub(crate) struct PageWindow {
     view: Window,
     within: usize,
     len: usize,
+    /// Until it is dropped, the GPU side leaves nothing on the card there
+    /// ([`pages_guard`]).
+    _writing: Option<victory_gpu::PagesWriting>,
 }
 
 enum Window {
@@ -1469,6 +1546,7 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    let writing = pages_guard(pages, offset, len);
     let runs = runs(pages, offset, len)?;
     let view = match runs.as_slice() {
         [(slice, n)] => match slice.section.window(slice.index, *n) {
@@ -1500,7 +1578,21 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         view,
         within: offset % PAGE,
         len,
+        _writing: writing,
     })
+}
+
+/// A write into the physical pages `[offset, offset + len)` of `pages` goes
+/// through the section's own window, and no title address faults for it. When
+/// the GPU side may have left what shaders wrote on the card in pages the
+/// title shows (`VICTORY_LAZY_LANDING_ALIASED`), it lands that before the
+/// write and leaves nothing there until it is done. `None` (and nothing else
+/// is asked) when it is not so.
+fn pages_guard(pages: &[usize], offset: usize, len: usize) -> Option<victory_gpu::PagesWriting> {
+    if len == 0 || !victory_gpu::pages_writing_wanted() {
+        return None;
+    }
+    victory_gpu::pages_writing(&shown_at(pages, offset, len))
 }
 
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`
@@ -1511,6 +1603,16 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 /// whole pages: the title packs several small textures into one page and
 /// fills each with a request of its own.
 pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    // VICTORY_XMEM_SHOWN_LEAN=1: append aliases directly to the request's
+    // pieces and join adjacent pieces in place. Same locks, held sections,
+    // range order and notifications; no page-sized scratch vectors.
+    static LEAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    shown_at_impl(pages, offset, len, *LEAN.get_or_init(|| {
+        std::env::var_os("VICTORY_XMEM_SHOWN_LEAN").is_some_and(|v| v == "1")
+    }))
+}
+
+fn shown_at_impl(pages: &[usize], offset: usize, len: usize, lean: bool) -> Vec<(usize, usize)> {
     let Some(end) = offset.checked_add(len) else {
         return Vec::new();
     };
@@ -1530,10 +1632,18 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
             // The bytes of this page that the write covers.
             let lo = if i == 0 { offset % PAGE } else { 0 };
             let hi = (end - (first + i) * PAGE).min(PAGE);
-            pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+            if lean {
+                shown.each_at(slice, |at| pieces.push((at + lo, hi - lo)));
+            } else {
+                pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+            }
         }
     }
     pieces.sort_unstable();
+    if lean {
+        join_shown_pieces(&mut pieces);
+        return pieces;
+    }
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (at, bytes) in pieces {
         match runs.last_mut() {
@@ -1542,6 +1652,22 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
         }
     }
     runs
+}
+
+/// The sorted pieces are joined exactly as in the allocating path, including
+/// overlaps and duplicate aliases (only adjacency joins).
+fn join_shown_pieces(pieces: &mut Vec<(usize, usize)>) {
+    let mut kept = 0;
+    for i in 0..pieces.len() {
+        let (at, bytes) = pieces[i];
+        if kept > 0 && pieces[kept - 1].0 + pieces[kept - 1].1 == at {
+            pieces[kept - 1].1 += bytes;
+        } else {
+            pieces[kept] = (at, bytes);
+            kept += 1;
+        }
+    }
+    pieces.truncate(kept);
 }
 
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
@@ -1828,27 +1954,41 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    let Some(_size) = physical_mapping_size(address as usize, n) else {
+        return std::ptr::null_mut();
+    };
     #[cfg(feature = "diagnostics")]
     if pages.is_null() {
-        victory_gpu::origin_freed(address as usize, n * PAGE);
+        victory_gpu::origin_freed(address as usize, _size);
     } else {
-        victory_gpu::origin_region(2, address as usize, n * PAGE);
+        victory_gpu::origin_region(2, address as usize, _size);
     }
     map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
+}
+
+/// Reject overflow in both the byte count and the end address before any
+/// diagnostics, native-R2 shortcut, title pointer read or mapping change.
+fn physical_mapping_size(base: usize, n: usize) -> Option<usize> {
+    let size = n.checked_mul(PAGE)?;
+    base.checked_add(size)?;
+    Some(size)
 }
 
 /// [`XMemMapPhysicalPages`]; `lazy`: views are mapped on the host when first
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
     let base = address as usize;
+    let Some(size) = physical_mapping_size(base, n) else {
+        return std::ptr::null_mut();
+    };
     // `VICTORY_NATIVE_R2`: the card's memory the block's tail is: no pages to map or unmap there.
-    if victory_gpu::native_r2::answered(base, n * PAGE) {
+    if victory_gpu::native_r2::answered(base, size) {
         return address;
     }
     // A run that only overlaps it: the real call is made for the pages outside, each with its own page numbers.
-    if victory_gpu::native_r2::owns_range(base, n * PAGE) {
+    if victory_gpu::native_r2::owns_range(base, size) {
         let mut done = address;
-        for (from, len) in victory_gpu::native_r2::outside(base, n * PAGE) {
+        for (from, len) in victory_gpu::native_r2::outside(base, size) {
             if len == 0 {
                 continue;
             }
@@ -1909,7 +2049,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
             return if ok { address } else { std::ptr::null_mut() };
         }
     }
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, size);
     let Some(pages) = pages else {
         return address;
     };
@@ -2376,6 +2516,8 @@ impl Op {
     /// The system calls; whether the host did as asked.
     fn run(&self) -> bool {
         if self.had {
+            let _mutation = victory_gpu::begin_pool_mapping_mutation();
+            victory_gpu::unpublish_pool_commit_view(self.at, PAGE);
             // SAFETY: a view we mapped; it becomes a placeholder again.
             let gone = counted(Call::Unmap, || unsafe {
                 UnmapViewOfFile2(
@@ -2867,6 +3009,7 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 
 /// [`show`]; `quiet`: a failure to map is not said.
 fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bool {
+    let _mutation = victory_gpu::begin_pool_mapping_mutation();
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -2905,6 +3048,9 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
+    }
+    if let Some(audit) = &slice.section.pool_commit {
+        victory_gpu::publish_pool_commit_view(base, len, audit, slice.index * PAGE);
     }
     true
 }
@@ -2973,11 +3119,25 @@ fn prefault(base: usize, len: usize) {
 
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
+    commit_backing(base, len, None)
+}
+
+/// The explicit HLE writers own the exact section and view for the whole
+/// call. Observe success only after the OS accepted the same address. A
+/// failed commit preserves its premark; no new caller commits on demand.
+fn commit_backing(base: usize, len: usize, backing: Option<(&victory_gpu::PoolCommit, usize)>) -> bool {
     if on_wine() {
         return true; // sections are committed whole there
     }
+    let writer = victory_gpu::PoolCommit::begin_commit_writer(backing.map(|(audit, _)| audit));
+    let attempt = backing.and_then(|(audit, offset)| audit.prepare_commit(offset, len));
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    let at = unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) };
+    if let Some(attempt) = attempt {
+        attempt.finish(at as usize == base);
+    }
+    drop(writer);
+    if !at.is_null() {
         return true;
     }
     commit_refused(len, "physical pages", std::io::Error::last_os_error());
@@ -3084,6 +3244,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
             continue;
         }
+        let _mutation = victory_gpu::begin_pool_mapping_mutation();
+        victory_gpu::unpublish_pool_commit_view(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = counted(Call::Unmap, || unsafe {
             UnmapViewOfFile2(
@@ -3704,6 +3866,74 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// Native title call, intercepted only for the pool audit. It is not a
+/// change to the allocator, and the actual OS result and last error remain
+/// the title's. Other imports and native code paths still need enrollment.
+extern "system" fn title_virtual_alloc(address: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: this thread's last-error slot; keep the audit invisible to the call.
+    let error = unsafe { GetLastError() };
+    let _mutation = victory_gpu::invalidate_pool_commit_range(address as usize, size);
+    let _writer = (!address.is_null() && kind & MEM_COMMIT != 0)
+        .then(|| victory_gpu::PoolCommit::begin_commit_writer(None));
+    // SAFETY: title's original arguments and last-error value.
+    let result = unsafe { SetLastError(error); VirtualAlloc(address, size, kind, protect) };
+    if !result.is_null() && kind & MEM_COMMIT != 0 {
+        // SAFETY: preserve VirtualAlloc's last-error slot across the notification.
+        let after = unsafe { GetLastError() };
+        victory_gpu::title_memory_allocated(result as usize, size);
+        unsafe { SetLastError(after) };
+    }
+    result
+}
+
+/// The extent of an attempted whole-allocation free, for the observational
+/// audit only. Unknown/changed/extremely fragmented allocations fail closed.
+fn audit_free_extent(at: usize, len: usize) -> usize {
+    if len != 0 { return len; }
+    use windows_sys::Win32::System::Memory::VirtualQuery;
+    let mut cursor = at;
+    for _ in 0..4096 {
+        // SAFETY: plain data queried in this process.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(cursor as _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return 0;
+        }
+        if info.AllocationBase as usize != at {
+            return cursor - at;
+        }
+        let Some(end) = (info.BaseAddress as usize).checked_add(info.RegionSize) else { return 0 };
+        if end <= cursor { return 0; }
+        cursor = end;
+    }
+    0
+}
+
+/// Preserve the legacy VirtualFree even if audit admission is refused. A release that
+/// succeeds takes the reservation out of the late-commit book ([`late_commit`]).
+fn audited_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    let freed = audited_virtual_free_call(address, size, kind);
+    if freed != 0 && size == 0 && kind & MEM_RELEASE != 0 && kind & MEM_PRESERVE_PLACEHOLDER == 0 {
+        late_commit::released(address as usize);
+    }
+    freed
+}
+
+fn audited_virtual_free_call(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    if !victory_gpu::pool_commit_audit_active() {
+        // SAFETY: the title's own arguments.
+        return unsafe { VirtualFree(address, size, kind) };
+    }
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: this thread's last-error slot.
+    let error = unsafe { GetLastError() };
+    let _extent_admission = victory_gpu::begin_pool_external_mutation();
+    let len = audit_free_extent(address as usize, size);
+    let _mutation = victory_gpu::invalidate_pool_commit_range(address as usize, len);
+    // SAFETY: original arguments and last error.
+    unsafe { SetLastError(error); VirtualFree(address, size, kind) }
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 pub(crate) extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
@@ -3746,8 +3976,7 @@ pub(crate) extern "system" fn title_virtual_free(address: *mut c_void, size: usi
         #[cfg(feature = "diagnostics")]
         victory_gpu::origin_freed(address as usize, size);
         victory_gpu::title_memory_freed(address as usize, size);
-        // SAFETY: the title's own arguments.
-        let freed = unsafe { VirtualFree(address, size, kind) };
+        let freed = audited_virtual_free(address, size, kind);
         victory_gpu::forget_readable(span);
         note_large_release(address, kind, freed);
         return freed;
@@ -3755,8 +3984,7 @@ pub(crate) extern "system" fn title_virtual_free(address: *mut c_void, size: usi
     // A release that keeps a placeholder still takes the pages away: what
     // the GPU side found readable there goes (`VICTORY_MAPPED_CACHE`).
     victory_gpu::forget_readable((address as usize, size));
-    // SAFETY: the title's own arguments.
-    let freed = unsafe { VirtualFree(address, size, kind) };
+    let freed = audited_virtual_free(address, size, kind);
     victory_gpu::forget_readable((address as usize, size));
     freed
 }
@@ -3773,15 +4001,33 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 
 /// The title's own `VirtualProtect`, as [`title_virtual_query`].
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
-    use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
     // A page made unreadable is no longer one the GPU side found readable
     // (`VICTORY_MAPPED_CACHE`); before the call and after it.
     victory_gpu::forget_readable((address as usize, size));
     // SAFETY: the title's own arguments.
-    let done = unsafe { VirtualProtect(address, size, protect, old) };
+    let done = audited_virtual_protect(address, size, protect, old);
     victory_gpu::forget_readable((address as usize, size));
     done
+}
+
+/// The native protection change is an external writer to the view's access
+/// contract even when it cannot change physical commitment. Keep the
+/// receipt across the actual call; a concurrent publication or overlapping
+/// current/retired pool range revokes observation before mutation. This is
+/// not a protection lease and does not suppress any legacy OS call.
+extern "system" fn audited_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    use windows_sys::Win32::System::Memory::VirtualProtect;
+    if !victory_gpu::pool_commit_audit_active() {
+        // SAFETY: the title's original arguments, as without the audit.
+        return unsafe { VirtualProtect(address, size, protect, old) };
+    }
+    // SAFETY: preserve the incoming thread error across the audit, and pass
+    // the title's original arguments unchanged to the native API.
+    let error = unsafe { GetLastError() };
+    let _mutation = victory_gpu::invalidate_pool_commit_range(address as usize, size);
+    unsafe { SetLastError(error); VirtualProtect(address, size, protect, old) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -3792,10 +4038,19 @@ pub(crate) fn module() -> HleModule {
         crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
         crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
     ];
+    let audit = victory_gpu::pool_commit_audit_on();
+    let alloc_audit = audit.then_some(crate::HleExport {
+        name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize,
+    });
+    // When soft views are disabled, do not add their materialization or
+    // readable-cache behavior merely to observe a native protection call.
+    let protect_audit = (audit && !soft).then_some(crate::HleExport {
+        name: "VirtualProtect", address: audited_virtual_protect as *const () as usize,
+    });
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: soft.then_some(asks).into_iter().flatten().chain([
+        exports: soft.then_some(asks).into_iter().flatten().chain(alloc_audit).chain(protect_audit).chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -3818,6 +4073,294 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh process is essential: both real production VEHs install once
+    /// for the process, and other tests may already have installed watch or
+    /// enabled soft views. Do not replace either handler with a test VEH.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn pool_production_handler_differential() {
+        const CHILD: &str = "VICTORY_TEST_POOL_HANDLER_CHILD";
+        let mode = match std::env::var(CHILD) {
+            Ok(mode) => mode,
+            Err(_) => {
+                let name = format!("{}::pool_production_handler_differential", module_path!().split_once("::").unwrap().1);
+                for mode in ["off-capacity-first", "on-capacity-first", "off-watch-first", "on-watch-first"] {
+                    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                        .env(CHILD, mode)
+                        .env("VICTORY_POOL_COMMIT_AUDIT", if mode.starts_with("on-") { "1" } else { "0" })
+                        .env("VICTORY_SOFT_VIEWS", "0")
+                        .env("VICTORY_LAZY_VIEWS", "0")
+                        .env("VICTORY_SECTION_CONTIGUOUS", "0")
+                        .env("VICTORY_SAFE_COPY", "1")
+                        .stdout(std::process::Stdio::piped())
+                        .spawn().unwrap();
+                    let start = std::time::Instant::now();
+                    loop {
+                        if let Some(status) = child.try_wait().unwrap() {
+                            let output = child.wait_with_output().unwrap();
+                            let stdout = String::from_utf8_lossy(&output.stdout);
+                            assert!(status.success(), "production handler child {mode}: {status}\n{stdout}");
+                            assert!(stdout.contains(&format!("pool production handler child completed: {mode}")),
+                                "exact child test did not execute: {stdout}");
+                            break;
+                        }
+                        if start.elapsed() > std::time::Duration::from_secs(30) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            panic!("production handler child {mode} timed out");
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                return;
+            }
+        };
+        assert!(!on_wine(), "fixture requires Windows SEC_RESERVE semantics");
+        assert!(std::is_x86_feature_detected!("avx2"));
+        let audit_on = mode.starts_with("on-");
+        assert_eq!(victory_gpu::pool_commit_audit_on(), audit_on);
+        if audit_on {
+            // SAFETY: a fresh, isolated child with no title or commit workers.
+            unsafe { victory_gpu::PoolCommit::enable_commit_gate_fixture() };
+        }
+
+        // These are the globally named leaf routines in victory-gpu's
+        // production safecopy.rs. The actual watch handler recognizes their
+        // instruction addresses. No stand-in handler or synthetic AV record.
+        unsafe extern "system" {
+            fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+            fn victory_safe_merge(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: *mut [u64; 2]) -> usize;
+        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_RESERVE_PLACEHOLDER, MEM_MAPPED, PAGE_NOACCESS, VirtualAlloc2, VirtualQuery,
+        };
+        const K: usize = 4096;
+        let reserve = || {
+            // SAFETY: fresh process-owned, independent placeholder.
+            let at = unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) } as usize;
+            assert_ne!(at, 0);
+            at
+        };
+        let host = |at: usize| {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: query this process into a plain output structure.
+            assert_ne!(unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) }, 0);
+            info
+        };
+        alias_pool_pages(1);
+        // Exercise both possible relative orders of the real capacity/watch
+        // installs. The capacity domain is disjoint from both pool views.
+        // SAFETY: new private reserved memory, never accessed in this test.
+        let capacity = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(capacity, 0);
+        if mode.ends_with("capacity-first") {
+            victory_gpu::capacities::reserved(capacity, PAGE, PAGE_READWRITE);
+        }
+        drop(victory_gpu::title_memory_remapping());
+        if mode.ends_with("watch-first") {
+            victory_gpu::capacities::reserved(capacity, PAGE, PAGE_READWRITE);
+        }
+
+        let section = make_section(1, true).unwrap();
+        let (one, two) = (reserve(), reserve());
+        let map_real = |at, section: &Arc<Section>| {
+            let _changing = victory_gpu::title_memory_remapping();
+            let mut p = physical();
+            assert!(map_as(&mut p, at, PAGE, Slice { section: section.clone(), index: 0 }, false));
+        };
+        map_real(one, &section);
+        map_real(two, &section);
+        for at in [one, two] {
+            let info = host(at);
+            assert_eq!(info.Type, MEM_MAPPED);
+            assert_eq!(info.State, MEM_RESERVE);
+        }
+        assert_eq!(victory_gpu::pool_commit_audit_active(), audit_on, "revoked before actual fault");
+        let count_before = ALIAS_POOL_TOUCHED.load(Ordering::Relaxed);
+        let fetched = [0x69u8; K];
+        let mut held = [0u8; K];
+        let mut snapshot = [0xeeu8; K];
+        // The legacy aligned landing sequence: newer snapshot fails,
+        // first merge fails without taking, final merge fails with taking.
+        // Reproduce merge's existing exact unfinished-suffix held copy
+        // (safecopy::merge) without exporting a new production test API.
+        // SAFETY: exact page-aligned mapped address, owned arrays, real
+        // watch VEH installed above.
+        unsafe {
+            assert_eq!(victory_safe_copy(snapshot.as_mut_ptr(), one as *const u8, K), 0);
+            for take in [false, true] {
+                let mut counts = [0u64; 2];
+                let stuck = victory_safe_merge(one as *mut u8, fetched.as_ptr(), held.as_mut_ptr(), K / 32, &mut counts);
+                assert_eq!(stuck, K / 32);
+                assert_eq!(counts, [0, 0]);
+                if take {
+                    let from = K - stuck * 32;
+                    held[from..].copy_from_slice(&fetched[from..]);
+                } else {
+                    assert_eq!(held, [0; K]);
+                }
+                assert_eq!(host(one).State, MEM_RESERVE);
+                assert_eq!(host(two).State, MEM_RESERVE);
+            }
+        }
+        assert_eq!(held, fetched);
+        assert_eq!(ALIAS_POOL_TOUCHED.load(Ordering::Relaxed), count_before);
+        if let Some(audit) = &section.pool_commit {
+            assert_eq!(format!("{:?}", audit.observe_materialization(0, K)), "Unconfirmed");
+        }
+
+        // A real CPU load at a non-safecopy instruction reaches the actual
+        // alias VEH. Inline assembly avoids a Rust reference to reserve.
+        let zero: u32;
+        unsafe {
+            std::arch::asm!("mov {value:e}, dword ptr [{address}]",
+                value = out(reg) zero, address = in(reg) two, options(nostack, readonly));
+        }
+        assert_eq!(zero, 0, "legacy failed landing must not become a deferred payload write");
+        assert_eq!(ALIAS_POOL_TOUCHED.load(Ordering::Relaxed), count_before + 1);
+        for at in [one, two] {
+            assert_eq!(host(at).State, MEM_COMMIT);
+            assert_eq!(host(at + K).State, MEM_RESERVE);
+            // SAFETY: the real alias fault committed this entire page.
+            assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, K) }, &[0u8; K]);
+        }
+        if let Some(audit) = &section.pool_commit {
+            assert_eq!(format!("{:?}", audit.observe_materialization(0, K)), "Observed");
+            assert_eq!(format!("{:?}", audit.observe_materialization(K, K)), "Unconfirmed");
+        }
+        // Actual non-safecopy write AV on a distinct physical page.
+        unsafe {
+            std::arch::asm!("mov dword ptr [{address}], {value:e}",
+                address = in(reg) one + K, value = in(reg) 0x1234_5678u32, options(nostack));
+        }
+        assert_eq!(ALIAS_POOL_TOUCHED.load(Ordering::Relaxed), count_before + 2);
+        assert_eq!(host(two + K).State, MEM_COMMIT);
+        // SAFETY: committed alias after the real title-style store.
+        assert_eq!(unsafe { (two as *const u32).add(K / 4).read() }, 0x1234_5678);
+
+        if let Some(audit) = &section.pool_commit {
+            // Real section-wide commit exclusion, not an absence decision.
+            // Both aliases remain reserved while the known explicit writer
+            // and the real CPU AV's writer stand before VirtualAlloc.
+            let reading = victory_gpu::title_memory_reading();
+            // SAFETY: fresh child, actual section/view lifetime held, no
+            // guest access or writer call on the thread owning this lease.
+            let lease = unsafe { audit.exclusive_commit_gate_fixture() };
+            std::thread::scope(|scope| {
+                let fault = scope.spawn(|| {
+                    let value: u32;
+                    // SAFETY: real CPU AV on an owned, initially reserved view.
+                    unsafe { std::arch::asm!("mov {value:e}, dword ptr [{address}]",
+                        value = out(reg) value, address = in(reg) one + 3 * K, options(nostack, readonly)) };
+                    value
+                });
+                let explicit = scope.spawn(|| commit_backing(two + 4 * K, K, Some((audit, 4 * K))));
+                let start = std::time::Instant::now();
+                while victory_gpu::PoolCommit::commit_gate_fixture_waiting() != 2
+                    && start.elapsed() < std::time::Duration::from_secs(2)
+                {
+                    std::thread::yield_now();
+                }
+                let blocked = victory_gpu::PoolCommit::commit_gate_fixture_waiting() == 2
+                    && !fault.is_finished() && !explicit.is_finished();
+                let reserved = [one + 3 * K, two + 3 * K, one + 4 * K, two + 4 * K]
+                    .into_iter().all(|at| host(at).State == MEM_RESERVE);
+                // Always release before assertions or joining the workers.
+                drop(lease);
+                drop(reading);
+                assert_eq!(fault.join().unwrap(), 0);
+                assert!(explicit.join().unwrap());
+                assert!(blocked && reserved, "actual enrolled OS commits escaped the exclusive section gate");
+            });
+            for at in [one + 3 * K, two + 3 * K, one + 4 * K, two + 4 * K] {
+                assert_eq!(host(at).State, MEM_COMMIT);
+                // SAFETY: both actual OS calls succeeded; aliases show zeros.
+                assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, K) }, &[0u8; K]);
+            }
+        }
+
+        // Actual mapping custody: the retiring thread cannot acquire the
+        // HLE mapping writer until the reader is released. Keep an audit pin
+        // across retirement as a separate adversarial receipt (never commit
+        // through the stale address); revocation is not a blocking lease.
+        let reading = victory_gpu::title_memory_reading();
+        let pending = victory_gpu::premark_pool_commit_fault(two + 2 * K);
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let retired = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                let _changing = victory_gpu::title_memory_remapping();
+                unmap(&mut physical(), two, PAGE);
+                done_tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(done_rx.try_recv().is_err());
+            assert_eq!(host(two).Type, MEM_MAPPED);
+            drop(reading);
+            retired.join().unwrap();
+            done_rx.recv().unwrap();
+        });
+        assert!(!victory_gpu::pool_commit_audit_active());
+        assert_eq!(host(two).State, MEM_RESERVE);
+        pending.finish(false);
+        assert_eq!(host(one + 2 * K).State, MEM_RESERVE);
+        if let Some(audit) = &section.pool_commit {
+            // Even a globally revoked audit may not bypass the fixture's
+            // exclusion: a real AV with unknown identity takes the global
+            // exclusive writer side before calling VirtualAlloc.
+            let reading = victory_gpu::title_memory_reading();
+            // SAFETY: same controlled child and actual surviving alias.
+            let lease = unsafe { audit.exclusive_commit_gate_fixture() };
+            std::thread::scope(|scope| {
+                let fault = scope.spawn(|| {
+                    let value: u32;
+                    // SAFETY: actual title-style access to the live alias.
+                    unsafe { std::arch::asm!("mov {value:e}, dword ptr [{address}]",
+                        value = out(reg) value, address = in(reg) one + 5 * K, options(nostack, readonly)) };
+                    value
+                });
+                let start = std::time::Instant::now();
+                while victory_gpu::PoolCommit::commit_gate_fixture_waiting() != 1
+                    && start.elapsed() < std::time::Duration::from_secs(2)
+                {
+                    std::thread::yield_now();
+                }
+                let blocked = victory_gpu::PoolCommit::commit_gate_fixture_waiting() == 1
+                    && !fault.is_finished() && host(one + 5 * K).State == MEM_RESERVE;
+                drop(lease);
+                drop(reading);
+                assert_eq!(fault.join().unwrap(), 0);
+                assert!(blocked, "revoked audit bypassed actual commit gate");
+            });
+            assert_eq!(host(one + 5 * K).State, MEM_COMMIT);
+        }
+        let fresh = make_section(1, true).unwrap();
+        if let (Some(old), Some(new)) = (&section.pool_commit, &fresh.pool_commit) {
+            assert_ne!(old.id(), new.id());
+        }
+        map_real(two, &fresh);
+        assert_eq!(host(two).State, MEM_RESERVE);
+        assert_eq!(host(one).State, MEM_COMMIT);
+        {
+            let _changing = victory_gpu::title_memory_remapping();
+            let mut p = physical();
+            unmap(&mut p, one, PAGE);
+            unmap(&mut p, two, PAGE);
+        }
+        // SAFETY: the fixture owns the two restored placeholders and the
+        // independent capacity reservation. Process exits after this test.
+        unsafe {
+            for at in [one, two, capacity] {
+                assert_ne!(VirtualFree(at as *mut c_void, 0, MEM_RELEASE), 0);
+            }
+        }
+        // A marker lets the parent detect a stale or mistyped exact filter.
+        println!("pool production handler child completed: {mode}");
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
@@ -4016,6 +4559,19 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn physical_map_overflow_is_rejected_before_reading_pages() {
+        let base = PAGE as *mut c_void;
+        let invalid_pages = std::ptr::dangling::<usize>();
+        assert_eq!(physical_mapping_size(PAGE, 0), Some(0));
+        assert_eq!(physical_mapping_size(PAGE, 2), Some(2 * PAGE));
+        assert_eq!(physical_mapping_size(PAGE, usize::MAX / PAGE + 1), None);
+        assert_eq!(physical_mapping_size(usize::MAX - PAGE + 1, 1), None);
+        assert!(XMemMapPhysicalPages(base, usize::MAX, invalid_pages).is_null());
+        assert!(XMemMapPhysicalPages((usize::MAX - PAGE + 1) as *mut c_void, 1, invalid_pages).is_null());
+        assert!(map_pages(base, usize::MAX, invalid_pages, false).is_null());
     }
 
     #[test]
@@ -4899,6 +5455,11 @@ mod tests {
     /// fork PR #571's test; its runs are whole pages).
     #[test]
     fn pages_say_where_they_are_mapped() {
+        let shown_at = |pages: &[usize], offset, len| {
+            let control = shown_at_impl(pages, offset, len, false);
+            assert_eq!(shown_at_impl(pages, offset, len, true), control);
+            control
+        };
         let pages = allocate(3);
         let reserve = |n: usize| {
             let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
@@ -4941,6 +5502,16 @@ mod tests {
         }
         assert!(shown_at(&pages, 0, 3 * PAGE).is_empty());
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn joining_shown_pieces_preserves_overlaps_and_duplicate_aliases() {
+        let mut pieces = vec![(0, 4), (0, 4), (2, 6), (8, 4), (12, 2), (20, 1)];
+        join_shown_pieces(&mut pieces);
+        assert_eq!(pieces, vec![(0, 4), (0, 4), (2, 12), (20, 1)]);
+        let mut empty = Vec::new();
+        join_shown_pieces(&mut empty);
+        assert!(empty.is_empty());
     }
 
     #[test]

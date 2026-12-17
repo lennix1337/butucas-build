@@ -2,6 +2,8 @@
 
 Measurements from 23-27 November 2026 are in [archived findings](findings-2026-11-23-27.md).
 
+See the [12 December upstream review](upstream-review-2026-12-12.md) and [v11 native-frame trials](findings-v11-2026-12-12.md). The integral gate remains unmet.
+
 ## What holds the card's memory, and the line held lower (RTX 4070 SUPER, 2026-11-27)
 
 From the diagnostics runs memmap2 (9.4 GB in use of 10.9 GB budget) and memon8, and the RT release run `rt-rel`:
@@ -1690,7 +1692,7 @@ Question: the submit chain is some 17.8 ms of one thread a frame (ring1-1203-120
 - *Overlapping groups on a second lane.* Already modelled (3/12): 17.8 to 15.5 ms with 2 workers if groups on another queue are admitted (4.6 of 9.8), not built; every prerequisite is in findings 3/12 (virtual declares, flight-aware plan, send-ordered flight, dispatcher).
 - *Total.* No single idea takes the chain to 8 ms. The sum of what is measured and buildable: the carried asking 1.1 to 1.4, the fills at the close up to 1.7, a second lane 2.3. About 5 ms of 17.8, and then the lane is near 13 ms. The list threads' CPU (the other half of the goal) is not touched by anything here: the driver frames of the list threads are cold memory (cpu1-1203, retest of six switches), not call counts.
 
-**Built: `VICTORY_ASK_LINE=1`** (off, `toggled_off!`, live with `VICTORY_AB=2,VICTORY_ASK_LINE`; `VICTORY_ASK_LINE_LISTS` 32, `VICTORY_ASK_LINE_MS` 8; code in `host/ask_line.rs`, `watch.rs::carry_ask / carry_use / carry_end / carry_told`, `queue/behind.rs::with_line_lists`). A submission whose lists the standing asking does not hold ends it and asks the kernel anew, about its own ranges and the ranges of up to 32 translated lists behind it in the line (looked at under the line's lock before the kernel is asked, so each was submitted before the asking begins), and that asking stands as a `Standing` of the journal under a number of its own. The next submission, if every one of its lists (by the address of its summary, which the carry keeps alive) is in that set, sets the journal's one asking from the standing one and asks nothing. It ends at a list not held, at 8 ms, after a step of ours that may write title memory, at a settle for stale bytes, and when title memory is mapped or unmapped. What a told landing, a file read's notice or a completed read writes while it stands is noted in the journal above the carried number (`carry_told`), as `wrote` does for our copies.
+**Built: `VICTORY_ASK_LINE=1`** (off, `toggled_off!`, live with `VICTORY_AB=2,VICTORY_ASK_LINE`; `VICTORY_ASK_LINE_LISTS` 32, `VICTORY_ASK_LINE_MS` 8; code in `host/ask_line.rs`, `watch/standing.rs::carry_ask / carry_use / carry_end / carry_told`, `queue/behind.rs::with_line_lists`). A submission whose lists the standing asking does not hold ends it and asks the kernel anew, about its own ranges and the ranges of up to 32 translated lists behind it in the line (looked at under the line's lock before the kernel is asked, so each was submitted before the asking begins), and that asking stands as a `Standing` of the journal under a number of its own. The next submission, if every one of its lists (by the address of its summary, which the carry keeps alive) is in that set, sets the journal's one asking from the standing one and asks nothing. It ends at a list not held, at 8 ms, after a step of ours that may write title memory, at a settle for stale bytes, and when title memory is mapped or unmapped. What a told landing, a file read's notice or a completed read writes while it stands is noted in the journal above the carried number (`carry_told`), as `wrote` does for our copies.
 - *Why the picture holds (rules).* Rule 1: a covered list was submitted before the asking, so every write it needs is behind the asking or still in the title's memory when its refresh reads (the refresh reads after the asking); a list put in the line later is not covered and asks. A write after the asking to a page of a covered range is for other data of the page; no bit is reset by anything after the one asking, so the next asking finds it. Rule 2: nothing changes when the title is told a list has run. Rule 3: a copy taken on the answers is stamped with the asking's number, which is older than the bytes (never newer), so a page noted after the asking is taken again: a byte the title wrote late moves twice, the others once. Test: `watch::tests::a_carried_asking_leaves_no_write_unnoticed` (a write before, a told landing after, a write of the title after; the second submission asks the kernel nothing and the late write is found above the carried number by the next asking). The other 63 watch tests pass.
 - *What would show it wrong.* Meshes, hair or plants gone for a frame (absent.py count above the base's), constants that flicker; in the log, `E-GPU-*` copy-back warnings rising, the `REFRESH_CHECK` violations line (`VICTORY_REFRESH_CHECK=1` on a diagnostics build) above 0.
 - *Not known.* How many submissions the line covers live (the new line says); whether other threads' askings inside the standing ranges, answered from the journal for up to 8 ms, change anything (they are hints that the submission verifies; the list threads' early refreshes and the textures' looks). Gain: not measured in the game.
@@ -3669,3 +3671,33 @@ See [LARP memory activation and native frame validation](larp-memory-activation-
 
 See [audio deadlines and native frame tail](larp-audio-tail-2026-12-07.md)
 for the subsequent audio, RAM admission and streaming ports.
+
+See [long-session private commitment audit](memory-audit-2026-12-08.md)
+for the 40.1 GiB incident, two instrumented captures, exact retirement and
+cache-lifetime experiments, and the unmet 16 GiB PrivateUsage target.
+
+The [recording, descriptor and streaming review](larp-hotpaths-2026-12-07.md),
+[additional cache and translation hotpaths](larp-more-hotpaths-2026-12-07.md)
+and [water and reflection candidates](larp-water-2026-12-07.md) were integrated
+with the memory audit. The complete serial workspace run reported 2,196
+passing results (including the isolated child result), zero failures and 71
+ignored; strict workspace Clippy, asset policy (634 files), 20 capture-runner
+tests and diff checks passed. Experimental water restoration and memory
+policies remain opt-in; no new gameplay or frame-time result was obtained.
+The existing-profile PGO player built successfully; LLVM discarded stale
+control-flow counters. All 16 selected lighting shaders validated as DXIL
+in the new executable. The standalone pipeline creation check refused all
+16 with an invalid-parameter error, reproduced with the previous installed
+executable under the same test environment. This check does not establish
+live pipeline or visual parity.
+
+The next activation and open-PR review is recorded in
+[the 8 December activation review](larp-activation-2026-12-08.md).
+
+## Cumulative native-frame architecture trial (9–10 December 2026)
+
+See [current cumulative native-frame findings](findings-native-cumulative-2026-12-10.md): seven player defaults now on for cumulative trials, B p99 46.1 ms versus A 58.9 ms, incomplete B2 and no full-fidelity or 60 FPS p99 claim. The detailed implementation record is in [architecture overhaul](architecture-overhaul-2026-12-09.md).
+
+## The three floors in Series X (10/12 evening): the title makes 60, the CPU chain 21.8 ms, the card 23 ms
+
+In [findings-floors-2026-12-10.md](findings-floors-2026-12-10.md).

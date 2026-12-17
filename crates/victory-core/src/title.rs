@@ -78,6 +78,16 @@ pub fn list(key: &str) -> Vec<&'static str> {
     }
 }
 
+/// A list whose entries must all be strings. Admission of an otherwise
+/// excluded program must not silently ignore a malformed fact.
+pub fn strict_list(key: &str) -> Option<Vec<&'static str>> {
+    match table().get(key)? {
+        toml::Value::Array(all) => all.iter().map(toml::Value::as_str).collect(),
+        toml::Value::String(one) => Some(vec![one]),
+        _ => None,
+    }
+}
+
 /// A string.
 pub fn text(key: &str) -> Option<&'static str> {
     table().get(key)?.as_str()

@@ -753,7 +753,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
-    let detail = if code == EXCEPTION_ACCESS_VIOLATION {
+    let detail = if code == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 {
         let kind = match p[0] {
             0 => "read",
             1 => "write",
@@ -808,6 +808,34 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    if to_file && code == EXCEPTION_ACCESS_VIOLATION {
+        // The fault may be an instruction fetch; don't assume RIP is readable.
+        let at = context.Rip as usize;
+        let mut bytes = [0u8; 15];
+        let n = bytes.len().min(0x1000 - (at & 0xfff));
+        if crash_bytes(at, &mut bytes[..n], false) {
+            let hex: Vec<_> = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
+            line(format!("  code {}", hex.join(" ")));
+        }
+        let registers = [
+            ("rax", context.Rax), ("rbx", context.Rbx), ("rcx", context.Rcx),
+            ("rdx", context.Rdx), ("rsi", context.Rsi), ("rdi", context.Rdi),
+            ("r8", context.R8), ("r9", context.R9), ("r10", context.R10),
+            ("r11", context.R11), ("r12", context.R12), ("r13", context.R13),
+            ("r14", context.R14), ("r15", context.R15),
+        ];
+        let mut shown = Vec::<usize>::new();
+        for (name, address) in registers {
+            let address = address as usize;
+            if shown.iter().any(|&other| address.abs_diff(other) < 32) {
+                continue;
+            }
+            if let Some(words) = register_words(address) {
+                shown.push(address);
+                line(format!("  {name} -> {words}"));
+            }
+        }
     }
     if to_file {
         let said = title_output();
@@ -918,7 +946,7 @@ fn module_of(address: usize) -> Option<String> {
     let mut path = [0u16; 260];
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let path = String::from_utf16_lossy(&path[..(len as usize).min(path.len())]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
     Some(format!("{name}+{:#x}", address - module as usize))
 }
@@ -965,12 +993,76 @@ fn memory_at(address: usize) -> String {
     }
 }
 
+/// Reads a small diagnostic range without dereferencing an arbitrary register.
+/// Reject guard pages and, for register data, image pages. The kernel copy
+/// can still fail if another thread changes the mapping after VirtualQuery.
+fn crash_bytes(address: usize, out: &mut [u8], data_only: bool) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY,
+        PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let Some(end) = address.checked_add(out.len()) else { return false };
+    if address < 0x10000 || out.is_empty() {
+        return false;
+    }
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: queries address-space metadata into our own structure.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0
+        || (data_only && (info.Type == MEM_IMAGE || !matches!(info.Protect & 0xff,
+            PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY)))
+        || !matches!(info.Protect & 0xff, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+        || (info.BaseAddress as usize).checked_add(info.RegionSize).is_none_or(|limit| end > limit)
+    {
+        return false;
+    }
+    let mut copied = 0;
+    // SAFETY: the destination is our own writable slice; the kernel checks
+    // the source rather than executing a load through an untrusted pointer.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), address as *const _, out.as_mut_ptr().cast(), out.len(), &mut copied)
+    };
+    ok != 0 && copied == out.len()
+}
+
+/// Sixteen words surrounding an aligned register value, starting four
+/// words before it. No image contents or inaccessible ranges are printed.
+fn register_words(address: usize) -> Option<String> {
+    let start = (address & !7).checked_sub(32)?;
+    let mut bytes = [0u8; 128];
+    if !crash_bytes(start, &mut bytes, true) {
+        return None;
+    }
+    let words: Vec<_> = bytes.chunks_exact(8)
+        .map(|word| format!("{:x}", u64::from_le_bytes(word.try_into().unwrap())))
+        .collect();
+    Some(format!("{start:#x}: {}", words.join(" ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
+
+    #[test]
+    fn crash_register_reads_are_bounded_and_reject_bad_addresses() {
+        let words: Vec<u64> = (0..32).map(|n| 0xa000 + n).collect();
+        let at = words.as_ptr() as usize + 64;
+        let expected: Vec<_> = words[4..20].iter().map(|word| format!("{word:x}")).collect();
+        assert_eq!(register_words(at + 3), Some(format!("{:#x}: {}", at - 32, expected.join(" "))));
+        for bad in [0, 1, usize::MAX, usize::MAX - 7] {
+            assert!(register_words(bad).is_none());
+        }
+        let mut bytes = [0u8; 8];
+        assert!(!crash_bytes(register_words as fn(usize) -> Option<String> as usize, &mut bytes, true));
+    }
 
     /// What [`capture_frames`] saw: our [`unwind`], then the system's walk.
     type Captured = (Vec<u64>, Vec<usize>);

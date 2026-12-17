@@ -170,6 +170,9 @@ pub(crate) struct Replay {
     /// as --flow-slots says).
     #[arg(long)]
     hazards: bool,
+    /// Inspect adjacent direct dispatches and binding/hazard refusals; no GPU.
+    #[arg(long)]
+    dispatch_census: bool,
     /// With --flow: heap slots shown from each place named.
     #[arg(long, default_value_t = 40)]
     flow_slots: u32,
@@ -224,14 +227,23 @@ pub(crate) struct Replay {
     #[arg(long)]
     shaders: Option<PathBuf>,
     /// With --compare: the folder the second run's shaders are from.
-    #[arg(long)]
+    #[arg(long, requires = "compare")]
     shaders_b: Option<PathBuf>,
+    /// Require these exact shader hashes to be substituted successfully in
+    /// every pipeline that names them, in each supplied shader folder.
+    #[arg(long = "require-shader", requires = "shaders")]
+    require_shader: Vec<String>,
     /// Only translate the capture's shaders, into this folder (for --shaders),
-    /// with the translator's settings of this run. Set VICTORY_HOST_MAX_WAVE=32
-    /// and VICTORY_HOST_RDNA=0 for NVIDIA. Containers are looked up in
+    /// with the translator's settings of this run. Set VICTORY_HOST_NVIDIA=1
+    /// for NVIDIA (defaults to wave32 and no RDNA). USER_ZERO changes the
+    /// binding ABI and cannot be substituted into recorded root signatures.
+    /// Containers are looked up in
     /// `containers` beside the capture, and first collected there from the title's files.
     #[arg(long)]
     retranslate: Option<PathBuf>,
+    /// With --retranslate: only these exact capture title hashes (repeatable).
+    #[arg(long = "retranslate-target", requires = "retranslate")]
+    retranslate_target: Vec<String>,
     /// With --retranslate: the view heap's null slot, and where raw twins of
     /// views start, as the capture's shaders have them (0: none).
     #[arg(long, default_value_t = 0)]
@@ -268,6 +280,8 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn run(r: Replay) -> Result<()> {
+    anyhow::ensure!(r.require_shader.is_empty() || (r.dump.is_none() && r.listing.is_none() && !r.hazards && !r.dispatch_census && r.flow.is_none() && r.retranslate.is_none()),
+        "--require-shader applies to an actual replay, not capture inspection or retranslation");
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
             println!("{line}");
@@ -278,6 +292,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
         return play::listing(&r.folder, lists, &mut |line| println!("{line}"));
     }
+    if r.dispatch_census {
+        return play::dispatch_census::run(&r.folder, &mut |line| println!("{line}"));
+    }
     if r.hazards {
         return play::look::hazards(&r.folder, r.flow_slots, &mut |line| println!("{line}"));
     }
@@ -286,7 +303,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
     }
     if let Some(into) = &r.retranslate {
-        return retranslate(&r.folder, into, r.view_limit, r.raw_views, r.index_tables);
+        return retranslate(&r.folder, into, r.view_limit, r.raw_views, r.index_tables, &r.retranslate_target);
     }
     let until = match &r.until {
         Some(text) => Some(
@@ -342,6 +359,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         skip_shaders: r.skip_shader,
         shaders: r.shaders,
         shaders_b: r.shaders_b,
+        require_shaders: r.require_shader,
         compare: r.compare,
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
@@ -483,9 +501,23 @@ pub(crate) fn run(r: Replay) -> Result<()> {
 }
 
 /// Translates the capture's shaders into `into`.
-fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32, index_tables: u32) -> Result<()> {
+fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32, index_tables: u32, targets: &[String]) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let wanted = play::title_shaders(folder)?;
+    // --shaders replaces DXIL alone; the recorded signatures and root
+    // constants are not translated anew. A new host word can move the
+    // other host words even when it fits in the original rounded size.
+    anyhow::ensure!(
+        !std::env::var_os("VICTORY_USER_ZERO").is_some_and(|v| v == "1"),
+        "VICTORY_USER_ZERO changes user-data bindings; use a fresh runtime capture with the workaround enabled, not --retranslate"
+    );
+    let mut wanted = play::title_shaders(folder)?;
+    if !targets.is_empty() {
+        let targets = play::exact_shader_hashes(targets)?;
+        for hash in &targets {
+            anyhow::ensure!(wanted.iter().any(|(_, h)| h == hash), "requested title shader {hash} is not in the capture");
+        }
+        wanted.retain(|(_, hash)| targets.contains(hash));
+    }
     let kept = play::find(folder)?.with_file_name("containers");
     std::fs::create_dir_all(&kept)?;
     std::fs::create_dir_all(into)?;
@@ -514,6 +546,7 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
+    anyhow::ensure!(targets.is_empty() || missing.is_empty(), "requested shader containers not found: {missing:?}");
     crate::translate::configure_host(64, true);
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
@@ -562,7 +595,9 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         std::fs::write(by, o.join("\n") + "\n")?;
         std::fs::write(path, lines.join("\n") + "\n")?;
     }
-    println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
+    let done = done.into_inner();
+    println!("{} of {} shaders translated, {:.1} s", done, all.len(), started.elapsed().as_secs_f64());
+    anyhow::ensure!(targets.is_empty() || done == all.len(), "not every requested shader was translated and written");
     Ok(())
 }
 

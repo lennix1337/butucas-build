@@ -2057,6 +2057,25 @@ fn a_frame_is_recorded_and_replayed() {
     assert_eq!(both.len(), 2);
     assert!(both.iter().all(|(_, r)| r.picture.unwrap().1));
     assert!(folder.join("replay.png").exists() && folder.join("replay-unchanged.png").exists());
+    // The two arms of a deliberately different synthetic frame must keep
+    // their own final readback. Previously finish(A) observed B's image.
+    let different = Options {
+        compare: true,
+        skip_shaders: vec!["a drawing".into()],
+        loops: 2,
+        image: Some(dir.path().join("different.png")),
+        ..Default::default()
+    };
+    let both = play::replay(dir.path(), &different).unwrap();
+    assert_eq!(both.len(), 2);
+    assert!(both[0].1.picture.unwrap().1);
+    assert!(!both[1].1.picture.unwrap().1);
+    assert_eq!(both[0].1.exact_pictures, 2);
+    assert_eq!(both[1].1.exact_pictures, 0);
+    assert_ne!(
+        std::fs::read(dir.path().join("different-unchanged.png")).unwrap(),
+        std::fs::read(dir.path().join("different.png")).unwrap(),
+    );
     if debug {
         let q = device.cast::<ID3D12InfoQueue>().unwrap();
         // SAFETY: plain queries; messages read into buffers of their size.

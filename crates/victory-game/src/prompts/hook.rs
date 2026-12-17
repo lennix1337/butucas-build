@@ -225,7 +225,8 @@ impl<'a> InMemory<'a> {
         let mut fields = fields.split(',');
         let address = usize::from_str_radix(fields.next()?, 16).ok()?;
         let len: usize = fields.next()?.parse().ok()?;
-        (address != 0 && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
+        (address != 0 && address.checked_add(len).is_some()
+            && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
             address,
             len,
             tag,
@@ -528,6 +529,8 @@ mod tests {
             assert_eq!(InMemory::parse(text), None, "{text}");
         }
         let too_large = format!("memory:$00000000DEADBEEF,{},0:tag", LARGEST_MOVIE_BYTES + 1);
+        let wrapping = format!("memory:${:X},8,0:tag", usize::MAX - 3);
+        assert_eq!(InMemory::parse(&wrapping), None);
         assert_eq!(InMemory::parse(&too_large), None);
         assert!(InMemory::parse("memory:$00000000DEADBEEF,8,0:tag").is_some());
     }

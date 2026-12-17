@@ -707,6 +707,8 @@ impl Case {
                     Some(merge::Held {
                         signature: rig.signature.clone(),
                         buffer: input.clone(),
+                        straight_backing: true,
+                        workload_owner: None, workload_stride: 0,
                         stats: queried.then(|| rig.identity()),
                     }),
                 ));

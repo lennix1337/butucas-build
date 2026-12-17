@@ -55,9 +55,13 @@ fn relay_predictions_leave_before_publication_and_label_reuse() {
         let wait = ValueWait::test_equal(at as u64, 1, wide);
         let later_wait = ValueWait::test_equal(after as u64, 1, wide);
         let queued_wait = ValueWait::test_equal(in_line as u64, 1, wide);
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), crate::object::S_OK);
+        let owned = crate::fence::OwnedFence::retain(fence);
+        assert_eq!(crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(fence, 0x10)(fence), 1);
         let pending = Mutex::new(Line {
             in_hand: VecDeque::from([(at, Written::Value(1), bytes), (after, Written::Value(1), bytes)]),
-            line: vec![Late::Signal(0x1000, 7), Late::Write(in_line, Written::Value(1), bytes)],
+            line: vec![Late::Signal(owned, 7), Late::Write(in_line, Written::Value(1), bytes)],
             settling: true,
             landing_n: 2,
             ..Line::default()
@@ -72,7 +76,7 @@ fn relay_predictions_leave_before_publication_and_label_reuse() {
                 assert_eq!(late_met_in(&line, &wait), Some(false), "retirement precedes the physical write");
                 assert_eq!(late_met_in(&line, &later_wait), Some(true));
                 assert_eq!(late_met_in(&line, &queued_wait), Some(true));
-                assert!(matches!(line.line.first(), Some(Late::Signal(0x1000, 7))));
+                assert!(matches!(line.line.first(), Some(Late::Signal(f, 7)) if f.addr() == fence as usize));
                 assert!(line.settling, "the rest of the landing is still in progress");
                 assert_eq!(line.landing_n, 2);
             }
@@ -136,10 +140,39 @@ fn a_piece_flagged_under_one_range_is_fetched_under_all() {
     // Copy a: piece 3 under two ranges, flagged under the first only;
     // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
     let flags = [(a, 3, true), (a, 4, false), (a, 3, false), (b, 3, false), (b, 9, true)];
-    let fetch = flagged_pieces(&flags);
+    let fetch = flagged_pieces(flags);
+    assert_eq!(fetch, flagged_pieces(flags.iter().copied()));
     assert!(fetch.contains(&(a, 3)));
     assert!(!fetch.contains(&(a, 4)));
     assert!(!fetch.contains(&(b, 3)));
     assert!(fetch.contains(&(b, 9)));
     assert_eq!(fetch.len(), 2);
+}
+
+#[test]
+fn positive_range_walk_matches_every_original_membership_test() {
+    use super::flagged_in_range;
+    let flags = [
+        (1, 0, true), (1, 3, false), (1, 3, true), (1, 3, true),
+        (1, 5, true), (1, 9, false), (1, u32::MAX, true),
+        (2, 0, true), (2, 3, false), (2, 5, true), (4, 7, true),
+    ];
+    let keys = flagged_pieces(flags);
+    for copy in 0..=5 {
+        for first in (0..=10).chain([u32::MAX - 2, u32::MAX - 1, u32::MAX]) {
+            for count in 0..=12 {
+                if u64::from(first) + u64::from(count) > u64::from(u32::MAX) + 1 { continue; }
+                let old: Vec<_> = (0..count)
+                    .filter(|&p| keys.binary_search(&(copy, first + p)).is_ok()).collect();
+                let new: Vec<_> = flagged_in_range(&keys, copy, first, count).collect();
+                assert_eq!(new, old);
+            }
+        }
+    }
+    // The same positive piece is yielded in each overlapping range, so
+    // their distinct clipped byte intervals still reach the caller.
+    assert_eq!(flagged_in_range(&keys, 1, 2, 2).collect::<Vec<_>>(), [1]);
+    assert_eq!(flagged_in_range(&keys, 1, 3, 1).collect::<Vec<_>>(), [0]);
+    assert_eq!(flagged_in_range(&keys, 1, u32::MAX, 1).collect::<Vec<_>>(), [0]);
+    assert_eq!(flagged_in_range(&[], 1, 0, u32::MAX).count(), 0);
 }

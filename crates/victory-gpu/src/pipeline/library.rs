@@ -21,7 +21,8 @@
 //! 87 to 96 of 110 looks at each worker found it waiting for that lock
 //! (run 49), and an earlier run's 2,300 pipelines, all in the library, were
 //! still being loaded 46 s into the opening cutscene.
-//! `VICTORY_LIBRARY_LOCK=1`: one call at a time, as before.
+//! `VICTORY_LIBRARY_LOCK=1`: one call at a time, as before (diagnostic;
+//! unlike the default it can block a pipeline worker during serialization).
 //!
 //! The library's file is mapped, not read into memory ([`Blob`]): the host
 //! keeps pointing into the bytes it was made from for as long as it lives,
@@ -33,8 +34,8 @@
 //!
 //! There are several files ([`Segment`]): `host-pipelines.bin` and
 //! `host-pipelines-<n>.bin`. A load looks in each; a run stores into one that
-//! is its own, and only that one is written by a save. A file is never
-//! written again once it is [`SEGMENT`] bytes. One file for all was written
+//! is its own. A file is never written again once its sealed snapshot
+//! has been persisted; a failed write is retried first. One file for all was written
 //! whole at each save (at most every 20 s, if one pipeline was added): 3.4 GB
 //! at 1 GB/s from a worker thread, with every other worker's store waiting,
 //! onto the disk the title streams from, whose reads then took up to 1.8 s
@@ -57,7 +58,41 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
 
+mod persistence;
+pub(super) mod critical_waits;
+#[cfg(test)]
+pub(super) mod memory_probe;
+
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+// One writer per cache directory across game and preload processes. The
+// handle, not the existence of the file, is the lease; Windows releases it
+// on exit/crash. Never unlink it (another process might have opened it).
+static WRITER: OnceLock<Option<std::fs::File>> = OnceLock::new();
+
+fn take_writer(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::create_dir_all(dir)?;
+    std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).share_mode(0).open(dir.join(".host-pipeline-writer.lock"))
+}
+
+pub(super) fn writer_held() -> bool {
+    let Some(dir) = DIR.get() else { return false };
+    WRITER.get_or_init(|| match take_writer(dir) {
+        Ok(file) => Some(file),
+        Err(e) => {
+            tracing::info!(error = %e, "pipeline cache writer unavailable; using immutable segments only");
+            None
+        }
+    }).is_some()
+}
+
+/// Preload reserves the directory before inspecting or publishing readiness.
+/// Runtime can still load and compile PSOs when it cannot obtain the lease.
+pub(super) fn reserve_writer(dir: PathBuf) -> bool {
+    use_pipeline_cache(dir.clone());
+    DIR.get() == Some(&dir) && writer_held()
+}
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
@@ -86,7 +121,10 @@ const BYPASS_CALL: usize = 2;
 /// Counts one call of `kind` that took `since` until now.
 fn timed(kind: usize, since: std::time::Instant) {
     let us = since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-    let [count, sum, longest] = &CALL_TIMES[kind];
+    add_timing(&CALL_TIMES[kind], us);
+}
+
+fn add_timing([count, sum, longest]: &[AtomicU64; 3], us: u64) {
     count.fetch_add(1, Ordering::Relaxed);
     sum.fetch_add(us, Ordering::Relaxed);
     longest.fetch_max(us, Ordering::Relaxed);
@@ -94,7 +132,10 @@ fn timed(kind: usize, since: std::time::Instant) {
 
 /// The calls of `kind` as "count/sum ms/longest ms".
 fn call_times(kind: usize) -> String {
-    let [count, sum, longest] = &CALL_TIMES[kind];
+    format_timings(&CALL_TIMES[kind])
+}
+
+fn format_timings([count, sum, longest]: &[AtomicU64; 3]) -> String {
     format!(
         "{}/{:.0}/{:.0}",
         count.load(Ordering::Relaxed),
@@ -168,6 +209,18 @@ impl Mapped {
         Mapped::open_holding(path, holds())
     }
 
+    /// Deny writes for the entire mapping lifetime. A replacement by rename
+    /// is permitted, but cannot change the file this view refers to.
+    pub(super) fn open_immutable(path: &std::path::Path) -> Option<Mapped> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_DELETE: u32 = 1 | 4;
+        let file = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ_DELETE).open(path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        let mut mapped = Mapped::map(&file, len)?;
+        mapped._file = Some(file);
+        Some(mapped)
+    }
+
     /// As [`Mapped::open`]; `hold` says whether the file stays open with
     /// the mapping.
     fn open_holding(path: &std::path::Path, hold: bool) -> Option<Mapped> {
@@ -209,12 +262,23 @@ enum Blob {
 
 impl Blob {
     /// The library file at `path`, mapped unless it is to be written (`written`).
+    /// With writable mapping the old file is pinned and denies in-place
+    /// writes; persistence only replaces its name by renaming a new file.
     fn of(path: &std::path::Path, written: bool) -> Blob {
-        if mapped()
-            && !written
-            && let Some(file) = Mapped::open(path)
-        {
-            return Blob::Mapped(file);
+        let writable_map = holds() && crate::toggled_off!("VICTORY_LIBRARY_MAP_WRITABLE");
+        Self::of_with_policy(path, written, mapped(), writable_map)
+    }
+
+    fn of_with_policy(path: &std::path::Path, written: bool, map: bool, writable_map: bool) -> Blob {
+        if map {
+            let file = if written {
+                if writable_map { Mapped::open_immutable(path) } else { None }
+            } else {
+                Mapped::open(path)
+            };
+            if let Some(file) = file {
+                return Blob::Mapped(file);
+            }
         }
         match std::fs::read(path) {
             Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
@@ -231,13 +295,17 @@ impl Blob {
     }
 }
 
-/// The largest mapped library file's view (address, bytes; 0: not mapped), when a
-/// pipeline was last loaded from the library (`crate::host::now_ms`), and
-/// whether the view's pages were let go since ([`trim`]).
+/// The largest mapped library file's view (address, bytes; 0: not mapped), for
+/// the device removal report; the trim walks all mapped segments instead.
 static VIEW: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 static LOADED_AT: AtomicU64 = AtomicU64::new(0);
 static TRIMMED: AtomicBool = AtomicBool::new(false);
-/// The bytes of the view let go so far, for the memory line.
+/// At most one trim worker, even if a new load rearms the trim meanwhile.
+static TRIMMING: AtomicBool = AtomicBool::new(false);
+/// Loads share this gate; trimming takes it alone for just one piece, never
+/// waiting for a load to finish. The gate does not serialise the loaders.
+static TRIM_LOAD: RwLock<()> = RwLock::new(());
+/// Bytes of mapped views offered for trimming, not measured resident bytes.
 pub(crate) static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// When the view's pages were last let go (`crate::host::now_ms`): for [`removal_note`].
 static TRIMMED_AT: AtomicU64 = AtomicU64::new(0);
@@ -252,11 +320,14 @@ thread_local! {
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SAMPLER_INVENTORY: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
 }
 
 /// The pipelines this thread makes while the guard lives have static
 /// samplers (`samplers`): they are made, never loaded from or stored in the
-/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`. With
+/// library, unless all samplers were primed from the external startup
+/// inventory, or the legacy `VICTORY_LIBRARY_STATIC_SAMPLERS=1` override
+/// is used with priming disabled. With
 /// `VICTORY_PIPELINE_SAMPLER_TABLE=1` (`host::sampler_table`) a stage's
 /// samplers are a table in the sampler heap and only the stages that cannot
 /// have one (no room, an integer border colour) come here.
@@ -279,18 +350,21 @@ thread_local! {
 /// shortcut: they are compiled every run (the driver's own cache on disk
 /// makes that quick); a fixed order of static samplers made before any
 /// pipeline would let the library keep them again.
-pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
-    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+pub(crate) fn with_static_samplers(samplers: bool, priming: bool, inventory: Option<[u8; 32]>) -> StaticSamplers {
+    let tag = inventory.filter(|_| samplers && priming);
+    let bypass = samplers && if priming { tag.is_none() } else { !static_samplers_kept() };
+    StaticSamplers(STATIC_SAMPLERS.replace(bypass), SAMPLER_INVENTORY.replace(tag))
 }
 
 /// While it lives, the pipelines this thread makes skip the library if they
 /// have static samplers ([`with_static_samplers`]); the setting before it
 /// comes back when it is dropped.
-pub(crate) struct StaticSamplers(bool);
+pub(crate) struct StaticSamplers(bool, Option<[u8; 32]>);
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
         STATIC_SAMPLERS.set(self.0);
+        SAMPLER_INVENTORY.set(self.1);
     }
 }
 
@@ -407,10 +481,15 @@ pub(crate) fn removal_note() -> String {
 /// Called once a second by the sweep; does its work on a thread of its own
 /// (hundreds of thousands of pages), once after each burst of loads.
 /// `VICTORY_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
+/// `VICTORY_LIBRARY_TRIM_ALL=1`: also offer the smaller mapped segments.
+/// This is a working-set experiment, not a private-commit reduction.
 pub(crate) fn trim() {
+    super::host::pso_cache::report();
     static ON: OnceLock<bool> = OnceLock::new();
-    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
-    if at == 0
+    // Do not initialise the library (or wait for its opening) on the sweep.
+    let Some(Some(library)) = LIBRARY.get() else { return };
+    if !holds()
+        || TRIMMING.load(Ordering::Acquire)
         || TRIMMED.load(Ordering::Relaxed)
         || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0"))
     {
@@ -421,29 +500,66 @@ pub(crate) fn trim() {
         return;
     }
     let quiet_ms = crate::host::ram_idle_ms(free);
+    let Ok(gate) = TRIM_LOAD.try_write() else { return };
     if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
-        || TRIMMED.swap(true, Ordering::Relaxed)
+        || TRIMMED.load(Ordering::Relaxed)
+        || TRIMMING.swap(true, Ordering::AcqRel)
     {
         return;
     }
+    TRIMMED.store(true, Ordering::Relaxed);
+    drop(gate);
+    static ALL: OnceLock<bool> = OnceLock::new();
+    let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM_ALL").is_some_and(|v| v == "1"));
+    let largest = VIEW[0].load(Ordering::Relaxed);
     let work = move || {
         // (In pieces: the working set's lock, which every page fault of the process wants, is held
         // throughout a call.)
         const PIECE: usize = 1 << 20;
-        for from in (0..len).step_by(PIECE) {
-            // SAFETY: the view lives as long as the library, which is never
-            // dropped. Unlocking pages that are not locked fails, as expected,
-            // and takes them out of the working set: the documented way to let
-            // pages of a mapped file go.
-            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock((at + from) as *const _, PIECE.min(len - from)) };
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        let mut bytes = 0u64;
+        let mut complete = true;
+        'segments: for segment in library.segments().iter().copied() {
+            let Blob::Mapped(file) = &segment._blob else { continue };
+            // A file whose handle was closed must not be trimmed: its evicted
+            // pages can turn into zeros if the file has since been replaced.
+            if file._file.is_none() || (!all && file.at.Value as usize != largest) {
+                continue;
+            }
+            for from in (0..file.len).step_by(PIECE) {
+                let Ok(gate) = TRIM_LOAD.try_write() else {
+                    complete = false;
+                    break 'segments;
+                };
+                // A load that came through since this trim began rearmed it.
+                if !TRIMMED.load(Ordering::Relaxed) {
+                    complete = false;
+                    break 'segments;
+                }
+                let len = PIECE.min(file.len - from);
+                // SAFETY: the view and its open file live as long as the
+                // library, which is never dropped. Unlocking pages that are
+                // not locked takes them out of the working set.
+                unsafe {
+                    windows_sys::Win32::System::Memory::VirtualUnlock(file.at.Value.cast::<u8>().add(from).cast(), len)
+                };
+                bytes += len as u64;
+                drop(gate);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
-        TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-        TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-        crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
+        if bytes != 0 {
+            TRIMMED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+            crate::host::trail(|| format!("pipeline library: offered {bytes} mapped bytes for trimming (complete: {complete})"));
+        }
+        if !complete {
+            TRIMMED.store(false, Ordering::Relaxed);
+        }
+        TRIMMING.store(false, Ordering::Release);
     };
     if std::thread::Builder::new().name("victory-library-trim".into()).spawn(work).is_err() {
         TRIMMED.store(false, Ordering::Relaxed);
+        TRIMMING.store(false, Ordering::Release);
     }
 }
 
@@ -467,7 +583,7 @@ const SEGMENT: usize = 128 << 20;
 struct Library {
     device: ID3D12Device1,
     /// One a file, oldest first; stores go into the last. None is ever dropped.
-    segments: RwLock<Vec<&'static Segment>>,
+    segments: RwLock<std::sync::Arc<Vec<&'static Segment>>>,
     /// The number of the last one's file.
     number: AtomicU64,
     /// Pipelines stored since the last save.
@@ -475,11 +591,24 @@ struct Library {
     /// Stores share it and a save takes it alone: the size the library
     /// asks for must still be its size when it is written out.
     saving: RwLock<()>,
+    /// At most one rotated segment whose durable write has not succeeded.
+    /// Only the single-flight persistence owner accesses it.
+    sealed: Mutex<Option<(u64, &'static Segment)>>,
+    /// A failed or oversized save pauses new cache-only stores until retry.
+    persist_paused: AtomicBool,
+    /// A snapshot exceeded the hard allocation cap. It cannot be shrunk
+    /// by retrying; keep the existing disk cache and persist metadata only.
+    persist_oversized: AtomicBool,
+    // Only the offline preload takes this gate. Compile/load can run in
+    // parallel; admission and any resulting checkpoint are one operation.
+    offline_store: Mutex<()>,
 }
 
 impl Library {
-    /// The segments now (a few).
-    fn segments(&self) -> Vec<&'static Segment> {
+    /// Snapshot the segments without allocating a vector for each PSO load.
+    /// Rotation changes the vector under its write lock, never a reader's
+    /// snapshot; the driver call still runs outside that lock.
+    fn segments(&self) -> std::sync::Arc<Vec<&'static Segment>> {
         self.segments.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -516,12 +645,14 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
+static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
+
 fn library() -> Option<&'static Library> {
-    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let library = open(device, DIR.get().map(PathBuf::as_path));
+            let writable = !VERIFY_READ_ONLY.load(Ordering::Relaxed) && writer_held();
+            let library = open(device, DIR.get().map(PathBuf::as_path), writable);
             if library.is_none() {
                 tracing::warn!(id = "E-GPU-PIPELINE-LIBRARY-HOST-PIPELINE-LIBRARY-PIPELINES", "no host pipeline library: pipelines are not kept");
             }
@@ -536,13 +667,16 @@ fn file_of(dir: &std::path::Path, n: u64) -> PathBuf {
 }
 
 /// The library's files in `dir` by number; what a save that was cut short left is removed.
-fn files(dir: &std::path::Path) -> Vec<(u64, PathBuf)> {
+fn files(dir: &std::path::Path, writable: bool) -> Vec<(u64, PathBuf)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let Some(rest) = name.to_str().and_then(|n| n.strip_prefix("host-pipelines")) else { continue };
         if rest.contains(".tmp") {
-            let _ = std::fs::remove_file(entry.path());
+            if writable {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            continue;
         }
         let Some(number) = rest.strip_suffix(".bin") else { continue };
         let number = if number.is_empty() { Some(0) } else { number.strip_prefix('-').and_then(|n| n.parse().ok()) };
@@ -568,15 +702,26 @@ fn segment(device: &ID3D12Device1, blob: Blob) -> windows::core::Result<Segment>
 
 /// The libraries of the files in `dir` the host takes (it rejects those of another adapter or
 /// driver, and damaged ones), and one to store into: the last file while it is small, else empty.
-fn open(device: ID3D12Device1, dir: Option<&std::path::Path>) -> Option<Library> {
-    let files = dir.map_or_else(Vec::new, files);
+fn open(device: ID3D12Device1, dir: Option<&std::path::Path>, writable: bool) -> Option<Library> {
+    let files = dir.map_or_else(Vec::new, |dir| files(dir, writable));
+    let read_only = !writable;
     let mut segments: Vec<&'static Segment> = Vec::new();
     let (mut number, mut stored_into, mut bytes) = (0, false, 0);
     let last = files.last().map(|f| f.0);
     for (n, path) in files {
         let len = std::fs::metadata(&path).map_or(0, |m| m.len());
-        let small = Some(n) == last && len < (SEGMENT / 2) as u64;
-        let blob = Blob::of(&path, small);
+        // Preload always appends to a fresh segment. The on-disk size of
+        // a loaded library is not an upper bound on its next serialized
+        // size, so even a small existing file is read-only in this mode.
+        let small = !VERIFY_OFFLINE.load(Ordering::Relaxed)
+            && Some(n) == last && len < (SEGMENT / 2) as u64;
+        // A load-only verification must keep the actual persisted bytes
+        // immutable, even when a segment is rejected by the driver.
+        let blob = if read_only {
+            Mapped::open_immutable(&path).map_or(Blob::None, Blob::Mapped)
+        } else {
+            Blob::of(&path, small)
+        };
         number = n + 1;
         if blob.bytes().is_empty() {
             continue;
@@ -592,7 +737,7 @@ fn open(device: ID3D12Device1, dir: Option<&std::path::Path>) -> Option<Library>
             Err(e) => {
                 tracing::info!(error = %e, file = %path.display(), "host pipeline library rejected");
                 // (One of another adapter stays: a run on the wrong one must not cost the right one's.)
-                if e.code() != windows::Win32::Foundation::D3D12_ERROR_ADAPTER_NOT_FOUND {
+                if !read_only && e.code() != windows::Win32::Foundation::D3D12_ERROR_ADAPTER_NOT_FOUND {
                     let _ = std::fs::remove_file(&path);
                 }
             }
@@ -600,15 +745,22 @@ fn open(device: ID3D12Device1, dir: Option<&std::path::Path>) -> Option<Library>
     }
     BLOB.store(bytes, Ordering::Relaxed);
     tracing::info!(files = segments.len(), bytes, "host pipeline library");
-    if !stored_into {
+    if read_only && segments.is_empty() {
+        return None;
+    }
+    if !stored_into && !read_only {
         segments.push(Box::leak(Box::new(segment(&device, Blob::None).ok()?)));
     }
     Some(Library {
         device,
-        segments: RwLock::new(segments),
+        segments: RwLock::new(std::sync::Arc::new(segments)),
         number: AtomicU64::new(number),
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
+        sealed: Mutex::new(None),
+        persist_paused: AtomicBool::new(read_only),
+        persist_oversized: AtomicBool::new(false),
+        offline_store: Mutex::new(()),
     })
 }
 
@@ -620,6 +772,10 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
+    if let Some(tag) = SAMPLER_INVENTORY.get() {
+        h.update(b"primed static sampler inventory");
+        h.update(&tag);
+    }
     h.finalize().to_hex()[..32].to_owned()
 }
 
@@ -627,6 +783,89 @@ thread_local! {
     /// While [`name_only`] runs on this thread: the name of the pipeline it
     /// came to.
     static NAMED: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+    // Offline preload only: certify the exact pipeline name after a
+    // successful library load or StorePipeline, never mere PSO creation.
+    static VERIFY: std::cell::RefCell<Option<(String, Option<super::known::CachedOutcome>)>> = const { std::cell::RefCell::new(None) };
+    static LIVE_LOAD_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STARTUP_CREATE_RESERVE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Prepare a bounded set of live objects without allowing a driver compile
+/// on a library miss. This does not change the runtime sampler policy, the
+/// interner, or any other thread's library operations.
+pub(super) fn live_load_only<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { LIVE_LOAD_ONLY.set(self.0); }
+    }
+    let _restore = Restore(LIVE_LOAD_ONLY.replace(true));
+    f()
+}
+
+/// Restrict only startup seed creation, after translation and the library
+/// lookup have run. An exact library hit is unchanged; a miss may not start
+/// a potentially long driver compile after the original RAM check went stale.
+pub(super) fn startup_create_reserve<T>(min_free: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) { STARTUP_CREATE_RESERVE.set(self.0); }
+    }
+    let prior = STARTUP_CREATE_RESERVE.get();
+    let _restore = Restore(STARTUP_CREATE_RESERVE.replace(Some(prior.unwrap_or(0).max(min_free))));
+    f()
+}
+
+fn reserve_allows_create(min_free: u64, free: Option<u64>, critical: bool) -> bool {
+    !critical && free.is_some_and(|bytes| bytes >= min_free)
+}
+
+fn startup_create_allowed(name: &str) -> bool {
+    let Some(min_free) = STARTUP_CREATE_RESERVE.get() else { return true };
+    let free = crate::host::available_physical_ram();
+    let critical = crate::residency::critical_commit();
+    if reserve_allows_create(min_free, free, critical) { return true; }
+    tracing::warn!(target: "victory_gpu::pso", host_name = name, ?free, min_free, critical,
+        "startup seed driver creation deferred by host memory reserve");
+    false
+}
+
+static VERIFY_OFFLINE: AtomicBool = AtomicBool::new(false);
+static VERIFY_READ_ONLY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn verify_offline() {
+    VERIFY_OFFLINE.store(true, Ordering::Relaxed);
+}
+
+/// Set only in a standalone verification process, before opening the library.
+/// No PSO may be compiled, stored or certified by a fallback in this mode.
+pub(super) fn verify_read_only() {
+    verify_offline();
+    VERIFY_READ_ONLY.store(true, Ordering::Relaxed);
+}
+
+fn expected_read_only(name: &str) -> bool {
+    VERIFY.with_borrow(|v| v.as_ref().is_some_and(|(expected, _)| expected == name))
+}
+
+fn note_verified(name: &str, outcome: super::known::CachedOutcome) {
+    if VERIFY_OFFLINE.load(Ordering::Relaxed) {
+        record_verified(name, outcome);
+    }
+}
+
+fn record_verified(name: &str, outcome: super::known::CachedOutcome) {
+    VERIFY.with_borrow_mut(|v| {
+        if let Some((expected, success)) = v {
+            *success = (expected.as_str() == name).then_some(outcome);
+        }
+    });
+}
+
+pub(super) fn verify_cached(name: &str, make: impl FnOnce() -> bool) -> Option<super::known::CachedOutcome> {
+    VERIFY.set(Some((name.to_owned(), None)));
+    let made = make();
+    let verified = VERIFY.take().and_then(|(_, success)| success);
+    if made { verified } else { None }
 }
 
 /// Runs `make` (the making of a host pipeline) up to the point where the
@@ -648,6 +887,12 @@ pub(super) fn naming() -> bool {
 /// Set by [`unkept`].
 static UNKEPT: AtomicBool = AtomicBool::new(false);
 
+/// Name-only enumeration and intentional driver-cache warming must still
+/// visit their original paths, even when exact process-local sharing is on.
+pub(super) fn intern_allowed() -> bool {
+    !naming() && !UNKEPT.load(Ordering::Relaxed) && !VERIFY_OFFLINE.load(Ordering::Relaxed)
+}
+
 /// With `on`, no library from now on: every pipeline is made and none is stored
 /// (a worker of `victory warm`, whose pipelines are the driver's to keep).
 pub(super) fn unkept(on: bool) {
@@ -656,11 +901,21 @@ pub(super) fn unkept(on: bool) {
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
-pub(crate) fn pipeline(
+/// Keep provenance on the returned object, not a global load counter or the
+/// title's early list. A fast compile is not a verified reload.
+pub(super) struct Pso {
+    pub pso: ID3D12PipelineState,
+    pub loaded: bool,
+    /// Assigned at the successful exact description call, then retained with
+    /// the shared object (not reconstructed from a truncated library name).
+    pub workload_identity: Option<std::sync::Arc<super::host::WorkloadIdentity>>,
+}
+
+pub(super) fn pipeline(
     name: &str,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
+) -> windows::core::Result<Pso> {
     if naming() {
         // (The first one: a pipeline the host refuses is asked for again in a simpler form.)
         NAMED.with_borrow_mut(|n| {
@@ -670,44 +925,68 @@ pub(crate) fn pipeline(
         });
         return Err(windows::core::Error::empty());
     }
+    // An isolated real-driver test may use only immutable, explicitly named
+    // library segments. A miss must not compile or modify the player's cache.
+    #[cfg(test)]
+    if let Some(result) = memory_probe::load_only(name, &load) {
+        return result.map(|pso| Pso { pso, loaded: true, workload_identity: None });
+    }
+    let read_only = VERIFY_READ_ONLY.load(Ordering::Relaxed);
+    let load_only = read_only || LIVE_LOAD_ONLY.get();
+    if read_only && !expected_read_only(name) {
+        return Err(windows::core::Error::empty());
+    }
     let wide = HSTRING::from(name);
-    let kept = !UNKEPT.load(Ordering::Relaxed) && !STATIC_SAMPLERS.get();
-    let Some(library) = kept.then(library).flatten() else {
+    let unkept = UNKEPT.load(Ordering::Relaxed);
+    let static_samplers = STATIC_SAMPLERS.get();
+    let Some(library) = (!unkept && !static_samplers).then(library).flatten() else {
+        if load_only || !startup_create_allowed(name) {
+            return Err(windows::core::Error::empty());
+        }
+        tracing::debug!(target: "victory_gpu::pso", host_name = name, unkept, static_samplers, "pipeline library bypass");
         MADE.fetch_add(1, Ordering::Relaxed);
         let began = std::time::Instant::now();
         let made = create();
         timed(BYPASS_CALL, began);
-        return made;
+        return made.map(|pso| Pso { pso, loaded: false, workload_identity: None });
     };
     let began = std::time::Instant::now();
     let loaded = {
         let _all = one_call();
         let _one = same_name(name);
+        let _trim = TRIM_LOAD.read().unwrap_or_else(|e| e.into_inner());
         let _call = call("load", name);
         let mut loaded = Err(windows::core::Error::empty());
-        for segment in library.segments() {
+        for segment in library.segments().iter().copied() {
             loaded = load(&segment.library, PCWSTR(wide.as_ptr()));
             if loaded.is_ok() {
                 break;
             }
         }
+        // Rearm before releasing the shared gate: the trim cannot start a
+        // piece between the end of this load and its idle timestamp.
+        LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+        TRIMMED.store(false, Ordering::Relaxed);
         loaded
     };
-    // The load read the library's file (see `trim`).
-    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-    TRIMMED.store(false, Ordering::Relaxed);
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
             timed(LOAD_CALL, began);
+            tracing::debug!(target: "victory_gpu::pso", host_name = name, load_ms = began.elapsed().as_millis() as u64, "pipeline library hit");
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
             });
-            return Ok(pso);
+            note_verified(name, super::known::CachedOutcome::Loaded);
+            return Ok(Pso { pso, loaded: true, workload_identity: None });
         }
         Err(e) => e,
     };
+    if load_only || !startup_create_allowed(name) {
+        return Err(refused);
+    }
+    tracing::debug!(target: "victory_gpu::pso", host_name = name, error = %refused, load_ms = began.elapsed().as_millis() as u64, "pipeline library miss");
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
@@ -724,33 +1003,45 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let _all = one_call();
-    let _stores = if store_later() {
-        // A save holds `saving` while it copies the open file's library out;
-        // a worker that waited here held its pipeline back from the draw
-        // that asked for it. Handed back at once instead, and stored by the
-        // next save.
-        match library.saving.try_read() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                LATER.lock().unwrap_or_else(|e| e.into_inner()).push(Later(wide, pso.clone()));
-                return Ok(pso);
-            }
+    if VERIFY_OFFLINE.load(Ordering::Relaxed) {
+        if let Some(dir) = DIR.get()
+            && persistence::store_offline(dir, library, name, PCWSTR(wide.as_ptr()), &pso)
+        {
+            note_verified(name, super::known::CachedOutcome::Stored);
         }
-    } else {
-        library.saving.read().unwrap_or_else(|e| e.into_inner())
+        return Ok(Pso { pso, loaded: false, workload_identity: None });
+    }
+    if persistence::force_active() || library.persist_paused.load(Ordering::Acquire) {
+        return Ok(Pso { pso, loaded: false, workload_identity: None });
+    }
+    let _all = one_call();
+    // A save holds `saving` while it copies the open file's library out;
+    // never hold a finished PSO back from the draw that asked for it.
+    let _stores = match library.saving.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            if store_later() {
+                persistence::defer(wide, &pso);
+            }
+            return Ok(Pso { pso, loaded: false, workload_identity: None });
+        }
     };
+    if persistence::force_active() || library.persist_paused.load(Ordering::Acquire) {
+        return Ok(Pso { pso, loaded: false, workload_identity: None });
+    }
     let _call = call("store", name);
-    library.store(PCWSTR(wide.as_ptr()), &pso);
-    Ok(pso)
+    if library.store(PCWSTR(wide.as_ptr()), &pso) {
+        note_verified(name, super::known::CachedOutcome::Stored);
+    }
+    Ok(Pso { pso, loaded: false, workload_identity: None })
 }
 
 /// `VICTORY_LIBRARY_STORE_LATER` (on unless `0`, read once; idea from the
 /// RAZDA4A-XEN fork): a store that finds a save under way does not wait for
 /// it: the pipeline goes back to its caller at once and into [`LATER`]. The pipelines left for later
-/// are lost if the process ends before the next save (they are made again
-/// on the next start).
+/// may be omitted from the cache when the bounded queue is full. With
+/// deferral disabled, a contended store is omitted rather than blocked.
 fn store_later() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_none_or(|v| v != "0"))
@@ -766,13 +1057,14 @@ unsafe impl Send for Later {}
 static LATER: Mutex<Vec<Later>> = Mutex::new(Vec::new());
 
 /// Stores what [`LATER`] holds, under the shared side of `saving`, so no
-/// save is under way. Called by [`save`] before it takes the lock alone and
+/// save is under way. Called by the persistence owner before it takes the lock alone and
 /// after it lets it go, so a pipeline waits for at most one save.
 fn store_pending(library: &Library) {
     let pending = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
     if pending.is_empty() {
         return;
     }
+    let _all = one_call();
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
     let mut stored = 0u64;
     for Later(name, pso) in &pending {
@@ -784,7 +1076,7 @@ fn store_pending(library: &Library) {
 
 /// Seconds between saves of the library: 20, or `VICTORY_LIBRARY_SAVE_S=<s>`
 /// (read once; 1 at least; idea from the RAZDA4A-XEN fork). Each save with new
-/// pipelines writes the open file whole ([`SEGMENT`] at most).
+/// pipelines writes the open file whole (bounded by the persistence budget).
 fn save_every() -> std::time::Duration {
     static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
     *EVERY.get_or_init(|| {
@@ -799,87 +1091,35 @@ fn save_every() -> std::time::Duration {
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    // Offline admission checkpoints own their cadence. A periodic writer
+    // must not close admissions or race the measured segment threshold.
+    if VERIFY_READ_ONLY.load(Ordering::Relaxed) || (!now && VERIFY_OFFLINE.load(Ordering::Relaxed)) { return; }
+    if DIR.get().is_none() || !writer_held() { return; }
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < save_every()) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
-    }
-    // Pipelines the last save made wait for go in first, so this save has them.
-    if store_later() {
-        store_pending(library);
-    }
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        tracing::warn!(error = %e, id = "E-GPU-PIPELINE-LIBRARY-HOST-PIPELINE-LIBRARY-SAVED-2", "host pipeline library not saved");
-        return;
-    }
-    // The open file's bytes and its number; nothing when no pipeline was
-    // added: the file on disk is then what it was, and only the early list is
-    // written.
-    let out = {
-        let _all = one_call();
-        // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
-            return;
-        }
-        let segments = library.segments();
-        match segments.last() {
-            Some(open) if added != 0 => {
-                // SAFETY: a plain query.
-                let size = unsafe { open.library.GetSerializedSize() };
-                let _call = call("serialise", "the open file's library");
-                let mut bytes = vec![0u8; size];
-                // SAFETY: a buffer of the size the library asks for.
-                if let Err(e) = unsafe { open.library.Serialize(&mut bytes) } {
-                    tracing::warn!(error = %e, id = "E-GPU-PIPELINE-LIBRARY-HOST-PIPELINE-LIBRARY-SERIALISED", "host pipeline library not serialised");
-                    return;
-                }
-                library.added.store(0, Ordering::Relaxed);
-                SAVED.store(size as u64, Ordering::Relaxed);
-                let number = library.number.load(Ordering::Relaxed);
-                if size >= SEGMENT
-                    && let Ok(next) = segment(&library.device, Blob::None)
-                {
-                    library.segments.write().unwrap_or_else(|e| e.into_inner()).push(Box::leak(Box::new(next)));
-                    library.number.store(number + 1, Ordering::Relaxed);
-                }
-                Some((file_of(dir, number), bytes))
-            }
-            _ => None,
-        }
-    };
-    // The lock is let go: what stores found it held are made over now
-    // (they count for the next save).
-    if store_later() {
-        store_pending(library);
-    }
-    // Written beside the workers, and slowly: the title streams from the same disk. At the end of a
-    // run here and at once.
-    let write = move || write_out(dir, out, !now);
-    if now {
-        write();
-    } else if std::thread::Builder::new().name("victory-library-save".into()).spawn(write).is_err() {
-        tracing::warn!(id = "E-GPU-PIPELINE-LIBRARY-HOST-PIPELINE-LIBRARY-SAVED-2", "host pipeline library not saved");
-    }
+    persistence::save(dir, library, now);
 }
 
-/// Writes a save's file (if any) and the lists.
-fn write_out(dir: &std::path::Path, out: Option<(PathBuf, Vec<u8>)>, slowly: bool) {
+/// Offline preload receipt: a forced write must actually finish, and an
+/// oversized or still-dirty library must not certify its new names.
+pub(super) fn save_verified() -> bool {
+    if VERIFY_READ_ONLY.load(Ordering::Relaxed) || DIR.get().is_none() || !writer_held() { return false; }
+    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return false };
+    persistence::save_verified(dir, library)
+}
+
+/// Writes the lists for the completed save, with its persisted byte count.
+fn write_out(dir: &std::path::Path, bytes: usize) -> std::io::Result<()> {
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
-    let (listed, text) = used().as_ref().map_or((0, String::new()), |u| (u.len(), format_early(u)));
-    let bytes = out.as_ref().map_or(0, |(_, b)| b.len());
-    let library_written = out.map_or(Ok(()), |(path, b)| write_atomically(&path, &b, slowly));
-    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes(), false))
+    // The title's requests and pipeline completion notes need these locks.
+    // Copy their data under lock, then sort/format without either guard.
+    let used = used().as_ref().cloned().unwrap_or_default();
+    let (listed, text) = (used.len(), format_early(&used));
+    let slow = slow_ones().as_ref().cloned().unwrap_or_default();
+    let slow: Vec<String> = slow.iter().map(|(key, ms)| format!("{key} {ms}")).collect();
+    let written = write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes(), false)
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), text.as_bytes(), false));
-    match written {
+    match &written {
         Ok(()) => tracing::info!(
             bytes,
             early = listed,
@@ -900,13 +1140,14 @@ fn write_out(dir: &std::path::Path, out: Option<(PathBuf, Vec<u8>)>, slowly: boo
         ),
         Err(e) => tracing::warn!(error = %e, id = "E-GPU-PIPELINE-LIBRARY-HOST-PIPELINE-LIBRARY-SAVED-2", "host pipeline library not saved"),
     }
+    written
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
 /// `slowly`: past the system's cache and 60 MB a second at most.
-fn write_atomically(path: &std::path::Path, bytes: &[u8], slowly: bool) -> std::io::Result<()> {
+pub(super) fn write_atomically(path: &std::path::Path, bytes: &[u8], slowly: bool) -> std::io::Result<()> {
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1079,7 +1320,12 @@ pub(crate) fn wanted_early(key: &str) -> bool {
 /// find it slow ([`slow`]): making it is a load from the library, a matter of
 /// milliseconds ([`crate::pipeline::make`]'s `VICTORY_PIPELINE_WAIT_SELF`).
 pub(crate) fn cheap_known(key: &str) -> bool {
-    used().as_ref().is_some_and(|s| s.get(key).is_some_and(|seen| seen.before)) && !slow(key)
+    known_before(key) && !slow(key)
+}
+
+/// Whether the title key was already listed before this process used it.
+pub(crate) fn known_before(key: &str) -> bool {
+    used().as_ref().is_some_and(|s| s.get(key).is_some_and(|seen| seen.before))
 }
 
 /// When the title pipeline with `key` was first requested in the last run
@@ -1114,6 +1360,79 @@ fn note_used_at(key: &str, at: At) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_load_only_is_scoped_and_restored_after_unwind() {
+        assert!(!super::LIVE_LOAD_ONLY.get());
+        super::live_load_only(|| {
+            assert!(super::LIVE_LOAD_ONLY.get());
+            super::live_load_only(|| assert!(super::LIVE_LOAD_ONLY.get()));
+            assert!(super::LIVE_LOAD_ONLY.get());
+            assert!(!std::thread::spawn(|| super::LIVE_LOAD_ONLY.get()).join().unwrap());
+        });
+        assert!(!super::LIVE_LOAD_ONLY.get());
+        let result = std::panic::catch_unwind(|| super::live_load_only(|| panic!("probe")));
+        assert!(result.is_err());
+        assert!(!super::LIVE_LOAD_ONLY.get());
+    }
+
+    #[test]
+    fn startup_create_reserve_is_scoped_and_fail_closed() {
+        use super::{STARTUP_CREATE_RESERVE, reserve_allows_create, startup_create_reserve};
+        let gib = 1u64 << 30;
+        let min = 4 * gib;
+        assert!(!reserve_allows_create(min, None, false));
+        assert!(!reserve_allows_create(min, Some(min - 1), false));
+        assert!(!reserve_allows_create(min, Some(8 * gib), true));
+        assert!(reserve_allows_create(min, Some(min), false));
+        assert_eq!(STARTUP_CREATE_RESERVE.get(), None);
+        startup_create_reserve(min, || {
+            assert_eq!(STARTUP_CREATE_RESERVE.get(), Some(min));
+            startup_create_reserve(gib, || assert_eq!(STARTUP_CREATE_RESERVE.get(), Some(min)));
+            startup_create_reserve(8 * gib, || assert_eq!(STARTUP_CREATE_RESERVE.get(), Some(8 * gib)));
+            assert_eq!(STARTUP_CREATE_RESERVE.get(), Some(min));
+            assert_eq!(std::thread::spawn(|| STARTUP_CREATE_RESERVE.get()).join().unwrap(), None);
+        });
+        assert_eq!(STARTUP_CREATE_RESERVE.get(), None);
+        let result = std::panic::catch_unwind(|| startup_create_reserve(min, || panic!("probe")));
+        assert!(result.is_err());
+        assert_eq!(STARTUP_CREATE_RESERVE.get(), None);
+    }
+
+    #[test]
+    fn cache_writer_lease_is_exclusive_and_reopens_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = super::take_writer(dir.path()).unwrap();
+        assert!(super::take_writer(dir.path()).is_err());
+        // The permanent lock name is not the lease itself.
+        drop(first);
+        assert!(dir.path().join(".host-pipeline-writer.lock").exists());
+        assert!(super::take_writer(dir.path()).is_ok());
+    }
+    #[test]
+    fn preload_receipt_requires_exact_successful_library_operation() {
+        use crate::pipeline::known::CachedOutcome::{Loaded, Stored};
+        assert_eq!(super::verify_cached("expected", || true), None);
+        assert!(!super::expected_read_only("expected"));
+        assert_eq!(super::verify_cached("expected", || {
+            assert!(super::expected_read_only("expected"));
+            assert!(!super::expected_read_only("fallback"));
+            super::record_verified("expected", Loaded);
+            true
+        }), Some(Loaded));
+        assert_eq!(super::verify_cached("expected", || {
+            super::record_verified("fallback", Stored);
+            true
+        }), None);
+        assert_eq!(super::verify_cached("expected", || {
+            super::record_verified("expected", Loaded);
+            false
+        }), None);
+        assert_eq!(super::verify_cached("expected", || {
+            super::record_verified("expected", Stored);
+            true
+        }), Some(Stored));
+        assert_eq!(super::verify_cached("expected", || true), None);
+    }
     use super::*;
 
     #[test]
@@ -1131,16 +1450,14 @@ mod tests {
     /// A timed call adds to its own kind's count, sum and longest only.
     #[test]
     fn call_times_count_sum_and_longest() {
-        let before = |k: usize| CALL_TIMES[k].each_ref().map(|a| a.load(Ordering::Relaxed));
-        let (a, b) = (before(BYPASS_CALL), before(LOAD_CALL));
-        timed(BYPASS_CALL, std::time::Instant::now() - std::time::Duration::from_millis(30));
-        let after = before(BYPASS_CALL);
-        assert_eq!(after[0], a[0] + 1);
-        assert!(after[1] >= a[1] + 30_000);
-        assert!(after[2] >= 30_000);
-        assert_eq!(before(LOAD_CALL), b);
-        let text = call_times(BYPASS_CALL);
-        assert_eq!(text.split('/').count(), 3);
+        // Other tests exercise the real library concurrently; use the
+        // same counting/formatting logic with isolated counters.
+        let local = [[const { AtomicU64::new(0) }; 3], [const { AtomicU64::new(0) }; 3], [const { AtomicU64::new(0) }; 3]];
+        add_timing(&local[BYPASS_CALL], 30_000);
+        add_timing(&local[BYPASS_CALL], 20_000);
+        assert_eq!(local[BYPASS_CALL].each_ref().map(|a| a.load(Ordering::Relaxed)), [2, 50_000, 30_000]);
+        assert_eq!(local[LOAD_CALL].each_ref().map(|a| a.load(Ordering::Relaxed)), [0; 3]);
+        assert_eq!(format_timings(&local[BYPASS_CALL]), "2/50/30");
     }
 
     /// A pipeline with static samplers is made, not looked up in the library
@@ -1149,7 +1466,7 @@ mod tests {
     fn pipelines_with_static_samplers_skip_the_library() {
         let looked = std::cell::Cell::new(false);
         {
-            let _guard = with_static_samplers(true);
+            let _guard = with_static_samplers(true, false, None);
             let made = pipeline(
                 "with static samplers",
                 |_, _| {
@@ -1161,12 +1478,35 @@ mod tests {
             assert!(made.is_err());
             assert!(!looked.get(), "the library was asked");
             {
-                let _inner = with_static_samplers(false);
+                let _inner = with_static_samplers(false, false, None);
                 assert!(!STATIC_SAMPLERS.get());
             }
             assert!(STATIC_SAMPLERS.get());
         }
         assert!(!STATIC_SAMPLERS.get());
+    }
+
+    #[test]
+    fn primed_sampler_names_are_separate_and_guard_restores_the_policy() {
+        let plain = name("compute", b"root", &[b"code"], "");
+        let first = {
+            let _guard = with_static_samplers(true, true, Some([1; 32]));
+            assert!(!STATIC_SAMPLERS.get());
+            let first = name("compute", b"root", &[b"code"], "");
+            {
+                let _inner = with_static_samplers(true, true, None);
+                assert!(STATIC_SAMPLERS.get());
+                assert_eq!(name("compute", b"root", &[b"code"], ""), plain);
+            }
+            assert_eq!(name("compute", b"root", &[b"code"], ""), first);
+            first
+        };
+        assert_ne!(first, plain);
+        {
+            let _guard = with_static_samplers(true, true, Some([2; 32]));
+            assert_ne!(name("compute", b"root", &[b"code"], ""), first);
+        }
+        assert_eq!(name("compute", b"root", &[b"code"], ""), plain);
     }
 
     #[test]
@@ -1212,12 +1552,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(LIBRARY_FILE), b"not a pipeline library".repeat(16)).unwrap();
         std::fs::write(dir.path().join("host-pipelines-7.bin.tmp-1-1"), b"cut short").unwrap();
-        let library = open(device, Some(dir.path())).expect("an empty library");
+        assert!(open(device.clone(), Some(dir.path()), false).is_none());
+        assert_eq!(std::fs::read(dir.path().join(LIBRARY_FILE)).unwrap(), b"not a pipeline library".repeat(16));
+        assert_eq!(std::fs::read(dir.path().join("host-pipelines-7.bin.tmp-1-1")).unwrap(), b"cut short");
+        let library = open(device, Some(dir.path()), true).expect("an empty library");
         let segments = library.segments();
         assert_eq!((segments.len(), library.number.load(Ordering::Relaxed)), (1, 1));
         // SAFETY: a plain query on a live library.
         assert!(unsafe { segments[0].library.GetSerializedSize() } > 0);
-        assert!(files(dir.path()).is_empty(), "the damaged file and the one cut short are gone");
+        assert!(files(dir.path(), true).is_empty(), "the damaged file and the one cut short are gone");
     }
 
     /// The bytes at `at` of the pattern the test below writes.
@@ -1283,6 +1626,32 @@ mod tests {
         for (page, bytes) in mapped.bytes().chunks(4096).enumerate() {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
+        }
+    }
+
+    #[test]
+    fn writable_blob_keeps_old_file_immutable_across_successive_saves() {
+        const LEN: usize = 8 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        if !write_uncached(&path, LEN) {
+            return;
+        }
+        assert!(matches!(Blob::of_with_policy(&path, true, true, false), Blob::Held(_)));
+        assert!(matches!(Blob::of_with_policy(&path, true, false, true), Blob::Held(_)));
+        let blob = Blob::of_with_policy(&path, true, true, true);
+        assert!(matches!(&blob, Blob::Mapped(_)));
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+        // Read the old view only after two replacements, including pages
+        // that had never been touched by this view.
+        for value in [0xE1, 0xE2] {
+            write_atomically(&path, &vec![value; LEN], false).unwrap();
+            assert!(std::fs::read(&path).unwrap().iter().all(|&b| b == value));
+        }
+        let mut expected = vec![0u8; 4096];
+        for (page, bytes) in blob.bytes().chunks(4096).enumerate() {
+            pattern(page * 4096, &mut expected);
+            assert_eq!(bytes, &expected[..], "page {page}");
         }
     }
 

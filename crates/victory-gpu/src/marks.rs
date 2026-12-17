@@ -87,7 +87,13 @@ pub(crate) fn check() -> bool {
 /// piece two ranges lie in; the compare's own reasons), so that the marks can be widened where it
 /// counts. Reads and counts only: the compare is as it was.
 pub(crate) fn census() -> bool {
-    loaded() && crate::asked_for!("VICTORY_STORE_MARKS_CENSUS")
+    loaded() && (crate::asked_for!("VICTORY_STORE_MARKS_CENSUS") || blocker_audit())
+}
+
+/// VICTORY_STORE_MARKS_BLOCKERS=1 also attributes planned whole compares to
+/// all their observed blockers, without changing the compare or shader.
+pub(crate) fn blocker_audit() -> bool {
+    loaded() && crate::asked_for!("VICTORY_STORE_MARKS_BLOCKERS")
 }
 
 /// A view a marked program stores through, as the draw that records it resolved it: root slot and
@@ -315,6 +321,101 @@ pub(crate) fn words(shadow: &Shadow, at: i64) -> [u32; 2] {
     }
 }
 
+/// Validate a copy's input streams once, not once per declared span.
+pub(crate) struct SplitInputs<'a> {
+    full: &'a [(usize, usize)],
+    shared: &'a [u32],
+    intervals: bool,
+}
+
+impl<'a> SplitInputs<'a> {
+    pub(crate) fn new(full: &'a [(usize, usize)], shared: &'a [u32]) -> Self {
+        Self::checked(full, shared, crate::toggled_off!("VICTORY_MARKS_INTERVAL_SPLIT"))
+    }
+
+    fn checked(full: &'a [(usize, usize)], shared: &'a [u32], enabled: bool) -> Self {
+        let intervals = enabled
+            && full.iter().all(|&(a, b)| a < b)
+            && full.windows(2).all(|w| w[0].1 <= w[1].0)
+            && shared.windows(2).all(|w| w[0] <= w[1]);
+        Self { full, shared, intervals }
+    }
+}
+
+/// Project exact intersecting byte ranges to piece intervals, merging with
+/// the sorted shared-piece stream. No per-piece lookup or mode test is needed
+/// inside either a marked gap or a whole run. The inputs come from
+/// marks_plan::merged/shared; malformed ranges retain the original walk.
+fn split_intervals(
+    start: usize,
+    span: &crate::shadow::CardSpan,
+    inputs: &SplitInputs<'_>,
+    mut emit: impl FnMut(u32, u32, bool) -> Option<()>,
+) -> Option<bool> {
+    const PIECE: usize = 1 << 16;
+    let SplitInputs { full, shared, intervals } = *inputs;
+    // False is a refusal before emitting anything; None is an emitter error.
+    let (Some(lo), Some(hi), Some(end)) = (
+        start.checked_add(span.from as usize),
+        start.checked_add(span.to as usize),
+        span.first.checked_add(span.pieces),
+    ) else { return Some(false) };
+    let base = start / PIECE;
+    let first = span.first;
+    if !intervals || lo >= hi || span.pieces == 0
+        || lo / PIECE - base != first as usize
+        || (hi - 1) / PIECE - base + 1 != end as usize
+    {
+        return Some(false);
+    }
+    let mut byte_ranges = full[full.partition_point(|r| r.1 <= lo)..]
+        .iter()
+        .take_while(|r| r.0 < hi)
+        .map(|&(a, b)| {
+            // Clipped to a validated span, so these indices fit in u32.
+            ((a.max(lo) / PIECE - base) as u32, ((b.min(hi) - 1) / PIECE - base + 1) as u32)
+        })
+        .peekable();
+    let mut shared_ranges = shared[shared.partition_point(|&p| p < first)..]
+        .iter().copied().take_while(|&p| p < end)
+        .map(|p| (p, p + 1)).peekable();
+    let mut at = first;
+    let mut whole: Option<(u32, u32)> = None;
+    let mut flush = |a, b| -> Option<()> {
+        if at < a {
+            emit(at, a, false)?;
+        }
+        emit(a, b, true)?;
+        at = b;
+        Some(())
+    };
+    loop {
+        let next = match (byte_ranges.peek(), shared_ranges.peek()) {
+            (Some(a), Some(b)) if a.0 <= b.0 => byte_ranges.next(),
+            (Some(_), Some(_)) => shared_ranges.next(),
+            (Some(_), None) => byte_ranges.next(),
+            (None, Some(_)) => shared_ranges.next(),
+            (None, None) => break,
+        };
+        let (a, b) = next.expect("one stream is nonempty");
+        match whole {
+            Some((from, to)) if a <= to => whole = Some((from, to.max(b))),
+            Some((from, to)) => {
+                flush(from, to)?;
+                whole = Some((a, b));
+            }
+            None => whole = Some((a, b)),
+        }
+    }
+    if let Some((a, b)) = whole {
+        flush(a, b)?;
+    }
+    if at < end {
+        emit(at, end, false)?;
+    }
+    Some(true)
+}
+
 /// Splits the declared `span` of `shadow` into runs of pieces to compare whole (a range of `full`,
 /// sorted and apart, touches them) and runs to compare by their marks (`CardSpan::mark` set), in
 /// order; `None` when the copy has no place in the marks' space. `shared` (sorted): pieces more than
@@ -324,9 +425,9 @@ pub(crate) fn words(shadow: &Shadow, at: i64) -> [u32; 2] {
 pub(crate) fn split(
     shadow: &Shadow,
     span: &crate::shadow::CardSpan,
-    full: &[(usize, usize)],
-    shared: &[u32],
+    inputs: &SplitInputs<'_>,
 ) -> Option<Vec<crate::shadow::CardSpan>> {
+    let SplitInputs { full, shared, .. } = *inputs;
     let base = base_of(shadow)?;
     let start = shadow.span().0 as usize;
     let touched = |lo: usize, hi: usize| {
@@ -353,6 +454,16 @@ pub(crate) fn split(
         parts.push(part);
         Some(())
     };
+    if inputs.intervals {
+        let used = split_intervals(start, span, inputs, |from, to, whole| {
+            let (lo, _) = shadow.card_piece(span, from - span.first);
+            let (_, hi) = shadow.card_piece(span, to - 1 - span.first);
+            close(Some((start + lo, start + hi, whole)))
+        })?;
+        if used {
+            return Some(parts);
+        }
+    }
     for i in 0..span.pieces {
         let (lo, hi) = shadow.card_piece(span, i);
         let (lo, hi) = (start + lo, start + hi);
@@ -510,4 +621,81 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         left / frames,
         if check() { format!("; CHECK: {:.2} pieces a frame changed since last read with no mark (pieces the marks would have left unread: must be 0; and {:.2} more that our own sends or card copies had changed)", missed / frames, ours / frames) } else { String::new() },
     ))
+}
+
+
+#[cfg(test)]
+mod interval_tests {
+    use super::*;
+    use crate::shadow::CardSpan;
+
+    const P: usize = 1 << 16;
+
+    fn check(start: usize, from: usize, to: usize, full: &[(usize, usize)], shared: &[u32]) {
+        let lo = start + from;
+        let hi = start + to;
+        let first = (lo / P - start / P) as u32;
+        let end = ((hi - 1) / P - start / P + 1) as u32;
+        let span = CardSpan { from: from as u32, to: to as u32, first, pieces: end - first, skew: (start % P) as u32, mark: NONE };
+        let mut expected: Vec<(u32, u32, bool)> = Vec::new();
+        for p in first..end {
+            let a = lo.max((start / P + p as usize) * P);
+            let b = hi.min((start / P + p as usize + 1) * P);
+            let at = full.partition_point(|r| r.1 <= a);
+            let whole = full.get(at).is_some_and(|r| r.0 < b) || shared.binary_search(&p).is_ok();
+            match expected.last_mut() {
+                Some(last) if last.2 == whole => last.1 = p + 1,
+                _ => expected.push((p, p + 1, whole)),
+            }
+        }
+        let mut actual = Vec::new();
+        assert_eq!(split_intervals(start, &span, &SplitInputs::checked(full, shared, true), |a, b, whole| {
+            actual.push((a, b, whole));
+            Some(())
+        }), Some(true));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn malformed_inputs_refuse_before_emitting_any_run() {
+        let span = CardSpan { from: 0, to: P as u32, first: 0, pieces: 1, skew: 0, mark: NONE };
+        for full in [vec![(4, 4)], vec![(4, 12), (8, 16)], vec![(8, 16), (0, 4)]] {
+            assert_eq!(split_intervals(0, &span, &SplitInputs::checked(&full, &[], true), |_, _, _| panic!("partial output")), Some(false));
+        }
+        assert_eq!(split_intervals(0, &span, &SplitInputs::checked(&[], &[2, 1], true), |_, _, _| panic!("partial output")), Some(false));
+        assert_eq!(split_intervals(0, &span, &SplitInputs::checked(&[], &[], false), |_, _, _| panic!("disabled emitted")), Some(false));
+        assert_eq!(split_intervals(0, &span, &SplitInputs::checked(&[], &[], true), |_, _, _| None), None);
+    }
+
+    #[test]
+    fn intervals_match_every_piece_with_skew_partial_edges_and_duplicate_shared() {
+        let start = 17 * P + 97;
+        for from in [0, 17, P - 100, P, 3 * P + 9] {
+            for len in [1, 31, P, 7 * P + 29, 30 * P] {
+                let to = from + len;
+                check(start, from, to, &[], &[]);
+                check(start, from, to, &[(start + from - 1, start + to + 1)], &[]);
+                check(start, from, to, &[(start, start + 3), (start + P - 98, start + P - 97), (start + 3 * P, start + 8 * P), (start + 20 * P, start + 21 * P)], &[0, 2, 2, 3, 8, 19, 21, 100]);
+                check(start, from, to, &[(start + from - 1, start + from), (start + to, start + to + 1)], &[]);
+            }
+        }
+        let mut rng = 0x123abcdeu64;
+        let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng as usize };
+        for _ in 0..1000 {
+            let start = 32 * P + next() % P;
+            let from = next() % (4 * P);
+            let to = from + 1 + next() % (64 * P);
+            let mut full = Vec::new();
+            let mut at = start - P;
+            for _ in 0..next() % 30 {
+                at += next() % (3 * P);
+                let end = at + 1 + next() % (5 * P);
+                full.push((at, end));
+                at = end;
+            }
+            let mut shared: Vec<u32> = (0..next() % 50).map(|_| (next() % 80) as u32).collect();
+            shared.sort_unstable();
+            check(start, from, to, &full, &shared);
+        }
+    }
 }

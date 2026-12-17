@@ -86,6 +86,7 @@ struct Slot {
     name: String,
     what: AtomicU64,
     since: AtomicU64,
+    fence_wait: Mutex<Option<FenceIdentity>>,
 }
 
 static SLOTS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
@@ -100,6 +101,7 @@ impl Mine {
             name: std::thread::current().name().unwrap_or_default().to_owned(),
             what: AtomicU64::new(0),
             since: AtomicU64::new(0),
+            fence_wait: Mutex::new(None),
         });
         SLOTS.lock().unwrap_or_else(|e| e.into_inner()).push(slot.clone());
         Mine(slot)
@@ -183,6 +185,77 @@ impl Drop for Held {
             });
         }
     }
+}
+
+/// VICTORY_FREEZE_FENCE_WAIT=1 (off): keep the exact fence/value of a
+/// blocking wait in the thread's existing freeze slot. The default adds
+/// only a cached switch check at the instrumented wait sites.
+fn fence_wait_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| threshold_ms() != 0 && std::env::var_os("VICTORY_FREEZE_FENCE_WAIT").is_some_and(|v| v == "1"))
+}
+
+#[derive(Clone, Copy)]
+struct FenceIdentity {
+    kind: &'static str,
+    id: usize,
+    value: u64,
+    since: u64,
+}
+
+/// Restores the previous identity, including for nested waits and unwind.
+/// Like `Held`, this guard stays on the calling thread.
+pub(crate) struct FenceWait {
+    before: Option<Option<FenceIdentity>>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+#[inline]
+pub(crate) fn fence_wait(kind: &'static str, id: usize, value: u64) -> FenceWait {
+    begin_fence_wait(kind, id, value, fence_wait_on())
+}
+
+fn begin_fence_wait(kind: &'static str, id: usize, value: u64, on: bool) -> FenceWait {
+    let before = if on {
+        let current = FenceIdentity { kind, id, value, since: now_us() };
+        MINE.try_with(|m| m.0.fence_wait.lock().unwrap_or_else(|e| e.into_inner()).replace(current)).ok()
+    } else {
+        None
+    };
+    FenceWait { before, _thread: std::marker::PhantomData }
+}
+
+impl Drop for FenceWait {
+    fn drop(&mut self) {
+        if let Some(before) = self.before {
+            let _ = MINE.try_with(|m| *m.0.fence_wait.lock().unwrap_or_else(|e| e.into_inner()) = before);
+        }
+    }
+}
+
+fn fence_wait_text(now: u64) -> String {
+    let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut waits = Vec::new();
+    let mut missed = 0;
+    for slot in &slots {
+        // The reporter never waits behind an instrumented thread, even if
+        // that thread is stopped between publishing its fields.
+        match slot.fence_wait.try_lock() {
+            Ok(identity) => {
+                if let Some(wait) = *identity {
+                    waits.push((slot, wait));
+                }
+            }
+            Err(_) => missed += 1,
+        }
+    }
+    waits.sort_unstable_by_key(|(_, wait)| wait.since);
+    let total = waits.len();
+    let said = waits.iter().take(16).map(|(slot, wait)| format!(
+        "{}: {} fence {:#x} value {} for {:.1} ms",
+        who(slot.tid, &slot.name), wait.kind, wait.id, wait.value, now.saturating_sub(wait.since) as f64 / 1e3
+    )).collect::<Vec<_>>().join("; ");
+    format!("instrumented fence waits currently active {total}, reporting up to 16, slots unavailable {missed}: {said}")
 }
 
 /// A thread inside a phase.
@@ -778,6 +851,9 @@ mod card {
     fn fences_text(f: &[QueueFence; 2]) -> String {
         let one = |name: &str, q: &QueueFence| {
             let numbered = q.numbered.map_or_else(|| "(held by a submission)".to_string(), |n| n.to_string());
+            if q.done == u64::MAX {
+                return format!("{name}: numbered {numbered}, signal handed over for {}, GetCompletedValue returned UINT64_MAX (device removed)", q.handed);
+            }
             format!(
                 "{name}: numbered {numbered}, signal handed over for {}, reached {} ({} handed over and not reached)",
                 q.handed,
@@ -786,6 +862,17 @@ mod card {
             )
         };
         format!("{}; {}", one("drawing queue", &f[0]), one("relay's fetch fence", &f[1]))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn removed_device_fence_does_not_look_completed() {
+        let removed = QueueFence { numbered: Some(9), handed: 8, done: u64::MAX };
+        let normal = QueueFence { numbered: Some(7), handed: 6, done: 5 };
+        let text = fences_text(&[removed, normal]);
+        assert!(text.contains("GetCompletedValue returned UINT64_MAX (device removed)"));
+        assert!(text.contains("reached 5 (1 handed over and not reached)"));
+        assert!(!text.contains("reached 18446744073709551615"));
     }
 
     /// The sampler's side of the snapshot at `now`.
@@ -878,6 +965,9 @@ fn snapshot(what: &str, now: u64, hard_faults: Option<u32>) {
     // Always info: it explains the freeze line before it (which warns, in the
     // world), and nothing in it is a fault of its own to act on.
     say!(info);
+    if fence_wait_on() {
+        tracing::info!(target: "victory_gpu::freeze", "{what}: {}", fence_wait_text(now));
+    }
 }
 
 // --- the watchdog -----------------------------------------------------------
@@ -932,6 +1022,18 @@ pub(crate) fn pipeline_waits(since: u64) -> Option<(u64, u64, String)> {
     {
         let _ = since;
         None
+    }
+}
+
+/// `VICTORY_FREEZE_DUMP_WORLD` (on unless `0`): see the quota in [`watch`].
+fn world_dump_quota() -> bool {
+    #[cfg(windows)]
+    {
+        crate::toggled!("VICTORY_FREEZE_DUMP_WORLD")
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 
@@ -1001,9 +1103,18 @@ fn watch(threshold: u64) {
                 }
                 card::FROZEN.store(true, Relaxed);
                 // The rings of the flight recorder: what every thread did up to here
-                // (the first three freezes of a run).
-                static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if began && DUMPED.fetch_add(1, Relaxed) < 3 {
+                // (the first three freezes of a run). `VICTORY_FREEZE_DUMP_WORLD`
+                // (on; `=0` for the old single quota): the freezes of the world have
+                // three of their own, apart from those of the boot and the load. In
+                // the capture floor-ctl2 the load's three (boot, boot, load) were
+                // spent before the world's freezes at 63, 69 and 72 s, which then
+                // left no ring to read what each thread stood in. It only decides
+                // whether a file is written (on a thread of its own, as before), so
+                // nothing the title or the card does changes; at most three more
+                // files a run, written only when the world itself freezes.
+                static DUMPED: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+                let quota = usize::from(in_world() && world_dump_quota());
+                if began && DUMPED[quota].fetch_add(1, Relaxed) < 3 {
                     crate::flight::dump_async("freeze");
                 }
                 snapshot(if began { "frozen" } else { "still frozen" }, now, begun.as_ref().map(|l| l.hard_faults));
@@ -1068,6 +1179,43 @@ mod tests {
         assert_eq!(mine(), ["outer"]);
         drop(outer);
         assert!(mine().is_empty());
+    }
+
+    #[test]
+    fn a_fence_wait_identity_is_exact_and_restores_the_outer_wait() {
+        let current = || MINE.with(|m| *m.0.fence_wait.lock().unwrap());
+        assert!(current().is_none());
+        let outer = begin_fence_wait("drawing queue", 17, 123, true);
+        let before = current().unwrap();
+        assert_eq!((before.kind, before.id, before.value), ("drawing queue", 17, 123));
+        {
+            let _inner = begin_fence_wait("relay fetch", 18, u64::MAX - 1, true);
+            let inner = current().unwrap();
+            assert_eq!((inner.kind, inner.id, inner.value), ("relay fetch", 18, u64::MAX - 1));
+        }
+        let restored = current().unwrap();
+        assert_eq!((restored.kind, restored.id, restored.value, restored.since), (before.kind, before.id, before.value, before.since));
+        drop(outer);
+        assert!(current().is_none());
+        let _off = begin_fence_wait("drawing queue", 19, 456, false);
+        assert!(current().is_none());
+    }
+
+    #[test]
+    fn another_threads_fence_wait_is_reported_until_the_guard_ends() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _held = begin_fence_wait("test wait", 0x1234, 987654321, true);
+            tx.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        rx.recv().unwrap();
+        let label = "test wait fence 0x1234 value 987654321";
+        assert!(fence_wait_text(now_us()).contains(label));
+        go.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(!fence_wait_text(now_us()).contains(label));
     }
 
     #[test]

@@ -60,6 +60,8 @@ pub(crate) struct Rec {
     enhanced: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
     // A depth-bounds interface is independent of enhanced-barrier support.
     depth_bounds: std::sync::OnceLock<Option<ID3D12GraphicsCommandList1>>,
+    // Mesh dispatch does not require enhanced barriers.
+    mesh: std::sync::OnceLock<Option<ID3D12GraphicsCommandList6>>,
     held: Mutex<Held>,
 }
 
@@ -73,6 +75,7 @@ impl Rec {
             clamped: AtomicBool::new(false),
             enhanced: std::sync::OnceLock::new(),
             depth_bounds: std::sync::OnceLock::new(),
+            mesh: std::sync::OnceLock::new(),
             held: Mutex::new(Held(Vec::new())),
         }
     }
@@ -266,6 +269,13 @@ impl Rec {
         self.depth_bounds.get_or_init(|| list.cast().ok()).as_ref()
     }
 
+    /// Like the depth-bounds interface, this belongs to the list, not its
+    /// recording. From VODKA's recording hot-path optimization (354bac4).
+    pub(crate) fn mesh_list(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        let list = std::ops::Deref::deref(self);
+        self.mesh.get_or_init(|| list.cast().ok()).as_ref()
+    }
+
     /// One global barrier that makes every earlier write of shaders and copies
     /// visible to reads as indirect arguments, with every earlier work
     /// finished (`VICTORY_CLAMP_GONE`: a title barrier that names indirect
@@ -297,6 +307,24 @@ impl Rec {
     }
 
     /// What is held goes to the list, in one call.
+    /// The list for state-setting commands (`SetPipelineState`, `Set*Root*`,
+    /// `SetDescriptorHeaps`, `IASet*`, `OMSet*`, `RSSet*`): unlike [`Deref`],
+    /// under `VICTORY_REC_STATE_QUIET=1` this does not clear `quiet` or
+    /// `clamped`, because state-setting commands execute no GPU shader work
+    /// and do not invalidate a prior global UAV barrier or clamp wait.
+    #[inline]
+    pub(crate) fn state(&self) -> &ID3D12GraphicsCommandList {
+        if crate::toggled_off!("VICTORY_REC_STATE_QUIET") {
+            self.pooled.begin();
+            if self.any.load(Relaxed) {
+                self.flush();
+            }
+            &self.list
+        } else {
+            self
+        }
+    }
+
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         self.any.store(false, Relaxed);
@@ -374,6 +402,20 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mesh_interface_is_cached_and_access_ends_quiet_state() {
+        let Some(host) = crate::host::host() else { return };
+        let list = host.new_list().unwrap();
+        let Some(first) = list.list.mesh_list() else { return };
+        list.list.waited();
+        list.list.clamped();
+        let second = list.list.mesh_list().unwrap();
+        assert!(std::ptr::eq(first, second));
+        assert!(!list.list.quiet());
+        assert!(!list.list.after_clamp());
+        list.close();
+    }
+
     #[test]
     fn depth_bounds_interface_is_cached_but_each_access_begins_recording() {
         let Some(host) = crate::host::host() else { return };

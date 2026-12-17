@@ -29,6 +29,59 @@ pub(crate) const SOURCES: usize = 4;
 /// as often still fits 32 bits.
 pub(crate) const TIMES: u32 = 31;
 
+/// VICTORY_INDIRECT_BATCH_REUSE_SCRATCH=1 (off, fixed for the process):
+/// wrap the slots of one list-private arena. Each new batch's transition
+/// from INDIRECT_ARGUMENT to UAV orders all its earlier readers.
+pub(crate) fn reuse_scratch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_BATCH_REUSE_SCRATCH").is_some_and(|v| v == "1"))
+}
+
+/// VICTORY_INDIRECT_BATCH_SKIP_EMPTY_GROUPS=1 (off): skip all shader work
+/// in groups past the final job count. Dispatch and transitions unchanged.
+pub(crate) fn skip_empty_groups() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_BATCH_SKIP_EMPTY_GROUPS").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn source(skip_empty: bool) -> std::borrow::Cow<'static, str> {
+    if skip_empty { format!("#define SKIP_EMPTY_BATCH_GROUPS 1\n{SOURCE}").into() } else { SOURCE.into() }
+}
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+// Cumulative recording receipts, not completed submissions. A table may be
+// finalized after the frame in which its commands were recorded.
+static WORK: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+fn receipt_on() -> bool { crate::asked_for!("VICTORY_INDIRECT_PATH_CENSUS") }
+
+pub(crate) fn scratch_allocated() {
+    if receipt_on() { WORK[7].fetch_add(1, Relaxed); }
+}
+
+pub(crate) fn scratch_closed(batches: u32, ordinary: usize, used: usize) {
+    if batches != 0 && receipt_on() {
+        WORK[4].fetch_add(u64::from(batches), Relaxed);
+        WORK[5].fetch_add(ordinary as u64, Relaxed);
+        WORK[6].fetch_add(used as u64, Relaxed);
+    }
+}
+
+pub(crate) fn line() {
+    if !receipt_on() { return; }
+    let [tables, jobs, groups, empty, closed_batches, ordinary_buffers, used_buffers, allocations] =
+        WORK.each_ref().map(|c| c.load(Relaxed));
+    tracing::info!(tables, jobs, groups, empty, closed_batches, ordinary_buffers, used_buffers,
+        allocations, reuse = reuse_scratch(), skip_empty = skip_empty_groups(),
+        "indirect batch cumulative recording receipts: finalized tables, active and empty workgroups, closed-list scratch resources (ordinary versus actual), new resources; not GPU completion or resident bytes");
+}
+
+/// Batch jobs store one dword offset and read whole dwords only.
+pub(crate) fn record_offset(offset: u64, kind: u32) -> Option<u32> {
+    let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
+    offset.checked_add(words(kind)? * 4)?;
+    Some(offset)
+}
+
 pub(crate) const SOURCE: &str = r#"
 #define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
 ByteAddressBuffer src0 : register(t0);
@@ -62,8 +115,13 @@ uint load(uint source, uint at) {
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
     uint count = jobs.Load(0);
+#if SKIP_EMPTY_BATCH_GROUPS
+    // Count is finalized on the CPU before submission. The branch is
+    // uniform within each group, before either group barrier.
+    if (group.x * 64u >= count) return;
+#endif
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
@@ -228,10 +286,11 @@ pub(crate) struct Table {
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; SOURCES],
-    /// How many executions each job is charged for so far.
-    times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// Includes older jobs that reached TIMES and were superseded.
+    count: u32,
+    tracked: bool,
+    /// Latest job index and execution count for (source, offset, kind).
+    known: std::collections::HashMap<(u32, u32, u32), (u32, u32)>,
 }
 
 impl Table {
@@ -244,7 +303,12 @@ impl Table {
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, ..Table::default() }
+        Table { at: at as usize, base, sources, count: 0, tracked: false, known: Default::default() }
+    }
+
+    pub(super) fn tracked(mut self) -> Self {
+        self.tracked = receipt_on();
+        self
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -253,25 +317,26 @@ impl Table {
     /// room for another job.
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
-        let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
-        offset.checked_add(words(kind)? * 4)?;
+        let offset = record_offset(offset, kind)?;
         let key = (source, offset, kind);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
-            && self.times[i as usize] < TIMES
+        let mut entry = self.known.entry(key);
+        if let std::collections::hash_map::Entry::Occupied(slot) = &mut entry
+            && slot.get().1 < TIMES
         {
-            self.times[i as usize] += 1;
+            let (index, times) = slot.get_mut();
+            *times += 1;
             // SAFETY: the job's own word of the table ([`Table::new`]).
-            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
-            return Some(place(i));
+            unsafe { table.add(4 + 4 * *index as usize).write_volatile(job(source, kind, *times)) };
+            return Some(place(*index));
         }
-        let i = self.times.len() as u32;
+        let i = self.count;
         if i == JOBS {
             return None;
         }
-        self.times.push(1);
-        self.known.insert(key, i);
+        entry.insert_entry((i, 1));
+        self.count += 1;
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);
@@ -282,6 +347,18 @@ impl Table {
             table.write_volatile(i + 1);
         }
         Some(place(i))
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        if self.tracked {
+            let groups = self.count.div_ceil(64);
+            WORK[0].fetch_add(1, Relaxed);
+            WORK[1].fetch_add(u64::from(self.count), Relaxed);
+            WORK[2].fetch_add(u64::from(groups), Relaxed);
+            WORK[3].fetch_add(u64::from(JOBS.div_ceil(64) - groups), Relaxed);
+        }
     }
 }
 

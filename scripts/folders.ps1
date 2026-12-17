@@ -108,7 +108,12 @@ function Pick-Folder([string]$what, [string]$start) {
 # A path with the user's name taken out, for text that goes to another person.
 function Mask([string]$s) {
     if (-not $s) { return $s }
-    $s = $s.Replace($env:USERPROFILE, '%USERPROFILE%')
+    if ($env:USERPROFILE) {
+        # Match the entire profile path, including escaped separators and case differences.
+        $parts = [regex]::Split($env:USERPROFILE.TrimEnd([char[]]@('\', '/')), '[\\/]+')
+        $pattern = (($parts | ForEach-Object { [regex]::Escape($_) }) -join '[\\/]+') + '(?=$|[\\/\s"''<>|,;:)\]])'
+        $s = [regex]::Replace($s, $pattern, '%USERPROFILE%', 'IgnoreCase')
+    }
     if ($env:USERNAME.Length -ge 3) { $s = [regex]::Replace($s, [regex]::Escape($env:USERNAME), '<usuario>', 'IgnoreCase') }
     if ($env:COMPUTERNAME) { $s = [regex]::Replace($s, [regex]::Escape($env:COMPUTERNAME), '<pc>', 'IgnoreCase') }
     $s
@@ -147,6 +152,12 @@ function Get-Diagnostic([string[]]$extra = @()) {
     $o.Add("Butuca's Build - diagnostic")
     $o.Add("release: $rel")
     $o.Add("windows: $($os.Caption) $($os.Version)")
+    foreach ($cpu in @(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue)) {
+        $o.Add("cpu: $($cpu.Name), $($cpu.NumberOfLogicalProcessors) logical processors")
+    }
+    if ($os.TotalVisibleMemorySize) {
+        $o.Add("ram: $([math]::Round($os.TotalVisibleMemorySize / 1MB, 2)) GiB visible")
+    }
     foreach ($g in @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.PNPDeviceID -like 'PCI*' })) {
         $v = "$($g.DriverVersion)"
         if ($g.Name -like 'NVIDIA*' -and $v -match '(\d)\.(\d{4})$') { $n = $Matches[1] + $Matches[2]; $v = "$v (NVIDIA " + $n.Substring(0, 3) + '.' + $n.Substring(3) + ')' }
@@ -160,7 +171,7 @@ function Get-Diagnostic([string[]]$extra = @()) {
     }
     $o.Add("program: victory.exe present=" + $(if (Test-Path (Join-Path $root 'target\release\victory.exe')) { 'yes' } else { 'NO' }) + ", nvidia files present=" + $(if (Test-Path (Join-Path $root 'nvidia-sdk\Streamline\bin\x64\sl.dlss.dll')) { 'yes' } else { 'no' }))
     $gap = @(Get-FactsGap)
-    $o.Add("title facts missing for default features: " + $(if ($gap) { ($gap | ForEach-Object { $_.keys -join ' ' }) -join ' ' } else { 'none' }))
+    $o.Add("compatibility keys absent from selected title.toml (internal diagnostic, not player settings): " + $(if ($gap) { ($gap | ForEach-Object { $_.keys -join ' ' }) -join ' ' } else { 'none' }))
     foreach ($l in $extra) { $o.Add($l) }
     if (Test-Path $script:RunLog) {
         $hit = @(Select-String -Path $script:RunLog -Pattern '\b(WARN|ERROR|PANIC)\b|panicked' -ErrorAction SilentlyContinue | ForEach-Object { $_.Line })

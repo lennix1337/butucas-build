@@ -7,6 +7,8 @@
 
 #[path = "console_insn_decode.rs"]
 mod decode;
+#[path = "console_insn_cache.rs"]
+mod cache;
 
 use decode::ConsoleOnly;
 use std::cell::Cell;
@@ -401,7 +403,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let cached = cache::enabled();
+    let mut snapshot = [0u8; 16];
+    let code = if cached {
+        // Decode and use the same bytes for any compare-and-patch operation.
+        snapshot[..n].copy_from_slice(code);
+        &snapshot[..n]
+    } else {
+        code
+    };
+    let decoded = if cached { cache::decode(rip, code) } else { decode::decode(code) };
+    let Some((what, len)) = decoded else { return 0 };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))

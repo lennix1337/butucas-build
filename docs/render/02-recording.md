@@ -47,7 +47,9 @@ Entry points:
   shifts every slot from 59 on by two: `list.rs::newer_slot`).
 - The thin table: `list/thin.rs::table` (the same table with 50 slots replaced, see MINE).
 - Draw state methods: the `state` module in list.rs, which calls
-  `draw.rs::State::draw`, `State::draw_indexed`, `State::dispatch`, `State::dispatch_mesh`, `State::execute_indirect`.
+  `draw/calls.rs::State::draw`, `State::draw_indexed`, `draw/dispatch.rs::State::dispatch`, `State::dispatch_mesh`, `draw/indirect.rs::State::execute_indirect`.
+  `host/rec.rs::mesh_list` caches the List6 interface of the same host list;
+  every access still begins recording and flushes held barriers.
 - Barriers: `list.rs::barrier`, `list.rs::barrier_groups` (enhanced groups, read by
   `list/enhanced.rs`).
 - Hand-off to submission: `list.rs::detach`, `list.rs::detach_parts` (plain) or
@@ -68,6 +70,16 @@ Entry points:
   on fast cores" threads, take no part in draining the submission line
   (queue::no_drain_here) and with VICTORY_LIST_HIGH=1 run at the highest
   priority of their class.
+  `VICTORY_THIN_SUBMITTED_FIRST=1` (player trial default on, raw run off) admits
+  verified-submission work by its first submit age before speculative work,
+  with a bounded speculative quota. A translator may yield at a chunk
+  boundary without relinquishing its recording's scheduled token.
+  `VICTORY_THIN_PARK_CLOSE=1` (player trial default on, raw run off) parks only a
+  terminal close whose heap pass is already running on the aside thread;
+  the same token and entire stream stay owned by the continuation. The aside
+  publication wakes it exactly once and the original CLOSE consumes the
+  result before the recording can be submitted or replayed. Queued/local
+  claims, late-coming work and special capture paths retain the old wait.
 - victory-lists-ahead (list.rs::top_up): makes idle host lists ahead of need
   (target SPARE_HIGH 32 below SPARE_LOW 16 left; compute lists half of that, only
   after one was asked for). Woken through a one-slot channel.
@@ -77,7 +89,7 @@ Entry points:
   or with VICTORY_WAKE_LAST_LIST only when the last list of a submission is done.
 - The thread that gives lists back after their flight calls list.rs::recycle
   (inferred: the landing/flight code of 05-submission.md; the caller sites are
-  host.rs and queue.rs).
+  host/settle.rs, host/late_helper.rs and queue.rs).
 
 Locks, in the order they are met:
 
@@ -88,7 +100,7 @@ Locks, in the order they are met:
   BACKS (Mutexes). `IDLE` counts waiting list threads under READY's lock.
 - Global pools: IDLE and IDLE_COMPUTE (host lists), VALUE_WAITS (waits recorded
   and not yet submitted), host/allocators.rs DIRECT and COMPUTE pools,
-  host.rs PRELUDES and PRELUDES_COMPUTE. Each is taken for a push or pop only.
+  host/lists.rs PRELUDES and PRELUDES_COMPUTE. Each is taken for a push or pop only.
 - HostList internals: deferred (Light), states, twins, scratch, prelude, held
   barriers in Rec (Mutex). The D3D12 list inside is recorded by one thread at a
   time; the Pooled list may change thread between recordings.
@@ -117,7 +129,7 @@ inferred from its name: a submission waits for room in the line).
 - `Detached`: what a submission takes from a title list: the HostList, the Upload
   blocks (allocate_upload memory) and the whole draw::State (it owns the dynamic
   descriptor slots), plus a Taken counter. Given back by recycle.
-- `HostList` (host.rs): engine (Direct or Compute), list (rec::Rec), deferred
+- `HostList` (host/lists.rs): engine (Direct or Compute), list (rec::Rec), deferred
   (Deferred), scratch, states (host texture states the list assumes, which also
   keeps those textures alive), twins, prelude and handoff (lists that make
   transitions before it), epoch, title_calls, left_open marks, indirect_run
@@ -134,6 +146,12 @@ inferred from its name: a submission waits for room in the line).
   command and given back at close. Up to VICTORY_LISTS_PER_ALLOCATOR (16)
   recordings lie one after another in an allocator; it is Reset only when no one
   else holds it (Arc strong count 1).
+  Unless `VICTORY_ALLOCATOR_IDLE_TRIM=0`, the periodic sweep also retires
+  exclusively pooled allocators idle for at least 30 seconds without host
+  pressure: keep 32 idle allocators per engine normally, 8 under pressure.
+  A new recording takes the newest full allocator whose recordings have run
+  (`VICTORY_ALLOCATOR_NEWEST_FIRST=0`: the oldest), so the older ones go cold
+  and the trim can find them.
 - `draw::State`: per title list, what the title set and what the host list has.
   Title side: pipeline, heaps [view, sampler], graphics/compute: Vec<Root>,
   vertex [32], index, targets, depth, topology, viewports, scissors, blend,
@@ -341,10 +359,38 @@ once the title has submitted it (VICTORY_THIN_VERIFY, section 5.2 steps 6a to 6c
    `thin.rs::verify`): while a chunk is translated (the recording not yet
    verified) each draw or dispatch reports the descriptor record it went by
    (`thin::looked_at(handle, 3 words)`). A per-thread table (`Looked`, 4096
-   entries, one stamp a chunk) keeps each record once; they are appended to
-   `Inner.looked`. 24 bytes a record are kept, no copy of the heap. Words
+   entries, one stamp a chunk) deduplicates identical observations only;
+   different words at the same handle are kept, so an A/B/A rewrite cannot
+   pass the submitted-record comparison. They are appended to `Inner.looked`.
+   24 bytes an observation are kept, no copy of the heap. Words
    that can be run once only (`run_once`, marked on the front) are not
    translated before the title submits the recording.
+   `VICTORY_THIN_LOOKED_MOVE=1` (off) gives the recording's observation
+   allocation to its exclusive translator for each chunk and takes it back
+   before verification. It removes the temporary-vector append and releases
+   the capacity after verification, without changing observation order,
+   deduplication scope or the final comparison. The byte counters describe
+   eliminated append traffic and capacity turnover, not resident RAM saved.
+   `VICTORY_LIST_CENSUS=1` (diagnostics builds only, off, read once) adds a diagnostic at the same
+   thin-list meter line. It counts direct and fresh group selections, direct
+   entry attempts and memo hits, fresh hashes, filled slots and mirror paths.
+   Observations include the exact words before deduplication; distinct
+   (handle, words) pairs are counted per chunk up to 4096, with overflow
+   reported separately, and retained observations are counted on append.
+   Path timings are sums of elapsed time from completed chunks, while
+   the active chunk wall union splits at meter boundaries. Neither proves
+   that the work lay on a frame's critical path. The census adds overhead.
+   `VICTORY_THIN_RING_LOOKS=1` (off; needs `VICTORY_NATIVE_R2=2`, live with
+   `VICTORY_AB`) does not store, nor read again at the submission, a record
+   that lies in a table of the ring of `victory_core::r2gap`: the title writes
+   a table once, whole, before any word names it, and the ring gives its
+   bytes out again only after the lists that read them have run. What is
+   looked at instead is a lap count a slab (taken before each chunk's first
+   read, kept once a recording, compared at the submission): a slab entered
+   again has the recording translated anew as a changed record would. Records
+   outside the ring (persistent heaps, tables that fell to the title's
+   allocator) keep the second look. Stats line: "descriptor observations of
+   ring tables".
 6b. CLOSE then only sets `closed`; `done` is not set. `Front::leave` of a
    recording never submitted lets the once-only words run through.
    `thin::submitted_recordings` (called from `submitted` for each list)
@@ -399,7 +445,7 @@ toggled_off! is off unless set and not "0"; asked_for! is on only for "1".
 | VICTORY_LIST_MORE, VICTORY_LIST_FEWER | not set | ab builds only: 4 extra list threads; all but four rest | toggled_off! |
 | VICTORY_LIST_POOL | not set (on) | 0: host lists are made new and not kept | once |
 | VICTORY_LIST_LAZY | not set (on) | 0: a title list always holds a host list | toggled! |
-| VICTORY_FRESH_OPEN | not set (on) | 0: the new host list left to a title list is closed at once | once (host.rs::fresh_open) |
+| VICTORY_FRESH_OPEN | not set (on) | 0: the new host list left to a title list is closed at once | once (host/lists.rs::fresh_open) |
 | VICTORY_LAZY_PRELUDE | not set (on) | 0: prelude made with the list | once |
 | VICTORY_PRELUDE_POOL | not set (on) | 0: each list keeps its prelude | toggled! |
 | VICTORY_LISTS_PER_ALLOCATOR | not set (16) | recordings per command allocator; 1 = one each | once |
@@ -411,7 +457,7 @@ toggled_off! is off unless set and not "0"; asked_for! is on only for "1".
 | VICTORY_GROUP_WAIT_SHAPES | not set | no global wait for a texture group (of one barrier, or of several that are each one of these two; texture barriers are 64 bytes apart, read in the title's group builder) that is render target to render target (0x40/0x8 to 0x40/0x8) or render target to unordered access (0x40/0x8 to 0x1000/0x10); the stats line "waits by shape" counts them | toggled_off! (`enhanced::shape_of`) |
 | VICTORY_CLAMP_SKIP | not set | an execution of one record reads the title's arguments where they lie, after a barrier of ours (`indirect/straight.rs`; tried, live +1.85 ms card) | toggled_off! |
 | VICTORY_CLAMP_GONE | not set | the same, with the wait taken from the title's own buffer barriers that name indirect reads (made buffer barriers on the host copy); a copy not so named is clamped as before (`indirect/straight.rs`, `list::gone_words`) | toggled_off! |
-| VICTORY_CLAMP_PROVED | not set | the notes of CLAMP_GONE made by the title's own rule, per barrier and per write, in the list only (CARRY and RANGE are ignored): a title buffer barrier that has the shading stages before it and the execute-indirect stage and indirect-argument access after it notes its whole buffer (an address range) as readable; any barrier on an overlapping buffer, a copy into it and the list's reset end the note; a buffer the barrier left writable too (access after has unordered access) ends at the next dispatch or draw that stores. Stats line "indirect executions that read the title's records without a clamp" ends with the executions read on each kind of note (`indirect/straight.rs`, `list::proved_words`, `draw::State::proved_barrier`) | toggled_off! |
+| VICTORY_CLAMP_PROVED | not set | the notes of CLAMP_GONE made by the title's own rule, per barrier and per write, in the list only (CARRY and RANGE are ignored): a title buffer barrier that has the shading stages before it and the execute-indirect stage and indirect-argument access after it notes its whole buffer (an address range) as readable; any barrier on an overlapping buffer, a copy into it and the list's reset end the note; a buffer the barrier left writable too (access after has unordered access) ends at the next dispatch or draw that stores. The selector line distinguishes barrier-proof candidates before the quiet/layout checks from admissions. `VICTORY_INDIRECT_PATH_CENSUS=1` separately counts host ExecuteIndirect recordings by argument backing and maximum record count, including merged runs; neither is a GPU completion receipt (`indirect/straight.rs`, `list::proved_words`, `draw::State::proved_barrier`). | toggled_off! |
 | VICTORY_BATCH_PAST_WAITS, VICTORY_BATCH_PAST_TEXTURES | not set | groups that need no wait / texture-only groups leave an open clamp batch alone | toggled_off! |
 | VICTORY_CUT_WRITES | not set | also cut the host list after a bottom-of-pipe value write | once (== "1") |
 | VICTORY_CUT_WAITS, VICTORY_SPLIT_WAITS, VICTORY_QUEUE_WAIT | not set (on) | 0: lists are not cut at waits for memory values (queue::cuts) | once |
@@ -586,8 +632,10 @@ Tests that cover this area (cargo test -p victory-gpu):
   external_work_is_taken_out_once, a_target_is_the_one_at_the_call,
   size_query_tracks_root_state_across_pipeline_switch.
 - list/enhanced.rs: tests for needs_wait, wait_needed, plan, Scoped words.
-- draw.rs and draw/: batch_tests, cbv_tests, heap_sweep_tests, heap_range_tests,
-  warm_tests, record_hash_tests, thread_tests, interface_tests.
+- draw.rs and draw/: batch_tests, cbv_tests, heap_sweep_tests, heap_range_tests
+  (`draw/heap_buffers.rs`), warm_tests (`draw/heap_buffers.rs`), record_hash_tests
+  (`draw/ready.rs`), thread_tests (`draw/dispatch.rs`), interface_tests
+  (`draw/interface.rs`).
 
 ## 9. Costs
 
@@ -616,7 +664,7 @@ From findings.md and tried.md; each figure is from the run named, on an RTX
 - Host lists made new: 104 a frame cost 21.2 ms (run 61, list.rs Idle comment),
   the reason for the idle pool.
 - Indirect clamps with batches: 84.6 ms replayed frame, 75.3 with 133 passes (a
-  capture), 77.7 with 980 (draw.rs batches doc); BATCH_PAST_WAITS -0.15 ms
+  capture), 77.7 with 980 (`draw/indirect.rs` batches doc); BATCH_PAST_WAITS -0.15 ms
   (clampab2, off).
 - BARRIER_PRECISE: submit signal 36 to 26 ms but p50 34.0 to 35.6 and p95 47 to
   68 (bt0/bt3), and -0.06 +-0.06 with the native draws (findings.md): off.

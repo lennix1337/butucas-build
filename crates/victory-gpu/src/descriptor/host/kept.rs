@@ -43,12 +43,22 @@ impl<T: Default> KeptSlots<T> {
     /// First nonempty write or explicit guard allocates the page. OnceLock
     /// publishes all default slots before any writer can use them.
     pub(super) fn get_or_init(&self, index: usize) -> Option<&T> {
+        self.get_or_init_with(index, |_| {})
+    }
+
+    /// The callback runs only for the actual allocating initializer of a
+    /// sparse page, after allocation and before OnceLock publishes it.
+    pub(super) fn get_or_init_with(&self, index: usize, on_page: impl FnOnce(usize)) -> Option<&T> {
         match self {
             Self::Dense(slots) => slots.get(index),
             Self::Sparse { len, pages } if index < *len => {
                 let page = index / PAGE_SLOTS;
                 let count = (*len - page * PAGE_SLOTS).min(PAGE_SLOTS);
-                pages[page].get_or_init(|| (0..count).map(|_| T::default()).collect()).get(index % PAGE_SLOTS)
+                pages[page].get_or_init(|| {
+                    let slots: Box<[T]> = (0..count).map(|_| T::default()).collect();
+                    on_page(slots.len());
+                    slots
+                }).get(index % PAGE_SLOTS)
             }
             _ => None,
         }
@@ -77,6 +87,17 @@ impl<T: Default> KeptSlots<T> {
                     at += count;
                 }
             }
+        }
+    }
+
+    pub(super) fn directory_bytes_for(len: usize) -> usize {
+        len.div_ceil(PAGE_SLOTS) * std::mem::size_of::<OnceLock<Box<[T]>>>()
+    }
+
+    pub(super) fn directory_bytes(&self) -> usize {
+        match self {
+            Self::Dense(_) => 0,
+            Self::Sparse { pages, .. } => std::mem::size_of_val(pages.as_ref()),
         }
     }
 

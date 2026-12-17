@@ -33,9 +33,86 @@ use super::host::{GraphicsState, HostPipeline};
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
+const IMMUTABLE_SHADERS: &str = "known-shaders-immutable.bin";
+
+/// An immutable copy of the previous shader book. The appendable book must
+/// never be the backing of a long-lived shader: it can be repaired/truncated.
+/// Refresh the snapshot before the title starts, not in a shader lookup.
+struct ContainerBacking {
+    file: Arc<super::library::Mapped>,
+    places: HashMap<[u8; 32], std::ops::Range<usize>>,
+}
+
+static CONTAINER_BACKING: OnceLock<Option<ContainerBacking>> = OnceLock::new();
+
+impl ContainerBacking {
+    fn open(dir: &Path) -> Option<Self> {
+        const MAX: u64 = 512 << 20;
+        let source = dir.join(SHADERS);
+        let path = dir.join(IMMUTABLE_SHADERS);
+        if let Ok(meta) = std::fs::metadata(&source)
+            && meta.len() != 0 && meta.len() <= MAX
+            && std::fs::metadata(&path).ok().map(|m| m.len()) != Some(meta.len())
+            && let Some(source) = super::library::Mapped::open_immutable(&source)
+            && source.bytes().len() as u64 <= MAX
+        {
+            // Do not modify the old snapshot in place, even if another
+            // process has it mapped. On failure, use the old snapshot.
+            if let Err(e) = super::library::write_atomically(&path, source.bytes(), false) {
+                tracing::debug!(error = %e, "shader backing snapshot not refreshed");
+            }
+        }
+        if std::fs::metadata(&path).ok()?.len() > MAX {
+            return None;
+        }
+        let file = Arc::new(super::library::Mapped::open_immutable(&path)?);
+        if file.bytes().len() as u64 > MAX {
+            return None;
+        }
+        let mut places = HashMap::new();
+        walk_shader_bytes(file.bytes(), |_, hash, at, len| {
+            let at = at as usize;
+            places.insert(hash, at..at + len as usize);
+        });
+        tracing::info!(containers = places.len(), file_bytes = file.bytes().len(), "immutable shader backing opened");
+        Some(Self { file, places })
+    }
+
+    fn exact(&self, hash: &[u8; 32], bytes: &[u8]) -> Option<super::ContainerBytes> {
+        let range = self.places.get(hash)?;
+        // The index and file length alone are not proof: a stale, corrupt or
+        // colliding entry must never substitute for the caller's bytes.
+        (self.file.bytes().get(range.clone())? == bytes).then(|| super::ContainerBytes::Mapped {
+            file: self.file.clone(), range: range.clone(),
+        })
+    }
+}
+
+pub(super) fn prime_container_backing() {
+    if std::env::var_os("VICTORY_SHADER_FILE_BACKING").is_some_and(|v| v == "1") {
+        CONTAINER_BACKING.get_or_init(|| ContainerBacking::open(&super::library::folder()?));
+    }
+}
+
+pub(super) fn backed_container(hash: &[u8; 32], bytes: &[u8]) -> Option<super::ContainerBytes> {
+    CONTAINER_BACKING.get()?.as_ref()?.exact(hash, bytes)
+}
+
+pub(super) fn container_backing_ready() -> bool {
+    CONTAINER_BACKING.get().is_some_and(Option::is_some)
+}
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+
+/// A complete single-compute record, without a graphics description. Do
+/// not infer the kind from a key or from whether a shader once translated.
+fn compute_entry(entry: &[u8]) -> bool {
+    entry.len() == 51
+        && entry[16] == 1
+        && STAGES.get(usize::from(entry[17])) == Some(&"compute")
+        && entry[50] == 0
+}
 
 /// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
 fn on() -> bool {
@@ -47,8 +124,10 @@ struct Book {
     dir: PathBuf,
     keys: HashSet<[u8; 16]>,
     shaders: HashSet<[u8; 32]>,
-    /// Not yet written: shaders, then pipelines.
-    new: [Vec<u8>; 2],
+    /// The shader table already owns immutable containers. Queue references,
+    /// not another heap copy of every newly discovered container.
+    new_shaders: Vec<([u8; 32], u8, Arc<Shader>)>,
+    new_pipelines: Vec<u8>,
     added: usize,
 }
 
@@ -57,6 +136,9 @@ static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
 fn book() -> Option<&'static Mutex<Book>> {
     BOOK.get_or_init(|| {
         let dir = super::library::folder().filter(|_| on())?;
+        // The same exclusive process lease covers book truncation/append
+        // and library receipts. Readers may still use the existing book.
+        if !super::library::writer_held() { return None; }
         std::fs::create_dir_all(&dir).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
@@ -86,7 +168,7 @@ fn book() -> Option<&'static Mutex<Book>> {
             }
         });
         spawned.ok()?;
-        Some(Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }))
+        Some(Mutex::new(Book { dir, keys, shaders, new_shaders: Vec::new(), new_pipelines: Vec::new(), added: 0 }))
     })
     .as_ref()
 }
@@ -110,38 +192,56 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
         entry.push(stage);
         entry.extend(hash);
         if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
+            book.new_shaders.push((hash, stage, s.clone()));
         }
     }
     entry.push(u8::from(graphics.is_some()));
     if let Some(g) = graphics {
         g.put(&mut entry);
     }
-    book.new[1].extend((entry.len() as u32).to_le_bytes());
-    book.new[1].extend(entry);
+    book.new_pipelines.extend((entry.len() as u32).to_le_bytes());
+    book.new_pipelines.extend(entry);
     book.added += 1;
+}
+
+fn write_shader_record(mut out: impl Write, hash: &[u8; 32], stage: u8, container: &[u8]) -> std::io::Result<()> {
+    let mut header = [0u8; 37];
+    header[0] = stage;
+    header[1..33].copy_from_slice(hash);
+    header[33..].copy_from_slice(&(container.len() as u32).to_le_bytes());
+    out.write_all(&header)?;
+    out.write_all(container)
 }
 
 /// Writes what was noted.
 fn flush() {
     let Some(Some(book)) = BOOK.get() else { return };
-    let (dir, new, added) = {
+    let (dir, shaders, pipelines, added) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
         if book.added == 0 {
             return;
         }
-        (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
+        (book.dir.clone(), std::mem::take(&mut book.new_shaders), std::mem::take(&mut book.new_pipelines), std::mem::take(&mut book.added))
     };
-    for (file, bytes) in [SHADERS, PIPELINES].iter().zip(&new) {
+    // Preserve the on-disk order: shader records before pipeline records.
+    // Bounded buffering amortizes small writes; large containers are written
+    // directly from their immutable backing, outside the book lock.
+    for file in [SHADERS, PIPELINES] {
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(dir.join(file))
-            .and_then(|mut f| f.write_all(bytes));
+            .and_then(|mut f| {
+                if file == SHADERS {
+                    let mut out = std::io::BufWriter::with_capacity(64 << 10, f);
+                    for (hash, stage, shader) in &shaders {
+                        write_shader_record(&mut out, hash, *stage, &shader.container)?;
+                    }
+                    out.flush()
+                } else {
+                    f.write_all(&pipelines)
+                }
+            });
         if let Err(e) = written {
             tracing::warn!(error = %e, file, id = "E-GPU-PIPELINE-KNOWN-TITLE-PIPELINES-WRITTEN-DOWN", "title pipelines not written down");
             return;
@@ -226,27 +326,36 @@ fn index(dir: &Path) -> (HashMap<victory_shader::pieces::ProgramHash, Known>, us
 
 /// [`index`] for the program names given.
 fn index_with(dir: &Path, names: &[Vec<u8>]) -> (HashMap<victory_shader::pieces::ProgramHash, Known>, usize) {
-    use std::os::windows::fs::FileExt;
-    let mut places = Vec::new();
-    walk_shaders(dir, |stage, hash, at, len| places.push((stage, hash, at, len)));
+    // This is the same append-only book view already used by walk_shaders.
+    // Its complete records' prefixes can be borrowed directly while the
+    // view lives. Do not keep a view in PROGRAMS or open the file again.
+    let Some(file) = super::library::Mapped::open(&dir.join(SHADERS)) else {
+        return (HashMap::new(), 0);
+    };
+    index_bytes(file.bytes(), names)
+}
+
+fn index_bytes(bytes: &[u8], names: &[Vec<u8>]) -> (HashMap<victory_shader::pieces::ProgramHash, Known>, usize) {
     let mut map: HashMap<victory_shader::pieces::ProgramHash, Known> = HashMap::new();
     let mut skipped = 0;
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return (map, skipped) };
-    let mut buf = vec![0u8; PREFIX];
-    for (stage, hash, at, len) in places {
-        let want = (len as usize).min(PREFIX);
-        let Ok(n) = file.seek_read(&mut buf[..want], at) else { continue };
+    let (mut prefixes, mut prefix_bytes) = (0usize, 0usize);
+    walk_shader_bytes(bytes, |stage, hash, at, len| {
+        let start = at as usize;
+        // walk_shader_bytes checks the whole record before invoking us.
+        let Some(buf) = bytes.get(start..start + (len as usize).min(PREFIX)) else { return };
+        prefixes += 1;
+        prefix_bytes += buf.len();
         // containers made from pieces and anything without a HASH part have
         // no program to give and are left out
-        let Some(program) = victory_shader::pieces::program_of_stock(&buf[..n]) else {
+        let Some(program) = victory_shader::pieces::program_of_stock(buf) else {
             skipped += 1;
-            continue;
+            return;
         };
         let known = map.entry(program).or_default();
         known.stock.push(blake3::Hash::from_bytes(hash).to_hex()[..16].to_owned());
         known.places.push((stage, hash, at, len));
         for (bit, name) in names.iter().enumerate() {
-            if buf[..n].windows(name.len()).any(|w| w == name.as_slice()) {
+            if buf.windows(name.len()).any(|w| w == name.as_slice()) {
                 known.named |= 1 << bit;
             }
         }
@@ -254,9 +363,10 @@ fn index_with(dir: &Path, names: &[Vec<u8>]) -> (HashMap<victory_shader::pieces:
         // every container of them in the stock shader folder; the first
         // container of a program that names a part gives it)
         if stage == COMPUTE_STAGE && known.role.is_none() {
-            known.role = crate::ambient::role(&buf[..n]);
+            known.role = crate::ambient::role(buf);
         }
-    }
+    });
+    tracing::info!(prefixes, prefix_bytes, "book program index: borrowed prefixes, no per-record seek_read");
     (map, skipped)
 }
 
@@ -313,24 +423,102 @@ pub(super) fn stock_hashes(program: &victory_shader::pieces::ProgramHash) -> Vec
     programs_waited().get(program).map(|k| k.stock.clone()).unwrap_or_default()
 }
 
-/// The title's own container of `program` for `stage` (a number of
-/// `STAGES`), the first one the book holds, read from the book file; `None`
-/// for none and for a file that cannot be read. Several containers of one
-/// program differ in their DXIL part alone (checked over all 309 such mesh
-/// programs of the book), which the translation does not read, so the first
-/// stands for all. Used by a mesh description from pieces
-/// (`VICTORY_PIECES_MESH=1`), whose own pieces lack the mesh stage's limits.
-/// May wait for the index like [`stock_hashes`]; reads one container
-/// (a few KiB) from disk, so the caller keeps the answer.
-pub(super) fn stock_container(program: &victory_shader::pieces::ProgramHash, stage: u8) -> Option<Vec<u8>> {
+/// Verified live book bytes, either owned or borrowed from a pinned mapping.
+pub(super) enum StockRead {
+    Heap(Vec<u8>),
+    Backed(super::ContainerBytes),
+}
+
+const STOCK_SCRATCH_CAP: usize = 32 << 10;
+static STOCK_SCRATCH_SAVED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// VICTORY_MESH_STOCK_SCRATCH=1 (off): reuse initialized read scratch only
+/// when the immutable stock-container backing is also enabled.
+fn stock_scratch_on() -> bool {
+    crate::asked_for!("VICTORY_MESH_STOCK_BACKED")
+        && crate::asked_for!("VICTORY_MESH_STOCK_SCRATCH")
+}
+
+pub(super) fn stock_scratch_line() {
+    if stock_scratch_on() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let [reads, bytes] = STOCK_SCRATCH_SAVED.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(reads, temporary_bytes_avoided = bytes, scratch_per_thread = STOCK_SCRATCH_CAP,
+            "stock shader scratch (cumulative omitted per-read heap allocations, not OS reclaim)");
+    }
+}
+
+/// The same one-shot live file read and digest check as the old path.
+fn read_stock_verified(
+    dst: &mut [u8], digest: &[u8; 32],
+    read: impl FnOnce(&mut [u8]) -> std::io::Result<usize>,
+) -> Result<(), &'static str> {
+    let n = read(dst).map_err(|_| "stock book read failed")?;
+    if n != dst.len() { return Err("stock book short read"); }
+    if blake3::hash(dst).as_bytes() != digest { return Err("stock book digest mismatch"); }
+    Ok(())
+}
+
+/// If an exact-size mapped candidate exists, use one bounded initialized
+/// scratch per participating thread instead of a fresh container Vec. Read
+/// the *live* record even on a mapped hit, verify its full digest and compare
+/// all bytes. Scratch never escapes; only the pinned immutable mapping or
+/// a new owned copy of the actual successful read is returned.
+fn read_stock(
+    len: usize, digest: &[u8; 32], backing: Option<&ContainerBacking>,
+    read: impl FnOnce(&mut [u8]) -> std::io::Result<usize>,
+) -> Result<StockRead, &'static str> {
+    if len != 0 && len <= STOCK_SCRATCH_CAP
+        && let Some(backing) = backing
+        && backing.places.get(digest).is_some_and(|range| range.len() == len)
+    {
+        thread_local! {
+            // Allocate the payload lazily only on a participating thread;
+            // do not embed 32 KiB in the module's native TLS template.
+            static SCRATCH: std::cell::RefCell<Option<Box<[u8]>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        return SCRATCH.with_borrow_mut(|scratch| {
+            let scratch = scratch.get_or_insert_with(|| vec![0; STOCK_SCRATCH_CAP].into_boxed_slice());
+            let bytes = &mut scratch[..len];
+            read_stock_verified(bytes, digest, read)?;
+            if let Some(mapped) = backing.exact(digest, bytes) {
+                use std::sync::atomic::Ordering::Relaxed;
+                STOCK_SCRATCH_SAVED[0].fetch_add(1, Relaxed);
+                STOCK_SCRATCH_SAVED[1].fetch_add(len as u64, Relaxed);
+                return Ok(StockRead::Backed(mapped));
+            }
+            // An equal-length stale/colliding/corrupt snapshot cannot
+            // substitute for these bytes. Do not reread the live file.
+            Ok(StockRead::Heap(bytes.to_vec()))
+        });
+    }
+    let mut bytes = vec![0; len];
+    read_stock_verified(&mut bytes, digest, read)?;
+    Ok(StockRead::Heap(bytes))
+}
+
+/// The title's own first container of `program` for `stage` (a number of
+/// `STAGES`), verified against the live book. Used by mesh descriptions
+/// from pieces whose own pieces lack the mesh stage's limits.
+/// May wait for the index like [`stock_hashes`].
+///
+/// A missing entry in PROGRAMS, which is immutable after startup, can be
+/// cached. Failure to read/verify an indexed entry is not a negative lookup:
+/// the book file can be temporarily unavailable or replaced during a read.
+/// Keep the original first-stage choice, exact offset/length and digest check.
+pub(super) fn stock_container_result(
+    program: &victory_shader::pieces::ProgramHash, stage: u8,
+) -> Result<Option<StockRead>, &'static str> {
     use std::os::windows::fs::FileExt;
     let map = programs_waited();
-    let known = map.get(program)?;
-    let &(_, digest, at, len) = known.places.iter().find(|p| p.0 == stage)?;
-    let file = std::fs::File::open(super::library::folder()?.join(SHADERS)).ok()?;
-    let mut bytes = vec![0u8; len as usize];
-    file.seek_read(&mut bytes, at).ok().filter(|&n| n == bytes.len())?;
-    (blake3::hash(&bytes).as_bytes() == &digest).then_some(bytes)
+    let Some(known) = map.get(program) else { return Ok(None) };
+    let Some(&(_, digest, at, len)) = known.places.iter().find(|p| p.0 == stage) else { return Ok(None) };
+    let dir = super::library::folder().ok_or("stock book folder unavailable")?;
+    let file = std::fs::File::open(dir.join(SHADERS)).map_err(|_| "stock book open failed")?;
+    let backing = if stock_scratch_on() { CONTAINER_BACKING.get().and_then(Option::as_ref) } else { None };
+    read_stock(len as usize, &digest, backing, |bytes| file.seek_read(bytes, at)).map(Some)
 }
 
 /// Whether a title container of `program` carries the name `name` (one of
@@ -396,6 +584,15 @@ pub fn driver() -> i64 {
     crate::host::host().map_or(0, |host| host.driver())
 }
 
+/// The actual device instance for a persisted-library readiness receipt.
+/// A changed LUID requires revalidation, not recompilation of matching PSOs.
+pub fn adapter_luid() -> Option<(u32, i32)> {
+    let host = crate::host::host()?;
+    // SAFETY: a plain query on the live device.
+    let luid = unsafe { host.device.GetAdapterLuid() };
+    Some((luid.LowPart, luid.HighPart))
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
@@ -409,14 +606,27 @@ pub fn use_translations(dir: PathBuf) {
 /// that library (`victory preload`), which the runs load at their start.
 pub fn use_library(shaders: PathBuf) {
     super::library::unkept(false);
+    super::library::verify_offline();
     super::host::sampler_tail_unbounded();
     super::library::use_pipeline_cache(shaders.with_file_name("pipelines"));
     crate::shader_cache::use_shader_cache(shaders);
 }
 
+/// Standalone driver verification of persisted PSOs. No PSO creation or
+/// library writes are allowed; the shader descriptions use the normal path.
+pub fn use_library_read_only(shaders: PathBuf) {
+    super::library::verify_read_only();
+    use_library(shaders);
+}
+
+/// Hold the pipeline writer lease throughout the parent preload transaction.
+pub fn reserve_library(pipelines: PathBuf) -> bool {
+    super::library::reserve_writer(pipelines)
+}
+
 /// Writes the library [`use_library`] filled.
-pub fn keep_library() {
-    super::library::save(true);
+pub fn keep_library() -> bool {
+    super::library::save_verified()
 }
 
 /// The book on disk, mapped: where each pipeline's entry and each container
@@ -429,6 +639,28 @@ pub struct Kept {
     entries: Vec<std::ops::Range<usize>>,
     /// Each container's stage and bytes, by its hash.
     places: HashMap<[u8; 32], (u8, std::ops::Range<usize>)>,
+}
+
+/// Match explicit title keys once across the book, refusing duplicate records.
+fn unique_title_indices(
+    entries: impl Iterator<Item = (usize, [u8; 16])>,
+    wanted: &[[u8; 16]],
+) -> Vec<Option<usize>> {
+    let slots: HashMap<_, _> = wanted.iter().enumerate().map(|(i, key)| (*key, i)).collect();
+    let mut matches = vec![None; wanted.len()];
+    let mut duplicate = vec![false; wanted.len()];
+    for (n, key) in entries {
+        if let Some(&i) = slots.get(&key) {
+            if matches[i].is_some() {
+                duplicate[i] = true;
+            }
+            matches[i] = Some(n);
+        }
+    }
+    for (n, duplicate) in matches.iter_mut().zip(duplicate) {
+        if duplicate { *n = None; }
+    }
+    matches
 }
 
 impl Kept {
@@ -463,6 +695,63 @@ impl Kept {
         self.entry(n).get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// The book holds a single compute stage with no graphics state.
+    /// Naming/making it still goes through the normal exact host path.
+    pub fn is_compute(&self, n: usize) -> bool {
+        compute_entry(self.entry(n))
+    }
+
+    /// Admit only an unambiguous, exact compute record. The book is a hint;
+    /// verify the full container digest and the actual interned bytes.
+    pub(super) fn critical_shader(&self, n: usize) -> Option<Arc<Shader>> {
+        if !self.is_compute(n) { return None; }
+        let hash: [u8; 32] = self.entry(n).get(18..50)?.try_into().ok()?;
+        let (stage, range) = self.places.get(&hash)?;
+        if STAGES.get(usize::from(*stage)) != Some(&"compute") { return None; }
+        let bytes = self.shaders.bytes().get(range.clone())?;
+        if blake3::hash(bytes).as_bytes() != &hash { return None; }
+        let shader = super::shader_known("compute", hash, bytes);
+        (shader.stage == "compute" && shader.container.as_ref() == bytes).then_some(shader)
+    }
+
+    /// One bounded scan for all exact compute seeds; compare the binary
+    /// title key, not a formatted string allocated for every book entry.
+    /// As before, a duplicate compute record makes that seed ambiguous.
+    pub(super) fn exact_compute_indices(&self, wanted: &[[u8; 16]]) -> Vec<Option<usize>> {
+        unique_title_indices((0..self.count()).filter_map(|n| {
+            let entry = self.entry(n);
+            if !compute_entry(entry) { return None; }
+            Some((n, entry.get(..16)?.try_into().ok()?))
+        }), wanted)
+    }
+
+    pub(super) fn exact_title_indices(&self, wanted: &[[u8; 16]]) -> Vec<Option<usize>> {
+        unique_title_indices((0..self.count()).filter_map(|n| {
+            Some((n, self.entry(n).get(..16)?.try_into().ok()?))
+        }), wanted)
+    }
+
+    /// A complete ordinary VS/PS, MS/PS or depth-only MS request, whose serialized state and
+    /// full container digests agree with the mapped book. Reuse only these
+    /// interned shaders; a short title key alone never admits a live object.
+    pub(super) fn critical_graphics(&self, n: usize) -> Option<(Vec<Arc<Shader>>, Box<GraphicsState>)> {
+        let entry = self.entry(n);
+        let (heads, g) = critical_graphics_state(entry)?;
+        let mut shaders = Vec::with_capacity(heads.len() / 33);
+        for head in heads.chunks_exact(33) {
+            let stage = *STAGES.get(usize::from(head[0]))?;
+            let hash: [u8; 32] = head[1..].try_into().ok()?;
+            let (stored_stage, range) = self.places.get(&hash)?;
+            if *stored_stage != head[0] { return None; }
+            let bytes = self.shaders.bytes().get(range.clone())?;
+            if blake3::hash(bytes).as_bytes() != &hash { return None; }
+            let shader = super::shader_known(stage, hash, bytes);
+            if shader.stage != stage || shader.container.as_ref() != bytes { return None; }
+            shaders.push(shader);
+        }
+        Some((shaders, Box::new(g)))
+    }
+
     /// The containers pipeline `n` has, those that take the compiler longest
     /// first: pixel and compute programs, then the others.
     pub fn parts(&self, n: usize) -> Vec<[u8; 32]> {
@@ -479,7 +768,7 @@ impl Kept {
         parts.into_iter().map(|p| p.1).collect()
     }
 
-    fn parse(&self, n: usize) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    pub(super) fn parse(&self, n: usize) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
         parse(self.entry(n), &mut |hash| Some(&self.shaders.bytes()[self.places.get(hash)?.1.clone()]))
     }
 
@@ -490,9 +779,15 @@ impl Kept {
     /// has no host pipeline.
     pub fn name(&self, n: usize) -> Option<String> {
         let (shaders, g) = self.parse(n)?;
-        super::library::name_only(|| {
+        let request = super::packed_provenance::from_shaders(&shaders, g.as_deref(), "book-name-only");
+        let name = super::library::name_only(|| {
             HostPipeline::new(&shaders, g.as_deref());
-        })
+        });
+        if super::packed_provenance::sampled(request) {
+            tracing::info!(target: super::packed_provenance::LOG, request, book_key = %self.key(n), ?name,
+                "packed book name result (no host creation claimed)");
+        }
+        name
     }
 
     /// Makes the host pipeline of pipeline `n` and lets it go again (the
@@ -500,9 +795,32 @@ impl Kept {
     /// milliseconds, and whether there is one.
     pub fn make(&self, n: usize) -> (f64, bool) {
         let began = std::time::Instant::now();
-        let made = self.parse(n).and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref())).is_some();
+        let made = self.parse(n).and_then(|(shaders, g)| {
+            let request = super::packed_provenance::from_shaders(&shaders, g.as_deref(), "book-make");
+            let made = HostPipeline::new(&shaders, g.as_deref());
+            if super::packed_provenance::sampled(request) {
+                tracing::info!(target: super::packed_provenance::LOG, request, book_key = %self.key(n),
+                    made = made.is_some(), packed = made.as_ref().is_some_and(|p| p.packed_vertex),
+                    proof = ?made.as_ref().and_then(|p| p.packed_proof),
+                    "packed book make result (not title draw demand)");
+            }
+            made
+        }).is_some();
         (began.elapsed().as_secs_f64() * 1e3, made)
     }
+
+    /// Offline preload: certify the requested exact name only after a
+    /// successful library load or store. The caller must also keep_library.
+    pub fn make_cached(&self, n: usize, name: &str) -> Option<CachedOutcome> {
+        super::library::verify_cached(name, || self.make(n).1)
+    }
+}
+
+/// An exact library operation, rather than a successful fallback compilation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CachedOutcome {
+    Loaded,
+    Stored,
 }
 
 /// The process's private bytes (a worker's memory, the compiler's with it).
@@ -513,6 +831,29 @@ pub fn held() -> u64 {
 /// Lets go of the containers and translations kept since the start.
 pub fn forget() {
     *super::SHADERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The seed reader intentionally admits a smaller set than the general book
+/// reader. A mesh-only request is valid only as a complete depth/stencil
+/// caster: no colour targets or input-assembler elements. Never interpret a
+/// one-stage graphics record as compute or invent a missing pixel shader.
+fn critical_graphics_state(entry: &[u8]) -> Option<(&[u8], GraphicsState)> {
+    let count = usize::from(*entry.get(16)?);
+    if !matches!(count, 1 | 2) { return None; }
+    let marker = 17 + 33 * count;
+    if entry.get(marker) != Some(&1) { return None; }
+    let heads = entry.get(17..marker)?;
+    let first = *STAGES.get(usize::from(heads[0]))?;
+    if (count == 1 && first != "mesh")
+        || (count == 2 && (!matches!(first, "vertex" | "mesh")
+            || STAGES.get(usize::from(heads[33])) != Some(&"pixel")))
+    { return None; }
+    let raw = entry.get(marker + 1..)?;
+    let g = GraphicsState::get(raw)?;
+    if g.exact_seed_bytes()?.as_slice() != raw
+        || (count == 1 && (!g.depth_only() || !g.inputs.is_empty()))
+    { return None; }
+    Some((heads, g))
 }
 
 #[allow(clippy::type_complexity)]
@@ -592,8 +933,24 @@ macro_rules! numbers {
 }
 
 impl GraphicsState {
+    /// The complete state, with floating-point bit patterns, field values and
+    /// input element names. Refuse lengths the book format cannot represent.
+    pub(super) fn exact_seed_bytes(&self) -> Option<Vec<u8>> {
+        if self.inputs.len() != self.names.len() || self.inputs.len() > u8::MAX as usize
+            || self.names.iter().any(|name| name.as_bytes().len() > u8::MAX as usize)
+            || self.inputs.iter().zip(&self.names).any(|(element, name)| {
+                element.SemanticName.0 != name.as_ptr().cast::<u8>()
+            })
+        {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        self.put(&mut bytes);
+        Some(bytes)
+    }
+
     /// The state as bytes.
-    fn put(&self, out: &mut Vec<u8>) {
+    pub(super) fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::from(self.depth_bounds));
         for f in [self.rasterizer.DepthBiasClamp, self.rasterizer.SlopeScaledDepthBias] {
             out.extend(f.to_le_bytes());
@@ -688,6 +1045,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exact_indices_preserve_order_and_refuse_ambiguous_or_missing_records() {
+        let a = [1; 16];
+        let b = [2; 16];
+        let c = [3; 16];
+        let d = [4; 16];
+        assert_eq!(unique_title_indices([(4, a), (5, b), (6, a), (7, c)].into_iter(), &[c, a, d, b]),
+            vec![Some(7), None, None, Some(5)]);
+    }
+
+    #[test]
+    fn seed_graphics_identity_distinguishes_float_bits_and_state() {
+        let mut a = GraphicsState::default();
+        let mut b = GraphicsState::default();
+        a.rasterizer.DepthBiasClamp = f32::from_bits(0x7fc00001);
+        b.rasterizer.DepthBiasClamp = f32::from_bits(0x7fc00002);
+        assert_ne!(a.exact_seed_bytes(), b.exact_seed_bytes());
+        b.rasterizer.DepthBiasClamp = a.rasterizer.DepthBiasClamp;
+        assert_eq!(a.exact_seed_bytes(), b.exact_seed_bytes());
+        b.sample_mask ^= 1;
+        assert_ne!(a.exact_seed_bytes(), b.exact_seed_bytes());
+        b.names.push(CString::new("unpaired").unwrap());
+        assert!(b.exact_seed_bytes().is_none());
+        let bytes = a.exact_seed_bytes().unwrap();
+        assert_eq!(GraphicsState::get(&bytes).unwrap().exact_seed_bytes(), Some(bytes));
+    }
+
+    #[test]
+    fn seed_graphics_admits_complete_mesh_depth_only_without_pixel() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 0;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.depth.DepthEnable = true.into();
+        let record = |stages: &[u8], marker: u8, state: &GraphicsState| {
+            let mut e = vec![0; 16];
+            e.push(stages.len() as u8);
+            for &stage in stages {
+                e.push(stage);
+                e.extend([stage; 32]);
+            }
+            e.push(marker);
+            state.put(&mut e);
+            e
+        };
+        let mesh = record(&[7], 1, &g);
+        let (heads, parsed) = critical_graphics_state(&mesh).unwrap();
+        assert_eq!(heads.len(), 33);
+        assert_eq!(parsed.exact_seed_bytes(), g.exact_seed_bytes());
+        assert!(critical_graphics_state(&record(&[7, 1], 1, &g)).is_some());
+        assert!(critical_graphics_state(&record(&[0, 1], 1, &g)).is_some());
+        for stages in [&[0][..], &[5], &[1], &[7, 5], &[1, 7]] {
+            assert!(critical_graphics_state(&record(stages, 1, &g)).is_none());
+        }
+        assert!(critical_graphics_state(&record(&[7], 0, &g)).is_none());
+        assert!(critical_graphics_state(&mesh[..mesh.len() - 1]).is_none());
+        let mut trailing = mesh;
+        trailing.push(0);
+        assert!(critical_graphics_state(&trailing).is_none());
+        g.targets.NumRenderTargets = 1;
+        assert!(critical_graphics_state(&record(&[7], 1, &g)).is_none());
+        g.targets.NumRenderTargets = 0;
+        g.depth.DepthEnable = false.into();
+        g.depth.StencilEnable = false.into();
+        assert!(critical_graphics_state(&record(&[7], 1, &g)).is_none());
+    }
+
+    #[test]
+    fn compute_cohort_requires_the_complete_single_stage_record() {
+        let mut entry = [0u8; 51];
+        entry[16] = 1;
+        entry[17] = 5;
+        assert!(compute_entry(&entry));
+        assert!(!compute_entry(&entry[..50]));
+        entry[50] = 1;
+        assert!(!compute_entry(&entry));
+        entry[50] = 0;
+        entry[17] = 1;
+        assert!(!compute_entry(&entry));
+        entry[17] = 5;
+        entry[16] = 2;
+        assert!(!compute_entry(&entry));
+    }
+
+    #[test]
     fn a_state_comes_back_as_it_was() {
         let mut g = GraphicsState { sample_mask: 7, depth_bounds: true, ..Default::default() };
         g.rasterizer.DepthBias = -3;
@@ -754,6 +1194,69 @@ mod tests {
         r
     }
 
+    #[test]
+    fn stock_scratch_keeps_exact_immutable_mapping_and_original_live_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot");
+        let payload: Vec<u8> = (0..8193usize).map(|i| (i.wrapping_mul(23) >> 2) as u8).collect();
+        let digest = *blake3::hash(&payload).as_bytes();
+        let mut snapshot = vec![0x5a; 17];
+        snapshot.extend_from_slice(&payload);
+        std::fs::write(&path, &snapshot).unwrap();
+        let mut backing = ContainerBacking {
+            file: Arc::new(super::super::library::Mapped::open_immutable(&path).unwrap()),
+            places: HashMap::from([(digest, 17..17+payload.len())]),
+        };
+        let read = |bytes: &mut [u8]| {
+            assert_eq!(bytes.len(), payload.len());
+            bytes.copy_from_slice(&payload);
+            Ok(bytes.len())
+        };
+        let StockRead::Backed(first) = read_stock(payload.len(), &digest, Some(&backing), read).unwrap()
+            else { panic!("expected mapped backing") };
+        let StockRead::Backed(second) = read_stock(payload.len(), &digest, Some(&backing), read).unwrap()
+            else { panic!("expected mapped backing") };
+        assert_eq!(first.as_ref(), payload.as_slice());
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert!(matches!(read_stock(payload.len(), &digest, Some(&backing), |_| Ok(1)),
+            Err("stock book short read")));
+        assert!(matches!(read_stock(payload.len(), &digest, Some(&backing), |_| Err(std::io::ErrorKind::Other.into())),
+            Err("stock book read failed")));
+        assert!(matches!(read_stock(payload.len(), &digest, Some(&backing), |bytes| {
+            bytes.fill(0);
+            Ok(bytes.len())
+        }), Err("stock book digest mismatch")));
+        // Equal-length wrong mapping even under the correct digest index:
+        // keep the verified live bytes, never the wrong snapshot.
+        backing.places.insert(digest, 0..payload.len());
+        let StockRead::Heap(owned) = read_stock(payload.len(), &digest, Some(&backing), read).unwrap()
+            else { panic!("stale mapping admitted") };
+        assert_eq!(owned, payload);
+        let StockRead::Heap(owned) = read_stock(payload.len(), &digest, None, read).unwrap()
+            else { panic!("unbacked read changed") };
+        assert_eq!(owned, payload);
+        // Published mapping owns the original immutable file independently.
+        drop(backing);
+        assert_eq!(first.as_ref(), payload.as_slice());
+    }
+
+    #[test]
+    fn streamed_shader_book_records_match_the_previous_format() {
+        let a = vec![5u8; 19];
+        let b = vec![9u8; 130_000];
+        let mut out = std::io::BufWriter::with_capacity(64 << 10, Vec::new());
+        for (stage, bytes) in [(0, &a), (5, &b)] {
+            write_shader_record(&mut out, blake3::hash(bytes).as_bytes(), stage, bytes).unwrap();
+        }
+        let actual = out.into_inner().unwrap();
+        let mut expected = record(0, &a);
+        expected.extend(record(5, &b));
+        assert_eq!(actual, expected);
+        let mut seen = Vec::new();
+        assert_eq!(walk_shader_bytes(&actual, |stage, _, _, len| seen.push((stage, len))), actual.len() as u64);
+        assert_eq!(seen, [(0, 19), (5, 130_000)]);
+    }
+
     fn logged(container: &[u8]) -> String {
         blake3::hash(container).to_hex()[..16].to_owned()
     }
@@ -775,7 +1278,12 @@ mod tests {
         // a torn tail
         book.extend_from_slice(&record(5, &one)[..20]);
         std::fs::write(dir.join(SHADERS), &book).unwrap();
-        let (map, skipped) = index_with(&dir, &TEST_NAMES.map(|n| n.to_vec()));
+        let names = TEST_NAMES.map(|n| n.to_vec());
+        let (map, skipped) = index_with(&dir, &names);
+        let (borrowed, borrowed_skipped) = index_bytes(&book, &names);
+        assert_eq!(borrowed_skipped, skipped);
+        assert_eq!(borrowed[&d].places, map[&d].places);
+        assert_eq!(borrowed[&e].stock, map[&e].stock);
         assert_eq!(map.len(), 2);
         // the one container with no HASH part (the one made from pieces)
         assert_eq!(skipped, 1);
@@ -788,7 +1296,40 @@ mod tests {
         std::fs::write(dir.join(SHADERS), record(5, &named)).unwrap();
         let (map, _) = index_with(&dir, &TEST_NAMES.map(|n| n.to_vec()));
         assert_eq!(map[&[0x33; 16]].named, 0b10);
+        // Names beyond the original PREFIX limit must stay invisible.
+        let mut extra = vec![0u8; PREFIX];
+        extra.extend_from_slice(b"Second_Pass");
+        let long = stock_with([0x44; 16], &extra);
+        let (map, skipped) = index_bytes(&record(5, &long), &names);
+        assert_eq!(skipped, 0);
+        assert_eq!(map[&[0x44; 16]].named, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn immutable_backing_requires_exact_bytes_and_survives_book_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join(SHADERS);
+        let snapshot = dir.path().join(IMMUTABLE_SHADERS);
+        let a = b"shader A";
+        let hash = *blake3::hash(a).as_bytes();
+        std::fs::write(&source, record(5, a)).unwrap();
+        let backing = ContainerBacking::open(dir.path()).unwrap();
+        let held = backing.exact(&hash, a).unwrap();
+        assert!(backing.exact(&hash, b"shader B").is_none());
+        assert!(backing.exact(&[0; 32], a).is_none());
+        assert!(std::fs::OpenOptions::new().write(true).open(&snapshot).is_err());
+        std::fs::OpenOptions::new().append(true).open(&source).unwrap().write_all(&record(5, b"shader B")).unwrap();
+        let next = ContainerBacking::open(dir.path()).unwrap();
+        // Replacement is permitted by Windows when possible; the old view
+        // remains valid even if the refresh was unable to replace it.
+        assert!(next.exact(&hash, a).is_some());
+        drop(backing);
+        assert_eq!(&*held, a);
+        drop(held);
+        drop(next);
+        let refreshed = ContainerBacking::open(dir.path()).unwrap();
+        assert!(refreshed.exact(blake3::hash(b"shader B").as_bytes(), b"shader B").is_some());
     }
 
     #[test]

@@ -36,6 +36,8 @@ jobs:
         run: |
           test ! -e third_party/dlss
           cargo build --release --locked -p victory
+      - name: Build native launcher (Rust + Rune)
+        run: cargo build --release --locked --manifest-path launcher-native/Cargo.toml --target-dir launcher-native/target
       # A release must never carry NVIDIA's NGX code: the exe (and its pdb, which names what was linked) has none of its symbols.
       - name: No NVIDIA SDK in the exe
         run: |
@@ -50,6 +52,10 @@ jobs:
           # The tree of the tag, as it goes to the public repository (.gitattributes: export-ignore).
           git archive HEAD | tar -x -C "stage/$name"
           cp target/release/victory.exe target/release/victory.pdb "stage/$name/target/release/"
+          cp launcher-native/target/release/victory-launcher.exe "stage/$name/target/release/"
+          test -s "stage/$name/target/release/victory-launcher.exe"
+          test -f "stage/$name/Launcher.cmd"
+          test -f "stage/$name/Launcher-Legacy.cmd"
           printf 'tag=%s\ncommit=%s\n' "$tag" "$GITHUB_SHA" > "stage/$name/target/release/PREBUILT"
           mkdir -p dist
           # Windows' own bsdtar (the Git one is GNU tar and cannot write zip).
@@ -103,6 +109,8 @@ jobs:
           **Start:** unzip, double-click `COMECE-AQUI.cmd` (or `START-HERE.cmd`). It checks Windows, the driver and NVIDIA's run-time files, asks for your folders and opens the launcher panel (`Launcher.cmd`), which is how you play from then on. You need an NVIDIA RTX card and your own, lawfully obtained copy of the title.
 
           **Começar:** descompacte e dê dois cliques em `COMECE-AQUI.cmd`. Ele abre o launcher; é por ele que você joga depois.
+
+          The native Rust + Rune launcher is included and is the default. The classic panel remains available through `Launcher-Legacy.cmd` for advanced setup.
 
           The two approved compatibility inputs are embedded; no separate title folder is required. No playable game or NVIDIA file is in this zip. Read [LEGAL.md](https://github.com/${{ github.repository }}/blob/main/LEGAL.md). Not affiliated with any publisher, console or graphics card maker.
 

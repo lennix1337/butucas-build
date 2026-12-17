@@ -92,6 +92,9 @@ struct Block {
 
 impl Block {
     fn make(size: u64) -> Option<Block> {
+        if size == 0 || size > isize::MAX as u64 {
+            return None;
+        }
         let buffer = crate::host::host()?.read_back_buffer(size)?;
         let mut data = std::ptr::null_mut();
         // SAFETY: our read-back buffer, mapped for its life.
@@ -185,11 +188,7 @@ fn make_kept(resource: usize) -> Result<usize, &'static str> {
     let (mut rows, mut total) = (0u32, 0u64);
     // SAFETY: outputs for one subresource.
     unsafe { host.device.GetCopyableFootprints(&d, 0, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, Some(&raw mut total)) };
-    if total == 0 || total == u64::MAX {
-        return Err("no copyable footprint");
-    }
-    // Every row whole: a reader may read the last at the row pitch.
-    let total = total.max(u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1)));
+    let total = footprint_bytes(&footprint, rows, total).ok_or("no copyable footprint")?;
     // The title's readers find texels in its own plain layout: the buffer's rows must be at the same pitch.
     let console = crate::resource::texture_layout(&desc).and_then(|t| {
         let plane = t.planes.first()?;
@@ -237,7 +236,7 @@ pub(crate) fn forget(resource: usize) {
 
 /// As a list closes: the copies it owes into buffers, of the textures it wrote (`wrote`, host copies by address) and of those
 /// asked for since the last list closed.
-pub(crate) fn at_close(list: &HostList, wrote: HashSet<usize>) {
+pub(crate) fn at_close<S: std::hash::BuildHasher>(list: &HostList, wrote: HashSet<usize, S>) {
     if !any() {
         return;
     }
@@ -536,24 +535,65 @@ fn card_written(resource: usize) -> bool {
         && crate::resource::host_copy(this).is_some()
 }
 
+/// Reject invalid levels before they can alias a different array slice.
+/// A 3D subresource denotes the entire mip, as in the existing path.
+fn item_subresource(desc: &D3D12_RESOURCE_DESC, level: u32, slice: u32) -> Option<u32> {
+    let mips = u32::from(desc.MipLevels).max(1);
+    if level >= mips {
+        return None;
+    }
+    match desc.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => Some(level),
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D | D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+            if slice >= u32::from(desc.DepthOrArraySize).max(1) {
+                return None;
+            }
+            slice.checked_mul(mips)?.checked_add(level)
+        }
+        _ => None,
+    }
+}
+
+/// Upstream #5681: D3D12's failed-footprint sentinels are not byte counts.
+/// Include the complete last pitched row and the footprint's starting offset.
+fn footprint_bytes(footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32, total: u64) -> Option<u64> {
+    let f = &footprint.Footprint;
+    if total == 0 || total == u64::MAX || footprint.Offset == u64::MAX
+        || f.RowPitch == 0 || f.RowPitch == u32::MAX || f.Depth == 0 || f.Depth == u32::MAX
+        || rows == 0 || rows == u32::MAX
+    {
+        return None;
+    }
+    let end = u64::from(f.RowPitch).checked_mul(u64::from(rows))?
+        .checked_mul(u64::from(f.Depth))?.checked_add(footprint.Offset)?;
+    let bytes = total.max(end);
+    (bytes <= isize::MAX as u64).then_some(bytes)
+}
+
+fn item_pitch(footprint: &mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32, total: u64, pitch: u32) -> Option<u64> {
+    if pitch < footprint.Footprint.RowPitch || !pitch.is_multiple_of(ITEM_PITCH_ALIGNMENT) {
+        return None;
+    }
+    let mut candidate = *footprint;
+    candidate.Footprint.RowPitch = pitch;
+    let bytes = footprint_bytes(&candidate, rows, total)?;
+    *footprint = candidate;
+    Some(bytes)
+}
+
 /// A block for an item of `level` and `slice` of `resource`, rows at the item's `pitch`, at least `size` bytes.
 fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u64) -> Result<usize, &'static str> {
     let copy = crate::resource::host_copy(resource as This).ok_or("no host copy")?;
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
-    let subresource = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { level } else { level + slice * u32::from(d.MipLevels).max(1) };
+    let subresource = item_subresource(&d, level, slice).ok_or("readback item subresource is out of range")?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let mut rows = 0u32;
+    let (mut rows, mut total) = (0u32, 0u64);
     // SAFETY: outputs for one subresource.
-    unsafe { host.device.GetCopyableFootprints(&d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, None) };
-    if footprint.Footprint.RowPitch == 0 || rows == 0 {
-        return Err("no copyable footprint of the item's level");
-    }
-    if pitch >= footprint.Footprint.RowPitch && pitch.is_multiple_of(ITEM_PITCH_ALIGNMENT) {
-        footprint.Footprint.RowPitch = pitch;
-    }
-    let bytes = u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1));
+    unsafe { host.device.GetCopyableFootprints(&d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, Some(&raw mut total)) };
+    let host_bytes = footprint_bytes(&footprint, rows, total).ok_or("no copyable footprint of the item's level")?;
+    let bytes = item_pitch(&mut footprint, rows, total, pitch).unwrap_or(host_bytes);
     let block = Block::make(bytes.max(size)).ok_or("no read-back buffer")?;
     let data = block.data;
     add(ITEMS, 1);
@@ -703,4 +743,41 @@ pub(crate) fn record(
     };
     // SAFETY: an open list; the texture is in the copy-source state and the buffer holds the footprint.
     unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+}
+
+#[cfg(test)]
+mod footprint_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_mip_slice_aliases_and_overflow() {
+        let mut d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, MipLevels: 4, DepthOrArraySize: 3, ..Default::default() };
+        assert_eq!(item_subresource(&d, 3, 2), Some(11));
+        assert_eq!(item_subresource(&d, 4, 0), None);
+        assert_eq!(item_subresource(&d, 0, 3), None);
+        assert_eq!(item_subresource(&d, 0, u32::MAX), None);
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert_eq!(item_subresource(&d, 3, 2), Some(3));
+        assert_eq!(item_subresource(&d, 4, 0), None);
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        assert_eq!(item_subresource(&d, 0, 0), None);
+    }
+
+    #[test]
+    fn validates_padded_footprint_before_replacing_pitch() {
+        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 512,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: 256, Depth: 2, ..Default::default() },
+        };
+        assert_eq!(footprint_bytes(&f, 3, 1700), Some(2048));
+        assert_eq!(footprint_bytes(&f, 3, u64::MAX), None);
+        assert_eq!(footprint_bytes(&f, u32::MAX, 1700), None);
+        assert_eq!(footprint_bytes(&f, 0, 1700), None);
+        assert_eq!(item_pitch(&mut f, 3, 1700, 511), None);
+        assert_eq!(f.Footprint.RowPitch, 256);
+        assert_eq!(item_pitch(&mut f, 3, 1700, 512), Some(3584));
+        assert_eq!(f.Footprint.RowPitch, 512);
+        f.Footprint.Depth = u32::MAX;
+        assert_eq!(footprint_bytes(&f, 3, 1700), None);
+    }
 }

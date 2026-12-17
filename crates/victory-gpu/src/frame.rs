@@ -22,6 +22,23 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+#[cfg(windows)]
+mod xess_latency;
+#[cfg(windows)]
+mod xess_adaptive;
+#[cfg(windows)]
+pub(crate) use xess_adaptive::{xess_adaptive_allow, xess_adaptive_present, xess_adaptive_reset};
+#[cfg(windows)]
+pub(crate) use xess_latency::{xess_latency_reset, xess_present_abort, xess_present_end, xess_present_id, xess_present_start, xess_submit_end};
+#[cfg(windows)]
+pub(crate) use xess_latency::{correlation_trace as xess_correlation_trace, xess_title_presents, xess_title_submits};
+#[cfg(windows)]
+pub use xess_latency::xess_input_sampling;
+#[cfg(windows)]
+pub use xess_latency::{native_reflex_input_begin, native_reflex_input_end};
+#[cfg(windows)]
+pub(crate) use xess_latency::native_reflex_title_presents;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -313,6 +330,8 @@ pub(crate) extern "system" fn wait(
         // thread with no lock of ours held.
         #[cfg(windows)]
         crate::streamline::frame_begins(frame);
+        #[cfg(windows)]
+        xess_latency::origin(frame, timeout_ms, flags);
         pace::begun();
         note_frame_begun();
         if !token.is_null() {

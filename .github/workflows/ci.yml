@@ -37,3 +37,7 @@ jobs:
         run: cargo test --workspace --locked -- --skip lds_sub_ --skip wave_local_tests --skip med3_clamp_matches --skip minmax_nonzero_matches --skip parked_waiters_get_the_claim_after_release
       - name: Launcher preflight
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-launch-log.ps1
+      - name: Native launcher lint
+        run: cargo clippy --release --locked --manifest-path launcher-native/Cargo.toml --target-dir launcher-native/target --all-targets -- -D warnings
+      - name: Native launcher tests
+        run: cargo test --release --locked --manifest-path launcher-native/Cargo.toml --target-dir launcher-native/target

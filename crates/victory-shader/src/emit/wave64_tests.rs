@@ -1427,6 +1427,61 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
 }
 
 
+/// DPP row_mask is relative to the console's wave64, not the host wave32.
+/// This program uses only intra-row DPP, so the driver splits without exchange.
+/// An identity quad permutation writes 7 in enabled rows/banks, leaving 2 in
+/// disabled lanes. Both values are nonzero: a missing UAV store cannot pass.
+#[test]
+fn dpp_row_mask_uses_console_wave64_rows_on_wave32_host() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).ok();
+    for threads in [64u32, 128] {
+        for (rows, banks) in [(0xCu32, 0xF), (0x3, 0xF), (0x5, 0xF), (0xF, 0x5), (0xF, 0xF)] {
+            let words = [
+                0x3402_0082, // v_lshlrev_b32 v1, 2, v0: byte address
+                0x7E04_0282, // v_mov_b32 v2, 2: old destination
+                0x7E06_0287, // v_mov_b32 v3, 7: new value
+                0x7E04_02FA, // v_mov_b32 v2, v3 DPP
+                (rows << 28) | (banks << 24) | (0xE4 << 8) | 3, // quad_perm:[0,1,2,3]
+                0xE070_1000,
+                0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+            ];
+            let native = native_of(&words, true, threads);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let (wave, shader) = lowered_with_wave(&native, &p, &HashSet::new());
+            assert_eq!(wave, Some(32), "must exercise split console wave64");
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+            let Some(host) = &host else { continue };
+            let (root, pso) = host.compute_pipeline(&shader).expect("wave32 DPP pipeline");
+            let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            let out = host.dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(threads as _)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            ).expect("DPP dispatch");
+            for t in 0..threads {
+                let row = (t % 64) / 16;
+                let bank = (t % 16) / 4;
+                let expected = if (rows >> row) & (banks >> bank) & 1 != 0 { 7 } else { 2 };
+                assert_eq!(out[0][t as usize], expected,
+                    "threads={threads}, rows={rows:x}, banks={banks:x}, thread={t}");
+            }
+        }
+    }
+    if host.is_none() {
+        eprintln!("no SM 6.6 hardware device; translated but not run");
+    }
+}
+
+
 /// `VICTORY_WAVE_BARRIER_CUT`: a console wave's lanes write their own LDS dword, read the
 /// partner lane's (the other host wave) twice and their own once, write the sum, and read the
 /// partner's again. The reads after the first need no meeting of the host waves (nothing was

@@ -58,18 +58,21 @@ pub fn wanted() -> bool {
 /// interface and the scene at the back buffer's size. Off by default; read once.
 pub fn ui_wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| wanted() && crate::switch::on("VICTORY_FRAME_GEN_UI"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FRAME_GEN_UI"))
+        && (wanted() || crate::streamline::framegen_live())
 }
 
-/// Whether the interface plane of this present needs the scaled copy: the switch is on, DLSS-G is
-/// up, the frame's upscale was tagged, and the plane is not of `size`.
-pub(crate) fn wants_ui_copy(frame: u64, size: [u32; 2], interface: &ID3D12Resource) -> bool {
-    if !ui_wanted() || ready().is_none() || !tagged().contains(frame as u32) {
+/// Scale only when a frame-generation path can consume the two SDR planes.
+pub(crate) fn wants_ui_copy(frame: u64, size: [u32; 2], scene: &ID3D12Resource, interface: &ID3D12Resource) -> bool {
+    if !ui_wanted()
+        || !(crate::streamline::wants_present_ui() || (ready().is_some() && tagged().contains(frame as u32)))
+    {
         return false;
     }
-    // SAFETY: a plain query of a live texture.
-    let d = unsafe { interface.GetDesc() };
-    d.Width != u64::from(size[0]) || d.Height != size[1]
+    // SAFETY: plain queries of live textures.
+    let (scene, ui) = unsafe { (scene.GetDesc(), interface.GetDesc()) };
+    let output = (u64::from(size[0]), size[1]);
+    (scene.Width, scene.Height) == output && (ui.Width, ui.Height) != output
 }
 
 /// `VICTORY_FRAME_GEN_FRAMES=<n>`: frames generated for each rendered one (1: twice the rate, the
@@ -363,6 +366,81 @@ pub(crate) fn constants(c: &Camera) -> sl::Constants {
 /// ([`fg_cam`] says how they are found and proved). Called by the title's thread that dispatches the upscale,
 /// so the window is as that frame left it. Says once what is missing when they are not found.
 pub fn sample_view(camera: &mut Camera, image_base: usize) {
+    sample_view_impl(camera, image_base, false, None);
+}
+
+pub use crate::fg_cam::{WarpDispatchPose, WarpDispatchProvider, WarpDispatchPublication, WarpRecordingClaim};
+
+pub fn invalidate_warp_dispatch() { fg_cam::invalidate_warp_dispatch(); }
+
+/// Independent, opt-in actual dispatch camera capture. No FG gating and
+/// no history/identity fallback. Reserve at the HLE call, before validating
+/// or recording it, so duplicate or failed dispatches poison the pair.
+pub fn begin_warp_dispatch() -> Option<WarpDispatchPublication> {
+    if !fg_cam::warp_dispatch_receipts_enabled() { return None; }
+    fg_cam::begin_warp_dispatch(crate::queue::presents_asked().checked_add(1)?)
+}
+
+#[allow(clippy::too_many_arguments)] // one dispatch's own facts
+pub fn capture_warp_dispatch(publication: &mut WarpDispatchPublication, provider: WarpDispatchProvider,
+    camera: &Camera, output: [u32; 2], image_base: usize, stream: u64, dispatch: u64, flags: u32, tls_index: Option<u32>) {
+    let candidate = publication.frame();
+    let pose = (|| {
+        let presents = crate::queue::presents_asked();
+        if presents.checked_add(1) != Some(candidate) || !camera.depth_inverted || camera.depth_infinite
+            || camera.render.contains(&0) || output.contains(&0) || camera.reset
+            || !camera.near.is_finite() || !camera.far.is_finite() || camera.near.min(camera.far) <= 0.0
+            || camera.near == camera.far || !(camera.fov.is_finite() && camera.fov > 0.01 && camera.fov < 3.1) { return None; }
+        let evidence = fg_cam::DispatchEvidence { image_base, dispatch, presents, flags, tls_index,
+            parameters: [camera.near, camera.far, camera.fov], reset: camera.reset };
+        let rva = usize::try_from(victory_core::title::number("camera.window.rva")?).ok()?;
+        let len = usize::try_from(victory_core::title::number("camera.window.len")?).ok()?.clamp(64, 0x4000);
+        let (p, _) = projection(camera.fov, camera.render[0] as f32 / camera.render[1] as f32, camera.near, camera.far, true, false);
+        let pose = fg_cam::capture_warp_dispatch(provider, stream, &evidence, &p, camera.jitter, camera.render, output, image_base.checked_add(rva)?, len, candidate)?;
+        (crate::queue::presents_asked() == presents).then_some(pose)
+    })();
+    publication.captured(pose);
+}
+
+/// Independent capture-only camera observation, also when FG is disabled.
+pub fn camera_motion_diagnostic_enabled() -> bool { fg_cam::motion_enabled() }
+
+/// Called after GameInput publishes the capture's overridden pad reading.
+pub fn camera_motion_acknowledged() { fg_cam::motion_ack(); }
+
+pub fn sample_camera_motion(camera: &Camera, image_base: usize, stream: u64, dispatch: u64, presents: u64, flags: u32, tls_index: Option<u32>) {
+    let evidence = fg_cam::DispatchEvidence { image_base, dispatch, presents, flags, tls_index, parameters: [camera.near, camera.far, camera.fov], reset: camera.reset };
+    fg_cam::observe_motion(stream, &evidence, || {
+        if stream == 0 || !camera.depth_inverted || camera.depth_infinite || camera.render.contains(&0) || !(camera.fov.is_finite() && camera.fov > 0.01 && camera.fov < 3.1) { return None; }
+        let rva = usize::try_from(victory_core::title::number("camera.window.rva")?).ok()?;
+        let len = usize::try_from(victory_core::title::number("camera.window.len")?).ok()?.clamp(64, 0x4000);
+        let (p, _) = projection(camera.fov, camera.render[0] as f32 / camera.render[1] as f32, camera.near, camera.far, true, false);
+        fg_cam::verified_dispatch_view(&evidence, &p, camera.jitter, camera.render, image_base.checked_add(rva)?, len)
+    });
+}
+
+/// XeFG consumes each frame's own projection independently, so a changing
+/// field of view need not invalidate otherwise verified historical views.
+pub fn sample_view_xess(camera: &mut Camera, image_base: usize, stream: u64, dispatch: u64, presents: u64, flags: u32, tls_index: Option<u32>) -> Option<crate::streamline::plan::DispatchView> {
+    let evidence = fg_cam::DispatchEvidence { image_base, dispatch, presents, flags, tls_index, parameters: [camera.near, camera.far, camera.fov], reset: camera.reset };
+    let direct = (|| {
+        if stream == 0 || !camera.depth_inverted || camera.depth_infinite || camera.render.contains(&0) || !(camera.fov.is_finite() && camera.fov > 0.01 && camera.fov < 3.1) { return None; }
+        let rva = usize::try_from(victory_core::title::number("camera.window.rva")?).ok()?;
+        let len = usize::try_from(victory_core::title::number("camera.window.len")?).ok()?.clamp(64, 0x4000);
+        let (p, _) = projection(camera.fov, camera.render[0] as f32 / camera.render[1] as f32, camera.near, camera.far, true, false);
+        let current = fg_cam::certified_dispatch_view(&evidence, &p, camera.jitter, camera.render, image_base.checked_add(rva)?, len)?;
+        Some(crate::streamline::plan::DispatchView { current, dispatch, stream })
+    })();
+    if direct.is_some() && !wanted() {
+        CAMERA_STATS[0].fetch_add(1, Ordering::Relaxed);
+        CAMERA_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return direct;
+    }
+    sample_view_impl(camera, image_base, true, Some(&evidence));
+    direct
+}
+
+fn sample_view_impl(camera: &mut Camera, image_base: usize, varying_history_projection: bool, evidence: Option<&fg_cam::DispatchEvidence>) {
     use std::sync::Once;
     static NO_FACTS: Once = Once::new();
     static NOT_FOUND: AtomicU32 = AtomicU32::new(0);
@@ -373,22 +451,31 @@ pub fn sample_view(camera: &mut Camera, image_base: usize) {
         return;
     };
     let len = len.clamp(64, 0x4000) as usize;
-    let mut window = vec![0u8; len];
     CAMERA_STATS[0].fetch_add(1, Ordering::Relaxed);
-    if !crate::cores::read_title_bytes((image_base + rva as usize) as *const u8, &mut window) {
-        if CAMERA_STATS[1].fetch_add(1, Ordering::Relaxed) == 0 {
-            tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-CAMERA-UNREADABLE", address = format_args!("{:#x}", image_base + rva as usize), len, "frame generation: the title's camera window could not be read, so the camera's motion is not known to DLSS-G (identity clip-to-previous-clip)");
-        }
-        return;
-    }
     let (w, h) = (camera.render[0].max(1) as f32, camera.render[1].max(1) as f32);
     let fov = if camera.fov.is_finite() && camera.fov > 0.01 && camera.fov < 3.1 { camera.fov } else { DEFAULT_FOV };
     let (p, _) = projection(fov, w / h, camera.near, camera.far, camera.depth_inverted, camera.depth_infinite);
-    let found = fg_cam::views(&window, &p);
+    let Some(address) = image_base.checked_add(rva as usize) else { return };
+    let Some(matches) = fg_cam::read_views(address, len, &p, varying_history_projection, evidence, |start, bytes| crate::cores::read_title_bytes(start as *const u8, bytes)) else {
+        if CAMERA_STATS[1].fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-CAMERA-UNREADABLE", address = format_args!("{address:#x}"), len, "frame generation: the title's camera window could not be read, so the camera's motion is not known to DLSS-G (identity clip-to-previous-clip)");
+        }
+        return;
+    };
+    let found = match matches {
+        fg_cam::Matches::Verified(view) => {
+            // Both slots and their ordering are independently validated from the
+            // title's projection, duplicated rotations and history toggle.
+            camera.view = Some(view);
+            CAMERA_STATS[3].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        fg_cam::Matches::Candidates(found) => found,
+    };
     if found.is_empty() {
         CAMERA_STATS[2].fetch_add(1, Ordering::Relaxed);
         if NOT_FOUND.fetch_add(1, Ordering::Relaxed).is_multiple_of(600) {
-            tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-CAMERA-NOT-FOUND", fov, near = camera.near, far = camera.far, "frame generation: no projection of the dispatch's field of view and planes is in the title's camera window, so the camera's motion is not known to DLSS-G (identity clip-to-previous-clip)");
+            tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-CAMERA-NOT-FOUND", fov, near = camera.near, far = camera.far, render = ?camera.render, jitter = ?camera.jitter, depth_inverted = camera.depth_inverted, depth_infinite = camera.depth_infinite, reset = camera.reset, "frame generation: no verified camera view pair in the title's window");
         }
         return;
     }

@@ -78,12 +78,18 @@ pub mod device;
 #[cfg(windows)]
 pub mod dlss;
 #[cfg(windows)]
+pub mod native_reflex;
+#[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(windows)]
+pub mod monitor;
 #[cfg(windows)]
 pub mod external;
 #[cfg(windows)]
 pub mod fg;
+#[cfg(windows)]
+pub mod xess;
 #[cfg(windows)]
 mod fg_cam;
 #[cfg(windows)]
@@ -162,6 +168,8 @@ mod safecopy;
 #[cfg(windows)]
 mod rt;
 #[cfg(windows)]
+pub use rt::{CopyWitness, copy_witness_status, take_copy_witness};
+#[cfg(windows)]
 pub mod bvh;
 #[cfg(windows)]
 mod rt_deps;
@@ -224,6 +232,10 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod heapfeed;
+#[cfg(windows)]
+pub mod heap_events;
+#[cfg(windows)]
 mod dirty;
 mod finals;
 mod fresh;
@@ -263,9 +275,25 @@ pub fn frames_begun() -> u64 {
 }
 #[cfg(windows)]
 pub use inplace::{
-    title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_section_slot, title_memory_section_window,
-    title_memory_view,
+    title_memory_freeing, title_memory_pool_section, title_memory_section, title_memory_section_gone, title_memory_section_slot,
+    title_memory_section_window, title_memory_view,
 };
+#[cfg(windows)]
+pub use land::pool_commit::{
+    PoolCommit, begin_external_mutation as begin_pool_external_mutation, begin_mapping_mutation as begin_pool_mapping_mutation, invalidate_external_range as invalidate_pool_commit_range,
+    premark_fault as premark_pool_commit_fault, publish_view as publish_pool_commit_view,
+    unpublish_view as unpublish_pool_commit_view,
+    revoke_unknown_writer as revoke_pool_commit_audit,
+};
+/// Observational pool writer adapter, enabled before any title memory calls.
+#[cfg(windows)]
+pub fn pool_commit_audit_on() -> bool {
+    land::pool_commit::on()
+}
+#[cfg(windows)]
+pub fn pool_commit_audit_active() -> bool {
+    land::pool_commit::on() && !land::pool_commit::audit_revoked()
+}
 #[cfg(windows)]
 pub use memory::{structure_copied, structure_extent, structure_extent_from};
 #[cfg(windows)]
@@ -273,6 +301,8 @@ pub use memory::{structure_copied, structure_extent, structure_extent_from};
 pub use declare::title_memory_protection;
 #[cfg(windows)]
 pub use shadow::title_memory_write_combined;
+#[cfg(windows)]
+pub use lazy::aliased::{PagesWriting, is_reserved_at as lazy_is_reserved, land_range as lazy_pool_committed_range, pages_writing, wanted as pages_writing_wanted};
 #[cfg(windows)]
 pub use watch::{
     SoftViews, free_span, map_stats, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, forget_readable,

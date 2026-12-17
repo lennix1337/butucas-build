@@ -157,9 +157,25 @@ impl std::io::Write for Shared {
 }
 
 pub fn init(default_level: &str) {
-    let filter = std::env::var("VICTORY_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
+    init_with_header(default_level, "");
+}
+
+// Whitespace-only overrides are unset; preserve the precedence of an
+// explicitly supplied, nonempty filter, including invalid directives.
+fn selected_filter<'a>(victory: Option<&'a str>, rust: Option<&'a str>) -> Option<&'a str> {
+    victory.map(str::trim).filter(|v| !v.is_empty())
+        .or_else(|| rust.map(str::trim).filter(|v| !v.is_empty()))
+}
+
+/// A run's identity must survive a WARN-only filter and precede queued log lines.
+pub fn init_with_header(default_level: &str, header: &str) {
+    use std::io::Write as _;
+    if !header.is_empty() {
+        let _ = writeln!(std::io::stderr(), "{header}");
+    }
+    let victory = std::env::var("VICTORY_LOG").ok();
+    let rust = std::env::var("RUST_LOG").ok();
+    let filter = selected_filter(victory.as_deref(), rust.as_deref())
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(default_level));
     // (Opened again right after it was made: a virus scanner may hold a new
@@ -184,7 +200,10 @@ pub fn init(default_level: &str) {
     let file = std::env::var_os("VICTORY_LOG_FILE")
         .filter(|path| !path.is_empty())
         .and_then(|path| open(&path))
-        .map(|file| {
+        .map(|mut file| {
+            if !header.is_empty() {
+                let _ = writeln!(file, "{header}");
+            }
             let layer = tracing_subscriber::fmt::layer().with_target(true).with_ansi(false);
             match queued.then(|| file.try_clone().and_then(pump)).transpose() {
                 Ok(Some((q, _))) => layer.with_writer(move || q.clone()).boxed(),
@@ -211,6 +230,15 @@ pub fn init(default_level: &str) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn whitespace_log_overrides_are_unset() {
+        assert_eq!(selected_filter(Some("  info  "), Some("warn")), Some("info"));
+        assert_eq!(selected_filter(Some(""), Some(" warn ")), Some("warn"));
+        assert_eq!(selected_filter(Some(" \t"), Some(" ")), None);
+        assert_eq!(selected_filter(None, Some("debug")), Some("debug"));
+        assert_eq!(selected_filter(Some("bad directive"), Some("info")), Some("bad directive"));
+    }
 
     struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl Write for Sink {

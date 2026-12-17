@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use victory_gpu::object::Object;
 use victory_gpu::streamline::{self, Taken, Upscale, plan::Camera};
@@ -128,6 +128,8 @@ const NAMES: [&str; 5] = ["ffxCreateContext", "ffxDestroyContext", "ffxConfigure
 /// sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Created {
+    stream: u64,
+    dispatch: u64,
     flags: u32,
     max_render: [u32; 2],
     max_output: [u32; 2],
@@ -136,6 +138,7 @@ struct Created {
     clamped: bool,
 }
 
+static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 static CONTEXTS: Mutex<Option<HashMap<usize, Created>>> = Mutex::new(None);
 
 macro_rules! once {
@@ -262,7 +265,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     }
     // SAFETY: the context was made.
     let handle = unsafe { *context } as usize;
-    let created = Created { flags: asked.flags, max_render: asked.max_render, max_output: asked.max_output, clamped };
+    let created = Created { stream: NEXT_STREAM.fetch_add(1, Relaxed), dispatch: 0, flags: asked.flags, max_render: asked.max_render, max_output: asked.max_output, clamped };
     tracing::info!(
         context = format_args!("{handle:#x}"),
         flags = format_args!("{:#x}", created.flags),
@@ -280,6 +283,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
         // SAFETY: the title passes its context.
         let handle = unsafe { *context } as usize;
         if contexts(|c| c.remove(&handle)).is_some() {
+            victory_gpu::fg::invalidate_warp_dispatch();
             streamline::upscaler_destroyed(handle);
         }
     }
@@ -371,31 +375,50 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if kind != DISPATCH_UPSCALE {
         return own();
     }
-    let Some(created) = contexts(|c| c.get(&handle).copied()) else {
+    let mut warp = victory_gpu::fg::begin_warp_dispatch();
+    let Some(created) = contexts(|c| {
+        let made = c.get_mut(&handle)?;
+        made.dispatch = made.dispatch.checked_add(1)?;
+        Some(*made)
+    }) else {
         once!(warn, "FidelityFX: an upscale dispatch on a context we did not see made; the title's own runs");
         return own();
     };
     // SAFETY: an upscaling, by its type.
     let d = unsafe { desc.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
-    let up = upscale(&d, &created, handle);
-    match streamline::upscale(&up) {
-        Taken::Dlss => OK,
-        Taken::Noted => own(),
+    let mut up = upscale(&d, &created, handle);
+    if let Some(base) = crate::runtime::main_image() {
+        if let Some(publication) = warp.as_mut() {
+            let c = up.camera;
+            let camera = victory_gpu::fg::Camera { render: c.render, jitter: c.jitter, motion_scale: c.motion_scale,
+                near: c.near, far: c.far, fov: c.fov_y, depth_inverted: c.depth_inverted(),
+                depth_infinite: c.flags & streamline::plan::FFX_DEPTH_INFINITE != 0,
+                jittered: c.flags & streamline::plan::FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0, reset: c.reset, view: None };
+            victory_gpu::fg::capture_warp_dispatch(publication, victory_gpu::fg::WarpDispatchProvider::TitleFfx,
+                &camera, c.output, base, created.stream, created.dispatch, d.flags, victory_loader::title_tls_index());
+        }
+        streamline::sample_fg_view(&mut up.camera, base, created.stream, created.dispatch, d.flags, victory_loader::title_tls_index());
+    }
+    let (result, accepted) = match streamline::upscale(&up) {
+        Taken::Dlss => (OK, true),
+        Taken::Noted => { let result = own(); (result, result == OK) },
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the
             // output size asked would read past its tables: no upscaling
             // this frame (the output keeps the last one) rather than that.
             refused(why);
             once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; none ran");
-            OK
+            (OK, false)
         }
         Taken::No(why) => {
             streamline::forwarded();
             refused(why);
-            own()
+            let result = own(); (result, result == OK)
         }
-    }
+    };
+    if let Some(publication) = warp { publication.finish(accepted); }
+    result
 }
 
 /// Each reason the title's own upscaling ran instead, once.
@@ -450,6 +473,8 @@ fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
             fov_y: d.camera_fov_angle_vertical,
             reset: d.reset != 0,
             flags: created.flags,
+            view: None,
+            dispatch_view: None,
         },
         pre_exposure: d.pre_exposure,
         frame_ms: d.frame_time_delta,
@@ -540,7 +565,7 @@ mod tests {
     /// the context's largest is the output.
     #[test]
     fn a_dispatch_reads_as_its_upscaling() {
-        let created = Created { flags: 0x29, max_render: [2560, 1440], max_output: [2560, 1440], clamped: false };
+        let created = Created { stream: 1, dispatch: 0, flags: 0x29, max_render: [2560, 1440], max_output: [2560, 1440], clamped: false };
         let up = upscale(&dispatch([2560, 1440]), &created, 0xabc);
         assert_eq!(up.context, 0xabc);
         assert_eq!(up.list as usize, 0x1000);

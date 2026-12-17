@@ -17,7 +17,7 @@ pub(super) fn screen_swap() -> Option<(u32, u32)> {
     static ON: OnceLock<bool> = OnceLock::new();
     static LAST: Mutex<Option<(u32, u32)>> = Mutex::new(None);
     static WINDOW: OnceLock<usize> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_SWAP").is_some_and(|v| v == "1") && !crate::fg::wanted()) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_SWAP").is_some_and(|v| v == "1") && !crate::fg::wanted() && !crate::xess::asked()) {
         return None;
     }
     let hwnd = match WINDOW.get() {
@@ -53,5 +53,46 @@ pub(super) fn fitted(picture: (u32, u32), screen: (u32, u32)) -> [u32; 4] {
     }
     let (w, h) = if pw * sh <= ph * sw { (sh * pw / ph, sh) } else { (sw, sw * ph / pw) };
     [((sw - w) / 2) as u32, ((sh - h) / 2) as u32, w as u32, h as u32]
+}
+
+/// Once per run, report generated pixels that are resampled into a smaller client area.
+/// The HWND is the actual swap chain window; this never changes its size or render scale.
+pub(super) fn fg_oversize(hwnd: HWND, output: [u32; 2], frame: u64) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic};
+    static SAID: AtomicBool = AtomicBool::new(false);
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    if SAID.load(Relaxed) || (!FIRST.swap(false, Relaxed) && !frame.is_multiple_of(256)) {
+        return;
+    }
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    // SAFETY: a query of the presenter's window, into a live local rectangle.
+    if unsafe { IsIconic(hwnd).as_bool() || GetClientRect(hwnd, &mut rect).is_err() } {
+        return;
+    }
+    let client = [(rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32];
+    if let Some(extra) = fg_extra_pixels(output, client) {
+        SAID.store(true, Relaxed);
+        tracing::info!(?output, ?client, extra_percent = 100.0 * extra, "frame generation: output exceeds the window client area; generated pixels are resampled on display");
+    }
+}
+
+fn fg_extra_pixels(output: [u32; 2], client: [u32; 2]) -> Option<f64> {
+    if output.contains(&0) || client.contains(&0) { return None; }
+    let ratio = |i: usize| f64::from(client[i].min(output[i])) / f64::from(output[i]);
+    let extra = 1.0 - ratio(0) * ratio(1);
+    (extra > 0.0).then_some(extra)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fg_extra_pixels;
+
+    #[test]
+    fn fg_oversize_counts_each_resampled_axis() {
+        assert_eq!(fg_extra_pixels([2560, 1440], [2560, 1440]), None);
+        assert_eq!(fg_extra_pixels([3840, 2160], [0, 0]), None);
+        assert!((fg_extra_pixels([3840, 2160], [5120, 1440]).unwrap() - 1.0 / 3.0).abs() < 1e-12);
+    }
 }
 

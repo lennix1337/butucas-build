@@ -135,8 +135,12 @@ trait Source: Send {
     }
     /// What the mouse presses on the stand-in pad ([`mouse`], on with
     /// `VICTORY_MOUSE=1`): motion as the right stick, buttons and wheel.
-    fn mouse_pad(&mut self) -> PadState {
-        PadState::default()
+    fn mouse_pad(&mut self) -> (PadState, bool) {
+        (PadState::default(), false)
+    }
+    /// The explicit capture trigger has latched; force the published pad's right stick.
+    fn capture_camera(&self) -> bool {
+        false
     }
 }
 
@@ -194,6 +198,7 @@ impl Touch {
         sony: [bool; PADS],
         keys: &[KeyState],
         mouse: u8,
+        mouse_motion: bool,
     ) -> Option<Used> {
         let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
         let class = |slot: usize| if sony[slot] { Used::Sony } else { Used::Xbox };
@@ -211,6 +216,9 @@ impl Touch {
             }
         } else {
             used = Some(pads.iter().position(Option::is_some).map_or(Used::Keyboard, class));
+        }
+        if mouse_motion {
+            used = Some(Used::Keyboard);
         }
         (self.started, self.pads, self.keys, self.mouse) = (true, *pads, held, mouse);
         used
@@ -445,6 +453,8 @@ struct Slot {
 
 struct State {
     slots: [Slot; DEVICES],
+    camera_acknowledged: bool,
+    capture_move: Option<(Instant, u8)>,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -497,6 +507,8 @@ impl Hub {
             touch: Mutex::new(Touch::default()),
             state: Mutex::new(State {
                 slots: Default::default(),
+                camera_acknowledged: false,
+                capture_move: None,
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -538,16 +550,23 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, sony, mouse, stand_in) = {
+        let (pads, keys, sony, mouse, (stand_in, mouse_motion), capture_camera) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let sony: [bool; PADS] = std::array::from_fn(|slot| source.sony(slot));
-            (pads, source.keys(), sony, source.mouse(), source.mouse_pad())
+            (pads, source.keys(), sony, source.mouse(), source.mouse_pad(), source.capture_camera())
         };
-        if let Some(used) = lock(&self.touch).update(&pads, sony, &keys, mouse) {
+        if let Some(used) = lock(&self.touch).update(&pads, sony, &keys, mouse, mouse_motion) {
             used.announce();
         }
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, stand_in);
+        let (events, acknowledge_camera) = self.state().poll(
+            &self.devices, self.one_pad, pads, keys, stand_in, capture_camera,
+        );
+        if acknowledge_camera {
+            #[cfg(windows)]
+            victory_gpu::fg::camera_motion_acknowledged();
+            tracing::info!(target: "victory_hle::modules::gameinput::host", "capture camera trigger activated");
+        }
         self.deliver(events);
     }
 
@@ -586,6 +605,24 @@ impl Hub {
     }
 }
 
+// A distinct diagnostic, never a replacement for the rotating ladder.
+// Times are relative to the first active input poll, not process launch.
+// End with neutral sticks; never continue moving for the rest of the run.
+fn capture_move_phase(elapsed: Duration) -> (u8, f32, f32) {
+    match elapsed.as_millis() {
+        0..=1999 => (0, 0.0, 0.0),
+        2000..=7999 => (1, 0.0, 1.0),
+        8000..=9999 => (2, 0.0, 0.0),
+        10000..=15999 => (3, 1.0, 0.0),
+        _ => (4, 0.0, 0.0),
+    }
+}
+
+fn capture_move_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_MOVE_DIAG").is_some_and(|v| v == "1"))
+}
+
 impl State {
     fn poll(
         &mut self,
@@ -594,24 +631,56 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: PadState,
-    ) -> Vec<Event> {
+        capture_camera: bool,
+    ) -> (Vec<Event>, bool) {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let stand_in = merged(fallback(&keys), mouse);
+        // Apply after merging, so a remapped key, opposing stick or mouse
+        // cannot cancel the capture's horizontal rotation.
+        let movement = if capture_camera && capture_move_enabled() {
+            let (start, previous) = self.capture_move.get_or_insert_with(|| (Instant::now(), u8::MAX));
+            let elapsed = start.elapsed();
+            let (phase, x, y) = capture_move_phase(elapsed);
+            let changed = *previous != phase;
+            *previous = phase;
+            Some((phase, x, y, changed, elapsed))
+        } else {
+            None
+        };
+        let pad_value = |mut pad: PadState| {
+            if let Some((_, x, y, _, _)) = movement {
+                pad.left_x = x;
+                pad.left_y = y;
+                pad.right_x = 0.0;
+                pad.right_y = 0.0;
+            } else if capture_camera {
+                pad.right_x = 1.0;
+                pad.right_y = 0.0;
+            }
+            Value::Pad(pad)
+        };
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
-            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
-            return events;
+            self.update(devices, FALLBACK, Some(pad_value(pad)), now, &mut events);
+        } else {
+            let any_pad = pads.iter().any(Option::is_some);
+            for (slot, pad) in pads.into_iter().enumerate() {
+                self.update(devices, slot, pad.map(pad_value), now, &mut events);
+            }
+            let fallback = (!any_pad).then(|| pad_value(stand_in));
+            self.update(devices, FALLBACK, fallback, now, &mut events);
         }
-        let any_pad = pads.iter().any(Option::is_some);
-        for (slot, pad) in pads.into_iter().enumerate() {
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
-        }
-        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
-        events
+        // At least one pad is connected in either device mode. Acknowledge
+        // only after the overridden pad value is in its reading history.
+        let acknowledge = capture_camera && !self.camera_acknowledged;
+        self.camera_acknowledged |= capture_camera;
+        if let Some((phase, x, y, true, elapsed)) = movement {
+            tracing::info!(target: "victory_hle::modules::gameinput::host", phase, left_x = x, left_y = y,
+                elapsed_ms = elapsed.as_millis() as u64, "capture movement diagnostic pad phase published (not observed player movement)");
+        }
+        (events, acknowledge)
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -742,6 +811,25 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    // XeLL sleeps before picking the title's input, and before the hub lock.
+    #[cfg(windows)]
+    if kind & (GAMEPAD_KIND | KEYBOARD_KIND) != 0 {
+        victory_gpu::frame::xess_input_sampling(kind, crate::runtime::main_image().unwrap_or(0));
+    }
+    #[cfg(windows)]
+    let native_ticket = if kind == KEYBOARD_KIND && victory_gpu::native_reflex::admitted() {
+        victory_gpu::frame::native_reflex_input_begin(kind, crate::runtime::main_image().unwrap_or(0))
+    } else { None };
+    // `VICTORY_REFLEX` by itself: a pad or keyboard reading with somewhere
+    // to put it can open the frame's simulation, which is where Reflex
+    // sleeps and sends the simulation's start and input sample. Before our
+    // lock (our poll thread must not wait for the sleep) and before the
+    // reading is picked (after a sleep it is fresher). Nothing without the
+    // switch; with the title's tick hooked the tick opens it instead.
+    #[cfg(windows)]
+    if !out.is_null() && kind & (GAMEPAD_KIND | KEYBOARD_KIND) != 0 {
+        victory_gpu::streamline::input_sampling();
+    }
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
@@ -757,8 +845,18 @@ extern "system" fn current_reading(
             .max_by_key(|r| r.timestamp)
     } else {
         match hub.index(device) {
-            None => return fail(out, E_INVALIDARG),
-            Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
+            None => {
+                drop(state);
+                #[cfg(windows)]
+                victory_gpu::frame::native_reflex_input_end(native_ticket, false);
+                return fail(out, E_INVALIDARG);
+            }
+            Some(i) if !state.slots[i].connected => {
+                drop(state);
+                #[cfg(windows)]
+                victory_gpu::frame::native_reflex_input_end(native_ticket, false);
+                return fail(out, DEVICE_DISCONNECTED);
+            }
             Some(i) => newest(i),
         }
     };
@@ -768,7 +866,11 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    let result = hand(out, found);
+    drop(state);
+    #[cfg(windows)]
+    victory_gpu::frame::native_reflex_input_end(native_ticket, result == S_OK);
+    result
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -1304,6 +1406,76 @@ mod host {
     /// (the last: XInput fills them from the first).
     const DS4_SLOT: usize = PADS - 1;
 
+    /// VICTORY_CAPTURE_CAMERA_TRIGGER: a unique, initially absent absolute
+    /// marker outside the source tree. the capture runner creates it after
+    /// proving gameplay; from then on the published pad's right stick is
+    /// held right directly, without relying on the player's key bindings.
+    enum CaptureCamera {
+        Disabled,
+        Waiting { marker: std::path::PathBuf, next: Instant },
+        Active,
+    }
+
+    impl Default for CaptureCamera {
+        fn default() -> Self {
+            let Some(marker) = std::env::var_os("VICTORY_CAPTURE_CAMERA_TRIGGER") else {
+                return Self::Disabled;
+            };
+            let camera = Self::new(marker.into(), Instant::now());
+            if matches!(camera, Self::Disabled) {
+                tracing::info!("capture camera trigger rejected");
+            }
+            camera
+        }
+    }
+
+    impl CaptureCamera {
+        const RECHECK: Duration = Duration::from_millis(200);
+
+        fn new(marker: std::path::PathBuf, now: Instant) -> Self {
+            if marker.is_absolute()
+                && marker.file_name().is_some()
+                && victory_core::ensure_outside_repo(&marker).is_ok()
+                && std::fs::symlink_metadata(&marker)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                Self::Waiting { marker, next: now }
+            } else {
+                Self::Disabled
+            }
+        }
+
+        /// the input poll thread checks once per interval, never again
+        /// after activation. true means the marker was accepted, not that a
+        /// pad reading has been published yet.
+        fn poll(&mut self, now: Instant) -> bool {
+            if let Self::Waiting { marker, next } = self
+                && now >= *next
+            {
+                *next = now + Self::RECHECK;
+                if std::fs::symlink_metadata(&*marker).is_ok_and(|m| m.is_file())
+                    && victory_core::ensure_outside_repo(marker).is_ok()
+                {
+                    *self = Self::Active;
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn keys(&self, navigation: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
+            match self {
+                Self::Disabled => navigation(),
+                Self::Waiting { .. } => {
+                    let mut keys = navigation();
+                    keys.retain(|&vk| vk == 0x0D);
+                    keys
+                }
+                Self::Active => Vec::new(),
+            }
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         /// The slots whose pad is a Sony pad now.
@@ -1313,6 +1485,7 @@ mod host {
         ds4: Option<super::ds4::Reader>,
         /// Started at the first poll with `VICTORY_MOUSE=1`.
         mouse: Option<super::mouse::Mouse>,
+        camera: CaptureCamera,
     }
 
     impl Host {
@@ -1326,26 +1499,33 @@ mod host {
             // The scripted keys press its buttons too, as the first XInput
             // pad's (`VICTORY_KEYS`): the title's start screen listens to
             // the pad that is there.
-            pad.buttons |= scripted_buttons();
+            pad.buttons |= self.scripted_buttons();
             self.sony[slot] = true;
             Some(pad)
         }
-    }
 
-    /// The pad buttons of the keys [`scripted`] holds now, by the stand-in pad's keys.
-    fn scripted_buttons() -> u32 {
-        let held: Vec<KeyState> = scripted()
-            .into_iter()
-            .map(|virtual_key| KeyState {
-                virtual_key,
-                ..Default::default()
-            })
-            .collect();
-        fallback(&held).buttons
+        /// The pad buttons of the navigation keys, by the stand-in pad's keys.
+        fn scripted_buttons(&self) -> u32 {
+            if matches!(self.camera, CaptureCamera::Active) {
+                return 0;
+            }
+            let held: Vec<KeyState> = self.camera.keys(scripted)
+                .into_iter()
+                .map(|virtual_key| KeyState {
+                    virtual_key,
+                    ..Default::default()
+                })
+                .collect();
+            fallback(&held).buttons
+        }
     }
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // the hub polls slot zero first, before the other pads and keys.
+            if slot == 0 && matches!(self.camera, CaptureCamera::Waiting { .. }) {
+                self.camera.poll(Instant::now());
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return self.empty(slot);
             }
@@ -1364,7 +1544,7 @@ mod host {
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
-                pad.buttons |= scripted_buttons();
+                pad.buttons |= self.scripted_buttons();
             }
             Some(pad)
         }
@@ -1374,7 +1554,7 @@ mod host {
             if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
                 return Vec::new();
             }
-            let mut down = scripted();
+            let mut down = self.camera.keys(scripted);
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1401,6 +1581,10 @@ mod host {
             self.sony[slot]
         }
 
+        fn capture_camera(&self) -> bool {
+            matches!(self.camera, CaptureCamera::Active)
+        }
+
         fn mouse(&mut self) -> u8 {
             if !focused() {
                 return 0;
@@ -1408,9 +1592,9 @@ mod host {
             buttons()
         }
 
-        fn mouse_pad(&mut self) -> PadState {
+        fn mouse_pad(&mut self) -> (PadState, bool) {
             if !super::mouse::enabled() {
-                return PadState::default();
+                return (PadState::default(), false);
             }
             let held = buttons();
             self.mouse.get_or_insert_with(super::mouse::Mouse::new).pad(held)
@@ -1481,6 +1665,40 @@ mod host {
     }
 
     #[test]
+    fn capture_camera_waits_for_marker_and_latches_without_scripted_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("camera");
+        let now = Instant::now();
+        let mut camera = CaptureCamera::new(marker.clone(), now);
+        let navigate = || vec![0x0D, b'L', b'W'];
+        assert_eq!(camera.keys(navigate), [0x0D]);
+        assert!(!camera.poll(now));
+        std::fs::write(&marker, []).unwrap();
+        assert!(!camera.poll(now + Duration::from_millis(199)));
+        assert_eq!(camera.keys(navigate), [0x0D]);
+        assert!(camera.poll(now + CaptureCamera::RECHECK));
+        assert!(camera.keys(|| panic!("navigation must stop")).is_empty());
+        std::fs::remove_file(marker).unwrap();
+        assert!(!camera.poll(now + Duration::from_secs(2)));
+        assert!(camera.keys(navigate).is_empty());
+    }
+
+    #[test]
+    fn capture_camera_refuses_stale_relative_and_repo_markers() {
+        let directory = tempfile::tempdir().unwrap();
+        let stale = directory.path().join("camera");
+        std::fs::write(&stale, []).unwrap();
+        let now = Instant::now();
+        let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("camera");
+        for marker in [stale, "camera".into(), inside] {
+            let mut camera = CaptureCamera::new(marker, now);
+            assert!(matches!(camera, CaptureCamera::Disabled));
+            assert!(!camera.poll(now));
+            assert_eq!(camera.keys(|| vec![0x0D]), [0x0D]);
+        }
+    }
+
+    #[test]
     fn host_pads_convert_to_console_pads() {
         let pad = XINPUT_GAMEPAD {
             wButtons: XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_DPAD_LEFT,
@@ -1519,6 +1737,7 @@ mod tests {
         keys: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
         mouse: PadState,
+        capture_camera: bool,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1533,8 +1752,11 @@ mod tests {
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
-        fn mouse_pad(&mut self) -> PadState {
-            self.0.lock().unwrap().mouse
+        fn mouse_pad(&mut self) -> (PadState, bool) {
+            (self.0.lock().unwrap().mouse, false)
+        }
+        fn capture_camera(&self) -> bool {
+            self.0.lock().unwrap().capture_camera
         }
     }
 
@@ -1550,32 +1772,45 @@ mod tests {
         let sony_slot = |s: usize| std::array::from_fn(|i| i == s);
         let mut t = Touch::default();
         // First look: the first pad's kind, else the keyboard.
-        assert_eq!(Touch::default().update(&none, [false; PADS], &[], 0), Some(Used::Keyboard));
+        assert_eq!(Touch::default().update(&none, [false; PADS], &[], 0, false), Some(Used::Keyboard));
         let mut pads = none;
         pads[1] = pad_with(0);
-        assert_eq!(Touch::default().update(&pads, [false; PADS], &[], 0), Some(Used::Xbox));
+        assert_eq!(Touch::default().update(&pads, [false; PADS], &[], 0, false), Some(Used::Xbox));
         let mut sony_pads = none;
         sony_pads[3] = pad_with(0);
-        assert_eq!(Touch::default().update(&sony_pads, sony_slot(3), &[], 0), Some(Used::Sony));
-        assert_eq!(t.update(&pads, [false; PADS], &[], 0), Some(Used::Xbox));
+        assert_eq!(Touch::default().update(&sony_pads, sony_slot(3), &[], 0, false), Some(Used::Sony));
+        assert_eq!(t.update(&pads, [false; PADS], &[], 0, false), Some(Used::Xbox));
         // Nothing touched: nothing said.
-        assert_eq!(t.update(&pads, [false; PADS], &[], 0), None);
+        assert_eq!(t.update(&pads, [false; PADS], &[], 0, false), None);
         // A key: the keyboard; held, nothing more.
-        assert_eq!(t.update(&pads, [false; PADS], &[key(b'E')], 0), Some(Used::Keyboard));
-        assert_eq!(t.update(&pads, [false; PADS], &[key(b'E')], 0), None);
+        assert_eq!(t.update(&pads, [false; PADS], &[key(b'E')], 0, false), Some(Used::Keyboard));
+        assert_eq!(t.update(&pads, [false; PADS], &[key(b'E')], 0, false), None);
         // The Xbox pad's button: the Xbox pad. Held: nothing.
         pads[1] = pad_with(A);
-        assert_eq!(t.update(&pads, [false; PADS], &[], 0), Some(Used::Xbox));
-        assert_eq!(t.update(&pads, [false; PADS], &[], 0), None);
+        assert_eq!(t.update(&pads, [false; PADS], &[], 0, false), Some(Used::Xbox));
+        assert_eq!(t.update(&pads, [false; PADS], &[], 0, false), None);
         // The Sony pad's: a Sony pad.
         let mut both = pads;
         both[3] = pad_with(0);
-        assert_eq!(t.update(&both, sony_slot(3), &[], 0), None, "a pad that came is not a press");
+        assert_eq!(t.update(&both, sony_slot(3), &[], 0, false), None, "a pad that came is not a press");
         both[3] = pad_with(B);
-        assert_eq!(t.update(&both, sony_slot(3), &[], 0), Some(Used::Sony));
+        assert_eq!(t.update(&both, sony_slot(3), &[], 0, false), Some(Used::Sony));
         // A mouse button is the keyboard's.
-        assert_eq!(t.update(&both, sony_slot(3), &[], 1), Some(Used::Keyboard));
-        assert_eq!(t.update(&both, sony_slot(3), &[], 1), None);
+        assert_eq!(t.update(&both, sony_slot(3), &[], 1, false), Some(Used::Keyboard));
+        assert_eq!(t.update(&both, sony_slot(3), &[], 1, false), None);
+    }
+
+    #[test]
+    fn raw_mouse_motion_takes_prompt_priority_without_a_mouse_button() {
+        let mut t = Touch::default();
+        let mut pads = [None; PADS];
+        pads[0] = pad_with(0);
+        assert_eq!(t.update(&pads, [false; PADS], &[], 0, false), Some(Used::Xbox));
+        assert_eq!(t.update(&pads, [false; PADS], &[], 0, true), Some(Used::Keyboard));
+        assert_eq!(t.update(&pads, [false; PADS], &[], 0, false), None);
+        pads[0] = pad_with(A);
+        assert_eq!(t.update(&pads, [false; PADS], &[], 0, true), Some(Used::Keyboard));
+        assert_eq!(t.update(&pads, [false; PADS], &[], 0, false), None);
     }
 
     #[test]
@@ -1583,10 +1818,10 @@ mod tests {
         let mut t = Touch::default();
         let mut pads = [None; PADS];
         pads[0] = pad_with(0);
-        t.update(&pads, [false; PADS], &[], 0);
+        t.update(&pads, [false; PADS], &[], 0, false);
         let mut at = |p: PadState| {
             pads[0] = Some(p);
-            t.update(&pads, [false; PADS], &[], 0)
+            t.update(&pads, [false; PADS], &[], 0, false)
         };
         assert_eq!(at(PadState { left_x: 0.2, right_y: -0.3, ..Default::default() }), None);
         assert_eq!(at(PadState { left_trigger: 0.2, ..Default::default() }), None);
@@ -1920,6 +2155,68 @@ mod tests {
     }
 
     #[test]
+    fn capture_movement_diagnostic_phases_are_bounded() {
+        let phase = |ms| capture_move_phase(Duration::from_millis(ms));
+        assert_eq!(phase(0), (0, 0.0, 0.0));
+        assert_eq!(phase(1999), (0, 0.0, 0.0));
+        assert_eq!(phase(2000), (1, 0.0, 1.0));
+        assert_eq!(phase(7999), (1, 0.0, 1.0));
+        assert_eq!(phase(8000), (2, 0.0, 0.0));
+        assert_eq!(phase(10000), (3, 1.0, 0.0));
+        assert_eq!(phase(15999), (3, 1.0, 0.0));
+        assert_eq!(phase(16000), (4, 0.0, 0.0));
+        assert_eq!(phase(200000), (4, 0.0, 0.0));
+    }
+
+    #[test]
+    fn capture_camera_is_published_on_every_connected_pad_in_both_modes() {
+        for one_pad in [false, true] {
+            let (hub, host) = fake_with(one_pad);
+            let read = |slot| {
+                let r = current(hub, GAMEPAD_KIND, slot).unwrap();
+                let value = pad(r);
+                release(r);
+                value
+            };
+            assert_eq!(read(FALLBACK), PadState::default());
+            assert!(!hub.state().camera_acknowledged);
+            host.lock().unwrap().capture_camera = true;
+            hub.poll();
+            assert_eq!(read(FALLBACK).right_x, 1.0);
+            assert!(hub.state().camera_acknowledged);
+
+            // Opposing physical input cannot cancel rotation. No key
+            // binding is involved, and connecting a pad does not stop it.
+            let physical = PadState { right_x: -1.0, right_y: 0.5, ..Default::default() };
+            host.lock().unwrap().pads = [None, Some(physical), None, Some(physical)];
+            hub.poll();
+            let slots: &[usize] = if one_pad { &[FALLBACK] } else { &[1, 3] };
+            for &slot in slots {
+                let p = read(slot);
+                assert_eq!((p.right_x, p.right_y), (1.0, 0.0));
+            }
+            host.lock().unwrap().pads = [None; PADS];
+            hub.poll();
+            assert_eq!(read(FALLBACK).right_x, 1.0);
+        }
+    }
+
+    #[test]
+    fn camera_acknowledgement_is_emitted_once_after_publication() {
+        let (hub, _) = fake();
+        let mut state = hub.state();
+        let pads = [None; PADS];
+        let (_, ack) = state.poll(&hub.devices, false, pads, vec![], PadState::default(), false);
+        assert!(!ack);
+        let (_, ack) = state.poll(&hub.devices, false, pads, vec![], PadState::default(), true);
+        assert!(ack);
+        assert!(matches!(&state.slots[FALLBACK].history.back().unwrap().value,
+            Value::Pad(p) if p.right_x == 1.0 && p.right_y == 0.0));
+        let (_, ack) = state.poll(&hub.devices, false, pads, vec![], PadState::default(), true);
+        assert!(!ack);
+    }
+
+    #[test]
     fn async_enumeration_waits_for_the_poll_and_unregistering_stops_callbacks() {
         let (hub, host) = fake();
         let log = Log::default();
@@ -2021,5 +2318,63 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    /// `VICTORY_REFLEX` by itself sleeps and opens its simulation at the
+    /// title's first pad or keyboard reading of a frame: `current_reading`
+    /// offers each such reading to `streamline::input_sampling`. Without
+    /// that call the sleep falls back to the origin wait. The test calls
+    /// the reading through the object's table, as the title does, and
+    /// counts what reaches Streamline.
+    #[test]
+    #[cfg(windows)]
+    fn current_reading_opens_the_reflex_simulation() {
+        type Reading = extern "system" fn(This, u32, *const Device, Out) -> HRESULT;
+        victory_gpu::streamline::count_input_samplings();
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let read = slot::<Reading, _>(&hub.object, 0x20);
+        let me = std::thread::current().id();
+        let mut out = std::ptr::null();
+        let offered = |kind: u32, out: Out| {
+            let before = victory_gpu::streamline::input_samplings(me);
+            read(&hub.object, kind, std::ptr::null(), out);
+            victory_gpu::streamline::input_samplings(me) - before
+        };
+        assert_eq!(offered(GAMEPAD_KIND, &mut out), 1, "a pad reading opens the simulation");
+        assert_eq!(offered(KEYBOARD_KIND, &mut out), 1, "a keyboard reading opens it too");
+        assert_eq!(offered(0x2, &mut out), 0, "another kind of reading does not");
+        assert_eq!(offered(GAMEPAD_KIND, std::ptr::null_mut()), 0, "a reading with nowhere to go does not");
+    }
+
+    /// The sleep must come before the hub's lock: our poll thread, which
+    /// holds that lock, must not wait for the title's sleep. With the lock
+    /// held here, a reading from another thread has to reach Streamline
+    /// while it is still waiting for the lock; a call made after the lock
+    /// would never arrive before this test lets go of it.
+    #[test]
+    #[cfg(windows)]
+    fn current_reading_offers_the_reading_before_it_takes_the_hub_lock() {
+        type Reading = extern "system" fn(This, u32, *const Device, Out) -> HRESULT;
+        victory_gpu::streamline::count_input_samplings();
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let read = slot::<Reading, _>(&hub.object, 0x20);
+        let object = &hub.object as *const Object as usize;
+        let held = hub.state();
+        let reader = std::thread::spawn(move || {
+            let mut out = std::ptr::null();
+            read(object as This, GAMEPAD_KIND, std::ptr::null(), &mut out);
+        });
+        let start = Instant::now();
+        while victory_gpu::streamline::input_samplings(reader.thread().id()) == 0 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before_lock = victory_gpu::streamline::input_samplings(reader.thread().id()) == 1;
+        drop(held);
+        reader.join().unwrap();
+        assert!(before_lock, "the reading must reach Streamline before the hub's lock is taken");
     }
 }

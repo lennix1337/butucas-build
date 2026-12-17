@@ -120,6 +120,13 @@ impl InputArgs {
         false
     }
 
+    /// The exact view already bound on the list, if it is still known.
+    pub(crate) fn vertex_view(&self, slot: u32) -> Option<VertexKey> {
+        (slot < 32 && self.known & (1 << slot) != 0).then(|| self.vertex[slot as usize])
+    }
+
+    pub(crate) fn index_view(&self) -> Option<IndexKey> { self.index }
+
     /// Something else set the view of `slot`.
     pub(crate) fn forget_vertex(&mut self, slot: u32) {
         if slot < 32 {
@@ -290,6 +297,9 @@ mod tests {
         let v = [(0x100, 64, 16), (0x200, 64, 16)];
         i.vertex_hit(&v);
         i.forget_vertex(1);
+        assert_eq!(i.vertex_view(0), Some(v[0]));
+        assert_eq!(i.vertex_view(1), None);
+        assert_eq!(i.vertex_view(32), None);
         assert!(!i.vertex_hit(&v));
         i.forget_vertex(0);
         assert!(!i.vertex_hit(&v[..1]));
@@ -311,7 +321,9 @@ mod tests {
         assert!(!i.index_hit((0x500, 128, 57)));
         assert!(i.index_hit((0x500, 128, 57)));
         assert!(!i.index_hit((0x500, 128, 42)));
+        assert_eq!(i.index_view(), Some((0x500, 128, 42)));
         i.forget_index();
+        assert_eq!(i.index_view(), None);
         assert!(!i.index_hit((0x500, 128, 42)));
     }
 

@@ -52,8 +52,12 @@ struct Count {
     times: Vec<u64>,
     /// QPC samples at the end of each interval, only for the opt-in trace.
     qpc_ticks: Vec<u64>,
+    /// First boundary of the current interval batch, not an interpolated tick.
+    batch_start_qpc: Option<u64>,
+    total_intervals: u64,
     frames: u64,
     last_present: u64,
+    last_qpc: Option<u64>,
     since: u64,
     last_rate: u64,
     last_times: u64,
@@ -83,6 +87,7 @@ fn switches_once() {
             "VICTORY_FRAMEGEN_X",
             "VICTORY_FRAME_GEN",
             "VICTORY_FRAME_GEN_FRAMES",
+            "VICTORY_XESS_FG",
             "VICTORY_NATIVE_R2",
             "VICTORY_NATIVE_RING",
             "VICTORY_ASYNC_COMPUTE",
@@ -129,24 +134,41 @@ struct Lines {
     times: Option<Vec<u64>>,
     /// The matching presentation boundary for each frame time (QPC ticks).
     qpc_ticks: Option<Vec<u64>>,
+    /// A tail violation, available at its present rather than five seconds later.
+    hitch_us: Option<u64>,
+    /// Consecutive real QPC boundaries, when both were sampled.
+    qpc_interval: Option<u64>,
+    interval_index: u64,
+    interval_start_qpc: Option<u64>,
+    batch_start_qpc: Option<u64>,
 }
 
 impl Count {
     const fn new() -> Self {
-        Count { times: Vec::new(), qpc_ticks: Vec::new(), frames: 0, last_present: 0, since: 0, last_rate: 0, last_times: 0 }
+        Count { times: Vec::new(), qpc_ticks: Vec::new(), batch_start_qpc: None, total_intervals: 0, frames: 0, last_present: 0, last_qpc: None, since: 0, last_rate: 0, last_times: 0 }
     }
 
     /// A frame presented at `now` (microseconds).
     fn presented(&mut self, now: u64, qpc: Option<u64>) -> Lines {
         let mut lines = Lines::default();
         if self.last_present > 0 {
-            self.times.push(now.saturating_sub(self.last_present));
+            let interval = now.saturating_sub(self.last_present);
+            if self.times.is_empty() {
+                self.batch_start_qpc = self.last_qpc;
+            }
+            self.total_intervals += 1;
+            lines.interval_index = self.total_intervals;
+            lines.interval_start_qpc = self.last_qpc;
+            self.times.push(interval);
+            lines.hitch_us = (interval > 50_000).then_some(interval);
+            lines.qpc_interval = qpc.zip(self.last_qpc).and_then(|(end, start)| end.checked_sub(start));
             if let Some(qpc) = qpc {
                 self.qpc_ticks.push(qpc);
             }
             self.frames += 1;
         }
         self.last_present = now;
+        self.last_qpc = qpc;
         if self.since == 0 {
             (self.since, self.last_rate, self.last_times) = (now, now, now);
             return lines;
@@ -161,6 +183,7 @@ impl Count {
         }
         if now >= self.last_times + TIMES_EVERY_US {
             lines.times = Some(std::mem::take(&mut self.times));
+            lines.batch_start_qpc = self.batch_start_qpc.take();
             if !self.qpc_ticks.is_empty() {
                 lines.qpc_ticks = Some(std::mem::take(&mut self.qpc_ticks));
             }
@@ -171,6 +194,15 @@ impl Count {
 }
 
 static COUNT: Mutex<Count> = Mutex::new(Count::new());
+
+/// Match the integral acceptance clock and its strict >50 ms boundary.
+/// Do not let the rounded microsecond clock override a valid QPC interval.
+fn hitch_ms(lines: &Lines, hz: u64) -> Option<f64> {
+    if let Some(ticks) = lines.qpc_interval.filter(|_| hz != 0) {
+        return (u128::from(ticks) * 20 > u128::from(hz)).then(|| ticks as f64 * 1_000.0 / hz as f64);
+    }
+    lines.hitch_us.map(|us| us as f64 / 1e3)
+}
 
 /// Draws run and frames presented as of the last frame-rate line, for the
 /// draws a frame since it: capture.sh tells the world from the loading
@@ -205,6 +237,22 @@ fn on() -> bool {
 fn frame_qpc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_FRAME_QPC").is_ok_and(|v| v == "1"))
+}
+
+/// Independent low-volume player receipt: no switch-stat dump or FPS meter.
+/// Batches include sequence numbers so dropped log lines are detectable.
+#[cfg(not(feature = "diagnostics"))]
+fn frame_journal() -> bool {
+    crate::asked_for!("VICTORY_FRAME_JOURNAL")
+}
+
+/// A partial/mixed QPC batch cannot certify exact interval boundaries.
+#[cfg(any(not(feature = "diagnostics"), test))]
+fn journal_boundaries(start: Option<u64>, ends: Option<&[u64]>, count: usize) -> Option<(u64, &[u64])> {
+    let start = start.filter(|&v| v != 0)?;
+    let ends = ends?;
+    (ends.len() == count && ends.first().is_some_and(|&v| v >= start)
+        && ends.windows(2).all(|w| w[1] >= w[0])).then_some((start, ends))
 }
 
 #[cfg(not(feature = "diagnostics"))]
@@ -247,7 +295,7 @@ fn present_log() {
 /// A frame was presented: every five seconds the window's frame times are
 /// judged ([`window`]), and with `VICTORY_FRAME_TIMES=1` the frame-rate line
 /// (the last second's) and the frame times are logged.
-pub(crate) fn presented() {
+pub(crate) fn presented() -> Option<u64> {
     // (A diagnostics build writes these lines from `host::Meter`; only the perf-drop window runs there.)
     // Capture effective launch settings in diagnostics too; its frame-rate
     // lines come from Meter instead of the release-only branch below.
@@ -255,9 +303,11 @@ pub(crate) fn presented() {
     switches_once();
     #[cfg(not(feature = "diagnostics"))]
     let verbose = on();
+    #[cfg(not(feature = "diagnostics"))]
+    let journal = frame_journal();
     let now = crate::host::now_us();
     #[cfg(not(feature = "diagnostics"))]
-    let qpc = (verbose && frame_qpc()).then(qpc_now);
+    let qpc = (journal || (verbose && frame_qpc())).then(|| crate::flight::hitch_boundary_qpc().unwrap_or_else(qpc_now)).filter(|&v| v != 0);
     #[cfg(feature = "diagnostics")]
     let qpc = None;
     #[cfg(not(feature = "diagnostics"))]
@@ -269,6 +319,28 @@ pub(crate) fn presented() {
         presents = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     }
     let lines = COUNT.lock().unwrap_or_else(|e| e.into_inner()).presented(now, qpc);
+    // A separate receipt for each tail interval also preserves hitches in
+    // the last unfinished batch, unless the log writer itself loses it.
+    #[cfg(not(feature = "diagnostics"))]
+    if journal && let Some(ms) = hitch_ms(&lines, qpc_hz()) {
+        tracing::info!(target: "victory_gpu::frame_journal", interval=lines.interval_index, elapsed_us=now,
+            qpc_start=?lines.interval_start_qpc, qpc_end=?qpc, hz=qpc_hz(), ms,
+            world_hint=crate::freeze::in_world(), "base hitch (CPU present boundaries)");
+    }
+    // The ring's high-volume threads may keep only the last second. An
+    // opt-in tail diagnostic asks for its dump at the offending present,
+    // outside Count's lock, not at the end of the five-second batch.
+    if crate::asked_for!("VICTORY_HITCH_FLIGHT_50") {
+        #[cfg(not(feature = "diagnostics"))]
+        let hz = qpc_hz();
+        #[cfg(feature = "diagnostics")]
+        let hz = 0;
+        if let Some(ms) = hitch_ms(&lines, hz)
+            && hitch_flight(crate::freeze::in_world(), ms, now, 50.0)
+        {
+            crate::flight::dump_async("hitch-over-50ms");
+        }
+    }
     #[cfg(not(feature = "diagnostics"))]
     if verbose && let Some((fps, ms)) = lines.rate {
         let drawn = crate::draw::drawn();
@@ -320,13 +392,17 @@ pub(crate) fn presented() {
             // presentation output are different clocks. These cumulative
             // counts let offline reports subtract successive batches without
             // treating generated frames as rendered frames or scanout events.
-            let (fg_on, fg_shown) = crate::streamline::presentation_totals();
+            let (fg_on, fg_shown) = if crate::xess::asked() {
+                crate::xess::presentation_totals()
+            } else {
+                crate::streamline::presentation_totals()
+            };
             tracing::info!(
                 target: "victory_gpu::frames",
                 "rendered present intervals in batch: {}; FG-on base presents since start: {fg_on}; SDK-reported frames presented with FG since start: {fg_shown} (not measured display scanouts)",
                 times.len()
             );
-            if let Some(ticks) = lines.qpc_ticks {
+            if let Some(ticks) = &lines.qpc_ticks {
                 // A dynamic on/off of FRAME_TIMES while QPC is enabled can
                 // leave a partial batch: do not export an incorrectly aligned
                 // tick sequence or panic in a measurement build.
@@ -351,8 +427,30 @@ pub(crate) fn presented() {
                 }
             }
         }
-        window(times, now);
+        let world = window(&times, now);
+        #[cfg(feature = "diagnostics")]
+        let _ = world;
+        #[cfg(not(feature = "diagnostics"))]
+        if journal {
+            let first = lines.interval_index.saturating_sub(times.len() as u64).saturating_add(1);
+            let (fg_on, fg_shown) = if crate::xess::asked() {
+                crate::xess::presentation_totals()
+            } else {
+                crate::streamline::presentation_totals()
+            };
+            let boundaries = journal_boundaries(lines.batch_start_qpc, lines.qpc_ticks.as_deref(), times.len());
+            if let Some((start, ends)) = boundaries {
+                tracing::info!(target: "victory_gpu::frame_journal", first, last=lines.interval_index, elapsed_us=now,
+                    world_window=?world, hz=qpc_hz(), qpc_start=start, qpc_ends=?ends,
+                    fg_on, fg_shown, "base interval batch (CPU present boundaries)");
+            } else {
+                tracing::info!(target: "victory_gpu::frame_journal", first, last=lines.interval_index, elapsed_us=now,
+                    world_window=?world, intervals_us=?times, fg_on, fg_shown,
+                    "base interval batch (QPC incomplete)");
+            }
+        }
     }
+    qpc
 }
 
 // --- the perf-drop line -----------------------------------------------------
@@ -422,6 +520,62 @@ fn record_on_drop() -> Option<bool> {
 
 static PERF: Mutex<Perf> = Mutex::new(Perf { prev: None, run: None, windows: 0, bad: 0, bad_us: 0, worst: None, last_summary: 0, recorded: None });
 
+/// `VICTORY_FLIGHT_ON_SEVERE_DROP=1`: reserve a separate flight dump for
+/// the first world window with p95 of at least 100 ms. Startup freezes can
+/// exhaust the watchdog's first-three quota before the slowdown starts.
+fn severe_flight(world: bool, p95_ms: f64) -> bool {
+    static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    world && p95_ms >= 100.0 && crate::asked_for!("VICTORY_FLIGHT_ON_SEVERE_DROP")
+        && crate::flight::on() && !TAKEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `VICTORY_FLIGHT_ON_HITCH` (on unless `0`; only with the severe-drop dump
+/// asked for): by default a flight dump for a world window whose slowest frame took 100 ms
+/// or more though its p95 did not (a hitch, where [`severe_flight`] wants a
+/// window slow all through), at most three a run and not within 20 s of the last.
+/// `VICTORY_HITCH_FLIGHT_50=1` instead requests the hitch dump at the present
+/// that just exceeded 50 ms, before the busy threads overwrite their rings.
+/// This is an opt-in diagnostic, not a clean performance measurement.
+/// In the capture floor-ctl2 the one severe-drop dump went to the load's windows
+/// (p95 over 100 ms at 61 s), and a 113 ms frame of the world at 107 s, in which the send
+/// thread stood 93 ms in `ExecuteCommandLists`, had no ring to read. It only decides
+/// whether a file is written, on a thread of its own, so nothing the title or the
+/// card does changes.
+fn hitch_flight(world: bool, max_ms: f64, now_us: u64, threshold_ms: f64) -> bool {
+    static TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if max_ms < threshold_ms || !crate::asked_for!("VICTORY_FLIGHT_ON_SEVERE_DROP") || !crate::flight::on() || !crate::toggled!("VICTORY_FLIGHT_ON_HITCH") {
+        return false;
+    }
+    // In a capture, the script's freshly created world marker is stronger
+    // than the approximate internal world heuristic. Do not spend the
+    // diagnostic budget on loading screens before that boundary.
+    static MARKER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let marker = MARKER.get_or_init(|| std::env::var_os("VICTORY_HITCH_GAMEPLAY_MARKER")
+        .filter(|p| !p.is_empty()).map(std::path::PathBuf::from));
+    let explicit = crate::asked_for!("VICTORY_HITCH_FLIGHT_50") && marker.is_some();
+    if !(if explicit { marker.as_ref().is_some_and(|p| p.is_file()) } else { world }) {
+        return false;
+    }
+    let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    // Diagnostic-only, bounded controls. More dumps can themselves perturb
+    // the frame; use a separate diagnostic capture, never an acceptance run.
+    static EXPLICIT_LIMITS: std::sync::OnceLock<(u32, u64)> = std::sync::OnceLock::new();
+    let (budget, spacing) = if explicit {
+        *EXPLICIT_LIMITS.get_or_init(|| {
+            let budget = std::env::var("VICTORY_HITCH_FLIGHT_BUDGET").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(8).clamp(1, 24);
+            let spacing_ms = std::env::var("VICTORY_HITCH_FLIGHT_SPACING_MS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(2000).clamp(500, 20_000);
+            (budget, spacing_ms * 1000)
+        })
+    } else { (3, 20_000_000) };
+    if TAKEN.load(std::sync::atomic::Ordering::Relaxed) >= budget || (last != 0 && now_us.saturating_sub(last) < spacing) {
+        return false;
+    }
+    LAST.store(now_us, std::sync::atomic::Ordering::Relaxed);
+    TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
 impl Run {
     fn text(&self, target_ms: f64) -> String {
         format!(
@@ -474,7 +628,7 @@ impl Perf {
 
 /// The window of `times` (microseconds each frame took) that ended at `now`.
 /// Which thread: the line's, at a present, once in 5 s.
-fn window(times: Vec<u64>, now: u64) {
+fn window(times: &[u64], now: u64) -> Option<bool> {
     let target_us = crate::frame::target_us();
     let draws = crate::draw::drawn();
     let mut perf = PERF.lock().unwrap_or_else(|e| e.into_inner());
@@ -482,10 +636,11 @@ fn window(times: Vec<u64>, now: u64) {
     // What the freeze watchdog saw is emptied every window, bad or not.
     let phases = crate::freeze::take_phases();
     let slow_list = crate::list::thin::take_slowest();
-    let Some((at, drawn_before, mark)) = prev else { return };
-    let Some(ms) = percentiles(&times) else { return };
+    let (at, drawn_before, mark) = prev?;
+    let ms = percentiles(times)?;
     let per_frame = draws.saturating_sub(drawn_before) as f64 / times.len() as f64;
     let world = crate::freeze::in_world() && per_frame >= crate::pipeline::failures::WORLD_DRAWS / 4.0;
+    let dump = severe_flight(world, ms[1]) || (!crate::asked_for!("VICTORY_HITCH_FLIGHT_50") && hitch_flight(world, ms[3], now, 100.0));
     let mut said = Vec::new();
     if !world {
         said.extend(perf.good());
@@ -551,6 +706,13 @@ fn window(times: Vec<u64>, now: u64) {
         lines.extend(summary(&mut perf, now, target_ms));
     }
     drop(perf);
+    if dump {
+        // Sample the actual adapter at the severe world drop, not just at startup.
+        if let Some(memory) = crate::host::host().and_then(|h| h.video_memory()) {
+            say_memory_at_drop(memory);
+        }
+        crate::flight::dump_async("severe-drop");
+    }
     // (Said outside the lock: the log's counting takes its own.)
     for (_, text) in lines {
         match text.starts_with("perf drop") {
@@ -558,6 +720,15 @@ fn window(times: Vec<u64>, now: u64) {
             false => tracing::warn!(target: "victory_gpu::frames", id = "E-GPU-PERF-SUMMARY", "{text}"),
         }
     }
+    Some(world)
+}
+
+/// The card's memory as DXGI counts it for this process, said at a severe drop (`[local budget, local used,
+/// nonlocal budget, nonlocal used]`, bytes). It has its own id: without one the line was counted as "-" in
+/// the play summary, which could not say what it was.
+fn say_memory_at_drop([local_budget, local_used, nonlocal_budget, nonlocal_used]: [u64; 4]) {
+    tracing::warn!(target: "victory_gpu::frames", id = "E-GPU-PERF-DROP-MEMORY", local_budget, local_used, nonlocal_budget, nonlocal_used,
+        "severe-drop DXGI process memory (bytes)");
 }
 
 /// The summary line, with the open run said first, if anything was bad or warned of.
@@ -590,7 +761,37 @@ fn summary(perf: &mut Perf, now: u64, target_ms: f64) -> Vec<(&'static str, Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{Count, Judged, Perf, percentiles};
+    use super::{Count, Judged, Perf, hitch_ms, percentiles};
+
+    /// Keeps the `id` field of each event said while it is set.
+    struct Ids(std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>);
+    impl tracing::Subscriber for Ids {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id { tracing::span::Id::from_u64(1) }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Find(Option<String>);
+            impl tracing::field::Visit for Find {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "id" { self.0 = Some(value.to_owned()); }
+                }
+                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            }
+            let mut find = Find(None);
+            event.record(&mut find);
+            self.0.lock().unwrap().push(find.0);
+        }
+    }
+
+    #[test]
+    fn the_memory_said_at_a_severe_drop_has_an_id_the_summary_can_count() {
+        let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Ids(said.clone()), || super::say_memory_at_drop([11, 8, 15, 2]));
+        assert_eq!(*said.lock().unwrap(), [Some("E-GPU-PERF-DROP-MEMORY".to_owned())]);
+    }
 
     fn bad(at_s: u64, p95: f64, cause: &str) -> Judged {
         Judged { at_s, len_us: 5_000_000, ms: [p95 - 5.0, p95, p95 * 1.5, p95 * 2.0], cause: cause.into(), detail: format!("d{at_s}") }
@@ -682,6 +883,32 @@ mod tests {
     }
 
     #[test]
+    fn a_hitch_is_available_at_its_present_with_a_strict_fifty_ms_boundary() {
+        let mut c = Count::new();
+        c.presented(1_000_000, None);
+        assert_eq!(c.presented(1_050_000, None).hitch_us, None);
+        let hitch = c.presented(1_100_001, None);
+        assert_eq!(hitch.hitch_us, Some(50_001));
+        assert!(hitch.times.is_none());
+    }
+
+    #[test]
+    fn hitch_diagnostic_prefers_exact_qpc_boundaries() {
+        let mut c = Count::new();
+        c.presented(1_000_000, Some(1_000_000));
+        let equal = c.presented(1_050_001, Some(1_500_000));
+        assert!(equal.hitch_us.is_some());
+        assert_eq!(hitch_ms(&equal, 10_000_000), None);
+        let greater = c.presented(1_100_001, Some(2_000_001));
+        assert_eq!(greater.hitch_us, None);
+        assert!(hitch_ms(&greater, 10_000_000).unwrap() > 50.0);
+        c.presented(1_150_001, None);
+        let gap = c.presented(1_200_002, Some(3_000_000));
+        assert_eq!(gap.qpc_interval, None);
+        assert_eq!(hitch_ms(&gap, 10_000_000), Some(50.001));
+    }
+
+    #[test]
     fn opt_in_qpc_has_one_real_boundary_per_interval() {
         let mut c = Count::new();
         // The first present has no preceding interval, so its QPC is not exported.
@@ -714,5 +941,25 @@ mod tests {
         let lines = c.presented(6_000_000, None);
         assert_eq!(lines.times, Some(vec![5_000_000]));
         assert_eq!(lines.qpc_ticks, None);
+    }
+
+    #[test]
+    fn journal_preserves_first_boundary_and_contiguous_ordinals() {
+        let mut c = Count::new();
+        c.presented(1_000_000, Some(100));
+        for i in 1..=400u64 {
+            let lines = c.presented(1_000_000 + 25_000 * i, Some(100 + 250 * i));
+            assert_eq!(lines.interval_index, i);
+            assert_eq!(lines.interval_start_qpc, Some(100 + 250 * (i - 1)));
+            if i % 200 == 0 {
+                let times = lines.times.unwrap();
+                let (start, ends) = super::journal_boundaries(lines.batch_start_qpc, lines.qpc_ticks.as_deref(), times.len()).unwrap();
+                assert_eq!(start, 100 + 250 * (i - 200));
+                assert_eq!(ends.last(), Some(&(100 + 250 * i)));
+            }
+        }
+        assert!(super::journal_boundaries(None, Some(&[200]), 1).is_none());
+        assert!(super::journal_boundaries(Some(100), Some(&[200]), 2).is_none());
+        assert!(super::journal_boundaries(Some(100), Some(&[200, 150]), 2).is_none());
     }
 }

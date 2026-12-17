@@ -304,6 +304,44 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// Link immutable kept blobs before copying any fallback. Count the new
+/// data, manifest and every unlinked blob against the host's free space;
+/// the previous committed version must stay until publication succeeds.
+fn stage_kept(
+    staged: &Path,
+    blobs: &[(&str, Source<'_>)],
+    manifest_len: usize,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    free: impl FnOnce(&Path) -> u64,
+) -> std::io::Result<Vec<bool>> {
+    let mut needed = manifest_len as u64;
+    let mut copies = vec![false; blobs.len()];
+    for (i, (_, source)) in blobs.iter().enumerate() {
+        match source {
+            Source::Data(data) => needed = needed.saturating_add(data.len() as u64),
+            Source::Kept(from) => {
+                if link(from, &staged.join(i.to_string())).is_err() {
+                    needed = needed.saturating_add(std::fs::metadata(from)?.len());
+                    copies[i] = true;
+                }
+            }
+        }
+    }
+    if copies.iter().any(|&copy| copy) && needed > free(staged) {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    Ok(copies)
+}
+
+/// Copy a kept blob without allocating its entire contents in host RAM.
+/// Like a new blob, the destination must be durable before publication.
+fn copy_kept(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::File::create(to)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.sync_all()
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -322,19 +360,22 @@ fn commit(
         file.write_all(data)?;
         file.sync_all()
     };
+    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    let manifest = manifest(name, display, &names);
+    let copies = stage_kept(&staged, blobs, manifest.len(), |from, to| std::fs::hard_link(from, to), storage::disk_free)?;
     for (i, (_, source)) in blobs.iter().enumerate() {
         let path = staged.join(i.to_string());
         match source {
             Source::Data(data) => write(path, data)?,
-            // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+                if copies[i] {
+                    copy_kept(from, &path)?;
+                }
             }
         }
         step();
     }
-    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+    write(staged.join(MANIFEST), &manifest)?;
     step();
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     step();
@@ -586,10 +627,56 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = read_blob(&c.dir, &version.blob(i), &name)?;
             Ok((name, data))
         })
         .collect()
+}
+
+/// The size the API's `u32` size field can hold; a larger blob has no
+/// honest size and is refused or left out rather than wrapped.
+fn reportable_size(size: u64) -> Option<u32> {
+    u32::try_from(size).ok()
+}
+
+/// Reads one blob file. A blob past `u32::MAX` is refused from its
+/// metadata, before anything is allocated.
+fn read_blob(dir: &Path, file: &Path, name: &str) -> Result<Vec<u8>, HRESULT> {
+    let mut file = std::fs::File::open(file).map_err(|e| io_error(dir, &e))?;
+    let len = file.metadata().map_err(|e| io_error(dir, &e))?.len();
+    read_blob_from(&mut file, len, dir, name)
+}
+
+/// Reads `expected_len` bytes from `reader`. The length came from a metadata call made before
+/// the read, so a file that was cut or grown in between (another process, a sync client) is
+/// seen here: it reads one byte past the expected length and refuses any other total.
+fn read_blob_from(
+    reader: &mut impl std::io::Read,
+    expected_len: u64,
+    dir: &Path,
+    name: &str,
+) -> Result<Vec<u8>, HRESULT> {
+    use std::io::Read as _;
+    if reportable_size(expected_len).is_none() {
+        tracing::warn!(dir = %dir.display(), blob = name, len = expected_len, "game save: blob too large to read");
+        return Err(NO_ACCESS);
+    }
+    let mut data = Vec::with_capacity(usize::try_from(expected_len).map_err(|_| NO_ACCESS)?);
+    reader
+        .take(expected_len.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| io_error(dir, &e))?;
+    if data.len() as u64 != expected_len {
+        tracing::warn!(
+            dir = %dir.display(),
+            blob = name,
+            expected = expected_len,
+            actual = data.len(),
+            "game save: blob length changed during the read"
+        );
+        return Err(NO_ACCESS);
+    }
+    Ok(data)
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -597,9 +684,12 @@ const BLOB: usize = 24;
 
 /// Blobs laid out as the title reads them: the blob array, then each name
 /// (NUL-terminated) and its data, with pointers `base` plus offset.
-fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
+/// The size field is checked, never cast: a blob past `u32::MAX` is an
+/// error (`read` already refuses those, so this is the final invariant).
+fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Result<Vec<u8>, HRESULT> {
     let mut out = vec![0u8; blobs.len() * BLOB];
     for (i, (name, data)) in blobs.iter().enumerate() {
+        let size = reportable_size(data.len() as u64).ok_or(NO_ACCESS)?;
         let name_at = base + out.len();
         out.extend_from_slice(name.as_bytes());
         out.push(0);
@@ -607,10 +697,10 @@ fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
         out.extend_from_slice(data);
         let entry = &mut out[i * BLOB..(i + 1) * BLOB];
         entry[..8].copy_from_slice(&name_at.to_le_bytes());
-        entry[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        entry[8..12].copy_from_slice(&size.to_le_bytes());
         entry[16..].copy_from_slice(&data_at.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 /// The names a title passes (`count` strings, or all blobs if null).
@@ -815,10 +905,14 @@ extern "system" fn enumerate_blobs(
         version.map(|v| v.sizes()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+        let Some(size) = reportable_size(size) else {
+            tracing::warn!(container = &c.name, blob = &name, size, "game save: blob too large to report, skipped");
+            continue;
+        };
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -844,7 +938,10 @@ extern "system" fn read_blobs(
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
-    let bytes = layout(&blobs, out as usize);
+    let bytes = match layout(&blobs, out as usize) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
     if out.is_null() || size < bytes.len() {
         return BUFFER_TOO_SMALL;
     }
@@ -863,7 +960,7 @@ extern "system" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
@@ -1009,6 +1106,24 @@ static VTABLE: Methods<30> = Methods([
 
 #[cfg(test)]
 mod tests {
+    /// A blob past `u32::MAX` has no honest size for the API's `u32` field:
+    /// it is refused, not reported as a wrapped value (4 GiB plus 1 byte
+    /// used to be reported as 1).
+    #[test]
+    fn a_size_past_u32_max_is_not_wrapped() {
+        assert_eq!(reportable_size(0), Some(0));
+        assert_eq!(reportable_size(u64::from(u32::MAX)), Some(u32::MAX));
+        assert_eq!(reportable_size((1 << 32) + 1), None);
+        assert_eq!(reportable_size(u64::MAX), None);
+    }
+
+    #[test]
+    fn layout_writes_each_blob_size() {
+        let blobs = vec![("a".to_string(), vec![7u8; 5])];
+        let out = layout(&blobs, 0).unwrap();
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 5);
+    }
+
     use std::io::BufRead;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -1184,6 +1299,38 @@ mod tests {
                 }
             }
             assert!(seen.0 > 0 && seen.1 > 1, "{op}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn unlinked_blobs_count_against_disk_room_before_copying() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old");
+        std::fs::write(&old, b"keep").unwrap();
+        let blobs = [("new", Source::Data(b"123")), ("a", Source::Kept(old.clone())),
+            ("linked", Source::Kept(old.clone())), ("b", Source::Kept(old.clone()))];
+        let manifest_len = manifest("slot", "", &["new", "a", "linked", "b"]).len();
+        let needed = manifest_len as u64 + 3 + 8;
+        let link = |from: &Path, to: &Path| {
+            if to.ends_with("2") {
+                std::fs::copy(from, to).map(drop)
+            } else {
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+        };
+        let short = root.path().join("short");
+        std::fs::create_dir(&short).unwrap();
+        assert_eq!(stage_kept(&short, &blobs, manifest_len, link, |_| needed - 1).unwrap_err().kind(),
+            std::io::ErrorKind::StorageFull);
+        assert!(!short.join("1").exists() && !short.join("3").exists());
+        assert_eq!(std::fs::read(&old).unwrap(), b"keep");
+        let fits = root.path().join("fits");
+        std::fs::create_dir(&fits).unwrap();
+        assert_eq!(stage_kept(&fits, &blobs, manifest_len, link, |_| needed).unwrap(), [false, true, false, true]);
+        copy_kept(&old, &fits.join("1")).unwrap();
+        copy_kept(&old, &fits.join("3")).unwrap();
+        for i in 1..=3 {
+            assert_eq!(std::fs::read(fits.join(i.to_string())).unwrap(), b"keep");
         }
     }
 
@@ -1628,5 +1775,49 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    #[test]
+    fn a_blob_of_the_expected_length_is_read() {
+        let dir = Path::new(".");
+        assert_eq!(read_blob_from(&mut &b""[..], 0, dir, "a"), Ok(vec![]));
+        assert_eq!(read_blob_from(&mut &b"abc"[..], 3, dir, "a"), Ok(b"abc".to_vec()));
+    }
+
+    #[test]
+    fn a_blob_cut_during_the_read_is_refused() {
+        assert_eq!(read_blob_from(&mut &b"ab"[..], 3, Path::new("."), "a"), Err(NO_ACCESS));
+    }
+
+    #[test]
+    fn a_blob_grown_during_the_read_is_refused() {
+        assert_eq!(read_blob_from(&mut &b"a"[..], 0, Path::new("."), "a"), Err(NO_ACCESS));
+        assert_eq!(read_blob_from(&mut &b"abcd"[..], 3, Path::new("."), "a"), Err(NO_ACCESS));
+    }
+
+    #[test]
+    fn a_grown_blob_reads_one_byte_past_the_end_only() {
+        let bytes = [7u8; 3 + 4096];
+        let mut rest = &bytes[..];
+        assert_eq!(read_blob_from(&mut rest, 3, Path::new("."), "a"), Err(NO_ACCESS));
+        assert_eq!(rest.len(), 4096 - 1);
+    }
+
+    /// The whole path: the file is made longer than the metadata said by a second handle,
+    /// between the metadata call and the read.
+    #[test]
+    fn a_file_resized_between_metadata_and_read_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        std::fs::write(&path, b"abc").unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        std::fs::write(&path, b"abcdef").unwrap();
+        assert_eq!(read_blob_from(&mut file, len, dir.path(), "a"), Err(NO_ACCESS));
     }
 }

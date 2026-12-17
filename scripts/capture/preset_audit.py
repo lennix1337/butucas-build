@@ -30,10 +30,16 @@ def native60_core_status(applied: dict[str, str]) -> tuple[str, list[str]]:
     """Return MATCH, MISMATCH or UNVERIFIED with explicit field diagnostics."""
     if not applied:
         return "UNVERIFIED", ["missing process-side effective runtime settings"]
+    def matches(key: str, actual: str, expected: str) -> bool:
+        # The launcher can spell the same LOD scale as 1, 1.0 or 1.00.
+        # Do not accept approximations, non-finite values, or missing fields.
+        if key == "VICTORY_LOD_SCALE" and expected == "1":
+            return re.fullmatch(r"1(?:\.0+)?", actual) is not None
+        return actual == expected
     missing = [key for key in NATIVE60_CORE if key not in applied or applied[key] == "-"]
     wrong = [f"{key}: got {applied[key]!r}, expected {value!r}"
              for key, value in NATIVE60_CORE.items()
-             if key in applied and applied[key] != "-" and applied[key] != value]
+             if key in applied and applied[key] != "-" and not matches(key, applied[key], value)]
     if wrong:
         return "MISMATCH", wrong + [f"{key}: absent from runtime log" for key in missing]
     if missing:

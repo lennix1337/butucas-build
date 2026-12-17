@@ -21,6 +21,11 @@ use std::collections::{HashMap, HashSet};
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
+mod load_skips;
+pub(crate) use load_skips::scalar_load_skip_sites;
+
+mod empty_exec;
+
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
@@ -242,6 +247,85 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     Ok(rename(blocks, wave64, vgprs, false))
 }
 
+/// VICTORY_CFG_UNSPILL=1: prove a late VGPR spill store across CFG blocks.
+/// Off until real translation and execution are qualified; source and switch
+/// are included in the translator fingerprint.
+fn cfg_unspill_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CFG_UNSPILL.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CFG_UNSPILL").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_CFG_UNSPILL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The caller has proved that every ordinary use of `reg` precedes `first`.
+/// Check that later execution can never return to the prefix, and that every
+/// reachable restore reads a lane saved on every incoming path. Lane writes
+/// and reads ignore EXEC, so the scalar store has precisely the same updates
+/// as the guest VGPR lane, even in loops and divergent control flow.
+fn late_parking_cfg(
+    list: &[Instruction], flows: &[Flow], parks: &[Option<(bool, u8, u8, u32)>],
+    reg: u8, first: usize, wave64: bool,
+) -> bool {
+    // Only the actual Wave32 late-store family is qualified. Leave the
+    // existing Wave64 pair and split-lifetime machinery unchanged.
+    if wave64 || list.len() != flows.len() || list.len() != parks.len() || first >= list.len() {
+        return false;
+    }
+    // Relative vector reads are intentionally omitted by the ordinary-use
+    // scanner. Do not extend that assumption to a multi-block late store.
+    // Refuse calls and unresolved control flow too.
+    if list.iter().any(|i| i.name().is_none_or(|n| n.contains("movrel") || n == "v_swaprel_b32"
+        || n.starts_with("s_call") || n.starts_with("s_setpc") || n.starts_with("s_swappc")
+        || n.starts_with("s_rfe") || n.starts_with("s_subvector"))) {
+        return false;
+    }
+    let mut edges = Vec::with_capacity(list.len());
+    for (i, flow) in flows.iter().enumerate() {
+        let next = (i + 1 < list.len()).then_some(i + 1);
+        let pair = match *flow {
+            Flow::Next => [next, None],
+            Flow::Stop if matches!(list[i].name(), Some("s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end")) => [None, None],
+            Flow::Stop => return false,
+            Flow::Branch(at) | Flow::Jump(at) => {
+                let Ok(target) = list.binary_search_by_key(&at, |inst| inst.offset) else { return false; };
+                [Some(target), if matches!(flow, Flow::Branch(_)) { next } else { None }]
+            }
+        };
+        if i >= first && pair.iter().flatten().any(|&j| j < first) {
+            return false; // a saved lane could be observed by ordinary vector use
+        }
+        edges.push(pair);
+    }
+    // A bit set means some path has not saved that lane yet. Union at a join;
+    // a save kills its bit. This finite monotone dataflow includes backedges.
+    // None denotes an unreachable instruction, not an initialized one.
+    let mut unseen = vec![None; list.len()];
+    unseen[0] = Some(u64::MAX);
+    let mut work = vec![0];
+    while let Some(i) = work.pop() {
+        let mut mask = unseen[i].expect("queued reachable instruction");
+        if i >= first && let Some((save, r, _, lane)) = parks[i] && r == reg {
+            if lane >= 32 { return false; }
+            let bit = 1u64 << lane;
+            if save { mask &= !bit; }
+            else if mask & bit != 0 { return false; }
+        }
+        for &j in edges[i].iter().flatten() {
+            let new = unseen[j].unwrap_or(0) | mask;
+            if unseen[j] != Some(new) {
+                unseen[j] = Some(new);
+                work.push(j);
+            }
+        }
+    }
+    true
+}
+
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
 ///
 /// When it runs out of SGPRs the console compiler saves one in a lane of a
@@ -278,6 +362,11 @@ fn unspill(
     lanes: u8,
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
+    // Without lane parking there is nothing this pass can rewrite. Avoid
+    // decoding every operand and allocating per-instruction scratch in that case.
+    if !list.iter().any(|inst| matches!(inst.name(), Some("v_writelane_b32" | "v_readlane_b32"))) {
+        return Vec::new();
+    }
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
     fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
@@ -304,8 +393,10 @@ fn unspill(
     let mut other: [Option<usize>; 256] = [None; 256]; // the last such use
     let mut used = [false; 128];
     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
-    let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
-    let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    // Machine scalar codes are below PARKED (128); only membership is used
+    // in the pairing scan. No per-instruction scalar-vector allocation.
+    let mut written: Vec<u128> = Vec::with_capacity(list.len());
+    let mut read: Vec<u128> = Vec::with_capacity(list.len());
     for inst in list.iter() {
         let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
@@ -313,17 +404,17 @@ fn unspill(
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
             return Vec::new();
         };
-        let mut codes = Vec::new();
-        let mut from = Vec::new();
+        let mut codes = 0u128;
+        let mut from = 0u128;
         if let Some((reads, writes)) = effects {
             for &reg in &writes {
                 if let Reg::S(c) = reg {
-                    codes.push(c);
+                    codes |= 1u128 << c;
                 }
             }
             for &reg in &reads {
                 if let Reg::S(c) = reg {
-                    from.push(c);
+                    from |= 1u128 << c;
                 }
             }
             // An M0-relative read (`v_movrels_b32`) names every VGPR from its
@@ -357,13 +448,14 @@ fn unspill(
             let end = parks.iter().rposition(|p| of(p).is_some()).unwrap_or(first);
             let mut saved = Vec::new();
             last < first
-                && !(first + 1..=end).any(leader)
-                && parks[first..=end].iter().filter_map(of).all(|(save, _, _, lane)| {
-                    if save {
-                        saved.push(lane);
-                    }
-                    saved.contains(&lane)
-                })
+                && (!(first + 1..=end).any(leader)
+                    && parks[first..=end].iter().filter_map(of).all(|(save, _, _, lane)| {
+                        if save {
+                            saved.push(lane);
+                        }
+                        saved.contains(&lane)
+                    })
+                    || cfg_unspill_on() && late_parking_cfg(list, flows, &parks, reg as u8, first, wave64))
         });
         let from = if late { first.unwrap_or(0) } else { parks.len() };
         for park in &mut parks[..from] {
@@ -394,8 +486,7 @@ fn unspill(
                     return Some(j);
                 }
                 if parks[j].is_some_and(|p| p.1 == reg && (p.3 == lane || p.3 == lane + 1))
-                    || written[j].contains(&code)
-                    || written[j].contains(&(code + 1))
+                    || written[j] & (3u128 << code) != 0
                 {
                     return None;
                 }
@@ -413,9 +504,8 @@ fn unspill(
                     return Some(j);
                 }
                 if parks[j].is_some_and(|p| p.0 && p.1 == reg && (p.3 == lane || p.3 == lane + 1))
-                    || written[j].contains(&code)
-                    || written[j].contains(&(code + 1))
-                    || read[j].contains(&(code + 1))
+                    || written[j] & (3u128 << code) != 0
+                    || read[j] & (2u128 << code) != 0
                 {
                     return None;
                 }
@@ -582,7 +672,7 @@ fn unspill(
     }
     let (store, pairs, codes) = chosen;
     let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
-        list[i] = gfx10::Instruction::new(list[i].offset, encoding, opcode, vec![word]);
+        list[i] = gfx10::Instruction::new(list[i].offset, encoding, opcode, &[word]);
     };
     // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
     // from `PARKED` up does not fit the word: s0 stands in for it there.
@@ -785,10 +875,9 @@ pub(crate) fn thread_edges(
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     let mut blocks = p.blocks.clone();
     let mut any = false;
-    for (b, block) in blocks.iter_mut().enumerate() {
+    for b in 0..blocks.len() {
         if let Some(next) = early_out_continuation(p, b) {
-            block.insts.pop();
-            block.exit = Exit::Jump(next);
+            leave_out(p, &mut blocks, b, next);
             any = true;
         }
     }
@@ -827,7 +916,14 @@ thread_local! {
 /// Whether block `b` only ends the program.
 fn ends_program(p: &Program, b: usize) -> bool {
     p.blocks[b].exit == Exit::End
-        && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
+        && p.blocks[b].insts.iter().all(|i| {
+            if wave_recover() {
+                // SOPP also includes barriers and messages. Those are not a return.
+                i.name() == "s_endpgm"
+            } else {
+                matches!(i.fields, crate::gfx10::Fields::Sopp { .. })
+            }
+        })
 }
 
 /// Whether block `b` is the far jump of a console branch whose target is too far for the
@@ -839,7 +935,8 @@ fn far_jump_to_end(p: &Program, b: usize) -> bool {
         && block
             .insts
             .iter()
-            .all(|i| matches!(i.name(), "s_getpc_b64" | "s_add_u32" | "s_addc_u32" | "s_setpc_b64"))
+            .map(Inst::name)
+            .eq(["s_getpc_b64", "s_add_u32", "s_addc_u32", "s_setpc_b64"])
 }
 
 /// Where the lanes that stay go when block `b` ends in an early-out: `s_cbranch_execz` to a
@@ -854,6 +951,22 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
         "s_cbranch_execz" if ends_program(p, taken) => Some(not_taken),
         "s_cbranch_execnz" if wave_recover() && far_jump_to_end(p, not_taken) => Some(taken),
         _ => None,
+    }
+}
+
+/// Remove an early-out or skip. A far-jump arm with no other predecessor is
+/// dead too: leaving its outgoing edge would give the live end block an
+/// unreachable predecessor, whose SSA values are never renamed.
+fn leave_out(p: &Program, blocks: &mut [Block], b: usize, next: usize) {
+    blocks[b].insts.pop();
+    blocks[b].exit = Exit::Jump(next);
+    if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
+        && next == taken
+        && p.blocks[not_taken].preds == [b]
+        && far_jump_to_end(p, not_taken)
+    {
+        blocks[not_taken].insts.clear();
+        blocks[not_taken].exit = Exit::End;
     }
 }
 
@@ -978,6 +1091,9 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
         }
+        if empty_exec::enabled() && empty_exec::stalls(p, b, target, first, &inside) {
+            return None;
+        }
         Some(inside)
     };
     let mut blocks = p.blocks.clone();
@@ -991,8 +1107,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             (skip && skipped(b, taken, not_taken).is_some()).then_some(not_taken)
         });
         if let Some(next) = next {
-            blocks[b].insts.pop();
-            blocks[b].exit = Exit::Jump(next);
+            leave_out(p, &mut blocks, b, next);
             any = true;
         }
     }
@@ -1496,8 +1611,13 @@ fn effects(
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
+    // Only the scalar ALU moves synthesised by unspill may name parked
+    // scalar codes. A machine VALU scalar destination is eight bits wide,
+    // but codes 128..255 name no machine scalar register. Reject them before
+    // unspill's 128-bit scalar membership scan (CNF-Larp #4293).
+    let allow_parked = matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
+        add_regs(op, lanes, allow_parked, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
             reason: "register range out of bounds",
         })
@@ -1748,13 +1868,31 @@ fn effects(
     if vector {
         r.extend(mask(EXEC));
     }
-    let mut seen = Vec::with_capacity(r.len());
-    r.retain(|reg| {
-        let new = !seen.contains(reg);
-        seen.push(*reg);
+    dedup_reads(&mut r);
+    Ok(Some((r, w)))
+}
+
+/// Preserve the first occurrence of each register, including synthetic parked
+/// scalar codes. The complete register namespace fits in nine stack words.
+fn dedup_reads(reads: &mut Vec<Reg>) {
+    let mut seen: RegSet = [0; REGS.div_ceil(64)];
+    reads.retain(|reg| {
+        let new = !contains(&seen, *reg);
+        insert(&mut seen, *reg);
         new
     });
-    Ok(Some((r, w)))
+}
+
+#[cfg(test)]
+#[test]
+fn read_dedup_preserves_order_across_the_complete_register_namespace() {
+    let unique: Vec<_> = [Reg::Scc].into_iter()
+        .chain((0..=255).rev().flat_map(|i| [Reg::V(i), Reg::S(i)]))
+        .collect();
+    let mut repeated: Vec<_> = unique.iter().flat_map(|&reg| [reg, reg]).collect();
+    repeated.extend(unique.iter().rev().copied());
+    dedup_reads(&mut repeated);
+    assert_eq!(repeated, unique);
 }
 
 /// Scalar ALU opcodes that set SCC (carry, overflow, comparison, or "result
@@ -1818,14 +1956,14 @@ fn atomic_result(data: &Operand, name: &str) -> Operand {
 
 /// Appends the register dwords an operand names; reading `vccz`, `execz`,
 /// `scc` or `lds_direct` reads the register behind it.
-fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
+fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> Result<(), ()> {
     match *op {
         Operand::Scalar { code, .. } if code == gfx10::NULL => {}
         Operand::Scalar { code, dwords } => {
             let end = u16::from(code) + u16::from(dwords);
             // A machine operand ends within the machine's codes, a parked
             // scalar (`unspill`) within those past them.
-            let limit = if code < PARKED { 128 } else { 256 };
+            let limit = if code < PARKED { 128 } else if allow_parked { 256 } else { return Err(()) };
             if end > limit {
                 return Err(());
             }
@@ -1851,6 +1989,35 @@ mod tests {
     use super::*;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn malformed_valu_scalar_destinations_are_rejected_before_park_scan() {
+        // VOP1 readfirstlane (8-bit destination), VOP3 readlane,
+        // and VOP3 compare. A valid writelane forces unspill's scan.
+        for dst in [128u32, 129, 254, 255] {
+            let readfirst = [0x7e00_0000 | dst << 17 | 2 << 9 | 256];
+            let readlane = [0xd760_0000 | dst, 256 | (128 << 9)];
+            let compare = [0xd4c2_0000 | dst, 256 | (258 << 9)];
+            for bad in [&readfirst[..], &readlane[..], &compare[..]] {
+                for prefix in [&[][..], &[0xd761_0001, 128 << 9][..]] {
+                    let code: Vec<u8> = prefix.iter().chain(bad).chain(&[S_ENDPGM])
+                        .flat_map(|w: &u32| w.to_le_bytes()).collect();
+                    for wave64 in [false, true] {
+                        assert!(matches!(build(&code, wave64, 8),
+                            Err(ShaderError::Isa { offset, reason: "register range out of bounds" })
+                                if offset == prefix.len() * 4), "dst={dst}, prefix={prefix:?}");
+                    }
+                }
+            }
+        }
+        // Only synthetic scalar ALU moves may carry a parked code.
+        let mut regs = Vec::new();
+        assert!(add_regs(&Operand::Scalar { code: PARKED, dwords: 2 }, 2, false, &mut regs).is_err());
+        assert!(regs.is_empty());
+        assert!(add_regs(&Operand::Scalar { code: PARKED, dwords: 2 }, 2, true, &mut regs).is_ok());
+        assert_eq!(regs, [Reg::S(128), Reg::S(129)]);
+        assert!(add_regs(&Operand::Scalar { code: 255, dwords: 2 }, 2, true, &mut regs).is_err());
+    }
 
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -2044,6 +2211,43 @@ mod tests {
         // s_addc_u32 reads the carry s_add_u32 left in SCC.
         let i = &p.blocks[0].insts;
         assert_eq!(i[2].read(Reg::Scc), i[1].write(Reg::Scc));
+    }
+
+    #[test]
+    fn recovered_far_early_out_removes_only_its_private_jump_arm() {
+        let make = |active, tail: &[u32]| {
+            let mut words = vec![
+                0xBF89_0005, // s_cbranch_execnz -> 24
+                0xBE88_1F00, // s_getpc_b64 s[8:9]
+                0x8008_FF08,
+                20,          // s_add_u32 s8, s8, 20 -> 8 + 20 = 28
+                0x8209_8009, // s_addc_u32 s9, s9, 0
+                0xBE80_2008, // s_setpc_b64 s[8:9]
+                active,
+            ];
+            words.extend_from_slice(tail);
+            build_words(&words, true)
+        };
+        let private = make(0x7E00_0200, &[S_ENDPGM]); // v_mov_b32 v0, s0
+        let shared = make(s_cbranch_scc1(-6), &[S_ENDPGM]); // also jumps to 4
+        let barrier = make(0x7E00_0200, &[0xBF8A_0000, S_ENDPGM]); // s_barrier
+        let was = TEST_RECOVER.replace(Some(false));
+        assert!(without_early_outs(&private).is_none());
+        TEST_RECOVER.set(Some(true));
+        for form in [without_early_outs as fn(&Program) -> Option<Program>, |p| without_skips(p, true)] {
+            let rewritten = form(&private).expect("far early-out recovered");
+            assert_eq!(rewritten.blocks[0].exit, Exit::Jump(2));
+            assert!(rewritten.blocks[1].insts.is_empty());
+            assert_eq!(rewritten.blocks[1].exit, Exit::End);
+            assert_eq!(rewritten.blocks[3].preds, [2]);
+
+            let rewritten = form(&shared).expect("far early-out recovered");
+            assert_eq!(rewritten.blocks[1].preds, [2]);
+            assert_eq!(rewritten.blocks[1].exit, Exit::Jump(3));
+            assert_eq!(rewritten.blocks[1].insts.len(), 4);
+            assert!(form(&barrier).is_none());
+        }
+        TEST_RECOVER.set(was);
     }
 
     #[test]

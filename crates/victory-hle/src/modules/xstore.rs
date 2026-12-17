@@ -5,7 +5,9 @@
 //! network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
+use std::sync::{LazyLock, Mutex};
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL, E_INVALIDARG};
 use super::xgameruntime::{
@@ -53,6 +55,7 @@ type Handle = *const c_void;
 /// is valid by which address it is.
 static CONTEXT: u8 = 0;
 static QUERY: u8 = 0;
+static VALID: u8 = 0;
 static INVALID: u8 = 0;
 fn handle(of: &'static u8) -> Handle {
     (of as *const u8).cast()
@@ -132,25 +135,57 @@ extern "system" fn license_for_package_async(
     tracing::info!("store call: offline (package licence)");
     xasync::finished(block, (&raw const LICENSE_CALL).cast(), NETWORK_ERROR)
 }
-/// The user owns no durables: their licences are not valid.
+/// Offline durable store IDs treated as owned (`VICTORY_STORE_OWNED`, comma-separated
+/// store IDs or `*`/`all`; empty by default so no durables are owned; ported from
+/// ka1qux/clancy-larp 536f1ed).
+static LOGGED_STORE_IDS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn is_durable_owned(store_id: &str) -> bool {
+    if store_id.is_empty() {
+        return false;
+    }
+    static OWNED: std::sync::OnceLock<(bool, Vec<String>)> = std::sync::OnceLock::new();
+    let (all, ids) = OWNED.get_or_init(|| {
+        let raw = std::env::var("VICTORY_STORE_OWNED").unwrap_or_default();
+        let mut all = false;
+        let mut ids = Vec::new();
+        for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if token == "*" || token.eq_ignore_ascii_case("all") {
+                all = true;
+            } else {
+                ids.push(token.to_ascii_uppercase());
+            }
+        }
+        (all, ids)
+    });
+    *all || ids.iter().any(|id| id.eq_ignore_ascii_case(store_id))
+}
+
+/// Durables are owned when listed in `VICTORY_STORE_OWNED` (empty by default).
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    xasync::finished_with(block, (&raw const LICENSE_CALL).cast(), Ok(xasync::bytes(handle(&INVALID))))
+    let store_id = text(store_id).unwrap_or_default();
+    let owned = is_durable_owned(&store_id);
+    let first = LOGGED_STORE_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(store_id.clone());
+    if first {
+        tracing::info!(store_id = %store_id, owned, "store: durable license queried");
+    }
+    let license = if owned { handle(&VALID) } else { handle(&INVALID) };
+    xasync::finished_with(block, (&raw const LICENSE_CALL).cast(), Ok(xasync::bytes(license)))
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
 }
-/// No licence is known here.
-extern "system" fn is_license_valid(_: This, _: Handle) -> bool {
-    false
+/// Valid only for handles returned as owned.
+extern "system" fn is_license_valid(_: This, license: Handle) -> bool {
+    license == handle(&VALID)
 }
 
 /// The game licence, as the public API lays it out.

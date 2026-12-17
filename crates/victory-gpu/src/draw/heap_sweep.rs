@@ -76,6 +76,20 @@ impl<T> Sweep<T> {
         }
     }
 
+    /// A full real pass immediately reconstructs all slots. Keep only the
+    /// current publication for comparison against that pass's final result.
+    pub(super) fn clear_for_rebuild(&mut self) {
+        match self {
+            Self::Legacy(ranges) => ranges.0.clear(),
+            Self::Indexed(sweep) => {
+                let old = sweep.published.take();
+                sweep.clear();
+                sweep.published = old;
+                sweep.publication_dirty = true;
+            }
+        }
+    }
+
     pub(super) fn slot_len(&self) -> usize {
         match self {
             Self::Legacy(ranges) => ranges.0.len(),
@@ -126,6 +140,80 @@ impl<T> Sweep<T> {
             Self::Legacy(_) => None,
             Self::Indexed(sweep) => Some(sweep),
         }
+    }
+
+    pub(super) fn indexed_mut(&mut self) -> Option<&mut IndexedSweep<T>> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Indexed(sweep) => Some(sweep),
+        }
+    }
+}
+
+#[cfg(test)]
+mod published_tests {
+    use super::*;
+
+    #[test]
+    fn publication_reuses_exact_final_bounds_and_pins_old_generations() {
+        let a = Arc::new(1u32);
+        let b = Arc::new(1u32); // same value, different allocation
+        let mut sweep = Sweep::new(true);
+        sweep.set(0, Some((a.clone(), 10, 100)));
+        sweep.set(1, Some((a.clone(), 10, 100)));
+        sweep.set(2, Some((a.clone(), 20, 90)));
+        sweep.set(3, Some((b.clone(), 10, 100)));
+        let (first, reused) = sweep.indexed_mut().unwrap().publish();
+        assert!(!reused);
+        assert_eq!(first.len(), 2);
+        sweep.set(0, None); // duplicate extremum still stands
+        sweep.set(2, Some((a.clone(), 30, 80)));
+        sweep.set(1, Some((a.clone(), 5, 120)));
+        sweep.set(1, Some((a.clone(), 10, 100))); // restored before finish
+        let (same, reused) = sweep.indexed_mut().unwrap().publish();
+        assert!(reused && Arc::ptr_eq(&first, &same));
+        sweep.set(1, None); // unique extrema are gone
+        let (smaller, reused) = sweep.indexed_mut().unwrap().publish();
+        assert!(!reused && !Arc::ptr_eq(&first, &smaller));
+        assert_eq!((first[0].1, first[0].2), (10, 100));
+        assert_eq!((smaller[0].1, smaller[0].2), (30, 80));
+        assert!(Arc::ptr_eq(&smaller[1].0, &b));
+        // A full re-sweep with the identical ordered union is also a no-op.
+        sweep.clear_for_rebuild();
+        sweep.set(2, Some((a.clone(), 30, 80)));
+        sweep.set(3, Some((b.clone(), 10, 100)));
+        let (rebuilt, reused) = sweep.indexed_mut().unwrap().publish();
+        assert!(reused && Arc::ptr_eq(&smaller, &rebuilt));
+        sweep.clear();
+        let (empty, reused) = sweep.indexed_mut().unwrap().publish();
+        assert!(empty.is_empty() && !reused);
+        assert_eq!(first.len(), 2);
+    }
+
+    #[test]
+    fn publication_finishes_revisited_parts_and_preserves_copy_order() {
+        let a = Arc::new(1u32);
+        let b = Arc::new(2u32);
+        let c = Arc::new(3u32);
+        let mut sweep = Sweep::new(true);
+        sweep.set(0, Some((a.clone(), 0, 10)));
+        sweep.set(PARTS as u32, Some((a.clone(), 10, 20)));
+        sweep.set(1, Some((b.clone(), 0, 10)));
+        let (first, _) = sweep.indexed_mut().unwrap().publish();
+        sweep.forget_part(0, PARTS as u32);
+        sweep.set(0, Some((a.clone(), 0, 10))); // unchanged still marks SEEN
+        let (next, reused) = sweep.indexed_mut().unwrap().publish();
+        assert!(!reused);
+        assert_eq!(next[0].2, 10);
+        assert_eq!(first[0].2, 20);
+        sweep.set(0, None);
+        sweep.set(2, Some((c.clone(), 0, 10))); // reuses first copy index
+        let (next, reused) = sweep.indexed_mut().unwrap().publish();
+        assert!(!reused && Arc::ptr_eq(&next[0].0, &c) && Arc::ptr_eq(&next[1].0, &b));
+        sweep.select(false);
+        sweep.select(true);
+        let (next, reused) = sweep.indexed_mut().unwrap().publish();
+        assert!(!reused && next.len() == 2);
     }
 }
 
@@ -196,6 +284,8 @@ pub(super) struct IndexedSweep<T> {
     by_copy: ByCopy<u32>,
     views: u32,
     slot_len: usize,
+    published: Option<Arc<[Span<T>]>>,
+    publication_dirty: bool,
 }
 
 impl<T> Default for IndexedSweep<T> {
@@ -209,6 +299,8 @@ impl<T> Default for IndexedSweep<T> {
             by_copy: ByCopy::default(),
             views: 0,
             slot_len: 0,
+            published: None,
+            publication_dirty: false,
         }
     }
 }
@@ -226,6 +318,7 @@ impl<T> IndexedSweep<T> {
         self.by_copy.clear();
         self.views = 0;
         self.slot_len = 0;
+        self.forget_publication();
     }
 
     /// Retain the old memberships until the part is read again. At the end
@@ -261,9 +354,11 @@ impl<T> IndexedSweep<T> {
             let copy = self.copies[member.copy as usize].as_mut().unwrap();
             if std::sync::Arc::ptr_eq(&copy.span.0, &owner) {
                 if (member.from, member.to) != (from, to) {
+                    let bounds = (copy.span.1, copy.span.2);
                     copy.exclude(member.from, member.to);
                     (member.from, member.to) = (from, to);
                     copy.include(from, to);
+                    self.publication_dirty |= copy.dirty || bounds != (copy.span.1, copy.span.2);
                 }
                 self.parts[p].slots[at] = old | mark;
                 return;
@@ -312,6 +407,8 @@ impl<T> IndexedSweep<T> {
             }
         });
         let span = copies[copy as usize].as_mut().unwrap();
+        let bounds = (span.span.1, span.span.2);
+        let first = span.head == NONE;
         let node = Member {
             copy,
             previous: NONE,
@@ -333,6 +430,7 @@ impl<T> IndexedSweep<T> {
         }
         span.head = index;
         span.include(from, to);
+        self.publication_dirty |= first || span.dirty || bounds != (span.span.1, span.span.2);
         self.views += 1;
         index
     }
@@ -350,11 +448,13 @@ impl<T> IndexedSweep<T> {
             self.members[member.next as usize].previous = member.previous;
         }
         if copy.head == NONE {
+            self.publication_dirty = true;
             self.by_copy.remove(&copy_key(&copy.span.0));
             *slot = None;
             self.vacant_copies.push(member.copy);
         } else {
             copy.exclude(member.from, member.to);
+            self.publication_dirty |= copy.dirty;
         }
         self.vacant_members.push(index);
         self.views -= 1;
@@ -413,6 +513,31 @@ impl<T> IndexedSweep<T> {
 
     pub(super) fn values(&self) -> impl Iterator<Item = &Span<T>> {
         self.copies.iter().flatten().map(|copy| &copy.span)
+    }
+
+    /// No published generation is kept across a clear or an unfinished warm
+    /// pass. Outstanding consumers may still own their immutable snapshot.
+    pub(super) fn forget_publication(&mut self) {
+        self.published = None;
+        self.publication_dirty = false;
+    }
+
+    /// The exact ordered raw bounds, after `finish` has removed unseen slots
+    /// and repaired extrema. Interior changes or a temporary endpoint change
+    /// that returned to the same final bounds do not publish a new array.
+    pub(super) fn publish(&mut self) -> (Arc<[Span<T>]>, bool) {
+        self.finish();
+        if let Some(old) = &self.published
+            && (!self.publication_dirty || (old.len() == self.len() && self.values().zip(old.iter()).all(|(a, b)| {
+                Arc::ptr_eq(&a.0, &b.0) && (a.1, a.2) == (b.1, b.2)
+            }))) {
+            self.publication_dirty = false;
+            return (old.clone(), true);
+        }
+        let next: Arc<[Span<T>]> = self.values().cloned().collect();
+        self.published = Some(next.clone());
+        self.publication_dirty = false;
+        (next, false)
     }
 
 }

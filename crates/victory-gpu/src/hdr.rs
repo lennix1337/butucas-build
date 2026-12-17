@@ -1,6 +1,6 @@
 //! HDR10 output: the one home of the state the other files ask about.
 //!
-//! Off unless `VICTORY_HDR=1`, and then only when the primary monitor's
+//! Off unless `VICTORY_HDR=1`, and then only when the selected (or primary) monitor's
 //! output really reports the HDR10 colour space (Windows HDR switched on for
 //! that display). With the switch unset nothing in this file does anything
 //! but answer "no", so the layer behaves exactly as it did before.
@@ -31,7 +31,7 @@ pub fn asked() -> bool {
 }
 
 /// The display's luminances when HDR output is on: `Some` only if `asked()`
-/// and the primary monitor reports G2084/P2020. Read once; logs why when not.
+/// and the selected (or primary) monitor reports G2084/P2020. Read once; logs why when not.
 pub fn display() -> Option<Display> {
     static DISPLAY: OnceLock<Option<Display>> = OnceLock::new();
     *DISPLAY.get_or_init(|| {
@@ -144,7 +144,7 @@ mod win {
         pub paper_nits: f32,
     }
 
-    /// The probe `display` runs once: pick the primary monitor's output and
+    /// The probe `display` runs once: pick the selected (or primary) monitor's output and
     /// read its colour space and luminances.
     pub(super) fn probe() -> Option<Display> {
         // SAFETY: plain DXGI enumeration; every interface is owned and dropped here.
@@ -165,7 +165,7 @@ mod win {
             min_nits = min,
             max_nits = max,
             full_frame_nits = full,
-            "HDR: primary output colour space {} ({} bits), {min} to {max} nits, {full} full frame: {}",
+            "HDR: output colour space {} ({} bits), {min} to {max} nits, {full} full frame: {}",
             space.0,
             desc.BitsPerColor,
             if hdr { "HDR10 on" } else { "not HDR10, it stays SDR (VICTORY_HDR=1 was asked; switch Windows HDR on for this display)" }
@@ -173,7 +173,7 @@ mod win {
         hdr.then_some(Display { min_nits: min, max_nits: max, max_full_frame_nits: full })
     }
 
-    /// The description of the output whose desktop rectangle holds (0,0).
+    /// The description of the selected output, or the one whose desktop rectangle holds (0,0).
     /// GUESS: the title window opens on that monitor; it does not exist yet
     /// at the first HDR query (that comes before the device). Falls back to
     /// the first output found.
@@ -183,6 +183,7 @@ mod win {
     unsafe fn find_output() -> Option<DXGI_OUTPUT_DESC1> {
         // SAFETY: plain factory creation; the caller promised a working runtime.
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+        let selected = crate::monitor::chosen();
         let mut first = None;
         let mut adapter_index = 0;
         // SAFETY: the factory is live for the whole walk.
@@ -196,6 +197,13 @@ mod win {
                 let Ok(output6) = output.cast::<IDXGIOutput6>() else { continue };
                 // SAFETY: the output is live and the call fills a value we own.
                 let Ok(desc) = (unsafe { output6.GetDesc1() }) else { continue };
+                if let Some(monitor) = selected {
+                    let len = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(desc.DeviceName.len());
+                    if desc.AttachedToDesktop.as_bool() && String::from_utf16_lossy(&desc.DeviceName[..len]).eq_ignore_ascii_case(&monitor.device) {
+                        return Some(desc);
+                    }
+                    continue;
+                }
                 let r = desc.DesktopCoordinates;
                 if r.left <= 0 && 0 < r.right && r.top <= 0 && 0 < r.bottom {
                     return Some(desc);

@@ -203,6 +203,63 @@ pub extern "system" fn phases_created() -> u64 {
     result
 }
 
+/// `VICTORY_RANGE_LOCK` (on; `=0` turns it off): the title's range allocator (the one `VICTORY_POOL_CHECK`
+/// watches) keeps its free blocks as two doubly linked lists of 16-bit node indices, and every one of its
+/// own entry points takes its recursive lock. The function that makes a slot's two ranges big enough
+/// (`slot_ensure(owner, size, slot)`) reads each range's size with no lock held, then frees and allocates
+/// the range through those entry points, each of which takes the lock for itself. Two workers that
+/// ensure the same slot at once both find it too small and both allocate its node; a live node is then
+/// linked twice and the lists hold a cycle (a worker walks it forever and the watchdog ends the run) or a
+/// link of all ones (the crash `pool_check` was written for: a free block with no previous one). Found
+/// first by the VIctory project (its pull request 466) and carried by a sibling tree; checked here by
+/// decompiling the build: the function has one caller, takes no lock itself, and its callees take only
+/// this one, which counts its owner's entries, so holding it across the whole function nests as the
+/// callees already nest.
+///
+/// The hook runs the function as it was between the lock's enter and leave (the title's own functions,
+/// the lock's address in the first argument). Nothing else changes: no byte is moved, and what other
+/// threads see of the lists is what they would have seen had the two workers come one after the other.
+/// The cost is the time the lock is held a little longer (the function is some 60 instructions around its
+/// callees). Places are title facts (`races.range_ensure.*`, `races.range_lock*`).
+pub fn range_lock_on() -> bool {
+    crate::toggled!("VICTORY_RANGE_LOCK")
+}
+
+/// `slot_ensure` as it was; 0 until the hook is placed.
+pub static RANGE_ENSURE: AtomicUsize = AtomicUsize::new(0);
+/// The title's lock functions and the allocator's lock, as addresses: enter, leave, token.
+static RANGE_LOCK: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+/// Since the last line: calls of the hook.
+static RANGE_ENSURED: AtomicU64 = AtomicU64::new(0);
+
+/// Before the range allocator's hook is placed: the addresses of the lock's enter and leave functions
+/// and of the lock itself.
+pub fn range_lock_at(enter: usize, leave: usize, lock: usize) {
+    RANGE_LOCK[0].store(enter, Relaxed);
+    RANGE_LOCK[1].store(leave, Relaxed);
+    RANGE_LOCK[2].store(lock, Relaxed);
+}
+
+/// In place of the title's `slot_ensure`: the function, with the range allocator's lock held from its
+/// unlocked size check to its last allocation. A title worker's thread; the lock is the title's own and
+/// recursive, so the frees and allocations inside take it again as they did.
+pub extern "system" fn range_slot_ensuring(owner: u64, size: u64, slot: u64) -> u64 {
+    let [enter, leave, lock] = std::array::from_fn(|i| RANGE_LOCK[i].load(Relaxed));
+    RANGE_ENSURED.fetch_add(1, Relaxed);
+    // SAFETY: the title's lock functions on its lock (one pointer argument, as its pager calls them) and
+    // the function as it was (the three registers as its caller set them); all stored before the hook
+    // was placed, so the hook cannot run without them.
+    unsafe {
+        let original: extern "system" fn(u64, u64, u64) -> u64 = std::mem::transmute(RANGE_ENSURE.load(Relaxed));
+        let enter: extern "system" fn(usize) = std::mem::transmute(enter);
+        let leave: extern "system" fn(usize) = std::mem::transmute(leave);
+        enter(lock);
+        let result = original(owner, size, slot);
+        leave(lock);
+        result
+    }
+}
+
 /// Once a frame (the frame wait's thread): the slots that can go back do, and every 600 frames a line.
 pub(crate) fn frame(frame: u64) {
     give_back();
@@ -218,6 +275,13 @@ pub(crate) fn frame(frame: u64) {
             early = slots[2],
             waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len(),
             "title races: freed view slots in the last 600 frames (VICTORY_SLOT_DEFER; early expected 0)"
+        );
+    }
+    let ensured = RANGE_ENSURED.swap(0, Relaxed);
+    if ensured > 0 {
+        tracing::info!(
+            calls = ensured,
+            "title races: range allocator slot_ensure calls under its lock in the last 600 frames (VICTORY_RANGE_LOCK)"
         );
     }
     if rain[0] > 0 {

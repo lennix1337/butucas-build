@@ -9,7 +9,7 @@ Use this reference when auditing or writing `unsafe` Rust / COM / Windows VM cod
 ### COM & D3D12 threading boundaries
 - **Free-threaded (safe across threads with external protocol):** `ID3D12Device`, `ID3D12CommandQueue`, `ID3D12Fence`, `ID3D12Heap`, `ID3D12Resource`, `ID3D12DescriptorHeap`, `ID3D12PipelineLibrary`.
 - **Single-writer (must never record concurrently):** `ID3D12GraphicsCommandList` and `ID3D12CommandAllocator`. One thread records at a time; reset an allocator only after its fence value is observed completed on the GPU.
-- **Deferred retirement (`host.rs::RETIRED`):** Never drop a host `ID3D12Resource`, `ID3D12Heap`, or `ID3D12PipelineState` while any in-flight submission can still reference it on the GPU. Push it into `RETIRED` keyed by the current submission fence (`STARTED`); dropping early causes a GPU page fault / device hang.
+- **Deferred retirement (`host/retire_queue.rs::RETIRED`):** Never drop a host `ID3D12Resource`, `ID3D12Heap`, or `ID3D12PipelineState` while any in-flight submission can still reference it on the GPU. Push it into `RETIRED` keyed by the current submission fence (`STARTED`); dropping early causes a GPU page fault / device hang.
 - **Unaligned guest memory:** Title structs (e.g., `D3D12_BARRIER_GROUP`, descriptors, indirect args) come from guest pointers with no alignment guarantee. Always read via `.read_unaligned()`, check null/bounds (`<= MOST`), and fall back conservatively on unknown layouts.
 
 ### Windows Virtual Memory, Write-Watch & VEH (`watch.rs`, `lazy.rs`, `port.rs`, `safecopy.rs`)

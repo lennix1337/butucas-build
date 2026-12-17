@@ -36,6 +36,7 @@
 //!             row (of a packed pair), u8 parameter slot, u8 flags (bit 0
 //!             flat, 1 linear, 3 fp16, 4 fp16 packed); E+0x124 u32 count
 //!     E+0x134 u32 SPI_PS_INPUT_ADDR, E+0x138 u32 DB_SHADER_CONTROL
+//!     E+0x13c u32 CB_SHADER_MASK (four channel bits per logical MRT)
 //!     E+0x148 u32 export patch size (dwords), E+0x14c 8 patches, one per
 //!             MRT: u32 code offset (dwords, -1 none), then the export code
 //!             for each color format in 10 slots of 10 dwords (ZERO, 32_R,
@@ -110,6 +111,7 @@ const PS_INPUTS: usize = 0x24;
 const PS_INPUT_COUNT: usize = 0x124;
 const PS_INPUT_ADDR: usize = 0x134;
 const PS_DB_SHADER_CONTROL: usize = 0x138;
+const PS_CB_SHADER_MASK: usize = 0x13c;
 const PS_PATCH_SIZE: usize = 0x148;
 const PS_PATCHES: usize = 0x14c;
 const PATCH_SLOT_DWORDS: usize = 10;
@@ -365,6 +367,9 @@ pub enum StageIo {
         input_addr: u32,
         /// `DB_SHADER_CONTROL`: depth export, kill.
         db_shader_control: u32,
+        /// `CB_SHADER_MASK`: channels enabled per logical color target.
+        /// Zero when the mask is unavailable for a program made from pieces.
+        cb_shader_mask: u32,
         patches: Vec<ExportPatch>,
     },
     Cs(ComputeIo),
@@ -514,6 +519,40 @@ pub struct UsedResource {
 /// ([`fspx_program`]), or in a part of ours that holds a program a title
 /// passed as loose pieces ([`crate::pieces`]); empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+    let mut out = native_programs_raw(part)?;
+    if is_xdat_native(part) {
+        for p in &mut out {
+            crate::patch::apply(&mut p.code);
+        }
+    }
+    Ok(out)
+}
+
+/// Only a native XDAT program from an original container qualifies for the
+/// exact-container patch; FSPX and our reconstructed pieces never do.
+pub(crate) fn is_xdat_native(part: &[u8]) -> bool {
+    !part.starts_with(b"FSPX") && !part.starts_with(crate::pieces::MAGIC)
+        && part.get(XDAT_OFFSET..XDAT_OFFSET + 4) == Some(b"XDAT")
+}
+
+/// Decode the container with the same patch selection used by admission.
+/// Part-only readers cannot establish its identity and retain legacy behavior.
+pub fn container_programs(bytes: &[u8], c: &crate::Container<'_>) -> Result<Vec<NativeProgram>, ShaderError> {
+    let Some(part) = c.native_part() else { return Ok(Vec::new()) };
+    if !crate::patch::restore_candidate(bytes, c) {
+        return native_programs(part.data);
+    }
+    let mut out = native_programs_raw(part.data)?;
+    if !crate::patch::apply_decal(&mut out) {
+        // Legacy rules still act as before, but cannot authorize admission.
+        for p in &mut out {
+            crate::patch::apply(&mut p.code);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn native_programs_raw(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if part.starts_with(b"FSPX") {
         return Ok(vec![fspx_program(part)?]);
     }
@@ -542,9 +581,6 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         } else {
             out.extend(programs(&unpack(blob)?)?);
         }
-    }
-    for p in &mut out {
-        crate::patch::apply(&mut p.code);
     }
     Ok(out)
 }
@@ -986,6 +1022,7 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
         inputs,
         input_addr: u32_at(data, PS_INPUT_ADDR)?,
         db_shader_control: u32_at(data, PS_DB_SHADER_CONTROL)?,
+        cb_shader_mask: u32_at(data, PS_CB_SHADER_MASK)?,
         patches,
     })
 }
@@ -1176,6 +1213,7 @@ mod tests {
                         inputs: vec![],
                         input_addr: 0,
                         db_shader_control: 0,
+                        cb_shader_mask: 0,
                         patches: vec![],
                     },
                     code: PS_CODE.to_vec()
@@ -1255,6 +1293,7 @@ mod tests {
         blob[e + PS_INPUTS..][..8].copy_from_slice(&[6, 1, 3, 0, 0, 0, 1, 1]);
         blob[e + PS_INPUT_COUNT..][..4].copy_from_slice(&1u32.to_le_bytes());
         blob[e + PS_INPUT_ADDR..][..4].copy_from_slice(&2u32.to_le_bytes());
+        blob[e + PS_CB_SHADER_MASK..][..4].copy_from_slice(&0xf0u32.to_le_bytes());
         blob[e + PS_PATCH_SIZE..][..4].copy_from_slice(&2u32.to_le_bytes());
         // MRT1 at dword 1: the 32_ABGR variant is `exp mrt1 v0-v3 done`.
         let patch = e + PS_PATCHES + PATCH_BYTES;
@@ -1266,6 +1305,7 @@ mod tests {
         let StageIo::Ps {
             inputs,
             input_addr,
+            cb_shader_mask,
             patches,
             ..
         } = &p.io
@@ -1283,6 +1323,7 @@ mod tests {
             row2: 0,
         };
         assert_eq!((&inputs[..], *input_addr), (&[input][..], 2));
+        assert_eq!(*cb_shader_mask, 0xf0);
         assert_eq!(patches.len(), 1);
         assert_eq!((patches[0].mrt, patches[0].offset), (1, 1));
         let patched = p.patched_code();

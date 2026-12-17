@@ -401,6 +401,11 @@ pub(super) struct Job {
     /// Set once the fence value was signalled, so a panic after that does
     /// not signal it a second time.
     signalled: bool,
+    /// Native BVH receipts of the exact direct command lists. Rescue never
+    /// issues their private signal; async compute needs its own join proof.
+    receipts: Option<Box<QualificationReceipts>>,
+    rt_tops: Option<Box<crate::rt::TopExecution>>,
+    rt_order: bool,
     /// With `VICTORY_ASYNC_COMPUTE`, for a submission with a part on the
     /// compute queue or waits for one: the calls to the queues in place of
     /// the one call and signal below (empty: as before), and how far they got.
@@ -409,6 +414,17 @@ pub(super) struct Job {
     /// Ticks before sending, the stamp place and whether it is a compute
     /// queue's title submission (the arguments of `crate::timeline::sent`).
     timeline: Option<(u64, Option<usize>, bool)>,
+}
+
+// Keep the normal queue item compact: no heap allocation when both
+// qualification paths are disabled, and no new lock on the normal send path.
+#[derive(Default)]
+struct QualificationReceipts {
+    rt_posts: Vec<std::sync::Arc<crate::rt::PostBuild>>,
+    packed_draws: Vec<packed_draw_proof::Receipt>,
+    workload: workload_receipt::Batch,
+    #[cfg(feature = "diagnostics")]
+    decal_captures: Vec<std::sync::Arc<crate::draw::decal_capture::Snapshot>>,
 }
 
 // SAFETY: closed lists of free-threaded D3D12 objects; nothing records into them again.
@@ -426,6 +442,9 @@ impl Job {
             tail: None,
             sent_as,
             signalled: false,
+            receipts: None,
+            rt_tops: None,
+            rt_order: false,
             ops: Vec::new(),
             at: 0,
             timeline: None,
@@ -453,6 +472,39 @@ impl Job {
     /// The submission goes to the queues by `ops` ([`async_compute::flight`]).
     pub(super) fn with_ops(mut self, ops: Vec<async_compute::Op>) -> Job {
         self.ops = ops;
+        self
+    }
+
+    pub(super) fn with_rt_posts(mut self, posts: Vec<std::sync::Arc<crate::rt::PostBuild>>) -> Job {
+        if !posts.is_empty() {
+            self.receipts.get_or_insert_with(Default::default).rt_posts = posts;
+        }
+        self
+    }
+
+    pub(super) fn with_rt_tops(mut self, tops: Option<crate::rt::TopExecution>, ordered: bool) -> Job {
+        self.rt_tops = tops.map(Box::new);
+        self.rt_order = ordered;
+        self
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn with_decal_captures(mut self, captures: Vec<std::sync::Arc<crate::draw::decal_capture::Snapshot>>) -> Job {
+        if !captures.is_empty() {
+            self.receipts.get_or_insert_with(Default::default).decal_captures = captures;
+        }
+        self
+    }
+
+    pub(super) fn with_packed_draws(mut self, draws: Vec<packed_draw_proof::Receipt>) -> Job {
+        if !draws.is_empty() {
+            self.receipts.get_or_insert_with(Default::default).packed_draws = draws;
+        }
+        self
+    }
+
+    pub(super) fn with_workload(mut self, workload: workload_receipt::Batch) -> Job {
+        if workload_receipt::enabled() || workload.has_warp() { self.receipts.get_or_insert_with(Default::default).workload = workload; }
         self
     }
 
@@ -515,19 +567,62 @@ impl Job {
                 let _call = crate::freeze::call("ExecuteCommandLists (the send thread)", 0);
                 let mut from = 0;
                 for to in self.cuts.iter().copied().chain([self.lists.len()]) {
+                    if let Some(receipts) = &self.receipts {
+                        packed_draw_proof::reserve(&receipts.packed_draws, &self.lists[from..to], &host.fence, self.fence);
+                    }
+                    if let Some(tops) = &mut self.rt_tops { tops.prepare(&self.lists[from..to]); }
+                    let workload_start = workload_receipt::begin();
                     host.queue.ExecuteCommandLists(&self.lists[from..to]);
+                    if let Some(receipts) = &mut self.receipts {
+                        workload_receipt::submitted(&mut receipts.workload, &self.lists[from..to], workload_start, self.fence, host);
+                    }
+                    if let Some(receipts) = &self.receipts {
+                        packed_draw_proof::executed(&receipts.packed_draws, &self.lists[from..to], &host.fence, self.fence);
+                    }
                     from = to;
                 }
+                if let Some(receipts) = &self.receipts {
+                    if receipts.workload.remaining() { workload_receipt::gap("unmatched-title-list", self.fence); }
+                    crate::rt::issue_post_builds(&host.device, &host.queue, &receipts.rt_posts);
+                    #[cfg(feature = "diagnostics")]
+                    for capture in &receipts.decal_captures { capture.issue(&host.queue, self.fence); }
+                }
+                if let Some(tops) = &mut self.rt_tops { tops.issue(&host.device, &host.queue); }
                 host.queue.Signal(&host.fence, self.fence)
             }
         } else {
             // (The signals are in the calls; the retire queue makes the
             // fence's value for a submission with a compute part.)
-            async_compute::run(&self.ops, &mut self.at, &self.lists, host);
+            // The async route is not certified here. Quarantine its potential
+            // writes to a sampled query before either queue can execute it.
+            if let Some(receipts) = &self.receipts {
+                packed_draw_proof::unsupported(&receipts.packed_draws);
+            }
+            let workload = if workload_receipt::async_link::enabled() {
+                if let Some(receipts) = &mut self.receipts {
+                    Some(workload_receipt::async_link::Job::new(&mut receipts.workload, self.fence, self.at))
+                } else {
+                    workload_receipt::gap("async-missing-batch", self.fence);
+                    None
+                }
+            } else {
+                workload_receipt::gap("async-compute-unsupported", self.fence);
+                None
+            };
+            async_compute::run(&self.ops, &mut self.at, &self.lists, host, workload, self.rt_tops.as_deref_mut(), self.rt_order);
             Ok(())
         };
+        if signal.is_err() && let Some(receipts) = &self.receipts {
+            for post in &receipts.rt_posts { post.revoke(); }
+        }
         self.signalled = true;
         if self.ops.is_empty() {
+            workload_receipt::normal_signal(host, self.fence, signal.is_ok());
+            if let Some(receipts) = &self.receipts { receipts.workload.warp_signalled(self.fence, signal.is_ok()); }
+            // A panic rescue does not enter this normal-success path.
+            if signal.is_ok() && let Some(receipts) = &self.receipts {
+                packed_draw_proof::signalled(&receipts.packed_draws, &host.fence, self.fence, &host.device);
+            }
             // For the freeze catcher's look at the queues.
             SIGNALLED_ON_QUEUE.fetch_max(self.fence, std::sync::atomic::Ordering::Release);
         }
@@ -568,7 +663,7 @@ static PRESENT_RAN: AtomicU64 = AtomicU64::new(0);
 /// Nanoseconds the submitting thread waited in [`wait_presented`], the waits.
 static PRESENT_WAIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Queues `swap_chain.Present(0, 0)` behind the jobs handed over so far. Inside
+/// Queues the swap chain's Present behind the jobs handed over so far. Inside
 /// the line's present job the line's count of presents stays up until the call
 /// has run. `false` when it could not be queued (nothing was changed: the
 /// caller presents itself).
@@ -591,13 +686,17 @@ pub(super) fn queue_present(swap_chain: IDXGISwapChain3, frame: u64) -> bool {
         }
         let _ran = Ran(held);
         let _showing = crate::timeline::span("the host's Present (the send thread)");
-        let _call = crate::freeze::call("Present (the send thread)", 0);
         // `VICTORY_PRESENT_DEADLINE`: held to the frame's tick here, on this thread.
         crate::frame::hold_present(deadline, Some(&card_done));
+        // Timed from here: the hold above is ours and up to a tick long on purpose,
+        // and inside the call's clock it was listed as a slow driver call (the
+        // freeze lines of floor-ctl2 name "Present (the send thread) 20.3 ms"), which
+        // hid the calls that were slow in the driver.
+        let _call = crate::freeze::call("Present (the send thread)", 0);
         // SAFETY: our swap chain, held by this clone; only this thread calls Present
         // while the submitting thread waits for it in `wait_presented` before it
         // touches the buffers, and its copy is on the queue before this call.
-        super::present::note_present_result(frame, "send_thread", unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) });
+        super::present::note_present_result(frame, "send_thread", unsafe { swap_chain.Present(super::present::present_interval(), DXGI_PRESENT(0)) });
     });
     if !queued {
         PRESENT_QUEUED.fetch_sub(1, Ordering::AcqRel);
@@ -836,6 +935,8 @@ fn worker() {
         // a job out of order is counted and said a few times, then run
         // anyway: holding it back would leave its fence value unsignalled
         if !in_order(&mut last, job.fence, job.sent_as) {
+            if job.rt_order { fail(format_args!("an RT submission reached the send thread out of order")); }
+            workload_receipt::gap("send-thread-out-of-order", job.fence);
             let seen = STATS[4].fetch_add(1, Ordering::Relaxed);
             if seen < 4 {
                 tracing::warn!(
@@ -852,7 +953,13 @@ fn worker() {
         // the signal comes first when a panic skipped it, so nothing that
         // waits for this flight waits for good
         let panicked = outcome.is_err();
+        if panicked { workload_receipt::gap("send-thread-panic", job.fence); }
         if panicked && !job.signalled {
+            // Before publishing any rescue fence, revoke private RT
+            // receipts, including a private signal issued before the panic.
+            if let Some(receipts) = &job.receipts {
+                for post in &receipts.rt_posts { post.revoke(); }
+            }
             if job.ops.is_empty() {
                 // SAFETY: our queue and fence; the value was reserved for this job.
                 let _ = unsafe { host.queue.Signal(&host.fence, job.fence) };

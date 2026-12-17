@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_gpu::dlss;
 use victory_gpu::external::{self, NON_PIXEL_SHADER_RESOURCE, UNORDERED_ACCESS, Work};
+use victory_gpu::xess::sr;
 
 use crate::{HleModule, hle_export};
 
@@ -227,7 +228,9 @@ fn first(kind: u64) -> bool {
 struct Context {
     create: CreateUpscale,
     feature: Arc<Mutex<Option<dlss::Feature>>>,
+    sr_feature: Arc<Mutex<Option<Arc<Mutex<sr::Feature>>>>>,
     dispatches: AtomicU64,
+    stream: u64,
 }
 
 /// Whether DLSS serves the title's FidelityFX calls: `VICTORY_DLSS=ngx` and
@@ -235,6 +238,18 @@ struct Context {
 pub fn serving() -> bool {
     static SERVING: OnceLock<bool> = OnceLock::new();
     *SERVING.get_or_init(|| {
+        if sr::asked() {
+            return match sr::available() {
+                Ok(()) => {
+                    tracing::info!("XeSS SR serves the title's FidelityFX upscaler");
+                    true
+                }
+                Err(why) => {
+                    tracing::error!(%why, "XeSS SR was requested but is unavailable");
+                    false
+                }
+            };
+        }
         if std::env::var_os("VICTORY_DLSS").is_none_or(|v| v != "ngx") {
             return false;
         }
@@ -330,14 +345,21 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, _me
     }
     // SAFETY: an upscaler description, by its type.
     let create = unsafe { desc.cast::<CreateUpscale>().read() };
+    if sr::asked() && let Err(why) = sr::validate_size(create.max_render, create.max_output) {
+        tracing::error!(%why, render = ?create.max_render, output = ?create.max_output, "XeSS SR refused an unsupported context size");
+        return NO_PROVIDER;
+    }
     tracing::info!(
         render = ?create.max_render,
         output = ?create.max_output,
         flags = format_args!("{:#x}", create.flags),
         chain = ?kinds(desc),
-        "FidelityFX: the title made an upscaler context, DLSS serves it"
+        provider = if sr::asked() { "XeSS SR" } else { "DLSS NGX" },
+        "FidelityFX: the title made a host upscaler context"
     );
-    let made = Box::new(Context { create, feature: Arc::default(), dispatches: AtomicU64::new(0) });
+    static STREAMS: AtomicU64 = AtomicU64::new(1);
+    let stream = STREAMS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).unwrap_or(0);
+    let made = Box::new(Context { create, feature: Arc::default(), sr_feature: Arc::default(), dispatches: AtomicU64::new(0), stream });
     // SAFETY: the title's slot for its context.
     unsafe { *context = Box::into_raw(made).cast() };
     OK
@@ -350,6 +372,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_voi
     };
     // SAFETY: made by `ffxCreateContext`, destroyed once.
     let made = unsafe { Box::from_raw(made.cast::<Context>()) };
+    victory_gpu::fg::invalidate_warp_dispatch();
     // SAFETY: as above.
     unsafe { *context = std::ptr::null_mut() };
     tracing::info!(dispatches = made.dispatches.load(Ordering::Relaxed), "FidelityFX: the title destroyed an upscaler context");
@@ -392,7 +415,7 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
                         *q.ids = VERSION_ID;
                     }
                     if !q.names.is_null() {
-                        *q.names = VERSION_NAME.as_ptr();
+                        *q.names = if sr::asked() { c"XeSS SR (Intel)".as_ptr() } else { VERSION_NAME.as_ptr() };
                     }
                 }
                 OK
@@ -400,7 +423,7 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             GET_PROVIDER_VERSION => {
                 let q = &mut *desc.cast::<ProviderVersion>();
                 q.id = VERSION_ID;
-                q.name = VERSION_NAME.as_ptr();
+                q.name = if sr::asked() { c"XeSS SR (Intel)".as_ptr() } else { VERSION_NAME.as_ptr() };
                 OK
             }
             RATIO_FROM_QUALITY => {
@@ -493,6 +516,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
         }
         return UNKNOWN_TYPE;
     }
+    let mut warp = victory_gpu::fg::begin_warp_dispatch();
     // SAFETY: the title passes its context's slot.
     let Some(&made) = (unsafe { context.as_ref() }).filter(|c| !c.is_null()) else {
         return PARAMETER;
@@ -528,7 +552,8 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
             reactive = described(4), transparency = described(5), out = described(6),
             pre_exposure = d.pre_exposure, reset = d.reset, near = d.near, far = d.far, fov = d.fov,
             sharpen = d.sharpen, sharpness = d.sharpness, flags = format_args!("{:#x}", d.flags),
-            "FidelityFX: the title's first upscaling, done by DLSS"
+            provider = if sr::asked() { "XeSS SR" } else { "DLSS NGX" },
+            "FidelityFX: the title's first host upscaling"
         );
     }
     let create = dlss::Create {
@@ -543,50 +568,94 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
         },
     };
     let feature = made.feature.clone();
+    let sr_feature = made.sr_feature.clone();
     let res = d.resources.map(|r| (r.resource as usize, r.state));
+    let xess = victory_gpu::streamline::xess_inputs_ready();
+    let camera = || victory_gpu::fg::Camera {
+        // a zero render size means the context's largest, never an empty extent
+        render: [0, 1].map(|i| if d.render_size[i] == 0 { c.max_render[i] } else { d.render_size[i].min(c.max_render[i].max(1)) }),
+        jitter: d.jitter,
+        motion_scale: d.motion_scale,
+        near: d.near,
+        far: d.far,
+        fov: d.fov,
+        depth_inverted: c.flags & DEPTH_INVERTED != 0,
+        depth_infinite: c.flags & DEPTH_INFINITE != 0,
+        jittered: c.flags & MOTION_VECTORS_JITTERED != 0,
+        reset: d.reset != 0,
+        view: None,
+    };
+    if let (Some(publication), Some(base), Some(dispatch)) = (warp.as_mut(), crate::runtime::main_image(), n.checked_add(1))
+        && (0..2).all(|i| d.render_size[i] <= c.max_render[i]) {
+        victory_gpu::fg::capture_warp_dispatch(publication, victory_gpu::fg::WarpDispatchProvider::NativeNgx,
+            &camera(), output, base, made.stream, dispatch, d.flags, victory_loader::title_tls_index());
+    }
     let mut values = Values {
         jitter: d.jitter,
         motion_scale: d.motion_scale,
-        render: d.render_size,
+        render: if sr::asked() { [0, 1].map(|i| if d.render_size[i] == 0 { c.max_render[i] } else { d.render_size[i] }) } else { d.render_size },
         reset: d.reset != 0,
         pre_exposure: d.pre_exposure,
         frame_ms: d.frame_ms,
         // The camera, for frame generation (`victory_gpu::fg`), and the presents asked for so far,
         // which name the frame this upscaling is part of.
-        camera: victory_gpu::fg::wanted().then_some(victory_gpu::fg::Camera {
-            // a zero render size means the context's largest (as for DLSS above), never an empty extent
+        camera: (victory_gpu::fg::wanted() || xess).then_some(camera()),
+        xess_camera: xess.then_some(victory_gpu::streamline::plan::Camera {
             render: [0, 1].map(|i| if d.render_size[i] == 0 { c.max_render[i] } else { d.render_size[i].min(c.max_render[i].max(1)) }),
+            output,
             jitter: d.jitter,
             motion_scale: d.motion_scale,
             near: d.near,
             far: d.far,
-            fov: d.fov,
-            depth_inverted: c.flags & DEPTH_INVERTED != 0,
-            depth_infinite: c.flags & DEPTH_INFINITE != 0,
-            jittered: c.flags & MOTION_VECTORS_JITTERED != 0,
+            fov_y: d.fov,
             reset: d.reset != 0,
+            flags: c.flags,
             view: None,
+            dispatch_view: None,
         }),
         dispatch: n,
         presents: victory_gpu::fg::presents_so_far(),
+        warp_serial: warp.as_ref().and_then(|p| p.observed_serial()),
     };
+    if victory_gpu::fg::camera_motion_diagnostic_enabled()
+        && let Some(base) = crate::runtime::main_image() {
+        victory_gpu::fg::sample_camera_motion(&camera(), base, made.stream, n, values.presents, d.flags, victory_loader::title_tls_index());
+    }
     // The camera's matrices live in the title's memory, as this frame's recording left them: read them
     // here, on the title's thread, not later on the list thread.
+    let mut dispatch_view = None;
     if let Some(camera) = values.camera.as_mut() {
         match crate::runtime::main_image() {
+            Some(base) if xess => dispatch_view = victory_gpu::fg::sample_view_xess(camera, base, made.stream, n, values.presents, d.flags, victory_loader::title_tls_index()),
             Some(base) => victory_gpu::fg::sample_view(camera, base),
-            None => once!(warn, "frame generation: the title's image is not known, so its camera's motion is not read and DLSS-G gets an identity clip-to-previous-clip"),
+            None => once!(warn, "frame generation: the title's image is not known, so its camera's motion cannot be read"),
+        }
+        if let Some(xess_camera) = values.xess_camera.as_mut() {
+            // The input capture rejects ambiguous roles and counts them
+            // separately from a missing camera window or projection.
+            xess_camera.view = camera.view;
+            xess_camera.dispatch_view = dispatch_view;
         }
     }
+    let claim = if !sr::asked() { warp.as_ref().and_then(|p| p.recording_claim()) } else { None };
+    let recorded_claim = claim.clone();
     let job: external::Job = Box::new(move |work: &Work| {
-        if let Err(why) = upscale(work, &feature, create, &values, res) {
-            once!(warn, "FidelityFX upscaling by DLSS not done: {why}");
+        if sr::asked() && !work.ordered_direct() {
+            work.fail_xess_sr("requires the ordered direct queue, without asynchronous compute");
+        }
+        if let Err(why) = upscale(work, &feature, &sr_feature, create, &values, res, recorded_claim.as_ref()) {
+            if sr::asked() {
+                work.fail_xess_sr(&why);
+            }
+            once!(warn, "FidelityFX upscaling not done: {why}");
         }
     });
-    if !external::record(d.list as usize, job) {
+    if !external::record_warp(d.list as usize, claim, job) {
+        if let Some(publication) = warp { publication.finish(false); }
         once!(warn, "FidelityFX: the title's command list could not take the upscaling");
         return PARAMETER;
     }
+    if let Some(publication) = warp { publication.finish(true); }
     OK
 }
 
@@ -650,9 +719,11 @@ struct Values {
     frame_ms: f32,
     /// The camera, when frame generation is on.
     camera: Option<victory_gpu::fg::Camera>,
+    xess_camera: Option<victory_gpu::streamline::plan::Camera>,
     dispatch: u64,
     /// Presents the title had asked for when it asked for this upscaling.
     presents: u64,
+    warp_serial: Option<u64>,
 }
 
 /// The upscaling on the host list: inputs readable by compute shaders, the
@@ -662,9 +733,11 @@ struct Values {
 fn upscale(
     work: &Work,
     feature: &Mutex<Option<dlss::Feature>>,
+    sr_feature: &Mutex<Option<Arc<Mutex<sr::Feature>>>>,
     create: dlss::Create,
     v: &Values,
     res: [(usize, u32); 7],
+    warp_claim: Option<&Arc<victory_gpu::fg::WarpRecordingClaim>>,
 ) -> Result<(), String> {
     with_restored_textures(
         res,
@@ -679,15 +752,7 @@ fn upscale(
             })
         },
         |color, depth, motion, exposure, output| {
-            let mut feature = feature.lock().unwrap_or_else(|e| e.into_inner());
-            if feature.as_ref().is_none_or(|f| f.create() != create) {
-                // (The old feature, if any, is given back behind the card's work.)
-                *feature = Some(dlss::Feature::new(work.list(), create)?);
-            }
-            let Some(f) = feature.as_ref() else { return Err("no feature".into()) };
-            f.evaluate(
-                work.list(),
-                &dlss::Inputs {
+            let inputs = dlss::Inputs {
                     color,
                     depth,
                     motion,
@@ -701,16 +766,40 @@ fn upscale(
                     presents: v.presents,
                     pre_exposure: v.pre_exposure,
                     frame_ms: v.frame_ms,
-                },
-            )?;
+                };
+            if sr::asked() {
+                let mut slot = sr_feature.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_none_or(|f| f.lock().unwrap_or_else(|e| e.into_inner()).create() != create) {
+                    *slot = Some(Arc::new(Mutex::new(sr::Feature::new(work.list(), create)?)));
+                }
+                let f = slot.as_ref().ok_or("no XeSS SR feature")?;
+                // Keep even a failed evaluation's context until retirement:
+                // the SDK may already have recorded work on this list.
+                work.hold(Box::new(f.clone()));
+                let ticket = work.time_xess_sr(|| f.lock().unwrap_or_else(|e| e.into_inner()).evaluate(work.list(), &inputs))?;
+                work.mark_xess_sr(ticket);
+            } else {
+                let mut feature = feature.lock().unwrap_or_else(|e| e.into_inner());
+                if feature.as_ref().is_none_or(|f| f.create() != create) {
+                    *feature = Some(dlss::Feature::new(work.list(), create)?);
+                }
+                let Some(f) = feature.as_ref() else { return Err("no feature".into()) };
+                f.evaluate(work.list(), &inputs)?;
+            }
             work.written(res[6].0);
-            if let Some(camera) = &v.camera {
+            if let Some(serial) = v.warp_serial {
+                work.note_warp_recording(serial, warp_claim, res[6].0, output);
+            }
+            if let Some(camera) = v.camera.as_ref().filter(|_| victory_gpu::fg::wanted()) {
                 // Depth and motion vectors are readable now, in this list: frame generation takes its copy here.
                 victory_gpu::fg::tag_upscale(v.presents, camera, work.list(), depth, motion);
             }
+            if let Some(camera) = v.xess_camera {
+                work.note_xess(v.presents, (res[1].0, depth), (res[2].0, motion), camera, v.frame_ms);
+            }
             once!(info, color = ?described(color), depth = ?described(depth), motion = ?described(motion),
                 exposure = ?exposure.map(described), output = ?described(output),
-                "DLSS: the first upscaling recorded, host textures (format, width, height)");
+                "FidelityFX: the first host upscaling recorded, host textures (format, width, height)");
             Ok(())
         },
         |resource, state| work.put(resource, state),

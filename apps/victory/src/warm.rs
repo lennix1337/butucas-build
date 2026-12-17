@@ -70,7 +70,14 @@ fn hashed(parts: &[&[u8]]) -> String {
 fn fingerprint() -> String {
     // ("store2": what a preload stores changed, heavy compiles of STORE_MS too; a preload
     // finished before it stored too little, and --if-needed must not take it as done.)
-    hashed(&[b"store2", known::fingerprint().as_bytes()])
+    let known = known::fingerprint();
+    if std::env::var_os("VICTORY_SHADER_CACHE_META").is_some_and(|v| v == "1") {
+        // v2 metadata has a different cache entry key, not different DXIL.
+        // Do not accept a v1 preload marker and migrate every shader in play.
+        hashed(&[b"store2", known.as_bytes(), b"meta2"])
+    } else {
+        hashed(&[b"store2", known.as_bytes()])
+    }
 }
 
 /// What a pipeline stored in the host pipeline library (`host-pipelines*.bin`)
@@ -80,34 +87,135 @@ fn fingerprint() -> String {
 /// release folders (layer-style cache).
 fn library_under() -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"lib1");
+    // v1 receipts did not distinguish PSO creation from durable storage.
+    // Keep the actual driver library; revalidate old receipt names once.
+    h.update(b"lib2-verified");
     h.update(&known::driver().to_le_bytes());
     h.finalize().to_hex()[..16].to_owned()
 }
 
-/// Reads the 16-byte content hashes already stored in `host-pipelines*.bin` for
-/// the current driver (migrating any legacy per-exe `stored-<made_under>.bin`
-/// entries on first read).
-fn stored_names(dir: &Path) -> (PathBuf, HashSet<Name>) {
-    let stored_file = dir.join(format!("stored-{}.bin", library_under()));
-    if !dir.join("host-pipelines.bin").exists() {
-        let _ = std::fs::remove_file(&stored_file);
-        return (stored_file, HashSet::new());
+/// The original receipt is still a useful hint for driver-cache warming,
+/// but cannot certify library readiness without the exact persisted files.
+fn stored_hints(dir: &Path) -> (PathBuf, HashSet<Name>) {
+    let file = dir.join(format!("stored-{}.bin", library_under()));
+    let bytes = std::fs::read(&file).unwrap_or_default();
+    let (names, tail) = bytes.as_chunks::<16>();
+    let names = if tail.is_empty() { names.iter().copied().collect() } else { HashSet::new() };
+    (file, names)
+}
+
+fn segment_number(name: &str) -> Option<u64> {
+    if name == "host-pipelines.bin" {
+        return Some(0);
     }
-    let mut stored: HashSet<Name> = std::fs::read(&stored_file)
-        .unwrap_or_default()
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .copied()
-        .collect();
-    let legacy = dir.join(format!("stored-{}.bin", made_under()));
-    if legacy != stored_file
-        && let Ok(bytes) = std::fs::read(&legacy)
-    {
-        stored.extend(bytes.as_chunks::<16>().0.iter().copied());
+    let number = name.strip_prefix("host-pipelines-")?.strip_suffix(".bin")?;
+    let n: u64 = number.parse().ok()?;
+    (n != 0 && n.to_string() == number).then_some(n)
+}
+
+fn segment_path(dir: &Path, n: u64) -> PathBuf {
+    if n == 0 { dir.join("host-pipelines.bin") } else { dir.join(format!("host-pipelines-{n}.bin")) }
+}
+
+fn segment_hash(path: &Path) -> std::io::Result<String> {
+    // No heap-sized copy of the driver blob. Exclude concurrent writes
+    // while hashing; callers only run before the title starts.
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Err(std::io::Error::other("empty pipeline segment"));
     }
-    (stored_file, stored)
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file)?;
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+/// The receipt is tied to the actual persisted files, not just the driver
+/// and the existence of segment zero. Extra segments may have been appended
+/// by gameplay; missing, replaced or changed certified segments invalidate
+/// the old receipt. Legacy names remain hints, never proof of a load.
+fn receipt_adapter() -> Option<String> {
+    let (low, high) = known::adapter_luid()?;
+    Some(format!("{low:08x}{:08x}", high as u32))
+}
+
+fn receipt_valid(file: &Path, adapter: &str) -> bool {
+    let check = || -> Option<bool> {
+        let bytes = std::fs::read(file).ok()?;
+        if bytes.is_empty() || !bytes.len().is_multiple_of(16) {
+            return Some(false);
+        }
+        // The publisher writes sorted, unique 16-byte names. Never certify
+        // a malformed or duplicated inventory, even with a matching digest.
+        if bytes.as_chunks::<16>().0.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Some(false);
+        }
+        let manifest = std::fs::read_to_string(file.with_extension("segments")).ok()?;
+        let mut lines = manifest.lines();
+        let mut header = lines.next()?.split_ascii_whitespace();
+        let digest = blake3::hash(&bytes).to_hex();
+        if header.next()? != "v2" || header.next()? != digest.as_str() || header.next()? != adapter {
+            return Some(false);
+        }
+        let count: usize = header.next()?.parse().ok()?;
+        if header.next().is_some() || count == 0 {
+            return Some(false);
+        }
+        let mut seen = HashSet::new();
+        for line in lines {
+            let (number, hash) = line.split_once(' ')?;
+            let n: u64 = number.parse().ok()?;
+            if !seen.insert(n) || segment_hash(&segment_path(file.parent()?, n)).ok()? != hash {
+                return Some(false);
+            }
+        }
+        Some(seen.len() == count)
+    };
+    check().unwrap_or(false)
+}
+
+fn atomic_receipt(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp-{}", path.extension().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let result = (|| {
+        let mut out = std::fs::File::create(&tmp)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_stored_receipt(dir: &Path, file: &Path, names: &HashSet<Name>, adapter: &str) -> Result<()> {
+    let mut ordered: Vec<_> = names.iter().copied().collect();
+    ordered.sort_unstable();
+    let bytes = ordered.as_flattened();
+    let mut segments = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(n) = entry.file_name().to_str().and_then(segment_number) {
+            segments.push(n);
+        }
+    }
+    segments.sort_unstable();
+    anyhow::ensure!(!segments.is_empty(), "no persisted driver library segments");
+    let mut manifest = format!("v2 {} {adapter} {}\n", blake3::hash(bytes).to_hex(), segments.len());
+    for n in segments {
+        manifest.push_str(&format!("{n} {}\n", segment_hash(&segment_path(dir, n))?));
+    }
+    // The manifest also hashes the name bytes, so an interrupted publication
+    // cannot pair a new name list with an old segment receipt.
+    atomic_receipt(file, bytes)?;
+    atomic_receipt(&file.with_extension("segments"), manifest.as_bytes())?;
+    Ok(())
+}
+
+fn receipt_token(file: &Path) -> Option<String> {
+    let bytes = std::fs::read(file.with_extension("segments")).ok()?;
+    Some(blake3::hash(&bytes).to_hex().to_string())
 }
 
 /// What a pipeline made under its name ([`known::Kept::name`]) depends on
@@ -115,12 +223,20 @@ fn stored_names(dir: &Path) -> (PathBuf, HashSet<Name>) {
 fn made_under() -> String {
     // ("made2": the lists of "made" names of before kept no time, so no pipeline of
     // them could be told heavy; they are made again, once, at the next preload.)
-    hashed(&[b"made2", &known::driver().to_le_bytes()])
+    // Earlier receipts also recorded unsuccessful host creations. They are
+    // not evidence that a pipeline was actually prepared by this driver.
+    hashed(&[b"made3", &known::driver().to_le_bytes()])
 }
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+}
+
+pub fn reserve_library() -> Result<()> {
+    let dir = folder()?;
+    anyhow::ensure!(known::reserve_library(dir.clone()), "pipeline cache is owned by another process or cannot be locked: {}", dir.display());
+    Ok(())
 }
 
 /// Where a finished `victory preload` writes the [`fingerprint`] it ran
@@ -131,26 +247,98 @@ const PRELOADED: &str = "preloaded.txt";
 const HEAVY_FILE: &str = "heavy-pipelines.txt";
 const KEPT_PRELOADS: usize = 16;
 
-/// Whether a preload finished under this translator, its settings, the
-/// driver and this program's path.
-pub fn preloaded() -> Result<bool> {
-    let record = std::fs::read_to_string(folder()?.join(PRELOADED)).unwrap_or_default();
-    Ok(same_preload(&record, &fingerprint()))
+/// VICTORY_PRELOAD_COMPUTE=1: also prepare known, single-stage compute
+/// pipelines not drawn in earlier runs. A one-time dispatch may wait for
+/// seconds on its first use; preloading only previously used keys missed
+/// one such known pipeline in the December 12 controls. No live wait or
+/// dispatch policy is changed. Off until the larger cohort is qualified.
+fn preload_compute() -> bool {
+    std::env::var_os("VICTORY_PRELOAD_COMPUTE").is_some_and(|v| v == "1")
+}
+
+/// Hash the inventory offered to the library, not timings (which change every session).
+/// A growing book can also make an earlier requested key available to warm.
+fn inventory_key(early: &str, slow: &str, heavy: &str, book: [(u64, u128); 2], all: bool, compute: bool) -> String {
+    let mut keys: Vec<_> = early_list(early).into_keys().chain(slow_list(slow)).chain(heavy_list(heavy)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut h = blake3::Hasher::new();
+    // v4 includes the slow and heavy candidates that the library also stores.
+    h.update(b"used4-library-candidates");
+    h.update(&[u8::from(all)]);
+    // Preserve existing receipts when the additional cohort is off.
+    if compute {
+        h.update(b"known-compute1");
+    }
+    for (bytes, modified) in book {
+        h.update(&bytes.to_le_bytes());
+        h.update(&modified.to_le_bytes());
+    }
+    for key in keys {
+        h.update(&(key.len() as u64).to_le_bytes());
+        h.update(key.as_bytes());
+    }
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+fn inventory(dir: &Path, all: bool) -> Option<String> {
+    let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let identity = |file: &str| {
+        let meta = std::fs::metadata(dir.join(file)).ok()?;
+        let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        (meta.is_file() && meta.len() != 0).then_some((meta.len(), modified))
+    };
+    Some(inventory_key(
+        &read("early-pipelines.txt"), &read("slow-pipelines.txt"), &read(HEAVY_FILE),
+        [identity("known-pipelines.bin")?, identity("known-shaders.bin")?], all, preload_compute(),
+    ))
+}
+
+/// Shader readiness and readiness for the current learned pipeline inventory.
+/// A legacy one-word record still certifies the shaders; it cannot certify
+/// an inventory that might have grown since that preload.
+pub fn preload_status(all: bool) -> Result<(bool, bool)> {
+    let dir = folder()?;
+    let record = std::fs::read_to_string(dir.join(PRELOADED)).unwrap_or_default();
+    let base = fingerprint();
+    let receipt = dir.join(format!("stored-{}.bin", library_under()));
+    let pipelines = inventory(&dir, all).is_some_and(|inventory| {
+        receipt_token(&receipt).is_some_and(|token| same_inventory(&record, &base, &inventory, &token))
+            && receipt_adapter().is_some_and(|adapter| receipt_valid(&receipt, &adapter))
+    });
+    Ok((same_preload(&record, &base), pipelines))
 }
 
 /// Records that a preload finished under the current fingerprint.
-pub fn mark_preloaded() -> Result<()> {
-    let file = folder()?.join(PRELOADED);
-    let now = fingerprint();
+pub fn mark_preloaded(all: bool, pipelines_ready: bool) -> Result<()> {
+    let dir = folder()?;
+    let file = dir.join(PRELOADED);
+    let base = fingerprint();
+    let receipt = dir.join(format!("stored-{}.bin", library_under()));
+    let now = if let Some((inventory, token)) = inventory(&dir, all).filter(|_| pipelines_ready).zip(receipt_token(&receipt)) {
+        format!("{base} {inventory} {token}")
+    } else {
+        base.clone()
+    };
     let before = std::fs::read_to_string(&file).unwrap_or_default();
-    let mut lines: Vec<&str> = before.lines().map(str::trim).filter(|l| !l.is_empty() && *l != now).collect();
+    let mut lines: Vec<&str> = before.lines().map(str::trim).filter(|l| {
+        !l.is_empty() && *l != now
+            && (pipelines_ready || l.split_whitespace().next() != Some(base.as_str()))
+    }).collect();
     lines.drain(..lines.len().saturating_sub(KEPT_PRELOADS - 1));
     lines.push(&now);
-    std::fs::write(&file, lines.join("\n")).with_context(|| format!("writing {}", file.display()))
+    atomic_receipt(&file, lines.join("\n").as_bytes()).with_context(|| format!("writing {}", file.display()))
 }
 
 fn same_preload(record: &str, fingerprint: &str) -> bool {
-    record.lines().any(|l| l.trim() == fingerprint)
+    record.lines().any(|l| l.split_whitespace().next() == Some(fingerprint))
+}
+
+fn same_inventory(record: &str, fingerprint: &str, inventory: &str, token: &str) -> bool {
+    record.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some(fingerprint) && words.next() == Some(inventory) && words.next() == Some(token) && words.next().is_none()
+    })
 }
 
 /// A host pipeline's name, as bytes.
@@ -168,8 +356,9 @@ fn cores() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get())
 }
 
-/// The name of each known pipeline's host pipeline, on every core.
-fn names(book: &known::Kept) -> Vec<Option<Name>> {
+/// The names of the selected pipelines, indexed by their original book
+/// positions. An inventory-only warm need not translate unused PSOs.
+fn names(book: &known::Kept, selected: &[usize]) -> Vec<Option<Name>> {
     let next = AtomicUsize::new(0);
     let all = Mutex::new(vec![None; book.count()]);
     std::thread::scope(|s| {
@@ -178,13 +367,16 @@ fn names(book: &known::Kept) -> Vec<Option<Name>> {
                 const RUN: usize = 64;
                 loop {
                     let at = next.fetch_add(RUN, Ordering::Relaxed);
-                    if at >= book.count() {
+                    if at >= selected.len() {
                         return;
                     }
-                    let run: Vec<Option<Name>> = (at..book.count().min(at + RUN))
-                        .map(|n| book.name(n).and_then(|name| name_bytes(&name)))
+                    let run: Vec<(usize, Option<Name>)> = selected[at..selected.len().min(at + RUN)].iter()
+                        .map(|&n| (n, book.name(n).and_then(|name| name_bytes(&name))))
                         .collect();
-                    lock(&all)[at..at + run.len()].copy_from_slice(&run);
+                    let mut all = lock(&all);
+                    for (n, name) in run {
+                        all[n] = name;
+                    }
                 }
             });
         }
@@ -202,6 +394,22 @@ fn slow_list(text: &str) -> HashSet<&str> {
     text.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect()
 }
 
+fn heavy_list(text: &str) -> HashSet<&str> {
+    text.lines().map(str::trim).filter(|k| !k.is_empty()).collect()
+}
+
+// Used graphics/compute first, then known expensive pipelines, then the
+// additional compute cohort. Both preload stages use the same admission
+// and ordering, so a costly graphics miss is not left for the parent.
+fn priority(early: Option<usize>, expensive: bool, compute: bool) -> (u8, usize) {
+    match early {
+        Some(at) => (0, at),
+        None if expensive => (1, 0),
+        None if compute => (2, 0),
+        None => (3, 0),
+    }
+}
+
 pub fn run(
     jobs: Option<usize>,
     limit: Option<usize>,
@@ -209,7 +417,7 @@ pub fn run(
     used: bool,
     list_no_host: bool,
     worker: bool,
-) -> Result<()> {
+) -> Result<bool> {
     // the listed programs are made as a run with host ray tracing makes them.
     #[cfg(windows)]
     if victory_gpu::bvh::on() && victory_gpu::bvh::supported() {
@@ -217,7 +425,7 @@ pub fn run(
     }
     let dir = folder()?;
     if worker {
-        return work(&dir, jobs.unwrap_or(1).max(1));
+        return work(&dir, jobs.unwrap_or(1).max(1)).map(|()| true);
     }
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
@@ -225,7 +433,7 @@ pub fn run(
     known::use_translations(dir.with_file_name("shaders"));
     let Some(book) = known::Kept::open(&dir) else {
         println!("no pipelines known yet");
-        return Ok(());
+        return Ok(false);
     };
     let fingerprint = made_under();
     let made_file = dir.join(format!("made-{fingerprint}.bin"));
@@ -233,6 +441,8 @@ pub fn run(
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (early, slow, bad) = (read("early-pipelines.txt"), read("slow-pipelines.txt"), read("warm-bad.txt"));
     let (early, slow) = (early_list(&early), slow_list(&slow));
+    let heavy_text = read(HEAVY_FILE);
+    let heavy = heavy_list(&heavy_text);
     // Refusals are kept under the fingerprint too: a failure of an older
     // driver (or of an unversioned log) is tried again.
     let bad: HashSet<Name> = recorded_keys(&bad, &fingerprint).into_iter().filter_map(name_bytes).collect();
@@ -240,24 +450,27 @@ pub fn run(
     // Reuse pipelines whose content hash (`Name`) is already stored in
     // `host-pipelines*.bin` for this driver, even across translator updates or
     // new release folders.
-    let (_, in_library) = stored_names(&dir);
+    let (_, in_library) = stored_hints(&dir);
     made.extend(in_library);
-    let names = names(&book);
-    // (The workers have their own.)
-    known::forget();
-    let named_s = began.elapsed().as_secs_f64();
     // Each pipeline's place: those earlier runs drew with in the order they
     // first did, then those that took long, then the others.
+    let compute = preload_compute();
     let place = |n: usize| {
         let key = book.key(n);
-        match early.get(key.as_str()) {
-            Some(&at) => (0, at),
-            None => (if slow.contains(key.as_str()) { 1 } else { 2 }, 0),
-        }
+        priority(early.get(key.as_str()).copied(), slow.contains(key.as_str()) || heavy.contains(key.as_str()),
+            compute && book.is_compute(n))
     };
     let places: Vec<(u8, usize)> = (0..book.count()).map(place).collect();
     let mut order: Vec<usize> = (0..book.count()).collect();
     order.sort_by_key(|&n| places[n]);
+    if used && !list_no_host {
+        order.retain(|&n| places[n].0 < 3);
+    }
+    let considered = order.len();
+    let names = names(&book, &order);
+    // (The workers have their own.)
+    known::forget();
+    let named_s = began.elapsed().as_secs_f64();
     let (mut seen, mut refused) = (HashSet::new(), 0);
     let mut all: Vec<usize> = Vec::new();
     for n in order {
@@ -268,7 +481,7 @@ pub fn run(
             }
             continue;
         };
-        if seen.insert(name) && (again || !made.contains(&name)) && !bad.contains(&name) && (!used || places[n].0 == 0) {
+        if seen.insert(name) && (again || !made.contains(&name)) && !bad.contains(&name) && (!used || places[n].0 < 3) {
             all.push(n);
         }
     }
@@ -276,7 +489,7 @@ pub fn run(
     let chunks = chunks(&book, all.clone(), &places);
     let jobs = jobs.unwrap_or_else(cores).max(1);
     println!(
-        "{} pipelines known, {} on the host ({refused} have none; named in {named_s:.0} s), {} made before ({fingerprint}), {} bad; {} to make, {jobs} threads",
+        "{} pipelines known, {considered} considered, {} on the host ({refused} have none; named in {named_s:.0} s), {} made before ({fingerprint}), {} bad; {} to make, {jobs} threads",
         book.count(),
         seen.len(),
         seen.iter().filter(|n| made.contains(*n)).count(),
@@ -302,7 +515,9 @@ pub fn run(
         if ms >= STORE_MS {
             let _ = writeln!(lock(&heavy_out), "\n{}", book.key(n));
         }
-        let _ = lock(&made_out).write_all(&names[n].unwrap_or_default());
+        if there {
+            let _ = lock(&made_out).write_all(&names[n].unwrap_or_default());
+        }
         tell(&state, ms, there, all.len(), began);
     };
     let queue = Mutex::new(VecDeque::from(chunks));
@@ -359,7 +574,7 @@ pub fn run(
     );
     match failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
         Some(error) => Err(error),
-        None => Ok(()),
+        None => Ok(book.count() != 0 && no_host == 0 && crashed == 0),
     }
 }
 
@@ -386,22 +601,30 @@ fn tell(state: &Mutex<(Vec<f64>, usize, usize)>, ms: f64, there: bool, total: us
 /// `all` in the order to make them in, cut into chunks: those that share their
 /// heaviest program together, in the order of the first of them.
 fn chunks(book: &known::Kept, all: Vec<usize>, places: &[(u8, usize)]) -> Vec<Vec<usize>> {
-    let mut with: Vec<(Vec<[u8; 32]>, usize)> = all.into_iter().map(|n| (book.parts(n), n)).collect();
-    let mut first: HashMap<[u8; 32], (u8, usize)> = HashMap::new();
+    let with = all.into_iter().map(|n| (book.parts(n), n)).collect();
+    chunks_by_parts(with, places)
+}
+
+fn chunks_by_parts(mut with: Vec<(Vec<[u8; 32]>, usize)>, places: &[(u8, usize)]) -> Vec<Vec<usize>> {
+    // Shader locality must not move an unused pipeline ahead of a higher
+    // priority class merely because they share a program.
+    let mut first: HashMap<(u8, [u8; 32]), (u8, usize)> = HashMap::new();
     for (parts, n) in &with {
-        let place = first.entry(parts.first().copied().unwrap_or_default()).or_insert(places[*n]);
+        let place = first.entry((places[*n].0, parts.first().copied().unwrap_or_default())).or_insert(places[*n]);
         *place = (*place).min(places[*n]);
     }
-    with.sort_by_cached_key(|(parts, n)| (first[&parts.first().copied().unwrap_or_default()], parts.clone(), *n));
+    with.sort_by_cached_key(|(parts, n)| (first[&(places[*n].0, parts.first().copied().unwrap_or_default())], parts.clone(), *n));
     let mut chunks: Vec<Vec<usize>> = Vec::new();
     let mut last = [0; 32];
+    let mut last_class = u8::MAX;
     for (parts, n) in with {
         let lead = parts.first().copied().unwrap_or_default();
         match chunks.last_mut() {
-            Some(chunk) if chunk.len() < CHUNK && (lead == last || chunk.len() < CHUNK / 2) => chunk.push(n),
+            Some(chunk) if places[n].0 == last_class && chunk.len() < CHUNK && (lead == last || chunk.len() < CHUNK / 2) => chunk.push(n),
             _ => chunks.push(vec![n]),
         }
         last = lead;
+        last_class = places[n].0;
     }
     chunks
 }
@@ -435,26 +658,27 @@ fn no_host_line(list: bool, made_host: bool, fingerprint: &str, key: &str) -> Op
 /// them and they come quickly; those that ended a process are left out. Not
 /// all the known ones: one process holding the compiler's memory for 88,000
 /// pipelines is what `AT_ONCE` keeps `run` from.
-pub fn into_library(jobs: Option<usize>) -> Result<()> {
+pub fn into_library(jobs: Option<usize>) -> Result<bool> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
-    let Some(book) = known::Kept::open(&dir) else { return Ok(()) };
+    let Some(book) = known::Kept::open(&dir) else { return Ok(false) };
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow, heavy) =
         (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"), read(HEAVY_FILE));
     // (Only the refusals of this driver: `run` just made them.)
     let bad: HashSet<Name> = recorded_keys(&bad, &made_under()).into_iter().filter_map(name_bytes).collect();
     let (early, slow) = (early_list(&early), slow_list(&slow));
-    let heavy: HashSet<&str> = heavy.lines().map(str::trim).filter(|k| !k.is_empty()).collect();
+    let heavy = heavy_list(&heavy);
     let began = Instant::now();
+    let compute = preload_compute();
     // One of each host pipeline, the early ones first.
-    let mut wanted: Vec<(usize, usize)> = (0..book.count())
+    let mut wanted: Vec<((u8, usize), usize)> = (0..book.count())
         .filter_map(|n| {
             let key = book.key(n);
-            let early = early.get(key.as_str()).copied();
-            (early.is_some() || slow.contains(key.as_str()) || heavy.contains(key.as_str()))
-                .then_some((early.unwrap_or(usize::MAX), n))
+            let place = priority(early.get(key.as_str()).copied(), slow.contains(key.as_str()) || heavy.contains(key.as_str()),
+                compute && book.is_compute(n));
+            (place.0 < 3).then_some((place, n))
         })
         .collect();
     wanted.sort_unstable();
@@ -462,31 +686,53 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     // Those an earlier preload stored are not loaded out of the library to find that they are in it
     // (12,124 of them took 44 s, and nothing was written); keyed by driver only so
     // unchanged pipelines are reused across updates and release folders.
-    let (stored_file, stored) = stored_names(&dir);
+    let (stored_file, mut stored) = stored_hints(&dir);
+    let adapter = receipt_adapter().context("pipeline library adapter unavailable")?;
+    let receipt_current = receipt_valid(&stored_file, &adapter);
+    if !receipt_current {
+        // Load each requested description before rebuilding anything. The
+        // old receipt only avoided the separate driver-cache warming pass.
+        stored.clear();
+    }
     let fresh = Mutex::new(Vec::<Name>::new());
+    let reloaded = AtomicUsize::new(0);
+    let newly_stored = AtomicUsize::new(0);
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", wanted.len());
-    let (next, count, made) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-    let seen = Mutex::new(HashSet::new());
+    // Group equal host names before making them. A duplicate is prepared
+    // only if its representative was successfully prepared; inserting into
+    // a shared `seen` set before the creation used to count failures as hits.
+    let indices: Vec<_> = wanted.iter().map(|&(_, n)| n).collect();
+    let named = names(&book, &indices);
+    let (groups, unnamed) = group_names(&indices, &named);
+    let (next, count, made, failed) = (AtomicUsize::new(0), AtomicUsize::new(unnamed), AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
-                while let Some(&(_, n)) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let name = book.name(n).and_then(|name| name_bytes(&name));
-                    if let Some(name) = name
-                        && !bad.contains(&name)
-                    {
-                        let there = !lock(&seen).insert(name) || stored.contains(&name) || {
-                            let made = book.make(n).1;
-                            if made {
+                while let Some(&(name, n, equivalents)) = groups.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if !bad.contains(&name) {
+                        let there = stored.contains(&name) || {
+                            let expected = name.map(|b| format!("{b:02x}")).concat();
+                            let made = book.make_cached(n, &expected);
+                            if let Some(outcome) = made {
+                                match outcome {
+                                    known::CachedOutcome::Loaded => &reloaded,
+                                    known::CachedOutcome::Stored => &newly_stored,
+                                }.fetch_add(1, Ordering::Relaxed);
                                 lock(&fresh).push(name);
                             }
-                            made
+                            made.is_some()
                         };
-                        made.fetch_add(usize::from(there), Ordering::Relaxed);
+                        if there {
+                            made.fetch_add(equivalents, Ordering::Relaxed);
+                        } else {
+                            failed.fetch_add(equivalents, Ordering::Relaxed);
+                        }
+                    } else {
+                        failed.fetch_add(equivalents, Ordering::Relaxed);
                     }
-                    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(500) {
-                        println!("{n} of {} in the library, {:.0} s", wanted.len(), began.elapsed().as_secs_f64());
+                    let n = count.fetch_add(equivalents, Ordering::Relaxed) + equivalents;
+                    if n / 500 != (n - equivalents) / 500 {
+                        println!("{n} of {} library entries processed, {:.0} s", wanted.len(), began.elapsed().as_secs_f64());
                         let _ = std::io::stdout().flush();
                     }
                 }
@@ -494,19 +740,100 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         }
     });
     let fresh = fresh.into_inner().unwrap_or_else(|e| e.into_inner());
-    if !fresh.is_empty() {
-        known::keep_library();
-        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&stored_file)?;
-        out.write_all(fresh.as_flattened())?;
+    let durable = fresh.is_empty() || known::keep_library();
+    if durable && !fresh.is_empty() {
+        // A segment the driver rejected may have been removed by open().
+        // Never bind its old names to the newly persisted files.
+        if receipt_current && !receipt_valid(&stored_file, &adapter) {
+            stored.clear();
+            stored.extend(fresh.iter().copied());
+            write_stored_receipt(&dir, &stored_file, &stored, &adapter)?;
+            eprintln!("Previously certified segments changed; the remaining names must be checked by another preload.");
+            return Ok(false);
+        }
+        stored.extend(fresh.iter().copied());
+        write_stored_receipt(&dir, &stored_file, &stored, &adapter)?;
     }
+    if !durable {
+        eprintln!("Pipeline library save was incomplete; new verified names were not recorded.");
+    }
+    println!("Exact host names: {} reloaded by driver, {} newly stored, {} previously certified",
+        reloaded.load(Ordering::Relaxed), newly_stored.load(Ordering::Relaxed), stored.len().saturating_sub(fresh.len()));
     println!(
-        "{} of {} in the pipeline library ({} of them now) in {:.0} s",
+        "{} of {} in the pipeline library ({} of them now, {} failed, {} without a host name) in {:.0} s",
         made.load(Ordering::Relaxed),
         wanted.len(),
         fresh.len(),
+        failed.load(Ordering::Relaxed),
+        unnamed,
         began.elapsed().as_secs_f64()
     );
-    Ok(())
+    Ok(book.count() != 0 && !groups.is_empty() && durable && unnamed == 0 && failed.load(Ordering::Relaxed) == 0)
+}
+
+/// Reconstruct the exact host descriptions from the current known compute
+/// book and require actual driver loads, even for names in the receipt.
+/// No dispatch is submitted and a miss cannot fall through to compilation.
+pub fn verify_compute_library() -> Result<bool> {
+    let began = Instant::now();
+    let dir = folder()?;
+    let cfg = victory_core::Config::load()?;
+    known::use_library_read_only(cfg.cache_subdir("shaders")?);
+    let Some(book) = known::Kept::open(&dir) else { return Ok(false) };
+    let (receipt, recorded) = stored_hints(&dir);
+    println!("compute library verification: {} persisted name receipts, segment receipt valid={}", recorded.len(),
+        receipt_adapter().is_some_and(|adapter| receipt_valid(&receipt, &adapter)));
+    let indices: Vec<_> = (0..book.count()).filter(|&n| book.is_compute(n)).collect();
+    let named = names(&book, &indices);
+    let (groups, unnamed) = group_names(&indices, &named);
+    let (next, loaded, loaded_records, recorded_count, recorded_loaded) =
+        (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    // Bound concurrent driver work; each PSO is released before the next.
+    let threads = cores().min(4);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some(&(name, n, equivalents)) = groups.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let expected = name.map(|b| format!("{b:02x}")).concat();
+                    let in_receipt = recorded.contains(&name);
+                    recorded_count.fetch_add(usize::from(in_receipt), Ordering::Relaxed);
+                    if book.make_cached(n, &expected) == Some(known::CachedOutcome::Loaded) {
+                        loaded.fetch_add(1, Ordering::Relaxed);
+                        loaded_records.fetch_add(equivalents, Ordering::Relaxed);
+                        recorded_loaded.fetch_add(usize::from(in_receipt), Ordering::Relaxed);
+                    } else {
+                        println!("compute library miss: {} receipt={in_receipt}", book.key(n));
+                    }
+                }
+            });
+        }
+    });
+    let loaded = loaded.load(Ordering::Relaxed);
+    println!("compute library: {loaded}/{} distinct host names actually loaded, {}/{} title records, {unnamed} unnamed; {}/{} receipt names actually loaded; {:.2} s, private bytes {}",
+        groups.len(), loaded_records.load(Ordering::Relaxed), indices.len(), recorded_loaded.load(Ordering::Relaxed),
+        recorded_count.load(Ordering::Relaxed), began.elapsed().as_secs_f64(), known::held());
+    Ok(!indices.is_empty() && unnamed == 0 && loaded == groups.len())
+}
+
+/// Keep the first (highest-priority) representative of each host name and
+/// the number of title pipelines it represents. Missing names are not hits.
+fn group_names(indices: &[usize], names: &[Option<Name>]) -> (Vec<(Name, usize, usize)>, usize) {
+    let mut slots = HashMap::<Name, usize>::new();
+    let mut groups: Vec<(Name, usize, usize)> = Vec::new();
+    let mut unnamed = 0;
+    for &n in indices {
+        let Some(name) = names.get(n).copied().flatten() else {
+            unnamed += 1;
+            continue;
+        };
+        let slot = *slots.entry(name).or_insert_with(|| {
+            let slot = groups.len();
+            groups.push((name, n, 0));
+            slot
+        });
+        groups[slot].2 += 1;
+    }
+    (groups, unnamed)
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -690,6 +1017,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expensive_pipelines_and_used_work_precede_unused_compute_even_with_shared_shaders() {
+        let places = [
+            priority(Some(8), false, false),
+            priority(None, true, false),
+            priority(None, false, true),
+            priority(None, false, false),
+            priority(Some(3), false, false),
+        ];
+        let a = [1; 32];
+        let b = [2; 32];
+        let with = vec![(vec![a], 2), (vec![a], 0), (vec![a], 3), (vec![b], 1), (vec![b], 4)];
+        let chunks = chunks_by_parts(with, &places);
+        assert_eq!(chunks, vec![vec![4, 0], vec![1], vec![2], vec![3]]);
+    }
+
+    #[test]
+    fn stored_receipt_requires_every_certified_segment_and_name_byte() {
+        let dir = std::env::temp_dir().join(format!("victory-pso-receipt-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("stored-test.bin");
+        let zero = segment_path(&dir, 0);
+        let one = segment_path(&dir, 1);
+        std::fs::write(&zero, b"first").unwrap();
+        std::fs::write(&one, b"second").unwrap();
+        let names = HashSet::from([[1; 16], [2; 16]]);
+        std::fs::write(&file, [1; 16]).unwrap();
+        assert!(!receipt_valid(&file, "adapter"), "legacy name list is not a segment receipt");
+        write_stored_receipt(&dir, &file, &names, "adapter").unwrap();
+        assert!(receipt_valid(&file, "adapter"));
+        assert!(!receipt_valid(&file, "different adapter"));
+        std::fs::write(segment_path(&dir, 2), b"new gameplay segment").unwrap();
+        assert!(receipt_valid(&file, "adapter"), "additional segments do not invalidate old ones");
+        std::fs::write(&one, b"SECOND").unwrap();
+        assert!(!receipt_valid(&file, "adapter"), "same-length modification is detected");
+        std::fs::write(&one, b"second").unwrap();
+        assert!(receipt_valid(&file, "adapter"));
+        let manifest_file = file.with_extension("segments");
+        let manifest = std::fs::read_to_string(&manifest_file).unwrap();
+        std::fs::write(&manifest_file, manifest.lines().take(2).collect::<Vec<_>>().join("\n")).unwrap();
+        assert!(!receipt_valid(&file, "adapter"), "a truncated list cannot certify a subset");
+        std::fs::write(&manifest_file, manifest).unwrap();
+        std::fs::remove_file(&one).unwrap();
+        assert!(!receipt_valid(&file, "adapter"), "missing numbered segment is detected");
+        std::fs::write(&one, b"second").unwrap();
+        assert!(receipt_valid(&file, "adapter"));
+        std::fs::write(&file, [3; 32]).unwrap();
+        assert!(!receipt_valid(&file, "adapter"), "mixed name and manifest generations are detected");
+        let manifest = std::fs::read_to_string(&manifest_file).unwrap();
+        let (_, segments) = manifest.split_once('\n').unwrap();
+        for malformed in [[[1u8; 16], [1u8; 16]], [[2u8; 16], [1u8; 16]]] {
+            let bytes = malformed.as_flattened();
+            std::fs::write(&file, bytes).unwrap();
+            std::fs::write(&manifest_file, format!("v2 {} adapter 2\n{segments}", blake3::hash(bytes).to_hex())).unwrap();
+            assert!(!receipt_valid(&file, "adapter"), "matching digest does not certify duplicate or unordered names");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn warm_results_follow_the_driver_and_program() {
         let records = "current crashed exit code: 101\n\
                        current finished\n\
@@ -706,6 +1092,50 @@ mod tests {
         assert!(same_preload("fedcba9876543210\r\n", "fedcba9876543210"));
         assert!(!same_preload("fedcba9876543210", "0123456789abcdef"));
         assert!(!same_preload("", "fedcba9876543210"));
+        assert!(same_preload("base inventory", "base"));
+        assert!(!same_inventory("base", "base", "inventory", "token"));
+        assert!(!same_inventory("base inventory", "base", "inventory", "token"));
+        assert!(same_inventory("base inventory token\nold other", "base", "inventory", "token"));
+        assert!(!same_inventory("base inventory token", "base", "changed", "token"));
+        assert!(!same_inventory("base inventory token", "base", "inventory", "changed"));
+    }
+
+    #[test]
+    fn pipeline_inventory_ignores_timing_but_not_new_keys_or_book_growth() {
+        let book = [(10, 1), (20, 2)];
+        let before = inventory_key("first 1 2\nsecond 3 4", "", "", book, false, false);
+        assert_eq!(before, inventory_key("second 9 9\nfirst 2 2\nfirst 3 3", "", "", book, false, false));
+        assert_ne!(before, inventory_key("first\nsecond\nnew", "", "", book, false, false));
+        assert_ne!(before, inventory_key("first\nsecond", "", "", [(11, 1), (20, 2)], false, false));
+        assert_ne!(before, inventory_key("first\nsecond", "", "", [(10, 1), (20, 3)], false, false));
+        assert_ne!(before, inventory_key("first\nsecond", "", "", book, true, false));
+        assert_ne!(before, inventory_key("first\nsecond", "", "", book, false, true));
+    }
+
+    #[test]
+    fn preload_readiness_changes_when_a_new_heavy_pipeline_is_learned() {
+        let dir = std::env::temp_dir().join(format!("victory-preload-inventory-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["known-pipelines.bin", "known-shaders.bin"] {
+            std::fs::write(dir.join(name), b"book").unwrap();
+        }
+        std::fs::write(dir.join("early-pipelines.txt"), "early 1 2").unwrap();
+        let before = inventory(&dir, false).unwrap();
+        std::fs::write(dir.join(HEAVY_FILE), "heavy").unwrap();
+        let after = inventory(&dir, false).unwrap();
+        std::fs::write(dir.join(HEAVY_FILE), "heavy\nheavy\nearly\n").unwrap();
+        let repeated = inventory(&dir, false).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_ne!(before, after);
+        assert_eq!(after, repeated);
+    }
+
+    #[test]
+    fn warm_groups_duplicates_without_counting_missing_names() {
+        let a = [1; 16];
+        let b = [2; 16];
+        let names = [Some(a), None, Some(b), Some(a)];
+        assert_eq!(group_names(&[3, 1, 2, 0, 8], &names), (vec![(a, 3, 2), (b, 2, 1)], 2));
     }
 
     #[test]

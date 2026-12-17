@@ -32,12 +32,19 @@ Facts below were measured on this PC (RTX 4070 SUPER, Ryzen 9800X3D, 16 logical 
 
 ## Code map
 
-- Map before reading (lines in the working tree on 2026-11-28): `lower.rs` about 14.9k, `host.rs` about 12.3k, `descriptor/host.rs` about 7.9k, `shadow.rs` about 7.0k, `draw.rs` about 6.8k, `watch.rs` about 6.2k, `resource.rs` about 5.2k, `indirect.rs` about 4.2k, `memory.rs` about 3.9k. Use `ripwire` first.
+- Map before reading (lines in the working tree on 2026-11-28): `host.rs` about 12.3k, `descriptor/host.rs` about 7.9k, `shadow.rs` about 7.0k, `draw.rs` about 6.8k, `watch.rs` about 6.2k, `indirect.rs` about 4.2k, `memory.rs` about 3.9k. Use `ripwire` first. The translator's `lower.rs` (once 14.9k) and `victory-shader`'s `resource.rs` (once 4.5k) are split, see the next item.
+- Translator module map (`crates/victory-shader/src`). `emit/lower.rs` keeps the types (`Lowered`, `Parts`, `Fixed`, `Lower`), `lower()` and the re-exports; its children in `emit/lower/` hold the rest, each with a `//!` head. Methods of `Lower` are spread over `impl` blocks in the children, so look a method up by family: `driver.rs` (construction, `run`, the per-instruction dispatch `inst`), `flow.rs` (loops, exits, edges, phi filling), `operands.rs` (reading values, register writes), `alu_helpers.rs` (small float/bit helpers), `scalar.rs` (`sop`, masks held as numbers), `valu.rs` / `valu_int.rs` / `valu16.rs` / `valu64.rs` (vector ALU by width), `memory.rs` (title memory, smem, constants), `buffer.rs` (typed and raw buffers, format loads), `image.rs`, `descriptors.rs` (handles, samplers, heap indices), `inputs.rs` (stage inputs, user data, interpolation, vertex fetch), `outputs.rs` (exports, mesh indices), `exchange.rs` (lane and wave exchanges, quad and first-lane reads), `lds_ops.rs` (`ds`), `masks.rs` (lane-mask analysis), `signature.rs` (packed interpolant layout), `switches.rs` (environment switches, thread-local settings, host settings; re-exported by `lower`), plus the older `lanes`, `lds`, `marks`, `perm`, `rewrites`, `trail`, ... Tests: `lower/tests.rs`, `lower/fixed_tests.rs`. `emit/mod.rs` keeps the driver and switches; its unit tests are `emit/emit_tests.rs`, `emit/atomic_tests.rs`, `emit/barycentric_tests.rs`. `resource.rs` keeps the types and `track`; `Tracer`'s methods are in `resource/terms.rs` (copy propagation, sums), `addresses.rs`, `classify.rs` (descriptor classification), `waterfall.rs`, `spills.rs`; tests stay inline in `resource.rs`. A moved method that other files call is `pub(super)`: it is a private method of the family, not an API. `victory-shader/build_sources.rs` certifies test-only files by module name, and `tests` is taken by `lower/tests.rs`: a new extracted test module needs a name declared once in the crate (hence `emit_tests`). Any byte moved under `victory-shader/src` changes the translation fingerprint once.
 - `shadow.rs`: host copies of title buffers, refreshed from title memory before a submission. Only ranges that draws are known to read are refreshed.
-- `watch.rs`: title write tracking. Write watch for ordinary reservations, read-only guards with a vectored fault handler for physical-page views in 64 KiB blocks. A block is clean only while every view of its page is read-only.
+- `watch.rs` and `watch/` (split by responsibility, see the module map below): title write tracking. Write watch for ordinary reservations, read-only guards with a vectored fault handler for physical-page views in 64 KiB blocks. A block is clean only while every view of its page is read-only.
 - `descriptor/host.rs`: host descriptor heaps mirrored at the title's slot positions.
+- Module map of the four large files, split by responsibility in 2026-12 (a pure move: no body changed; each child file's head says what it holds, which thread runs it and what it must not do). An agent told "work on X" reads the one file of X:
+  - `draw.rs` (state of a list and its setters) with `draw/`: `tables.rs` (table plans, `State::tables`), `bind.rs` (`prepare`, `bind`, root words, samplers), `marks.rs` (marks and memory readiness), `calls.rs` (`draw`, `draw_indexed`, rectangles, UI meshes), `interface.rs` (placing the interface in the picture), `dispatch.rs` (dispatch, mesh dispatch, `ambient`), `indirect.rs` (indirect arguments, windows, batches, command signatures), `bake.rs` (early texture and bake passes), `heap_textures.rs` (the heap pass, texture side), `heap_buffers.rs` (the heap pass, buffer side, warm pass), `ready.rs` (ready caches, `readable`), `describe.rs` (diagnostic text); the older `native*.rs`, `dedupe.rs`, `decal_capture.rs`, `heap_sweep.rs` and the `*_tests.rs` stay.
+  - `descriptor/host.rs` (`HostHeap` and how it is made) with `descriptor/host/`: `slots.rs` (slot words, dynamic slots, free-slot sweep), `mirror.rs` (`mirror`, `mirror_inner`), `listed.rs` (views a list wrote down), `flip.rs` (late showing, requeue, pending list flips), `spans.rs` (address spans, written pages, GPU ranges), `queue.rs` (the texture queue and its lock), `texture_slots.rs`, `view_words.rs`, `desc.rs`, `buffers.rs`, `keep.rs`, `nulls.rs`, `make_views.rs`, `kept.rs`, `tests.rs`.
+  - `resource.rs` (descriptions, `Heap`, `Resource`, `HostTexture` types, interface tables) with `resource/`: `layout.rs`, `formats.rs`, `twins.rs`, `footprints.rs`, `memory.rs`, `hosted.rs`, `room.rs`, `census.rs`, `host_texture.rs`, `create.rs`, `placed.rs`, `tests.rs`.
+  - `rt.rs` (head, publication hooks) with `rt/`: `pool.rs`, `counters.rs`, `structures.rs`, `blocks.rs`, `shown.rs`, `calls.rs`, `describe.rs`, `record.rs`, `passes.rs`, `census.rs`.
+  - Rules the split follows: a moved item used by a sibling is `pub(super)`; the parent re-exports each child with a glob, so `crate::draw::X`, `crate::descriptor::host::X`, `crate::resource::X` and `crate::rt::X` paths are as before; a `static` is still one static, in the file of its users.
 - `host/card_steps.rs`: reads of title memory that in-flight shaders may still write run on the card in flight order. `cut_for` is where a refused card copy turns into a wait.
-- `host/send.rs` freezes each submission's bytes when prepared. `land.rs` and `host.rs` `relay_land` copy shader writes back in one merging pass.
+- `host/send.rs` freezes each submission's bytes when prepared. `land.rs` and `host/relay.rs` `relay_land` copy shader writes back in one merging pass.
 - `inplace.rs` opens a host heap on title memory. `memory.rs` handles raw 40-bit addresses for RT through arenas of ours with a copy on the card.
 - `pipeline/make.rs` has workers and a per-title-frame wait budget. Past it, a draw whose pipeline is not ready is dropped. `pipeline/library.rs` is keyed by the full host description and refuses a library from another adapter or driver. `pipeline/known.rs` is the book of every pipeline the title created (about 84,000 while loading, about 2,000 drawn).
 - `shader_cache.rs` keys translations by container and by a hash of the translator's own sources. A switch that changes emitted DXIL must change the key. `VICTORY_SHADER_HOT` was first wired only into an uncalled function and had to be fixed (commit `6995961`); it is not in the working tree now. Adding a field to `HostShader` means adding it to `encode` and `decode` as well.
@@ -45,6 +52,53 @@ Facts below were measured on this PC (RTX 4070 SUPER, Ryzen 9800X3D, 16 logical 
 - Three macros in `switch.rs` read a switch once: `toggled!` (on unless `0`), `toggled_off!` and `asked_for!` (off unless exactly `1`). They flip with `VICTORY_AB` only in diagnostics builds. In release they collapse to a `OnceLock`.
 - A claim that the off path is identical needs checking. Past misses: an empty log field changed warn lines, `Instant::now()` ran on every call, a mutex was taken before the switch check, and kernel wrappers dereferenced title pointers before checking the switch. Check the switch first, before touching title pointers.
 - The launcher defaults exist in several places that drift apart: `Play-VIctory.cmd`, `apps/victory/src/play.rs` `SETTINGS` and `scripts/play-foxhound.ps1` (`scripts/play.ps1` and `play-nvidia.ps1` also exist). Check all of them when changing a default. `play.rs` bakes its list into the binary.
+
+## Module map of `host.rs`
+
+`host.rs` (about 750 lines) keeps the `Host` struct, how the device is made (`create`, adapters, `queue_wait`) and the list of children; it re-exports what the children define, so `crate::host::x` paths did not change. The split was a pure move: no body changed, private items became `pub(super)`. Children that existed before (`send_thread`, `card_steps`, `refresh`, `prep`, ...) are in the frame table of AGENTS.md. New ones, by stage of the frame:
+
+| Stage | Child | What lives there |
+|---|---|---|
+| 2 | `lists.rs` | `HostList`, preludes and allocators, `new_list*`, close, reset, `prelude` |
+| 2 | `texture_states.rs` | legal states, barriers, twin and plane copies |
+| 2, 4 | `deferred_work.rs` | what a list defers to the submission and `run_deferred` |
+| 2 | `list_scratch.rs`, `list_keep.rs`, `diag_notes.rs`, `list_timing.rs` | scratch and upload space of a list, what it keeps alive, debug notes, timestamps |
+| 4 | `submit.rs` | `execute*`, `send_late`, `submit_cut` |
+| 4 | `joins.rs`, `blocked.rs` | joining submissions, what a late list may not run past |
+| 4, 5 | `card_work.rs`, `card_before.rs`, `card_clock.rs` | compare passes, plans and steps, the card's work before the lists, the card clock |
+| 5 | `memory_pools.rs`, `copy_mapped.rs` | pools of upload/read-back/scratch buffers, copies of title bytes (fault-safe readers) |
+| 6 | `line.rs`, `late_switches.rs`, `early_signals.rs` | the line of flights, its switches, early signals and whether a wait is met |
+| 6 | `settle.rs`, `late_helper.rs`, `relay.rs` | settling flights, the late and relay threads, the landing (`relay_land`, `relay_card_back`) |
+| 7 | `meter_window.rs`, `device.rs` | window, presenter and meter; device features, view heaps, video memory |
+| any | `retire_queue.rs`, `keep_policy.rs` | retirement of host objects, how long freed memory is kept |
+| any | `probes.rs`, `counters.rs`, `flight_trail.rs`, `removal_log.rs`, `split_stats.rs` | clocks, counters, the trail and the device-removal log, the split of a submission's time |
+
+## Module map of `shadow.rs`
+
+`shadow.rs` (about 600 lines) keeps the `Shadow` and `Card` structs and the small accessors of `Shadow`; the children are re-exported from it, so `crate::shadow::x` paths did not change. Pure move, as for `host.rs`. `fanout.rs` was already there.
+
+| Stage | Child | What lives there |
+|---|---|---|
+| 4 | `update.rs`, `under_writes.rs`, `stale.rs` | refreshing a copy from title memory (`update`, `copy_stale`, the take paths); ranges under flights; which pages are stale |
+| 4 | `pretake.rs`, `snapshots.rs`, `snapshot_pool.rs` | the first whole copy while the title loads; snapshots and finds on the wide pool; the pool of snapshot buffers |
+| 4 | `wide.rs`, `diff.rs` | the fork-join pool (`victory-wide-*`), first and last difference of two slices |
+| 4, 5 | `card_room.rs`, `card_sent.rs`, `card_side.rs`, `hot_move.rs`, `write_combined.rs` | limits and room for card sides, what was sent and what is dirty there, spans and pieces of the compare, hot copies, write-combined ranges |
+| 6 | `copy_back.rs`, `merge_back.rs`, `word_runs.rs`, `land_pieces.rs`, `relay_prep.rs` | shader writes coming back: copy-back, merges, compares by words, the per-copy landing job, `Prep` and `Flights` |
+| any | `registry.rs`, `lookup.rs`, `loose.rs` | which copy covers an address (registered, loose, exact) |
+| any | `shadow_keep.rs`, `let_go.rs` | the life of a copy and giving idle ones back |
+
+## Module map of `watch.rs`
+
+`watch.rs` (about 120 lines) keeps the page constants and re-exports the children (`pub` items by name, as `lib.rs` re-exports them); pure move. `bits.rs`, `notes.rs` and `writers.rs` were already there. The inline test modules became files, so test paths are unchanged (`watch::tests::...`).
+
+| Child | What lives there |
+|---|---|
+| `journal.rs`, `noted_writes.rs` | the journal of title writes (note per page, parts of a page) and reading it |
+| `asking.rs`, `standing.rs` | asking the write watch: once per submission, union, early asker, standing and carried asks |
+| `block_state.rs`, `guard_book.rs`, `protecting.rs`, `ring_soft.rs`, `holes.rs`, `landed.rs` | guards of view memory: bit sets per block, the book of guards, protecting and opening blocks, resting blocks, holes, our own landings |
+| `writing.rs`, `mapping.rs` | the title's writes and mapping calls (`title_memory_*`) as they reach the watch |
+| `install_hook.rs` | the vectored fault handler and fault-ahead |
+| `tests.rs`, `*_tests.rs`, `test_books.rs` | test modules |
 
 ## Title behaviour
 
@@ -105,7 +159,7 @@ Facts below were measured on this PC (RTX 4070 SUPER, Ryzen 9800X3D, 16 logical 
 - The BAR cannot be handed to the title because the driver maps it above 1 TiB and title addresses are 40-bit. `WC_IN_VRAM` (write-combined memory straight into VRAM) works but regressed hard: every CPU reader had to move, DirectStorage fell to 22 MB/s, and `GetWriteWatch` cost 150 to 250 ms a frame (wcv2 to wcv4). Review items to keep: the closed address-space window is too wide and blocks the title's 32-bit allocations, freed memory must be reused after the GPU finishes and not after a fixed 1.5 s, and `VirtualQuery` and `VirtualProtect` on the arena need handling.
 - `VICTORY_CARD_BUDGET_MB=6800` was a self-inflicted regression (commit `d68a2bd`). The card refused copies of title buffers (704 turned down), a builder dispatch went from 0.15 to 22 to 42 ms and card time from 28.4 to 71.7 ms (rt-p4 against out-base). The launcher no longer sets it (comment at `Play-VIctory.cmd:78`). The replacement is `VICTORY_CARD_ROOM_FOR_ARENA=1`, set by default at line 82. Treat any refusal of a card copy as a per-frame cost.
 - Shrinking the targets' reserve backfired too. `CARD_ROOM_FOR_TARGETS_MB=1400` let textures take 1 GB more and the card went from 22 to 55 ms (vram2-1127-1851); the launcher leaves it at its 3,072 MB default.
-- A room rule that never counts holes keeps the card near 97 % (`resource.rs` `room()`). Whether there is a cliff between 88 % and 97 % is unproven (two runs, arena size confounded). Texture blocks held about 45 % holes (2.1 to 2.4 GB of 5.1 to 5.8 GB).
+- A room rule that never counts holes keeps the card near 97 % (`resource/room.rs` `room()`). Whether there is a cliff between 88 % and 97 % is unproven (two runs, arena size confounded). Texture blocks held about 45 % holes (2.1 to 2.4 GB of 5.1 to 5.8 GB).
 - Of 9,392 live texture copies, 9,228 are shown by a descriptor slot. They cannot be moved or released because bindless reads in flight are not tracked on the CPU. A read-bit bitmap for freeing was judged unsound. Never null a shown slot.
 - `VICTORY_POOL_RELOCATE` is inert when the card is past the room line, which every run so far was. `window_room_for` refuses silently past 80 % of budget.
 - `VICTORY_TEXTURE_MAX_DIM=2048` is opt-in and off in the launcher (levels over it take no card memory; it softens textures at 4K output).

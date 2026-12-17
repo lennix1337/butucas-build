@@ -4,7 +4,8 @@
 //! (`files`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use super::xasync::{self, AsyncBlock, E_ABORT};
 use super::xgameruntime::{
@@ -87,21 +88,39 @@ pub struct SpaceInfo {
     pub total: u64,
 }
 
-fn used_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => used_bytes(&e.path()),
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        })
-        .sum()
+/// Never report unreadable usage as free space. Only an entry that
+/// disappeared after enumeration counts as gone; the root must exist.
+fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
+    used_bytes_seen(dir, &mut |_| {})
 }
 
-/// What the host disk under `dir` has free (unlimited if unknown).
+fn used_bytes_seen(dir: &Path, before: &mut dyn FnMut(&Path)) -> Result<u64, (PathBuf, io::Error)> {
+    let at_dir = |error| (dir.to_owned(), error);
+    let mut used = 0u64;
+    for entry in std::fs::read_dir(dir).map_err(at_dir)? {
+        let entry = entry.map_err(at_dir)?;
+        let path = entry.path();
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err((path, error)),
+        };
+        let size = if metadata.is_dir() {
+            before(&path);
+            match used_bytes_seen(&path, before) {
+                Ok(size) => size,
+                Err((failed, error)) if failed == path && error.kind() == io::ErrorKind::NotFound => 0,
+                Err(failed) => return Err(failed),
+            }
+        } else {
+            metadata.len()
+        };
+        used = used.saturating_add(size);
+    }
+    Ok(used)
+}
+
+/// What the host disk under `dir` has free (zero writable bytes if unknown).
 pub(crate) fn disk_free(dir: &Path) -> u64 {
     #[cfg(windows)]
     {
@@ -123,37 +142,52 @@ pub(crate) fn disk_free(dir: &Path) -> u64 {
         }
     }
     let _ = dir;
-    u64::MAX
+    0
 }
 
-fn space() -> SpaceInfo {
-    let title = runtime::title();
-    let used = used_bytes(&title.storage);
+fn space() -> Result<SpaceInfo, HRESULT> {
+    space_of(&runtime::title())
+}
+
+fn space_of(title: &runtime::Title) -> Result<SpaceInfo, HRESULT> {
+    let used = used_bytes(&title.storage).map_err(|(path, error)| {
+        tracing::warn!(path = %path.display(), %error, "could not read persistent storage usage");
+        E_FAIL
+    })?;
     let free = title.storage_bytes.saturating_sub(used);
-    SpaceInfo {
+    Ok(SpaceInfo {
         // Writable now: the quota's rest, as far as the host disk allows.
         available_free: free.min(disk_free(&title.storage)),
         total_free: free,
         used,
         total: title.storage_bytes,
-    }
+    })
 }
 
 extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
-    put(out, space())
+    if out.is_null() {
+        return xasync::E_INVALIDARG;
+    }
+    match space() {
+        Ok(info) => put(out, info),
+        Err(hr) => hr,
+    }
 }
 
 /// Tells our prompts apart from other calls on the same block.
 static PROMPT: u8 = 0;
 
-/// There is nobody to ask: granted when the quota has room, else declined.
+/// There is nobody to ask: granted only when the bytes are writable now.
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
-    let hr = if bytes <= space().total_free {
-        S_OK
-    } else {
-        E_ABORT
-    };
-    xasync::finished(block, (&raw const PROMPT).cast(), hr)
+    xasync::finished(block, (&raw const PROMPT).cast(), answer(bytes, space()))
+}
+
+fn answer(bytes: u64, space: Result<SpaceInfo, HRESULT>) -> HRESULT {
+    match space {
+        Ok(info) if bytes <= info.available_free => S_OK,
+        Ok(_) => E_ABORT,
+        Err(hr) => hr,
+    }
 }
 
 extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -176,6 +210,48 @@ static VTABLE: Methods<8> = Methods([
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn missing_storage_root_does_not_grant_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let title = runtime::Title {
+            storage: dir.path().join("missing"),
+            storage_bytes: 1000,
+            ..Default::default()
+        };
+        assert_eq!(space_of(&title), Err(E_FAIL));
+        assert_eq!(answer(0, space_of(&title)), E_FAIL);
+        assert_eq!(answer(1, space_of(&title)), E_FAIL);
+    }
+
+    #[test]
+    fn disappeared_subdirectory_is_not_a_usage_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("old.dat"), [0u8; 50]).unwrap();
+        std::fs::write(dir.path().join("kept.dat"), [0u8; 100]).unwrap();
+        assert_eq!(used_bytes(dir.path()).unwrap(), 150);
+        let mut remove = |path: &Path| {
+            assert_eq!(path, child.as_path());
+            std::fs::remove_dir_all(path).unwrap();
+        };
+        assert_eq!(used_bytes_seen(dir.path(), &mut remove).unwrap(), 100);
+    }
+
+    #[test]
+    fn prompt_obeys_disk_capacity_not_only_quota() {
+        let info = SpaceInfo { available_free: 10, total_free: 900, used: 100, total: 1000 };
+        assert_eq!(answer(10, Ok(info)), S_OK);
+        assert_eq!(answer(11, Ok(info)), E_ABORT);
+    }
+
+    #[test]
+    fn unknown_disk_space_is_not_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing").join("child");
+        assert_eq!(disk_free(&missing), 0);
+    }
 
     #[test]
     fn serves_a_drive_over_the_title_folder_and_its_quota() {

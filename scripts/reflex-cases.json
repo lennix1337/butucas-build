@@ -1,0 +1,9 @@
+[
+  {"name": "Series X, frame generation off", "console": "series-x", "sr": "dlss", "fg": "0", "dlss": "performance", "prebuilt": false, "reflex": "boost", "expect": "boost", "panelChoice": true},
+  {"name": "Series X, frame generation on", "console": "series-x", "sr": "dlss", "fg": "2", "dlss": "performance", "prebuilt": false, "reflex": "on", "expect": "on", "panelChoice": true},
+  {"name": "Series X, DLSS off", "console": "series-x", "sr": "dlss", "fg": "0", "dlss": "off", "prebuilt": false, "reflex": "boost", "expect": null, "panelChoice": false},
+  {"name": "Series X, XeSS frame generation", "console": "series-x", "sr": "dlss", "fg": "xess", "dlss": "performance", "prebuilt": false, "reflex": "boost", "expect": "0", "panelChoice": false},
+  {"name": "Series X, XeSS super resolution", "console": "series-x", "sr": "xess", "fg": "0", "dlss": "performance", "prebuilt": false, "reflex": "boost", "expect": "0", "panelChoice": false},
+  {"name": "Series S from source: DLSS goes through NGX", "console": "series-s", "sr": "dlss", "fg": "0", "dlss": "performance", "prebuilt": false, "reflex": "boost", "expect": null, "panelChoice": true},
+  {"name": "Series S release package: DLSS goes through Streamline", "console": "series-s", "sr": "dlss", "fg": "0", "dlss": "performance", "prebuilt": true, "reflex": "boost", "expect": "boost", "panelChoice": true}
+]

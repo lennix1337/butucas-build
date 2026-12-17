@@ -85,9 +85,13 @@ float4 main(uint id : SV_VertexID) : SV_Position {
         (root, pso)
     };
     crate::pipeline::host::HostPipeline {
-        compute: false, mesh: false, pso, root,
+        compute: false, mesh: false, pso, root, loaded: false, _pso_lease: None, workload_identity: None,
         // This synthetic VS has no resource accesses or buffer stores.
         stages: Vec::new(), slots: 0, inputs: Vec::new(), rects: false, over: false,
+        packed_vertex: false,
+        packed_proof: None,
+        recovered_proof: 0,
+        rect_inputs: Default::default(),
         name: "batch draw boundary".into(), state: "no targets or depth".into(),
         bake_shader: Default::default(), stamp: None,
     }
@@ -118,6 +122,10 @@ fn after_dispatch_write(boundary: Boundary) {
     let source = crate::shadow::find(start, 128).expect("the title argument copy");
     assert!(source.carded(), "use VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_BUFFERS_MIN_KB=64");
     assert_eq!(source.offset(start), 0, "this fixture uses a dedicated copy");
+    for address in [start, start + 4, start + 15, start + 127] {
+        assert_eq!(super::draw_buffer_offset_with(&source, address, true),
+            super::draw_buffer_offset_with(&source, address, false));
+    }
 
     let mut words = [0u32; 32];
     words[0..3].copy_from_slice(&[1, 1, 1]);
@@ -152,7 +160,7 @@ fn after_dispatch_write(boundary: Boundary) {
             list.list.SetComputeRoot32BitConstant(0, slot * 4, 0);
             list.list.SetComputeRootUnorderedAccessView(1, hits.GetGPUVirtualAddress());
             list.list.ExecuteIndirect(
-                &signature, max, &selected.0, selected.1,
+                signature.as_ref(), max, &selected.0, selected.1,
                 count.then_some(&source.buffer), if count { 96 } else { 0 },
             );
         }

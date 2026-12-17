@@ -268,6 +268,7 @@ pub(crate) fn tracking() -> bool {
 /// the way the log says, and the next ones are as before.
 pub(crate) fn unsupported(what: &str) {
     if !BROKEN.swap(true, Relaxed) {
+        if workload_receipt::async_link::enabled() { workload_receipt::gap("async-title-operation-unsupported", 0); }
         tracing::warn!(
             id = "E-GPU-HOST-ASYNC-COMPUTE-VICTORY-ASYNC-COMPUTE-TITLE",
             "VICTORY_ASYNC_COMPUTE: {what}; the title's compute lists are direct lists from now on (the ones made already still run on the compute queue)"
@@ -435,6 +436,8 @@ pub(super) struct Ask<'a> {
     /// With [`ranges`]: the pieces of its copies in the card's memory that it
     /// compares or fetches, normalized.
     pub(super) spans: &'a [Span],
+    pub(super) rt_read: bool,
+    pub(super) rt_write: bool,
 }
 
 /// How many submissions are remembered for the waits for memory values.
@@ -448,6 +451,10 @@ pub(super) struct Deps {
     /// with copies in the card's memory.
     last: [Option<Parts>; 2],
     card: [Option<Parts>; 2],
+    // Keep writers separately: a newer read must not hide an older write
+    // when a traversal on the other queue needs that write to be complete.
+    rt_access: [Option<Parts>; 2],
+    rt_writer: [Option<Parts>; 2],
     /// The last submission that named each texture.
     textures: HashMap<usize, Parts>,
     recent: VecDeque<Parts>,
@@ -511,6 +518,11 @@ impl Deps {
         if ask.tiles {
             behind(self.last[o], Why::Tiles);
         }
+        if ask.rt_write {
+            behind(self.rt_access[o], Why::Rt);
+        } else if ask.rt_read {
+            behind(self.rt_writer[o], Why::Rt);
+        }
         if ask.card {
             if ranges() && queue == Engine::Direct {
                 for (number, lc, spans) in &self.ranged {
@@ -561,6 +573,12 @@ impl Deps {
                 self.last[e as usize] = Some(parts);
                 if ask.card {
                     self.card[e as usize] = Some(parts);
+                }
+                if ask.rt_read || ask.rt_write {
+                    self.rt_access[e as usize] = Some(parts);
+                }
+                if ask.rt_write {
+                    self.rt_writer[e as usize] = Some(parts);
                 }
             }
         }
@@ -658,6 +676,8 @@ pub(super) struct Plan<'a> {
     /// a direct-only submission that may not have run: the retire queue comes
     /// behind it (0: none).
     pub(super) after_direct: u64,
+    /// RT readers/writers never opt out of cross-queue ordering.
+    pub(super) ordered_rt: bool,
 }
 
 /// The calls a submission makes, and how its parts are known to be done.
@@ -688,7 +708,7 @@ pub(super) fn program(plan: &Plan, mut link: impl FnMut(Engine) -> u64) -> (Vec<
         }
         if let Some((from_queue, f, v)) = chain.take()
             && from_queue != e
-            && !(no_order() && from_queue == Engine::Compute)
+            && !(no_order() && !plan.ordered_rt && from_queue == Engine::Compute)
         {
             ops.push(Op::Wait(e, f, v));
         }
@@ -787,12 +807,15 @@ pub(super) fn flight(s: Sending<'_>) -> Option<Flown> {
         textures: s.probe.textures(),
         after: s.probe.after(),
         spans: &s.spans,
+        rt_read: s.probe.rt_read,
+        rt_write: s.probe.rt_write,
     };
     let (waits, parts, ops) = {
         let mut guard = DEPS.lock().unwrap_or_else(|e| e.into_inner());
         let deps = guard.get_or_insert_with(Deps::default);
         let mut waits = [Engine::Direct, Engine::Compute].map(|q| deps.place(&ask, q, s.finished));
-        if no_order() {
+        let ordered_rt = ask.rt_read || ask.rt_write;
+        if no_order() && !ordered_rt {
             // (A bound: only what the title's own memory-value waits ask for.)
             for w in &mut waits {
                 w.retain(|w| w.why == Why::Value);
@@ -809,7 +832,7 @@ pub(super) fn flight(s: Sending<'_>) -> Option<Flown> {
         let mut extra: [Vec<(F, u64)>; 2] = [Vec::new(), Vec::new()];
         if has[Engine::Compute as usize] {
             if let Some(v) = s.sent_ld
-                && !no_order()
+                && (!no_order() || ordered_rt)
             {
                 extra[Engine::Compute as usize].push((F::Ld, v));
             }
@@ -838,6 +861,7 @@ pub(super) fn flight(s: Sending<'_>) -> Option<Flown> {
             extra,
             retire,
             after_direct,
+            ordered_rt,
         };
         let (ops, parts) = program(&plan, |e| st.next[e as usize].fetch_add(1, Relaxed) + 1);
         let parts = Parts { number: s.number, ..parts };
@@ -961,7 +985,7 @@ pub(super) fn signal_after(host: &Host) -> Option<u64> {
     let st = state()?;
     let v = st.next[Engine::Direct as usize].fetch_add(1, Relaxed) + 1;
     // SAFETY: our queue and fence.
-    unsafe { host.queue.Signal(&st.ld, v) }.ok()?;
+    workload_receipt::async_link::signal(host, Engine::Direct, v, 0, true, || unsafe { host.queue.Signal(&st.ld, v) }).0.ok()?;
     STATS[S_LINKS].fetch_add(1, Relaxed);
     Some(v)
 }
@@ -969,8 +993,27 @@ pub(super) fn signal_after(host: &Host) -> Option<u64> {
 /// Runs the calls of a submission; every signal is made whatever else failed
 /// (nothing waits for good on a value that is not signalled), and `at` is how
 /// far it got when it stops.
-pub(super) fn run(ops: &[Op], at: &mut usize, lists: &[Option<ID3D12CommandList>], host: &Host) {
-    let Some(st) = state() else { return };
+pub(super) fn direct_link_completed() -> Option<u64> {
+    let st = STATE.get()?.as_ref()?;
+    // SAFETY: query only the immutable singleton direct link fence.
+    Some(unsafe { st.ld.GetCompletedValue() })
+}
+
+pub(super) fn link_completed() -> Option<[u64;2]> {
+    let st = STATE.get()?.as_ref()?;
+    // SAFETY: existing immutable singleton physical link domains.
+    Some(unsafe { [st.ld.GetCompletedValue(), st.lc.GetCompletedValue()] })
+}
+
+pub(super) fn run(ops: &[Op], at: &mut usize, lists: &[Option<ID3D12CommandList>], host: &Host,
+    mut receipt: Option<workload_receipt::async_link::Job<'_>>,
+    mut tops: Option<&mut crate::rt::TopExecution>, ordered_rt: bool) {
+    use workload_receipt::async_link::{self, Bracket};
+    let Some(st) = state() else {
+        if ordered_rt { fail(format_args!("RT async execution has no queue state")); }
+        if let Some(r) = &mut receipt { r.fail("async-plan-invalid"); }
+        return;
+    };
     let queue = |e: Engine| match e {
         Engine::Direct => &host.queue,
         Engine::Compute => &st.queue,
@@ -992,7 +1035,10 @@ pub(super) fn run(ops: &[Op], at: &mut usize, lists: &[Option<ID3D12CommandList>
         unsafe {
             match op {
                 Op::Wait(e, f, v) => {
-                    if let Err(err) = queue(*e).Wait(&fence(f), *v) {
+                    let result = queue(*e).Wait(&fence(f), *v);
+                    if let Some(r) = &mut receipt { r.waited(result.is_ok()); }
+                    if let Err(err) = result {
+                        if ordered_rt { fail(format_args!("RT async queue dependency wait failed: {err}")); }
                         tracing::warn!(error = %err, id = "E-GPU-HOST-ASYNC-COMPUTE-QUEUE-TOLD-WAIT-ANOTHER", "a queue was not told to wait for another (VICTORY_ASYNC_COMPUTE)");
                     }
                 }
@@ -1004,24 +1050,57 @@ pub(super) fn run(ops: &[Op], at: &mut usize, lists: &[Option<ID3D12CommandList>
                         Engine::Compute => &COMPUTE_PAGED,
                     };
                     paged_before(queue(*e), waited);
+                    let start = if receipt.is_some() { workload_receipt::begin() } else { 0 };
+                    if let Some(tops) = &mut tops { tops.prepare(&lists[*from..*to]); }
                     queue(*e).ExecuteCommandLists(&lists[*from..*to]);
+                    if let Some(r) = &mut receipt { r.executed(host, *e, &lists[*from..*to], start); }
                 }
                 Op::Signal(e, f, v) => {
-                    if let Err(err) = queue(*e).Signal(&fence(f), *v) {
-                        fail(format_args!("a fence between the host queues was not signalled ({err})"));
-                    }
+                    let job = receipt.as_ref().map_or(0, |r| r.fence());
+                    let result = match f {
+                        F::Ld | F::Lc => {
+                            let expected = if matches!(f, F::Ld) { Engine::Direct } else { Engine::Compute };
+                            if expected != *e && async_link::enabled() {
+                                workload_receipt::gap("async-engine-mismatch", job);
+                                if let Some(r) = &mut receipt { r.fail("async-engine-mismatch"); }
+                            }
+                            // A rescue has no normal Job receipt; even though it
+                            // still participates in link order, never witness D.
+                            let witness = receipt.is_some() && expected == *e;
+                            let (result, token) = async_link::signal(host, expected, *v, job, witness, || queue(*e).Signal(&fence(f), *v));
+                            if let Some(r) = &mut receipt { r.linked(*e, token); }
+                            result
+                        }
+                        _ => {
+                            if matches!(f, F::Host) && let Some(tops) = tops.take() { tops.issue(&host.device, queue(*e)); }
+                            let lo = Bracket::start(receipt.is_some());
+                            let result = queue(*e).Signal(&fence(f), *v);
+                            if let Some(r) = &mut receipt { r.direct_signal(*e, f, *v, Bracket::end(lo), result.is_ok()); }
+                            result
+                        }
+                    };
+                    if let Err(err) = result { fail(format_args!("a fence between the host queues was not signalled ({err})")); }
                 }
                 Op::RetireWait(f, v) => {
-                    let _ = st.retire.Wait(&fence(f), *v);
+                    let lo = Bracket::start(receipt.is_some());
+                    let result = st.retire.Wait(&fence(f), *v);
+                    if let Some(r) = &mut receipt { r.retire_wait(f, *v, Bracket::end(lo), result.is_ok()); }
+                    if ordered_rt && let Err(err) = result { fail(format_args!("RT async retirement join failed: {err}")); }
                 }
                 Op::RetireSignal(f, v) => {
-                    if let Err(err) = st.retire.Signal(&fence(f), *v) {
+                    if matches!(f, F::Host) && let Some(tops) = tops.take() { tops.issue(&host.device, &st.retire); }
+                    let lo = Bracket::start(receipt.is_some());
+                    let result = st.retire.Signal(&fence(f), *v);
+                    if let Some(r) = &mut receipt { r.retire_signal(f, *v, Bracket::end(lo), result.is_ok()); }
+                    if let Err(err) = result {
                         fail(format_args!("a retired submission was not signalled ({err})"));
                     }
                 }
             }
         }
     }
+    if tops.is_some() { fail(format_args!("RT async submission did not reach its completion signal")); }
+    if let Some(r) = receipt { r.finish(host); }
 }
 
 /// After a panic: the signals that were not made, and the waits and signals
@@ -1030,7 +1109,7 @@ pub(super) fn run(ops: &[Op], at: &mut usize, lists: &[Option<ID3D12CommandList>
 pub(super) fn rescue(ops: &[Op], at: &mut usize, host: &Host) {
     let rest: Vec<Op> = ops[*at..].iter().filter(|op| !matches!(op, Op::Exec(..) | Op::Wait(..))).cloned().collect();
     let mut done = 0;
-    run(&rest, &mut done, &[], host);
+    run(&rest, &mut done, &[], host, None, None, false);
     *at = ops.len();
 }
 
@@ -1043,7 +1122,7 @@ pub(super) fn rescue(ops: &[Op], at: &mut usize, host: &Host) {
 /// mappings put on the direct queue for a compute submission; links signalled
 /// inline; submissions with copies in the card's memory, with steps on the
 /// card; then waits by [`Why`].
-static STATS: [AtomicU64; 16 + 7] = [const { AtomicU64::new(0) }; 16 + 7];
+static STATS: [AtomicU64; 16 + 8] = [const { AtomicU64::new(0) }; 16 + 8];
 const S_DIRECT: usize = 0;
 const S_COMPUTE: usize = 1;
 const S_MIXED: usize = 2;
@@ -1102,7 +1181,7 @@ pub(crate) fn line(frames: f64) {
         target: "victory_gpu::frames", "async compute per frame (VICTORY_ASYNC_COMPUTE): submissions of the direct queue {:.1}, of the compute queue {:.1} \
          ({:.1} lists, {:.0}% of the title's calls in submissions with a compute part: {:.0} of {:.0}), on both {:.1}, retired {:.1}; \
          of the compute ones {:.1} with copies in the card's memory, {:.1} with steps on the card; waits of the direct queue {:.1}, \
-         of the compute queue {:.1}, by copies {:.1}, steps {:.1}, textures {:.1}, values {:.1}, tiles {:.1}, ours {:.1}; \
+         of the compute queue {:.1}, by copies {:.1}, steps {:.1}, textures {:.1}, values {:.1}, tiles {:.1}, ours {:.1}, ray tracing {:.1}; \
          the sends' list and tile mappings waited for compute work {:.1}, links signalled {:.1}, handoffs {:.1}",
         s[S_DIRECT],
         s[S_COMPUTE],
@@ -1122,6 +1201,7 @@ pub(crate) fn line(frames: f64) {
         s[S_WHY + Why::Value as usize],
         s[S_WHY + Why::Tiles as usize],
         s[S_WHY + Why::Ours as usize],
+        s[S_WHY + Why::Rt as usize],
         s[S_SENDS_WAIT],
         s[S_LINKS],
         HANDOFFS.swap(0, Relaxed) as f64 / frames,
@@ -1151,7 +1231,7 @@ mod tests {
     use super::*;
 
     fn plan<'a>(engines: &'a [Engine], cuts: &'a [usize], retire: bool) -> Plan<'a> {
-        Plan { engines, cuts, fence: 7, waits: [Vec::new(), Vec::new()], extra: [Vec::new(), Vec::new()], retire, after_direct: 0 }
+        Plan { engines, cuts, fence: 7, waits: [Vec::new(), Vec::new()], extra: [Vec::new(), Vec::new()], retire, after_direct: 0, ordered_rt: false }
     }
 
     fn counter() -> impl FnMut(Engine) -> u64 {
@@ -1163,7 +1243,22 @@ mod tests {
     }
 
     fn ask(number: u64, has: [bool; 2]) -> Ask<'static> {
-        Ask { number, has, ours: false, steps: false, tiles: false, card: false, textures: &[], after: 0, spans: &[] }
+        Ask { number, has, ours: false, steps: false, tiles: false, card: false, textures: &[], after: 0, spans: &[], rt_read: false, rt_write: false }
+    }
+
+    #[test]
+    fn rt_reads_wait_for_writers_even_after_later_reads() {
+        let mut d = Deps::default();
+        d.record(&Ask { rt_write: true, ..ask(1, [false, true]) }, Parts { number: 1, d: None, c: 1 }, 0);
+        d.record(&Ask { rt_read: true, ..ask(2, [false, true]) }, Parts { number: 2, d: None, c: 2 }, 0);
+        assert!(d.place(&ask(3, [true, false]), Engine::Direct, 0).is_empty());
+        let read = Ask { rt_read: true, ..ask(3, [true, false]) };
+        assert_eq!(d.place(&read, Engine::Direct, 0), vec![W { f: Fw::Lc, value: 1, why: Why::Rt }]);
+        let write = Ask { rt_write: true, ..ask(4, [true, false]) };
+        assert_eq!(d.place(&write, Engine::Direct, 0), vec![W { f: Fw::Lc, value: 2, why: Why::Rt }]);
+        d.record(&write, Parts { number: 4, d: Some(Tok::Host(4)), c: 0 }, 0);
+        let next = Ask { rt_read: true, ..ask(5, [false, true]) };
+        assert_eq!(d.place(&next, Engine::Compute, 0), vec![W { f: Fw::Host, value: 4, why: Why::Rt }]);
     }
 
     /// A direct-only submission signals its own number on the host fence,

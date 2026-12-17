@@ -122,36 +122,61 @@ fn relaunch_args(
     out
 }
 
-/// Splits the title's command-line tail into arguments, keeping double-quoted
-/// strings together (including empty ones). Windows command lines quote only
-/// with `"`: an apostrophe is ordinary text, as in `O'Brien`.
-fn split_args(args: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut started = false;
-    for c in args.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                started = true;
-            }
-            c if !quoted && c.is_whitespace() => {
-                if started {
-                    out.push(std::mem::take(&mut current));
-                    started = false;
+/// Splits the title's command-line tail into arguments by the Windows C
+/// runtime's rules: a double quote groups (empty groups too), a backslash
+/// run before a quote halves and the odd one escapes the quote, and `""` in
+/// a group is a literal quote. An apostrophe is ordinary text, as in
+/// `O'Brien`.
+fn split_args(raw: &str) -> Vec<String> {
+    let chars: Vec<_> = raw.chars().collect();
+    let mut args = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        while matches!(chars.get(at), Some(' ' | '\t')) {
+            at += 1;
+        }
+        if at == chars.len() {
+            break;
+        }
+        let mut arg = String::new();
+        let mut quoted = false;
+        while at < chars.len() && (quoted || !matches!(chars[at], ' ' | '\t')) {
+            if chars[at] == '\\' {
+                let start = at;
+                while chars.get(at) == Some(&'\\') {
+                    at += 1;
                 }
-            }
-            c => {
-                current.push(c);
-                started = true;
+                let slashes = at - start;
+                if chars.get(at) == Some(&'"') {
+                    arg.extend(std::iter::repeat_n('\\', slashes / 2));
+                    if slashes % 2 == 1 {
+                        arg.push('"');
+                    } else if quoted && chars.get(at + 1) == Some(&'"') {
+                        arg.push('"');
+                        at += 1;
+                    } else {
+                        quoted = !quoted;
+                    }
+                    at += 1;
+                } else {
+                    arg.extend(std::iter::repeat_n('\\', slashes));
+                }
+            } else if chars[at] == '"' {
+                if quoted && chars.get(at + 1) == Some(&'"') {
+                    arg.push('"');
+                    at += 2;
+                } else {
+                    quoted = !quoted;
+                    at += 1;
+                }
+            } else {
+                arg.push(chars[at]);
+                at += 1;
             }
         }
+        args.push(arg);
     }
-    if started {
-        out.push(current);
-    }
-    out
+    args
 }
 
 /// Runtime areas by number, in the public feature list's order, that we
@@ -250,6 +275,17 @@ mod tests {
         let other = relaunch_args(ours, current, "G:/other.exe", "");
         assert_eq!(other.len(), 5);
         assert_eq!(other[1], "G:/other.exe");
+    }
+
+    #[test]
+    fn relaunch_arguments_follow_the_windows_quote_and_backslash_rules() {
+        assert_eq!(
+            split_args(r#"--world "saved games" --note "say \"hi\"" """#),
+            ["--world", "saved games", "--note", "say \"hi\"", ""]
+        );
+        // Backslashes count only before a quote: a pair makes one, the odd one escapes.
+        assert_eq!(split_args(r#"C:\dir\ "C:\dir\\" a\\\"b"#), [r"C:\dir\", r"C:\dir\", r#"a\"b"#]);
+        assert_eq!(split_args(r#""a ""b"" c""#), [r#"a "b" c"#]);
     }
 
     #[test]

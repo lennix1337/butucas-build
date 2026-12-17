@@ -33,7 +33,8 @@ def frames_fixture(folder: Path) -> None:
     )
     fields = ["frame_index", "block_id", "frame_ms", "frame_at_utc_estimate",
               "utc_estimate_uncertainty_ms", "selection_method", "qpc_end_tick",
-              "qpc_delta_from_previous_in_block_ms"]
+              "qpc_delta_from_previous_in_block_ms", "qpc_frequency_hz",
+              "window_bracket_edge_ambiguous"]
     with (source / "frames.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fields)
         writer.writeheader()
@@ -46,6 +47,7 @@ def frames_fixture(folder: Path) -> None:
                 "selection_method": "qpc_utc_estimate",
                 "qpc_end_tick": 100000 + (i + 1) * 10000,
                 "qpc_delta_from_previous_in_block_ms": "10.01",
+                "qpc_frequency_hz": 1000000, "window_bracket_edge_ambiguous": False,
             })
     (folder / "game.pid").write_text("4321\n", encoding="ascii")
 
@@ -139,6 +141,33 @@ class CpuChainTests(unittest.TestCase):
         with (folder / "frames.csv").open(encoding="utf-8") as file:
             self.assertEqual(len(list(csv.DictReader(file))), 3)
         self.assertIn("NO-GO", (folder / "report.md").read_text(encoding="utf-8"))
+
+    def test_translation_wall_and_etw_faults_share_covered_frame_rows(self) -> None:
+        frames, _ = cpu.read_frames(self.capture)
+        start = cpu.epoch_us(BASE)
+        chain = cpu.Chain(frames, start, start + 25000, 4321, {})
+        chain.feed(next(cpu.rows([hardfault(15000, 4321, 8192)])))
+        chain.finish()
+        events = [{"ph": "i", "name": "present: QPC/TSC anchor", "ts": t,
+                   "args": {"qpc_tick": t + 100000, "tsc_bracket_ticks": 10}}
+                  for t in (10000, 20000, 30000)]
+        threads = ["victory-list-0", "victory-list-1"]
+        for i, name in enumerate(threads, 1):
+            events.append({"ph": "M", "tid": i, "name": "thread_name", "args": {"name": name}})
+            events.extend({"ph": "i", "tid": i, "ts": t} for t in (10000, 30000))
+            events.append({"ph": "X", "tid": i, "name": "translating a list's calls",
+                           "ts": 10000 + 2000 * i, "dur": 5000})
+        trace = {"traceEvents": events, "otherData": {"ticks_per_second": 2500000000,
+                                                     "qpc_ticks_per_second": 1000000}}
+        flight = self.capture / "flight-4321-freeze-0.json"
+        flight.write_text(json.dumps(trace), encoding="utf-8")
+        frame_csv = self.capture / "frame_diagnose" / "frames.csv"
+        result = cpu.join_translation(flight, frame_csv, frames, 4321, threads)
+        self.assertEqual(result["frames_with_etw_and_flight"], 1)
+        self.assertEqual([f.get("translation_observed_wall_ms") for f in frames], [None, 7.0, None])
+        self.assertEqual([f["hard_faults"] for f in frames], [0, 1, 0])
+        with self.assertRaisesRegex(ValueError, "capture PID"):
+            cpu.join_translation(flight, frame_csv, frames, 1234, threads)
 
     def test_wait_without_ready_event_is_not_assumed_blocked(self) -> None:
         frames, _ = cpu.read_frames(self.capture)

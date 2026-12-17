@@ -766,6 +766,23 @@ fn parse_faults_all(value: Option<&str>) -> usize {
         .map_or(FAULTS_ALL, |n| n.min(MOST))
 }
 
+/// Parses `VICTORY_MEMORY_FAULT_PER_FRAME` (default [`FAULTS`], clamped to `1..=2048`).
+fn parse_faults_per_frame(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(FAULTS, |n| n.clamp(1, 2048))
+}
+
+/// Per-frame faulted pages allowed (`VICTORY_MEMORY_FAULT_PER_FRAME`; default
+/// [`FAULTS`] = 128). Raising this (e.g. 512) drains streaming bursts in fewer
+/// frames instead of leaving RT shaders reading zeros for 20+ frames.
+fn faults_per_frame_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_faults_per_frame(std::env::var("VICTORY_MEMORY_FAULT_PER_FRAME").ok().as_deref())
+    })
+}
+
 /// Total faulted pages allowed over a run (`VICTORY_BVH_FAULTS_ALL`; default
 /// 2048). Raising this lets legitimate pages map after streaming instead of
 /// faulting every frame forever.
@@ -1669,8 +1686,14 @@ impl Memory {
         let Some(heap) = heap else {
             return false;
         };
-        // Keep unified BVH arena heaps resident in VRAM under memory pressure.
-        if let Ok(dev1) = host.device.cast::<ID3D12Device1>()
+        // Keep unified BVH arena heaps resident in VRAM while there is headroom;
+        // under VRAM pressure (>= 85% budget) leave new chunks at NORMAL so WDDM
+        // does not evict render targets or DLSS buffers.
+        let vram_headroom = host
+            .video_memory()
+            .is_none_or(|[budget, used, ..]| budget == 0 || used.saturating_add(ARENA) < budget / 100 * 85);
+        if vram_headroom
+            && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
             && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
         {
             let obj = Some(pageable);
@@ -2011,6 +2034,11 @@ impl Memory {
             // already are not read a second time.
             if land_sent() && from < to && {
                 let side = shadow.card_data();
+                if !side.is_null() && crate::shadow::backing_audit::on() {
+                    use crate::shadow::backing_audit::{Use, record};
+                    let same = side.wrapping_add(base + from) as usize == held.at + from;
+                    record(shadow, if same { Use::ArenaSameAddressCompare } else { Use::ArenaOtherCompare }, to - from);
+                }
                 // SAFETY: the arena page holds `[from, to)` of the page and the
                 // CPU side holds the same offsets of the copy; nothing
                 // refreshes this copy while the submission is landing.
@@ -2153,11 +2181,14 @@ impl Memory {
                 self.stats.fault_kinds[1] += 1;
                 continue;
             }
-            // Whole in a title buffer (`VICTORY_MEMORY_BUFFER_FAULTS`): it
-            // takes no arena page, so neither budget has anything to guard.
+            // Whole in a title buffer or pieces buffer (`VICTORY_MEMORY_BUFFER_FAULTS`):
+            // it takes no arena page, so neither budget has anything to guard.
             // One page numbers the buffer's copy and gives all its pages
             // their entries.
-            if buffer_faults_on() && crate::shadow::in_buffer(page * PAGE, PAGE).is_some() {
+            if buffer_faults_on()
+                && (crate::shadow::in_buffer(page * PAGE, PAGE).is_some()
+                    || crate::pieces::holds(page * PAGE, PAGE))
+            {
                 if self.map(page) {
                     self.stats.buffered[0] += 1;
                 } else {
@@ -2168,7 +2199,7 @@ impl Memory {
             }
             if self.faulted >= faults_all().max(faults_all_limit()) {
                 self.stats.fault_kinds[3] += 1;
-            } else if made >= FAULTS {
+            } else if made >= faults_per_frame_limit() {
                 self.stats.fault_kinds[4] += 1;
             } else if self.map(page) {
                 made += 1;
@@ -2289,7 +2320,7 @@ impl Memory {
         let tracked = self.dirty.on;
         let mut members = Vec::with_capacity(self.copies.len());
         for (n, shadow) in self.copies.iter().enumerate() {
-            if tracked && self.is_arena(n) {
+            if (tracked && self.is_arena(n)) || (self.one_arena && shadow.unwatched()) {
                 continue;
             }
             // refresh clamps the length to the span and the address is its
@@ -2349,7 +2380,7 @@ impl Memory {
             self.directory.1.refresh(list, start, len);
         }
         let tracked = self.dirty.on;
-        if crate::host::sets::on() && !self.one_arena {
+        if crate::host::sets::on() {
             // one step for all the copies, which the walks expand to the
             // same refreshes the loop below would have pushed
             let set = self.copy_set();
@@ -3291,16 +3322,23 @@ pub(crate) fn ready(
         && let Some(u) = m.unified.first()
         && u.copy == 0
     {
-        list.arena_use(
-            &u.resource,
-            if builds {
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        if builds {
+            list.arena_use(&u.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            // Keep `SLOT_ARENA` disabled on `builds` dispatches so any non-spilled
+            // shader that stores by address stays on the coherent UAV heap while
+            // the unified arena is in `UNORDERED_ACCESS`.
+            0
+        } else {
+            let read_state = if list.engine == crate::host::two_queues::Engine::Direct {
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
             } else {
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            },
-        );
-        // SAFETY: live unified reserved buffer.
-        unsafe { u.resource.GetGPUVirtualAddress() }
+            };
+            list.arena_use(&u.resource, read_state);
+            // SAFETY: live unified reserved buffer.
+            unsafe { u.resource.GetGPUVirtualAddress() }
+        }
     } else {
         0
     };

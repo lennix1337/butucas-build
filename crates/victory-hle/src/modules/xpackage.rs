@@ -46,25 +46,32 @@ fn is_ours(id: *const c_char) -> bool {
     text(id).is_some_and(|id| id == identifier())
 }
 
-/// Bytes in the package folder, counted once.
-fn package_bytes() -> u64 {
+/// Bytes below a package folder. Directory links do not add external data
+/// to the installed package and can form cycles, so they are not followed.
+fn package_bytes_in(root: &Path) -> u64 {
     fn size(dir: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return 0;
         };
         entries
             .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
+            .map(|entry| match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => 0,
+                Ok(kind) if kind.is_dir() => size(&entry.path()),
+                Ok(_) => entry.metadata().map_or(0, |metadata| metadata.len()),
                 Err(_) => 0,
             })
             .sum()
     }
+    size(root)
+}
+
+/// Bytes in the package folder, counted once.
+fn package_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
         let exe = runtime::main_image().and_then(runtime::image_path);
-        exe.as_deref().and_then(Path::parent).map_or(0, size)
+        exe.as_deref().and_then(Path::parent).map_or(0, package_bytes_in)
     })
 }
 
@@ -406,5 +413,35 @@ mod tests {
             S_OK
         );
         assert_eq!(xasync::XAsyncGetStatus(&mut block, true), NO_PACKAGE);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod link_tests {
+    use std::path::Path;
+
+    use super::package_bytes_in;
+
+    #[test]
+    fn package_size_ignores_a_directory_link_back_to_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("package");
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("asset.bin"), [1, 2, 3, 4, 5]).unwrap();
+        let quoted = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "''"));
+        let command = format!(
+            "New-Item -ItemType Junction -Path {} -Target {} | Out-Null",
+            quoted(&nested.join("back-to-root")),
+            quoted(&root)
+        );
+        let linked = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &command])
+            .status()
+            .unwrap();
+        assert!(linked.success(), "create directory junction");
+        assert_eq!(package_bytes_in(&root), 5);
+        // Removing the junction first keeps the cleanup from walking back into the root.
+        std::fs::remove_dir(nested.join("back-to-root")).unwrap();
     }
 }

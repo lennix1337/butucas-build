@@ -456,6 +456,7 @@ pub(crate) struct Recording {
     pub(crate) held: Vec<Request>,
     pub(crate) snapshots: Vec<Snapshot>,
     pub(crate) direct: Vec<Direct>,
+    pub(crate) decal: Vec<std::sync::Arc<crate::draw::decal_capture::Snapshot>>,
     pub(crate) stats: super::stats::Recording,
     present: Option<(u64, usize, bool)>,
     submitted: u64,
@@ -502,6 +503,7 @@ impl Recording {
     /// must update last_fence under that same lock before sending the list.
     pub(crate) fn land(&mut self, fence: &ID3D12Fence) {
         self.stats.land(fence);
+        for snapshot in &self.decal { snapshot.land(); }
         if self.snapshots.is_empty() && self.direct.is_empty() {
             return;
         }
@@ -576,7 +578,7 @@ impl Request {
         Some(Self {
             sample, frame, list: list.list.raw() as usize, recording, ordinal,
             pipeline: pipeline.pso.as_raw() as usize,
-            name: pipeline.name.clone(),
+            name: pipeline.name.to_string(),
             shaders: pipeline.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect(),
             kind, stride, max, records: max.min(config.records),
             source: (source.0.clone(), source.1, source.2),
@@ -685,7 +687,7 @@ pub(crate) fn direct(list: &HostList, pipeline: &HostPipeline, kind: &'static st
     let Some(sample) = select(config, frame, pipeline) else { return };
     list.keep_direct_trace(Direct {
         sample, frame, list: list.list.raw() as usize, recording, ordinal,
-        pipeline: pipeline.pso.as_raw() as usize, name: pipeline.name.clone(),
+        pipeline: pipeline.pso.as_raw() as usize, name: pipeline.name.to_string(),
         shaders: pipeline.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect(),
         kind, requested, groups,
     });

@@ -32,7 +32,7 @@ writes) is told later, when the card has run it (06-landing.md).
 Input, from the title's threads (recording threads, render thread, streaming
 threads): the queue methods in queue.rs. Output: ExecuteCommandLists and
 Signal on the host queue (host.rs::Host and host/send_thread.rs::Job::run),
-and a Flight in the line of flights (host.rs LINE) that the landing thread
+and a Flight in the line of flights (host/line.rs LINE) that the landing thread
 takes (06-landing.md).
 
 Entry points, by stage:
@@ -42,12 +42,12 @@ Entry points, by stage:
 | title call | queue.rs::execute (also execute_x, with a frame token), queue.rs::signal, queue.rs::wait, queue.rs::present, queue.rs::copy_page_mappings |
 | into the line | queue/behind.rs::submit, behind.rs::signal, behind.rs::wait, behind.rs::present |
 | the thread of the line | queue/behind.rs::Lane::serve, Lane::step, Job::take_along, Job::go |
-| host side of a submission | host.rs::Host::execute_parts (also execute_late), host.rs::Host::send_late, host.rs::Host::submit_cut |
+| host side of a submission | host/submit.rs::Host::execute_parts (also execute_late), host/submit.rs::Host::send_late, host/submit.rs::Host::submit_cut |
 | steps done on the card | host/card_steps.rs::Host::card_steps, host/card_steps.rs::Host::group_reads, host/card_steps.rs::Host::group_steps, host/card_steps.rs::cut_for |
 | copies at their place | host/place.rs::Placed (made at recording; used in submit_cut through run_deferred) |
-| states of textures | host.rs::HostList::prelude |
+| states of textures | host/lists.rs::HostList::prelude |
 | the send | host/send_thread.rs::hand_over, send_thread.rs::Job::run, send_thread.rs::worker |
-| waits for flights | host.rs::settle_now, host.rs::Host::settle, host.rs::relay_wait, host.rs::late_met, host.rs::late_signal |
+| waits for flights | host/settle.rs::settle_now, host/settle.rs::Host::settle, host/late_helper.rs::relay_wait, host/early_signals.rs::late_met, host/early_signals.rs::late_signal |
 
 Which path runs is chosen in queue.rs::execute_tagged, in this order:
 behind::on() (the line), else queue::cuts() (submit_cut, a queue holds
@@ -66,8 +66,8 @@ them only if a switch below sends the run there.
 | the title's threads | call execute/signal/wait/present; put entries in the line; may wait for room, at a present, or in a drain | LANE state (brief) |
 | victory-submit (behind.rs::started, name set in the spawn) | Lane::serve: the only thread that takes entries out of the line, prepares them, and calls Host::execute_parts | LANE state (brief, not while it works); Host.submitted (the submission lock) in Host::submit_cut; LINE (brief) |
 | victory-send (send_thread.rs::start) | takes Jobs (and queued calls such as Present) in order; runs the tail, the recording, ExecuteCommandLists, Signal | STATE of send_thread (brief); none of the host's other locks, by rule of the module |
-| victory-relay (host.rs::relay_worker) | lands flights in order (06-landing.md) | never the submission lock |
-| victory-late-wait (host.rs::late_helper) | resets landed lists, calls queue::release_held, settles when the relay is off | HOLD_CARD_DONE kind of submission lock when it settles (only without the relay) |
+| victory-relay (host/relay.rs::relay_worker) | lands flights in order (06-landing.md) | never the submission lock |
+| victory-late-wait (host/late_helper.rs::late_helper) | resets landed lists, calls queue::release_held, settles when the relay is off | HOLD_CARD_DONE kind of submission lock when it settles (only without the relay) |
 | victory-front-N (front_ahead.rs::serve), off by default | refreshes in front of a submission while it stands in the line | no line lock while it copies; reads the line through Lane::front |
 
 Who waits for whom:
@@ -84,7 +84,7 @@ Who waits for whom:
 - A title thread waits in Lane::drain (queue.rs::before_sync) before anything
   that must see earlier submissions: Host::execute (any synchronous submission
   of ours), a blocking wait on a fence without an event
-  (fence.rs::set_event_on_completion then host.rs::settle_for_fence), and
+  (fence.rs::set_event_on_completion then host/settle.rs::settle_for_fence), and
   external.rs::finish_submitted. victory-submit itself never drains: the
   thread local OURS (no_drain_here) turns it into a no-op.
 - victory-submit waits inside Host::submit_cut for: the submission lock; the
@@ -165,7 +165,7 @@ oldest head goes forced (counted as "waits not met at a present").
 - A memory value wait is met when the value is in memory (ValueWait::met reads
   through read_into, which does not fault), or, with host::late(), when a
   flight in the air has a bottom-of-pipe write that will meet it
-  (host.rs::late_met_known, which looks at LINE.line and LINE.in_hand). If
+  (host/early_signals.rs::late_met_known, which looks at LINE.line and LINE.in_hand). If
   flights may write the address in a way not known (shaders, timestamp, another
   width) the answer is None and late_met settles (WHY_VALUE) and asks memory
   again.
@@ -174,7 +174,7 @@ oldest head goes forced (counted as "waits not met at a present").
   queue, which is the order the wait asks for. On two queues (async compute)
   that wait must become a real wait: two_queues::value_passed records it.
 
-### The host side (host.rs)
+### The host side (host/submit.rs and its neighbours)
 
 - Host.submitted: Mutex<u64>, the "submission lock", whose value is the last
   host fence value reserved. Held<'_> wraps its guard and counts holders
@@ -206,6 +206,14 @@ oldest head goes forced (counted as "waits not met at a present").
 "One move per byte" is kept by the order rule: the refresh brings a range up
 to date once for the submission (or once for a joined group), and the send
 takes what changed since the last send.
+
+The card steps' private 4 MiB `between` buffers and lists return to their
+own pool only after the relay has completed the flight. With
+`VICTORY_CARD_STEPS_IDLE_TRIM=1`, the periodic sweep under host or local
+memory pressure detaches excess entries idle for at least ten seconds,
+keeping the newest two for reuse. A buffer still held by dynamic slots or
+another owner stays reusable until its COM count is one. The log counts
+the detached private buffer capacity, not a measured change in OS commit.
 
 ## 5. Step by step
 
@@ -287,7 +295,7 @@ takes what changed since the last send.
 14. execute_parts: late_threads() starts the helper (and relay) once.
     card_steps::cut_for(runs) may name a place where the submission is cut
     (a copy at its place in an earlier list writes what a later list's step
-    reads; VICTORY_PLACED_ORDER). If so, split (host.rs::split) runs the front
+    reads; VICTORY_PLACED_ORDER). If so, split (host/joins.rs::split) runs the front
     and the back as two submissions, recursively.
 15. send_late calls submit_cut(runs, parts, late = true, &mut cut). It returns
     (submission lock guard, Sent). A cut asked by group_reads in submit_cut
@@ -322,7 +330,8 @@ takes what changed since the last send.
       each 1.5 s is forced to make that moment.
     - STARTED += 1 (this_submission); shadow::preparing(number).
     - "submit: asking the write watch": with watch::once (default on),
-      batch.copy_spans, plan_front, gather_ranges and watch::ask_once.
+      batch.copy_spans, plan_front, gather_ranges and watch::ask_once (the asking's kernel call goes through
+      `heapfeed::ask` (04, 4.4): the heap's fed regions are answered from the title's statements, not the kernel).
     - "submit: title bytes under flights' writes": send_thread::wait_placed;
       if flights are in the air, the stale pass finds title bytes under ranges
       flights may write (stale_from_spans with VICTORY_STALE_FROM_SPANS, or
@@ -373,7 +382,7 @@ takes what changed since the last send.
 
 ### D. HostList::prelude: states of textures before a list
 
-18. For each list of the submission (host.rs::HostList::prelude, called from
+18. For each list of the submission (host/lists.rs::HostList::prelude, called from
     submit_cut). It records what must run before the list on the card: moves
     each texture from its real state to the state the list starts with and
     sets the real state to what the list ends with (copy.state.swap); twin
@@ -417,7 +426,7 @@ takes what changed since the last send.
 
 ### G. Waits and their names
 
-Host::settle(why) and relay_wait(why) take a reason (host.rs consts):
+Host::settle(why) and relay_wait(why) take a reason (consts of host/line.rs):
 
 | const | value | name in the log | who asks |
 |---|---|---|---|
@@ -434,7 +443,7 @@ Host::settle(why) and relay_wait(why) take a reason (host.rs consts):
 With the relay on (the shipped case), Host::settle does not settle:
 relay_wait(why, |line| line.line.is_empty() && !line.settling) waits on
 LINE_LANDED until the landing thread has landed everything in the air. Only
-host.rs::settle_now with VICTORY_SETTLE_UNLOCKED counts things put in line and
+host/settle.rs::settle_now with VICTORY_SETTLE_UNLOCKED counts things put in line and
 waits without the submission lock. Timeline span names for relay_wait are
 "waiting for landings: ..." with the reasons above. LATE_WAITED[why] gets the
 microseconds; each holder of the lock is counted in LOCK_HELD by kind
@@ -464,6 +473,11 @@ behind.rs NJ_* is the third list (why a join stopped).
   means everything up to N ran. two_queues.rs is the plan (VICTORY_ASYNC_QUEUE=plan:
   counts only; "=1" is not built and plans). Lane::across() is false while
   two_queues::on(), so no join across queues while it is planned or on.
+  With actual async compute, RT builds and copies wait for earlier RT reads
+  and writes on the other queue; traversals wait for the last writer there.
+  A later read does not erase the last writer. Mixed submissions conservatively
+  mark both queues (upstream b194d52c, #5507). The unsafe no-order diagnostic
+  can still suppress these waits.
 
 ## 6. Switches
 
@@ -536,7 +550,7 @@ Notes on reading this table: VICTORY_ASYNC_SUBMIT is documented in
 behind.rs as the switch, but the launcher never sets it: the line is on by
 VICTORY_THIN=1 (behind::on, "|| thin::wanted()"). The comment on
 VICTORY_SUBMIT_HIGH says off by default; the launcher turns it on. The doc of
-VICTORY_ASK_ONCE (watch.rs, before "once()") says off by default; the function
+VICTORY_ASK_ONCE (watch/asking.rs, before "once()") says off by default; the function
 is on unless =0.
 
 ## 7. Invariants and races
@@ -629,12 +643,12 @@ unless said):
   of that value is the last write to that address in the flights before it
   (late_met_in checks "unsure" for shader or other writes); inferred: a
   title that reuses a label before the write is published is covered by
-  host.rs::publish_relay_write (tests relay_predictions_*).
+  host/line.rs::publish_relay_write (tests relay_predictions_*).
 
 ## 8. How to look at it
 
 Log lines (grep these words; all are per frame, printed every few seconds by
-the frame-rate line in host.rs):
+the frame-rate line in host/meter_window.rs):
 
 - "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT)":
   submissions and presents a frame, line depth, thread work in ms,
@@ -702,7 +716,7 @@ Tests that cover it (cargo test, from the file's tests module):
   the_title_goes_on_and_is_told_in_order. They use a test type T for Work.
 - queue.rs: queue_signals_complete_at_once, console_queues_are_created_as_on_pc,
   timestamps_and_values_are_written.
-- host.rs tests: a_settle_waits_for_what_was_in_the_line_and_no_more,
+- host/relay_tests.rs tests: a_settle_waits_for_what_was_in_the_line_and_no_more,
   flights_land_in_the_order_they_were_sent, relay_predictions_*.
 - host/send_thread.rs: rising_fences_are_in_order,
   a_plan_number_of_zero_is_ignored, a_lower_plan_number_is_flagged,
@@ -736,7 +750,7 @@ findings.md. A pair of runs is worth +-1 ms; an in-run A/B of 60 pairs
   own, again".
 - JOIN_PARTS: in code comment, run submit-1 (the dorm), 12 of 28 parts joined at
   eight: the thread worked 51.4 ms a frame instead of 54.8, the frame was 0.6 to
-  3 ms shorter (host.rs, joins). Group counts: "some 61 submissions a frame, 21
+  3 ms shorter (host/joins.rs). Group counts: "some 61 submissions a frame, 21
   groups stayed" before JOIN_QUEUES (fj2-1129-1849, behind.rs).
 - PLACED_FORWARD: 2,200 fills forwarded in 5 s; with RESULTS_RING, p95 31.17 to
   25.00 (g5fwd) with EARLY_SIGNAL and MARKS on; without them p90 -0.4 and -0.5

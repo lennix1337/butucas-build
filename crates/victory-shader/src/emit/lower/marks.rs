@@ -19,9 +19,9 @@
 use std::cell::Cell;
 
 use super::{Lower, V};
-use crate::emit::bitcode::{Attr, Bin, pred};
-use crate::emit::shader::{USER_MARK_ELEMENT, USER_MARK_ORIGIN, USER_MARK_SLOT};
-use crate::native::{NativeProgram, ResourceType, RootType};
+use crate::emit::bitcode::{Attr, Bin, Term, pred};
+use crate::emit::shader::{Shader, USER_MARK_ELEMENT, USER_MARK_ORIGIN, USER_MARK_SLOT, flags};
+use crate::native::{HwStage, NativeProgram, ResourceType, RootType};
 use crate::resource::Source;
 
 /// Whether programs are translated with marks (`VICTORY_STORE_MARKS=1`; off by default, read
@@ -35,6 +35,43 @@ pub fn asked() -> bool {
 pub fn typed_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| asked() && std::env::var_os("VICTORY_STORE_MARKS_TYPED").is_some_and(|v| v == "1"))
+}
+
+/// Opt-in only, with a distinct shader cache key.
+pub fn coalesce_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| asked() && std::env::var_os("VICTORY_STORE_MARKS_WAVE_COALESCE").is_some_and(|v| v == "1"))
+}
+
+/// A physical wave may contain only a subset of the guest lanes. This
+/// operation needs precisely that subset, not the guest wave's numbering.
+/// All participating lanes write literal 1 through the same private,
+/// host-bound marks handle. No reader clears it until the ordered compare.
+/// If all byte addresses agree, one active lane writes the same union of
+/// marks. Otherwise retain every original store. Rejoin before the next
+/// guest operation. Never move a store across a guest guard or barrier.
+fn emit_mark_store(s: &mut Shader, c: usize, args: [V; 9], coalesce: bool) -> usize {
+    let byte = args[1];
+    let (body, join) = if coalesce {
+        s.flags |= flags::WAVE_OPS;
+        let i1t = s.t.i1;
+        let same = s.op(c, "waveActiveAllEqual.i32", Attr::NoUnwind, i1t, 115, &[byte]);
+        let first = s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        let yes = s.m.bool(true);
+        let store = s.m.select(c, same, first, yes);
+        let (body, join) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(c, Term::CondBr(store, body, join));
+        (body, Some(join))
+    } else {
+        (c, None)
+    };
+    s.op(body, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &args);
+    if let Some(join) = join {
+        s.m.terminate(body, Term::Br(join));
+        join
+    } else {
+        body
+    }
 }
 
 thread_local! {
@@ -62,6 +99,17 @@ pub fn last_all() -> Vec<&'static str> {
 /// translate tool): it changes nothing in the translation.
 pub fn last_why() -> Option<&'static str> {
     LAST_WHY.get()
+}
+
+// Only the externally visible census is transactional across the outer
+// recovery retry. Each attempt still runs the existing with()/fallback.
+pub(in crate::emit) fn snapshot_last() -> (Option<&'static str>, Vec<&'static str>) {
+    (last_why(), last_all())
+}
+
+pub(in crate::emit) fn restore_last((why, all): (Option<&'static str>, Vec<&'static str>)) {
+    LAST_WHY.set(why);
+    LAST_ALL.with(|a| *a.borrow_mut() = all);
 }
 
 fn on() -> bool {
@@ -275,6 +323,21 @@ impl Lower<'_> {
         }
     }
 
+    /// Only a fixed view and a provably defined offset can use the physical
+    /// vote. An undef address must not contaminate a vote and suppress another
+    /// lane's valid mark. No phi/selected descriptor, unknown load, arbitrary
+    /// shift, floating conversion or paired-wave translation is admitted.
+    fn mark_coalesces(&self, src: &Source, offset: Option<V>) -> bool {
+        coalesce_asked()
+            && self.x.native.stage == HwStage::Cs
+            && !self.x.native.wave64
+            && super::host_nvidia()
+            && super::host_max_wave() == 32
+            && !super::PAIRED.get()
+            && self.mark_binding(src).is_some()
+            && offset.is_none_or(|v| self.s.m.defined_mark_offset(v))
+    }
+
     /// A store or atomic of `bytes` bytes at byte `at` of the view `src` is made: marks the
     /// pieces it lies in (in the block being made, inside the store's guard). Without marks on,
     /// nothing.
@@ -282,6 +345,7 @@ impl Lower<'_> {
         if !on() {
             return;
         }
+        let coalesce = self.mark_coalesces(src, Some(at));
         let Some((origin, skew)) = self.mark_words(src, 8) else {
             incomplete(self.binding_why(src));
             return;
@@ -289,7 +353,7 @@ impl Lower<'_> {
         let view = self.host_word(RootType::Other(USER_MARK_SLOT), 0, 0);
         let c = self.cur;
         let handle = self.s.heap_handle(c, view, false, false, (11 | 0x1000, 0));
-        let (iu, void) = (self.s.m.undef(self.s.t.i32), self.s.t.void);
+        let iu = self.s.m.undef(self.s.t.i32);
         let one = self.s.m.i32(1);
         let (k16, k4) = (self.s.m.i32(16), self.s.m.i32(2));
         // The first byte's piece, and the last byte's when the store has more than a byte and
@@ -313,7 +377,7 @@ impl Lower<'_> {
             let mask = l.s.m.i8(1);
             let align = l.s.m.i32(4);
             let args = [handle, byte, iu, one, iu, iu, iu, mask, align];
-            l.s.op(l.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            l.cur = emit_mark_store(&mut l.s, c, args, coalesce);
         };
         store(self, first);
         if let Some(last) = last {
@@ -341,13 +405,14 @@ impl Lower<'_> {
             incomplete(if matches!(src, Source::Loaded { .. }) { self.binding_why(src) } else { "typed store through a root view" });
             return;
         };
+        let coalesce = self.mark_coalesces(src, index);
         let origin = self.host_word(RootType::Other(USER_MARK_ORIGIN), slot, dword);
         let skew = self.host_word(RootType::Other(USER_MARK_ORIGIN + 1), slot, dword);
         let element = self.host_word(RootType::Other(USER_MARK_ELEMENT), slot, dword);
         let view = self.host_word(RootType::Other(USER_MARK_SLOT), 0, 0);
         let c = self.cur;
         let handle = self.s.heap_handle(c, view, false, false, (11 | 0x1000, 0));
-        let (iu, void) = (self.s.m.undef(self.s.t.i32), self.s.t.void);
+        let iu = self.s.m.undef(self.s.t.i32);
         let one = self.s.m.i32(1);
         let (k16, k4) = (self.s.m.i32(16), self.s.m.i32(2));
         // The element's first byte, and its last (a branch, taken by the few elements that cross
@@ -376,7 +441,7 @@ impl Lower<'_> {
             let mask = l.s.m.i8(1);
             let align = l.s.m.i32(4);
             let args = [handle, byte, iu, one, iu, iu, iu, mask, align];
-            l.s.op(l.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            l.cur = emit_mark_store(&mut l.s, c, args, coalesce);
         };
         store(self, first);
         let c = self.cur;
@@ -401,5 +466,81 @@ impl Lower<'_> {
             index
         };
         self.s.m.bin(c, Bin::Add, scaled, off)
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    #[test]
+    fn private_mark_vote_preserves_union_for_every_active_subset() {
+        // Three possible piece numbers per lane and all active masks,
+        // including a separately diverged crossing-piece write.
+        for mut shape in 0..3usize.pow(5) {
+            let mut pieces = [0u32; 5];
+            for p in &mut pieces {
+                *p = (shape % 3) as u32;
+                shape /= 3;
+            }
+            for active in 0..32u32 {
+                let lanes: Vec<_> = (0..5).filter(|i| active & (1 << i) != 0).collect();
+                let original: std::collections::BTreeSet<_> = lanes.iter().map(|&i| pieces[i]).collect();
+                let first = lanes.first().copied();
+                let equal = original.len() <= 1;
+                let kept: Vec<_> = lanes.iter().copied().filter(|&i| !equal || Some(i) == first).collect();
+                let actual: std::collections::BTreeSet<_> = kept.iter().map(|&i| pieces[i]).collect();
+                assert_eq!(original, actual);
+                if !lanes.is_empty() && equal {
+                    assert_eq!(kept.len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mark_offset_proof_refuses_undef_unknown_calls_and_overshifts() {
+        let mut s = Shader::new(false);
+        let c = s.entry;
+        let i32t = s.t.i32;
+        let id = s.op(c, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let four = s.m.i32(4);
+        let offset = s.m.bin(c, Bin::Mul, id, four);
+        assert!(s.m.defined_mark_offset(offset));
+        let undef = s.m.undef(i32t);
+        let bad = s.m.bin(c, Bin::Add, offset, undef);
+        assert!(!s.m.defined_mark_offset(bad));
+        let k32 = s.m.i32(32);
+        let shift = s.m.bin(c, Bin::Shl, id, k32);
+        assert!(!s.m.defined_mark_offset(shift));
+        let dynamic_shift = s.m.bin(c, Bin::Shl, four, id);
+        assert!(!s.m.defined_mark_offset(dynamic_shift));
+        let other = s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[id]);
+        assert!(!s.m.defined_mark_offset(other));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mark_vote_dxil_validates_both_arms() {
+        for coalesce in [false, true] {
+            let mut s = Shader::new(false);
+            s.threads = Some([32, 1, 1]);
+            let c = s.entry;
+            let id = s.op(c, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+            let four = s.m.i32(4);
+            let byte = s.m.bin(c, Bin::And, id, four);
+            let handle = s.root_uav_handle(0);
+            let iu = s.m.undef(s.t.i32);
+            let one = s.m.i32(1);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            let done = emit_mark_store(&mut s, c, [handle, byte, iu, one, iu, iu, iu, mask, align], coalesce);
+            s.m.terminate(done, Term::Ret);
+            let mut container = s.finish();
+            use crate::emit::validator::Validator;
+            if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+                v.validate(&mut container).expect("mark vote DXIL validation failed");
+            }
+        }
     }
 }

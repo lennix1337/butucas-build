@@ -163,12 +163,12 @@ pub(super) fn ask(runs: &[&HostList], ranges: &[(usize, usize)]) {
             let Some(summary) = host.summary() else {
                 continue;
             };
-            for (shadow, from, to) in &summary.spans {
+            summary.spans.visit_list(&summary.front, |shadow, from, to| {
                 if shadow.asked_ahead() {
-                    let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert((*from, *to));
-                    (span.0, span.1) = (span.0.min(*from), span.1.max(*to));
+                    let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert((from, to));
+                    (span.0, span.1) = (span.0.min(from), span.1.max(to));
                 }
-            }
+            });
             behind.push(summary);
         }
         all.extend(spans.into_values());

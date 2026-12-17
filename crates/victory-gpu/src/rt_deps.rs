@@ -2,11 +2,6 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Whether title memory at `at` is memory the card owns with no host copy: none is here.
-pub(crate) fn owned(_at: usize, _len: usize) -> bool {
-    false
-}
-
 #[cfg(feature = "diagnostics")]
 /// Whether title memory at `at` was taken back (diagnostics counts only).
 pub(crate) fn touches_taken(_at: usize, _len: usize) -> bool {

@@ -1,3 +1,7 @@
 @echo off
-rem The panel with a player's choices (scripts\panel.ps1), which starts Play-VIctory.cmd with them.
+rem Native Rust + Rune panel, with classic fallback when not built.
+if exist "%~dp0target\release\victory-launcher.exe" (
+  start "" "%~dp0target\release\victory-launcher.exe"
+  exit /b
+)
 start "" powershell -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "%~dp0scripts\panel.ps1"

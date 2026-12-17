@@ -30,7 +30,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -78,6 +78,22 @@ fn real_value(var: &str, value: &str) -> String {
 
 /// The value the menu shows for the text a setting holds.
 fn shown_value(var: &str, value: String) -> String {
+    if var == "VICTORY_MENU_FRAMEGEN" && crate::switch::on("VICTORY_XESS_FG") {
+        return if crate::switch::on("VICTORY_XESS_ADAPTIVE") { "xess-adaptive" } else { "xess" }.to_owned();
+    }
+    if var == "VICTORY_MENU_SR" && value.is_empty() { return if crate::switch::on("VICTORY_XESS_SR") { "xess" } else { "dlss" }.to_owned(); }
+    // The panel starts `run` directly, without the `play` menu variables.
+    if var == "VICTORY_MENU_DLSS" && value.is_empty() {
+        if crate::switch::on("VICTORY_DLSS") || crate::dlss::ngx_asked() || crate::switch::on("VICTORY_XESS_SR") {
+            return std::env::var("VICTORY_DLSS_MODE").unwrap_or_else(|_| "quality".to_owned());
+        }
+        return "off".to_owned();
+    }
+    if var == "VICTORY_XESS_UI" && value.is_empty() { return "auto".to_owned(); }
+    if var == "VICTORY_XESS_DEFER_TAG" && value.is_empty() { return "0".to_owned(); }
+    if var == "VICTORY_REFLEX" && value == "0" {
+        return String::new();
+    }
     if var == "VICTORY_LEAVE_OUT" && !value.is_empty() && victory_core::title::text("menu.leave_out") == Some(value.as_str()) {
         return LEFT_OUT.to_owned();
     }
@@ -101,8 +117,11 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
     // The launcher's own choices.
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
-    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
+    Item { var: "VICTORY_MENU_DLSS", label: "SUPER RESOLUTION MODE", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("dlaa", "NATIVE"), ("off", "OFF")], live: false },
+    Item { var: "VICTORY_MENU_SR", label: "SUPER RESOLUTION PROVIDER", values: &[("dlss", "NVIDIA DLSS"), ("xess", "INTEL XESS")], live: false },
+    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "DLSS 2X"), ("3", "DLSS 3X"), ("4", "DLSS 4X"), ("5", "DLSS 5X"), ("6", "DLSS 6X"), ("xess", "XESS 2X"), ("xess-adaptive", "XESS ADAPTIVE")], live: false },
+    Item { var: "VICTORY_XESS_UI", label: "XESS FG HUD", values: &[("auto", "AUTO"), ("interpolate", "INTERPOLATE")], live: false },
+    Item { var: "VICTORY_XESS_DEFER_TAG", label: "XESS DEFERRED TAG (EXPERIMENTAL)", values: &[("0", "OFF"), ("1", "ON")], live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "BOX, LEFT"), ("2", "CLEAR, RIGHT"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
@@ -178,8 +197,8 @@ fn is_control(var: &str) -> bool {
 
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
 /// it ready (the launcher asks for that whenever Streamline is there).
-fn live(item: &Item) -> bool {
-    item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
+fn live(item: &Item, value: &str) -> bool {
+    item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && !value.starts_with("xess") && !crate::switch::on("VICTORY_XESS_FG") && !crate::switch::on("VICTORY_XESS_SR") && crate::streamline::framegen_live())
 }
 
 /// How the frame-rate line is shown at the top while the menu is closed (`VICTORY_FPS_LINE`; the
@@ -200,6 +219,31 @@ fn fps_mode(value: &str) -> u8 {
 
 const CLEAR: u8 = 2;
 
+/// The SDK reports submitted present counts, not physical scanouts or latency.
+/// A missing status anywhere in a sampling interval makes its rate unknown.
+fn generated_delta(before: (u64, u64, u64), after: (u64, u64, u64)) -> Option<u64> {
+    let bases = after.0.checked_sub(before.0)?;
+    let counted = after.1.checked_sub(before.1)?;
+    let shown = after.2.checked_sub(before.2)?;
+    (bases > 0 && bases == counted).then_some(())?;
+    shown.checked_sub(counted)
+}
+
+pub(super) fn xess_generated_rate() -> Option<f64> {
+    type Sample = (Instant, (u64, u64, u64), Option<f64>);
+    static SAMPLE: OnceLock<Mutex<Sample>> = OnceLock::new();
+    let mut sample = SAMPLE.get_or_init(|| Mutex::new((Instant::now(), crate::xess::presentation_all_totals(), None)))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let elapsed = now.duration_since(sample.0).as_secs_f64();
+    if elapsed >= 1.0 {
+        let totals = crate::xess::presentation_all_totals();
+        let rate = generated_delta(sample.1, totals).map(|generated| generated as f64 / elapsed);
+        *sample = (now, totals, rate);
+    }
+    sample.2
+}
+
 /// The clear line's text: the rates and, while any are being made, the shaders' count.
 fn clear_line() -> Option<String> {
     let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
@@ -210,7 +254,11 @@ fn clear_line() -> Option<String> {
         1 => crate::fg::shown_rate().filter(|shown| *shown > fps * 1.2),
         per => Some(fps * f64::from(per)),
     };
-    let mut line = generated.map_or_else(|| format!("{fps:.0} FPS"), |shown| format!("{fps:.0} / {shown:.0} FPS"));
+    let mut line = if crate::xess::asked() {
+        xess_generated_rate().map_or_else(|| format!("{fps:.0} BASE FPS / GEN N/A"), |rate| format!("{fps:.0} BASE / {rate:.0} GEN FPS"))
+    } else {
+        generated.map_or_else(|| format!("{fps:.0} FPS"), |shown| format!("{fps:.0} / {shown:.0} FPS"))
+    };
     let making = crate::pipeline::making();
     if making > 0 {
         line.push_str(&format!("  {making} SHADERS"));
@@ -232,10 +280,12 @@ fn fps_line() -> Option<String> {
     if fps <= 0.0 {
         return None;
     }
-    let mut line = match crate::streamline::shown_per_frame() {
+    let mut line = if crate::xess::asked() {
+        xess_generated_rate().map_or_else(|| format!("BASE FPS: {fps:.1}\nSDK GEN FPS: N/A"), |rate| format!("BASE FPS: {fps:.1}\nSDK GEN FPS: {rate:.1}"))
+    } else { match crate::streamline::shown_per_frame() {
         1 => format!("FPS: {fps:.1}"),
         per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
-    };
+    }};
     // a second line under it while host pipelines are still being made:
     // draws that need one are dropped until it is, so a dark or patchy
     // picture with this count up is the cache warming, not a fault (run 10:
@@ -464,7 +514,7 @@ impl Menu {
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let shown = index_of(item, value).map_or(value.to_ascii_uppercase(), |i| item.values[i].1.to_owned());
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
+                let mark = if *value != self.started[row] { if live(item, value) { " *LIVE" } else { " *" } } else if live(item, value) { " LIVE" } else { "" };
                 format!("{cursor} {:<27} < {shown} >{mark}", item.label)
             } else if let Some(j) = bind_at(row) {
                 // the keys apply and are saved at once; one that is not the default is starred, and one
@@ -497,17 +547,70 @@ impl Menu {
         let item = &ITEMS[i];
         let n = item.values.len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
-        let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+        let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+        let selected = |var| ITEMS.iter().position(|item| item.var == var).map(|j| self.values[j].as_str());
+        if (item.var == "VICTORY_MENU_SR" || item.var.starts_with("VICTORY_XESS_") || (item.var == "VICTORY_MENU_FRAMEGEN"
+            && (self.values[i].starts_with("xess") || item.values[next as usize].0.starts_with("xess"))))
+            && std::env::var_os("VICTORY_MENU_FILE").is_none()
+        {
+            self.note = "CHANGE XESS SETTINGS IN THE LAUNCHER".to_owned();
+            return;
+        }
+        let xess_sr = selected("VICTORY_MENU_SR") == Some("xess");
+        let selected_fg = selected("VICTORY_MENU_FRAMEGEN").unwrap_or("0");
+        let reason = |value: &str| if item.var == "VICTORY_MENU_FRAMEGEN" && value.starts_with("xess") {
+            if !xess_sr && !crate::dlss::built_in() {
+                Some("XESS FG NEEDS XESS SR OR NGX DLSS")
+            } else if selected("VICTORY_MENU_DLSS") == Some("off") {
+                Some("XESS FG NEEDS SUPER RESOLUTION")
+            } else {
+                None
+            }
+        } else if item.var == "VICTORY_MENU_FRAMEGEN" && xess_sr && value != "0" {
+            Some("NVIDIA FG NEEDS DLSS SUPER RESOLUTION")
+        } else if item.var == "VICTORY_MENU_SR" && value == "xess" && selected_fg != "0" && !selected_fg.starts_with("xess") {
+            Some("TURN NVIDIA FRAME GENERATION OFF FIRST")
+        } else if item.var == "VICTORY_MENU_SR" && value == "dlss" && selected_fg.starts_with("xess") && !crate::dlss::built_in() {
+            Some("TURN XESS FRAME GENERATION OFF FIRST")
+        } else if item.var == "VICTORY_MENU_DLSS" && value == "off" && selected_fg.starts_with("xess") {
+            Some("TURN FRAME GENERATION OFF BEFORE SUPER RESOLUTION")
+        } else if item.var.starts_with("VICTORY_XESS_") && !selected_fg.starts_with("xess") {
+            Some("NEEDS XESS FRAME GENERATION")
+        } else {
+            None
+        };
+        let disabled = reason(item.values[next as usize].0);
+        if disabled.is_some() {
+            // Cycle only through compatible providers, including when every
+            // choice except off is invalid. Other settings stay put.
+            if item.var == "VICTORY_MENU_FRAMEGEN" {
+                for _ in 0..n {
+                    if reason(item.values[next as usize].0).is_none() { break; }
+                    next = (next + step).rem_euclid(n);
+                }
+            }
+            if reason(item.values[next as usize].0).is_some() {
+                self.note = disabled.unwrap_or_default().to_owned();
+                return;
+            }
+        }
+        if item.var == "VICTORY_MENU_FRAMEGEN" && item.values[next as usize].0.starts_with("xess") && std::env::var_os("VICTORY_MENU_FILE").is_none() {
+            self.note = "CHANGE XESS SETTINGS IN THE LAUNCHER".to_owned();
+            return;
+        }
         self.values[i] = item.values[next as usize].0.to_owned();
         if is_control(item.var) {
             // kept for the next start now; shown at once unless it is read at start only
             keybinds::set_setting(item.var, Some(&self.values[i]));
-            self.note = if keybinds::save() { if live(item) { "SAVED".to_owned() } else { "SAVED. APPLIES AT THE NEXT START".to_owned() } } else { "COULD NOT SAVE THE CONTROLS FILE".to_owned() };
+            self.note = if keybinds::save() { if live(item, &self.values[i]) { "SAVED".to_owned() } else { "SAVED. APPLIES AT THE NEXT START".to_owned() } } else { "COULD NOT SAVE THE CONTROLS FILE".to_owned() };
         } else {
-            if live(item) {
+            if live(item, &self.values[i]) {
                 self.apply_live(i);
             }
             self.note.clear();
+        }
+        if let Some(reason) = disabled {
+            self.note = reason.to_owned();
         }
     }
 
@@ -579,8 +682,12 @@ impl Menu {
             .filter(|(k, _)| k.starts_with("VICTORY_"))
             .collect();
         // the settings, by the same places as `values` (the controls are in the controls file)
+        let xess_restart = ITEMS.iter().enumerate().any(|(i, item)| (item.var == "VICTORY_MENU_FRAMEGEN" || item.var == "VICTORY_MENU_SR") && (self.started[i].starts_with("xess") || self.values[i].starts_with("xess")));
         for (i, var) in ITEMS.iter().map(|i| i.var).enumerate() {
-            if self.values[i] == self.started[i] || is_control(var) {
+            // A provider change restarts with `play <exe>`; preserve the console,
+            // resolution, SR mode and FPS passed to the original CLI too.
+            let keep_choice = xess_restart && (var.starts_with("VICTORY_MENU_") || var.starts_with("VICTORY_XESS_"));
+            if (self.values[i] == self.started[i] && !keep_choice) || is_control(var) {
                 continue;
             }
             kept.retain(|(k, _)| k != var);
@@ -874,6 +981,16 @@ mod tests {
         }
         let longest = text.split('\n').map(|l| l.chars().count()).max().unwrap_or(0);
         assert!(longest <= COLUMNS as usize, "{text}");
+    }
+
+    #[test]
+    fn generated_frames_require_complete_sdk_counts() {
+        assert_eq!(generated_delta((100, 95, 170), (160, 155, 260)), Some(30));
+        assert_eq!(generated_delta((100, 95, 170), (160, 154, 260)), None);
+        assert_eq!(generated_delta((100, 95, 170), (160, 155, 230)), Some(0));
+        assert_eq!(generated_delta((100, 95, 170), (100, 95, 170)), None);
+        assert_eq!(generated_delta((100, 95, 170), (160, 155, 229)), None);
+        assert_eq!(generated_delta((100, 95, 170), (2, 2, 3)), None);
     }
 
     #[test]

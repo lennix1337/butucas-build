@@ -48,6 +48,33 @@ pub enum Encoding {
     Scratch,
 }
 
+/// Inline instruction encoding, including six-dword synthetic instructions.
+/// Native encodings currently require at most five dwords.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Words {
+    data: [u32; 6],
+    len: u8,
+}
+
+impl Words {
+    const MAX: usize = 6;
+
+    fn new(words: &[u32]) -> Self {
+        assert!(words.len() <= Self::MAX, "instruction encoding too long");
+        let mut data = [0; Self::MAX];
+        data[..words.len()].copy_from_slice(words);
+        Self { data, len: words.len() as u8 }
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        &self.data[..usize::from(self.len)]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
     /// Byte offset in the program.
@@ -55,7 +82,7 @@ pub struct Instruction {
     pub encoding: Encoding,
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
-    pub words: Vec<u32>,
+    pub words: Words,
     /// [`name`] of `encoding` and `opcode`, resolved once at decode time.
     /// The translator asks about every instruction eight times; its name is
     /// looked up once in a constant opcode table.
@@ -64,8 +91,8 @@ pub struct Instruction {
 
 impl Instruction {
     /// An instruction of these words, its name resolved.
-    pub fn new(offset: usize, encoding: Encoding, opcode: u16, words: Vec<u32>) -> Self {
-        Self { offset, encoding, opcode, words, name: name(encoding, opcode) }
+    pub fn new(offset: usize, encoding: Encoding, opcode: u16, words: &[u32]) -> Self {
+        Self { offset, encoding, opcode, words: Words::new(words), name: name(encoding, opcode) }
     }
 
     /// AMD's name for the opcode, if it is in our table.
@@ -304,13 +331,14 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         }
     };
     let opcode = opcode as u16;
-    Ok(Instruction {
-        offset,
-        encoding,
-        opcode,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
-        name: name(encoding, opcode),
-    })
+    if len > Words::MAX {
+        return Err(isa(offset, "instruction encoding too long"));
+    }
+    let mut words = [0; Words::MAX];
+    for (i, slot) in words[..len].iter_mut().enumerate() {
+        *slot = word(i)?;
+    }
+    Ok(Instruction::new(offset, encoding, opcode, &words[..len]))
 }
 
 /// The opcode tables are fixed and sparse; a constant lookup avoids searching
@@ -588,6 +616,26 @@ mod tests {
                 (24, "s_setpc_b64"),
             ]
         );
+    }
+
+    #[test]
+    fn inline_words_preserve_native_and_synthetic_encodings() {
+        let raw = [0xF000_0006, 0, 0x1234_5678, 0x89AB_CDEF, 0xFFFF_FFFF, S_ENDPGM];
+        let insts = decode(&bytes(&raw)).unwrap();
+        assert_eq!(&*insts[0].words, &raw[..5]);
+        assert_eq!(insts[1].offset, 20);
+        assert_eq!(&*insts[1].words, &[S_ENDPGM]);
+        assert!(decode(&bytes(&raw[..4])).is_err());
+        let literal = decode(&bytes(&[0xBE80_03FF, 0x1234_5678, S_ENDPGM])).unwrap();
+        assert_eq!(&*literal[0].words, &[0xBE80_03FF, 0x1234_5678]);
+        let synthetic = Instruction::new(0, Encoding::Vop1, 0, &raw);
+        assert_eq!(&*synthetic.clone().words, &raw);
+    }
+
+    #[test]
+    #[should_panic(expected = "instruction encoding too long")]
+    fn inline_words_never_silently_truncate() {
+        Instruction::new(0, Encoding::Vop1, 0, &[0; 7]);
     }
 
     #[test]

@@ -39,6 +39,10 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
+#[cfg(feature = "ab")]
+mod replay;
+pub(crate) mod census;
+
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 
@@ -70,6 +74,10 @@ pub(super) struct Front {
     submitted: bool,
     /// Currently bound pipeline is a BVH builder stage.
     builder: bool,
+    // Diagnostic-only copies of tagged owner identities, not new leases.
+    packed_owner: crate::pipeline::PackedRecordOwner,
+    packed_first: crate::pipeline::PackedRecordOwner,
+    packed_recording_id: u64,
     /// First three compute root constants (persist across `SetPipelineState`).
     root_c: [u32; 3],
     /// Small title-buffer UAV addresses (`<= 256 KiB`) per compute root slot
@@ -92,6 +100,12 @@ impl Front {
     /// Lets go of the recording there is: one never submitted is not run any
     /// further.
     fn leave(&mut self) {
+        if self.packed_recording_id != 0 {
+            self.packed_first.event(self.packed_recording_id, "leave", 0, u64::from(self.submitted), 0);
+            self.packed_owner = Default::default();
+            self.packed_first = Default::default();
+            self.packed_recording_id = 0;
+        }
         if let Some(recording) = self.recording.take()
             && !self.submitted
         {
@@ -102,7 +116,7 @@ impl Front {
                 let mut inner = held(&recording.inner);
                 inner.submitted = true;
                 if !std::mem::replace(&mut inner.scheduled, true) {
-                    held(&READY).push_back(recording.clone());
+                    held(&READY).push_back(recording.clone(), priority_observed());
                     WORK.notify_one();
                 }
             }
@@ -120,13 +134,50 @@ impl Front {
         self.root_c = [0; 3];
         self.uav_small = [0; 8];
         self.size_queries.clear();
+        self.packed_bind(pipeline);
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    fn packed_bind(&mut self, pipeline: This) {
+        // Same acceptance predicate as put; a closed/absent recording does
+        // not acquire a diagnostic owner even if the title calls set_pipeline.
+        if self.closed || self.recording.is_none() { return; }
+        self.packed_bind_owner(crate::pipeline::packed_record_owner(pipeline));
+    }
+
+    fn packed_bind_owner(&mut self, owner: crate::pipeline::PackedRecordOwner) {
+        if self.closed || self.recording.is_none() { return; }
+        self.packed_owner = owner;
+        if self.packed_owner.request == 0 { return; }
+        if self.packed_recording_id == 0 {
+            self.packed_recording_id = self.packed_owner.recording_id();
+            if self.packed_recording_id == 0 {
+                self.packed_owner = Default::default();
+                return;
+            }
+            self.packed_first = self.packed_owner;
+        }
+        self.packed_owner.event(self.packed_recording_id, "bind", 0, 0, 0);
     }
 
     #[inline]
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if self.packed_owner.request != 0 {
+            let draw = match op {
+                n if n == Plain::DRAW as u64 => Some((0, args.first().copied(), args.get(1).copied())),
+                n if n == Plain::DRAW_INDEXED as u64 => Some((1, args.first().copied(), args.get(1).copied())),
+                // Signature/argument data are deliberately not read here.
+                // kind 2 is unclassified indirect; count is the title max.
+                n if n == Plain::EXECUTE_INDIRECT as u64 => Some((2, args.get(1).copied(), None)),
+                _ => None,
+            };
+            if let Some((kind, count, instances)) = draw {
+                self.packed_owner.event(self.packed_recording_id, "draw", kind,
+                    count.unwrap_or(0), instances.unwrap_or(0));
+            }
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -172,7 +223,7 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            held(&READY).push_back(recording.clone(), priority_observed());
             // With `VICTORY_THIN_WAKE_IDLE=1` (off by default, read once, live
             // with `VICTORY_AB`): the wake is a call into Windows, made by the
             // title's thread for each recording handed over (some 300 a frame)
@@ -208,8 +259,156 @@ fn run_once(front: &Front) {
 
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
-/// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings with words to translate. The optional scheduler changes only
+/// translator admission, never the order of entries on the submission lane.
+static READY: Mutex<Ready> = Mutex::new(Ready { entries: VecDeque::new(), urgent_pops: 0 });
+static SUBMIT_AGE: AtomicU64 = AtomicU64::new(1);
+static PRIORITY_PICKS: AtomicU64 = AtomicU64::new(0);
+static PRIORITY_YIELDS: AtomicU64 = AtomicU64::new(0);
+static PRIORITY_FAIR: AtomicU64 = AtomicU64::new(0);
+static PRIORITY_INVERSIONS: AtomicU64 = AtomicU64::new(0);
+static PRIORITY_CONTINUATIONS: AtomicU64 = AtomicU64::new(0);
+static PRIORITY_WAIT: AtomicU64 = AtomicU64::new(0);
+static PRIORITY_WAIT_MAX: AtomicU64 = AtomicU64::new(0);
+static PRIORITY_WAIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static PRIORITY_WAIT_OVER_MS: AtomicU64 = AtomicU64::new(0);
+static CLOSE_PARKED: AtomicU64 = AtomicU64::new(0);
+static CLOSE_WAKED: AtomicU64 = AtomicU64::new(0);
+static CLOSE_PARK_US: AtomicU64 = AtomicU64::new(0);
+static CLOSE_PARK_MAX: AtomicU64 = AtomicU64::new(0);
+static CLOSE_PARK_RACED: AtomicU64 = AtomicU64::new(0);
+const URGENT_BURST: usize = 8;
+
+fn prioritize_submitted() -> bool {
+    // Without verification there is no submitted transition in Inner.
+    // Read once, not an AB switch: pending jobs must keep the same age and
+    // enqueue-timestamp contract until they leave the pool.
+    static ON: OnceLock<bool> = OnceLock::new();
+    verify() && *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_SUBMITTED_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// Observe the unchanged scheduler, for an independent baseline. This also
+/// enables receipt/timestamp collection but never changes its pick or yield.
+fn priority_observed() -> bool {
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    prioritize_submitted() || (verify() && *PROBE.get_or_init(|| std::env::var_os("VICTORY_THIN_SUBMITTED_PROBE").is_some_and(|v| v == "1")))
+}
+
+/// Nanoseconds in a private monotonic clock; zero means not timestamped.
+fn priority_now() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+}
+
+struct Ready {
+    entries: VecDeque<Arc<Recording>>,
+    urgent_pops: usize,
+}
+
+impl Ready {
+    fn push_back(&mut self, recording: Arc<Recording>, observed: bool) {
+        if observed {
+            recording.ready_at.store(priority_now(), Relaxed);
+        }
+        self.entries.push_back(recording);
+    }
+
+    fn push_front(&mut self, recording: Arc<Recording>, observed: bool) {
+        if observed {
+            recording.ready_at.store(priority_now(), Relaxed);
+        }
+        self.entries.push_front(recording);
+    }
+
+    fn pop_next(&mut self, priority: bool, observed: bool) -> Option<Arc<Recording>> {
+        if !priority && !observed {
+            return self.entries.pop_front();
+        }
+        // The age is first submit admission, not queue execution order.
+        // A recording already waiting here may become submitted in place.
+        // Read each age once: zero can become nonzero concurrently, but
+        // neither choice can admit a recording twice or undo verification.
+        let mut oldest = None;
+        let mut speculative = None;
+        for (i, recording) in self.entries.iter().enumerate() {
+            let age = recording.submit_age.load(Acquire);
+            if age == 0 {
+                speculative.get_or_insert(i);
+            } else if oldest.is_none_or(|(_, before)| age < before) {
+                oldest = Some((i, age));
+            }
+        }
+        if !priority {
+            // Baseline: the front is still taken even when an older
+            // submitted recording is waiting behind it. Count that exact
+            // scheduling decision, not an estimate of its wall effect.
+            if oldest.is_some_and(|(i, _)| i != 0) {
+                PRIORITY_INVERSIONS.fetch_add(1, Relaxed);
+            }
+            let recording = self.entries.pop_front()?;
+            if recording.submit_age.load(Acquire) != 0 {
+                Self::note_urgent_wait(&recording);
+            }
+            return Some(recording);
+        }
+        if let Some(i) = speculative
+            && (oldest.is_none() || self.urgent_pops >= URGENT_BURST)
+        {
+            if oldest.is_some() {
+                PRIORITY_FAIR.fetch_add(1, Relaxed);
+                PRIORITY_INVERSIONS.fetch_add(1, Relaxed);
+            }
+            self.urgent_pops = 0;
+            return self.entries.remove(i);
+        }
+        let (i, _) = oldest?;
+        self.urgent_pops = self.urgent_pops.saturating_add(1);
+        if i != 0 {
+            PRIORITY_PICKS.fetch_add(1, Relaxed);
+        }
+        let recording = self.entries.remove(i)?;
+        Self::note_urgent_wait(&recording);
+        Some(recording)
+    }
+
+    fn note_urgent_wait(recording: &Recording) {
+        // A speculative job may have been sitting in READY before submit.
+        // Charge only the time for which it was both submitted and ready,
+        // not time spent translating, blocked on other work, or unsubmitted.
+        let since = recording.ready_at.load(Relaxed).max(recording.submitted_at.load(Relaxed));
+        if since != 0 {
+            let waited = priority_now().saturating_sub(since);
+            PRIORITY_WAIT.fetch_add(waited, Relaxed);
+            PRIORITY_WAIT_MAX.fetch_max(waited, Relaxed);
+            PRIORITY_WAIT_COUNT.fetch_add(1, Relaxed);
+            if waited >= 1_000_000 {
+                PRIORITY_WAIT_OVER_MS.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    fn older_waiting(&self, recording: &Recording) -> bool {
+        let own = recording.submit_age.load(Acquire);
+        self.entries.iter().any(|r| {
+            let age = r.submit_age.load(Acquire);
+            age != 0 && (own == 0 || age < own)
+        })
+    }
+
+    /// Transfer the scheduled recording back to the pool at a chunk boundary
+    /// only when a submitted recording with an earlier admission is waiting.
+    /// Caller still holds Inner and has published all observations and words;
+    /// `scheduled` stays true throughout. READY never takes an Inner lock.
+    fn yield_to_older(&mut self, recording: &Arc<Recording>) -> bool {
+        if !self.older_waiting(recording) {
+            return false;
+        }
+        debug_assert!(!self.entries.iter().any(|r| Arc::ptr_eq(r, recording)));
+        self.push_back(recording.clone(), true);
+        PRIORITY_YIELDS.fetch_add(1, Relaxed);
+        true
+    }
+}
 static WORK: Condvar = Condvar::new();
 /// Translating threads waiting on [`WORK`] (counted under [`READY`]'s lock).
 static IDLE: AtomicUsize = AtomicUsize::new(0);
@@ -270,10 +469,20 @@ pub(crate) struct Recording {
     /// Its list of ours is a direct list whatever its type.
     direct: bool,
     inner: Mutex<Inner>,
+    /// The list of ours once allocated (0: none yet); mirrors `inner.back` so
+    /// `Recording::back` on the submitting thread never contends on `self.inner`.
+    back: AtomicUsize,
     /// Translated to its end.
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// First actual title submit admission; zero before submission. Not a
+    /// fence, verification receipt, or permission to run the recording.
+    submit_age: AtomicU64,
+    // Only allocated by an actual certified native SR HLE recording.
+    warp_claim: std::sync::OnceLock<Arc<crate::fg_cam::WarpRecordingClaim>>,
+    submitted_at: AtomicU64,
+    ready_at: AtomicU64,
     /// Its stream holds words that can be run once only.
     once: AtomicBool,
     /// The title thread that closed the list (`VICTORY_NATIVE_RING` census).
@@ -285,12 +494,18 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
-    /// It is among [`READY`] or being translated.
+    /// It is among [`READY`], being translated, or has an armed close
+    /// continuation. All three own the same scheduled token.
     scheduled: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// The terminal CLOSE has been reached but not executed. Its entire
+    /// original chunk is already in kept, never split or replayed here.
+    pending_close: bool,
+    /// Only the exact Coming publication owns the next READY admission.
+    parked_close: bool,
     /// Submissions this recording is part of that were counted when sent
     /// (`VICTORY_WAKE_LAST_LIST`): the translated recording takes one off each.
     groups: Vec<Arc<AtomicUsize>>,
@@ -299,6 +514,8 @@ struct Inner {
     verified: bool,
     /// The descriptor records read by what was translated before the submission.
     looked: Vec<(u64, [u32; 3])>,
+    /// `VICTORY_THIN_RING_LOOKS`: the slabs of the table ring a record was read in, and the lap each had then.
+    ring: RingLooks,
     /// `VICTORY_TABLES_INPLACE`: a write of the list touched a constant buffer a draw reads in
     /// place, so it is translated anew with every table made afresh.
     no_inplace: bool,
@@ -310,9 +527,14 @@ impl Recording {
             kind,
             direct,
             inner: Mutex::default(),
+            back: AtomicUsize::new(0),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            submit_age: AtomicU64::new(0),
+            warp_claim: std::sync::OnceLock::new(),
+            submitted_at: AtomicU64::new(0),
+            ready_at: AtomicU64::new(0),
             once: AtomicBool::new(false),
             closer: std::sync::atomic::AtomicU32::new(0),
         }
@@ -320,6 +542,16 @@ impl Recording {
 
     pub(crate) fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// Called while the recording's Inner is held, at its first real submit.
+    fn mark_submit_age(&self) {
+        if self.submit_age.load(Relaxed) == 0 {
+            let age = SUBMIT_AGE.fetch_add(1, Relaxed);
+            assert_ne!(age, 0, "thin submit admission counter wrapped");
+            self.submitted_at.store(priority_now(), Relaxed);
+            self.submit_age.store(age, Release);
+        }
     }
 
     /// Waits until it is translated.
@@ -332,31 +564,83 @@ impl Recording {
 
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
-        held(&self.inner).back as This
+        self.back.load(Acquire) as This
+    }
+
+    /// Called with Inner held, after retaining the whole chunk and all of
+    /// its descriptor observations. The callback is never called inline.
+    /// If publication beat registration, the same owner resumes CLOSE.
+    fn arm_close(
+        self: &Arc<Self>, inner: &mut Inner, coming: &crate::host::aside::Coming,
+        enqueue: impl FnOnce(Arc<Recording>) + Send + 'static,
+    ) -> bool {
+        assert!(inner.scheduled && !inner.closed && !inner.pending_close && !inner.parked_close);
+        inner.pending_close = true;
+        inner.parked_close = true;
+        let recording = self.clone();
+        let began = std::time::Instant::now();
+        if coming.park_running(move || {
+            // Publication is complete; do not consume the RefreshBatch.
+            // The callback keeps the back list/allocator/steps alive even
+            // if Front::leave has abandoned the title's reference.
+            {
+                let mut inner = held(&recording.inner);
+                assert!(inner.scheduled && inner.pending_close && inner.parked_close && !inner.closed);
+                inner.parked_close = false;
+            }
+            let us = began.elapsed().as_micros() as u64;
+            CLOSE_WAKED.fetch_add(1, Relaxed);
+            CLOSE_PARK_US.fetch_add(us, Relaxed);
+            CLOSE_PARK_MAX.fetch_max(us, Relaxed);
+            enqueue(recording);
+        }) {
+            CLOSE_PARKED.fetch_add(1, Relaxed);
+            true
+        } else {
+            inner.parked_close = false;
+            CLOSE_PARK_RACED.fetch_add(1, Relaxed);
+            false
+        }
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
+        self.run_with_verify(verify());
+    }
+
+    fn run_with_verify(self: &Arc<Self>, verifying: bool) {
         loop {
-            let (chunk, back, veto) = {
+            // A scheduled recording has one translator. The front and the
+            // submitter can enqueue/mark submitted under inner, but neither
+            // reads the speculative observations. Keep their allocation with
+            // the translator while the chunk runs, not a second TLS vector.
+            let mut retired_looks = None;
+            let (chunk, back, veto, looks, owned_looks, resuming_close) = {
                 let mut guard = held(&self.inner);
                 let inner = &mut *guard;
-                if verify() {
+                assert!(!inner.parked_close, "parked recording has no translator");
+                // Resume the original terminal CLOSE before verification.
+                // Submit may have arrived while parked. The old translator
+                // would finish this chunk (including CLOSE) before seeing
+                // submitted, and only then decide whether to replay it.
+                let resuming_close = std::mem::take(&mut inner.pending_close);
+                if !resuming_close && verifying {
                     if inner.submitted && !inner.verified {
                         inner.verified = true;
                         // (A write after a draw to a constant buffer the draw reads in place: the card
                         // reads the last bytes, the draw wanted those of its place among the steps.)
                         let hazard = inner.back != 0 && super::held_host(inner.back as This).is_some_and(|host| host.inplace_hazard());
-                        if self.abandoned.load(Acquire) || (!hazard && inner.looked.iter().all(|&(at, words)| record_now(at) == words)) {
-                            inner.looked.clear();
-                        } else {
+                        let ring_moved = !inner.ring.unchanged();
+                        if ring_moved && !self.abandoned.load(Acquire) {
+                            RING_LOOKS[2].fetch_add(1, Relaxed);
+                        }
+                        if !self.abandoned.load(Acquire) && (hazard || ring_moved || !records_match(&inner.looked, record_now)) {
                             #[cfg(feature = "diagnostics")]
                             for &(at, words) in &inner.looked {
                                 if record_now(at) != words {
                                     crate::announce::record_changed(at as usize);
                                 }
                             }
-                            inner.looked.clear();
                             VERIFIED[1].fetch_add(1, Relaxed);
                             if hazard {
                                 inner.no_inplace = true;
@@ -371,14 +655,33 @@ impl Recording {
                                 inner.chunks.push_front(words);
                             }
                         }
+                        inner.ring = RingLooks::default();
+                        if looked_move() {
+                            // No new speculative reads after verified. Give
+                            // the allocation back outside the recording lock.
+                            LOOKED_MOVE[1].fetch_add((inner.looked.capacity() * std::mem::size_of::<(u64, [u32; 3])>()) as u64, Relaxed);
+                            retired_looks = Some(std::mem::take(&mut inner.looked));
+                        } else {
+                            inner.looked.clear();
+                        }
                         VERIFIED[0].fetch_add(1, Relaxed);
                     }
                     if inner.closed && inner.chunks.is_empty() {
-                        inner.scheduled = false;
                         if !inner.submitted || self.done() {
+                            inner.scheduled = false;
                             return;
                         }
                         let (kept, groups) = (std::mem::take(&mut inner.kept), std::mem::take(&mut inner.groups));
+                        // `VICTORY_TRANSLATE_REPLAY` (`replay.rs`): the passes run before the
+                        // recording is said to be done, still its one translator, its lock let go.
+                        #[cfg(feature = "ab")]
+                        if replay::wanted() && !self.abandoned.load(Acquire) {
+                            let veto = inner.no_inplace;
+                            drop(guard);
+                            replay::run(self.kind, self.direct, &kept, veto);
+                            guard = held(&self.inner);
+                        }
+                        guard.scheduled = false;
                         self.done.store(true, Release);
                         drop(guard);
                         self.finish(kept, &groups);
@@ -389,27 +692,70 @@ impl Recording {
                         return;
                     }
                 }
-                let Some(chunk) = inner.chunks.pop_front() else {
-                    inner.scheduled = false;
-                    return;
+                let chunk = if resuming_close {
+                    None
+                } else {
+                    let Some(chunk) = inner.chunks.pop_front() else {
+                        inner.scheduled = false;
+                        return;
+                    };
+                    if inner.back == 0 {
+                        let back = back_list(self.kind, self.direct) as usize;
+                        inner.back = back;
+                        self.back.store(back, Release);
+                    }
+                    Some(chunk)
                 };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind, self.direct) as usize;
-                }
-                (chunk, inner.back as This, inner.no_inplace)
+                let looks = verifying && !inner.verified;
+                let owned = (looks && looked_move()).then(|| std::mem::take(&mut inner.looked));
+                (chunk, inner.back as This, inner.no_inplace, looks, owned, resuming_close)
             };
+            drop(retired_looks);
             let began = std::time::Instant::now();
-            let looks = verify() && !held(&self.inner).verified;
+            let owned = owned_looks.is_some();
+            let prior = owned_looks.as_ref().map_or(0, Vec::len);
             if looks {
-                LOOKED.with_borrow_mut(Looked::begin);
+                LOOKED.with_borrow_mut(|l| {
+                    if let Some(records) = owned_looks {
+                        l.begin_owned(records);
+                    } else {
+                        l.begin();
+                    }
+                });
             }
+            let census = census::begin();
             let spent = crate::timeline::span("translating a list's calls");
             victory_core::ring::translating(self.closer.load(Relaxed));
             crate::draw::set_inplace_veto(veto);
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let park = |list| {
+                // The ring diagnostic and copyback capture have their own
+                // close boundaries. Keep these special paths synchronous.
+                if crate::host::aside::park_close_on() && !self.abandoned.load(Acquire)
+                    && !victory_core::ring::active() && !crate::copyback::armed()
+                {
+                    super::held_host(list).and_then(|host| host.close_coming())
+                } else {
+                    None
+                }
+            };
+            let (calls, closed, coming) = if resuming_close {
+                // Exactly the original CLOSE, with its original host steps,
+                // summary, ring bookkeeping and D3D12 allocator lifetime.
+                // Another heap pass may still be running: park again without
+                // consuming CLOSE or moving the wait to the submission lane.
+                if let Some(coming) = park(back) {
+                    (0, false, Some(coming))
+                } else {
+                    super::close(back);
+                    (1, true, None)
+                }
+            } else {
+                translate(back, chunk.as_deref().expect("a translating chunk"), || self.abandoned.load(Acquire), park)
+            };
             crate::draw::set_inplace_veto(false);
             victory_core::ring::translating(0);
             spent.end();
+            drop(census);
             let us = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(us, Relaxed);
@@ -417,11 +763,51 @@ impl Recording {
                 note_slow(us, calls, self.kind, back);
             }
             let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
-            if looks {
-                LOOKED.with_borrow_mut(|l| l.end(&mut inner.looked));
+            if let Some(chunk) = chunk {
+                inner.kept.push(chunk);
             }
-            if closed && verify() {
+            if looks {
+                LOOKED.with_borrow_mut(|l| {
+                    if owned {
+                        l.end_owned(&mut inner.looked);
+                        LOOKED_MOVE[0].fetch_add(((inner.looked.len() - prior) * std::mem::size_of::<(u64, [u32; 3])>()) as u64, Relaxed);
+                    } else {
+                        l.end(&mut inner.looked);
+                    }
+                    l.finish_ring(&mut inner.ring);
+                });
+            }
+            if let Some(coming) = coming {
+                // This is the only exit for an interrupted terminal CLOSE.
+                // No other chunk can run before the exact result arrives.
+                if self.arm_close(&mut inner, &coming, |recording| {
+                    held(&READY).push_back(recording, priority_observed());
+                    WORK.notify_one();
+                }) {
+                    return;
+                }
+                // Already published: keep custody and execute CLOSE next.
+                continue;
+            }
+            // Do not interrupt a chunk, the observation transfer above, or
+            // completion/verification of a closed recording. The next
+            // translator resumes the same back list, kept stream and veto.
+            if !closed && !inner.chunks.is_empty() && priority_observed() {
+                let mut ready = held(&READY);
+                if prioritize_submitted() {
+                    if ready.yield_to_older(self) {
+                        drop(ready);
+                        drop(inner);
+                        WORK.notify_one();
+                        return;
+                    }
+                } else if ready.older_waiting(self) {
+                    // Baseline only: this active owner will continue with
+                    // another chunk despite an earlier submitted waiter.
+                    PRIORITY_CONTINUATIONS.fetch_add(1, Relaxed);
+                }
+            }
+            if closed && verifying {
                 inner.closed = true;
                 continue;
             }
@@ -429,6 +815,13 @@ impl Recording {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
                 let groups = std::mem::take(&mut inner.groups);
+                #[cfg(feature = "ab")]
+                if replay::wanted() && !self.abandoned.load(Acquire) {
+                    let veto = inner.no_inplace;
+                    drop(inner);
+                    replay::run(self.kind, self.direct, &kept, veto);
+                    inner = held(&self.inner);
+                }
                 self.done.store(true, Release);
                 crate::host::front_ahead::wake();
                 self.moved.notify_all();
@@ -490,8 +883,65 @@ fn verify() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_VERIFY"))
 }
 
+/// VICTORY_THIN_LOOKED_MOVE=1 (off by default, read once): transfer the
+/// recording's exact descriptor observations to the exclusive translator
+/// for each chunk and back. This eliminates the TLS-to-recording append,
+/// keeps the same per-chunk deduplication/stamps and submission verification,
+/// and releases the observation allocation after verification. It does not
+/// extend descriptor immutability, skip reads, or change submission order.
+fn looked_move() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_LOOKED_MOVE"))
+}
+
 /// Recordings looked at again, and translated anew.
 static VERIFIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+// Bytes no longer appended from a second allocation; capacity released at
+// verification. The latter is turnover, not a resident-memory reduction.
+static LOOKED_MOVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `VICTORY_THIN_RING_LOOKS=1` (off by default; live with `VICTORY_AB`; needs `VICTORY_THIN_VERIFY` and
+/// `VICTORY_NATIVE_R2=2`): a record read inside a table the ring (`victory_core::r2gap`) handed out is not stored and read
+/// again at the submission. A table is written once, whole, by the title's filler before any word names it, and the
+/// ring gives its bytes out again only after the lists that could read them have run, so a record read there cannot be
+/// another at the submission unless its slab was entered again meanwhile: that is the one thing looked at (a lap
+/// count a slab, taken before a chunk's first read and compared at the submission; a slab entered again has the
+/// recording translated anew as a changed record would). The records of the title's persistent heaps and of tables
+/// that fell to the title's allocator lie outside the ring and keep the second look. Read once a chunk.
+/// Stats line: `RING_LOOKS`.
+fn ring_looks() -> bool {
+    crate::toggled_off!("VICTORY_THIN_RING_LOOKS")
+}
+
+/// Observations not stored because they lay in a ring table, observations kept (every other one, before deduplication),
+/// and recordings translated anew because a slab they read was entered again.
+static RING_LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The slabs of the table ring a recording read records in, and the lap (`r2gap::lap`) each had before the first read of
+/// the chunk that saw it. Of a recording the first lap of a slab counts: a slab that is another lap later was entered
+/// again while a list that read it was not yet submitted.
+#[derive(Clone, Copy, Default)]
+struct RingLooks {
+    mask: u16,
+    laps: [u32; victory_core::r2gap::RING_SLABS],
+}
+
+impl RingLooks {
+    /// Takes `other`'s slabs that this has not seen.
+    fn merge(&mut self, other: &RingLooks) {
+        for s in 0..victory_core::r2gap::RING_SLABS {
+            if other.mask >> s & 1 != 0 && self.mask >> s & 1 == 0 {
+                self.mask |= 1 << s;
+                self.laps[s] = other.laps[s];
+            }
+        }
+    }
+
+    /// Whether no slab read from was entered again since.
+    fn unchanged(&self) -> bool {
+        self.mask == 0 || (0..victory_core::r2gap::RING_SLABS).all(|s| self.mask >> s & 1 == 0 || victory_core::r2gap::lap(s) == self.laps[s])
+    }
+}
 
 fn record_now(at: u64) -> [u32; 3] {
     // SAFETY: a descriptor slot of the title's, read as the translation read
@@ -499,32 +949,126 @@ fn record_now(at: u64) -> [u32; 3] {
     unsafe { (crate::native_r2::seen(at) as *const [u32; 3]).read_unaligned() }
 }
 
-/// The descriptor records the thread read since [`Looked::begin`], each once.
+/// Whether all speculative observations match the submitted records.
+fn records_match(looked: &[(u64, [u32; 3])], mut now: impl FnMut(u64) -> [u32; 3]) -> bool {
+    looked.iter().all(|&(at, words)| now(at) == words)
+}
+
+/// The descriptor records the thread read since [`Looked::begin`]. Only
+/// identical observations may be deduplicated: a slot can change and change
+/// back before submission, and both observations must be verified.
 struct Looked {
     on: bool,
     stamp: u32,
-    known: Vec<(u64, u32)>,
+    /// With [`ring_looks`] and the ring in use: its first byte and a slab's bytes, the laps taken at [`Looked::begin`],
+    /// the slabs read from since, and the counts of [`RING_LOOKS`] not yet added.
+    ring: Option<(usize, usize)>,
+    seen: RingLooks,
+    laps: [u32; victory_core::r2gap::RING_SLABS],
+    counted: [u32; 2],
+    /// Handle, chunk stamp and exact index into `read`, fitting in the same
+    /// 16 bytes as the former handle/stamp entry.
+    known: Vec<(u64, u32, u32)>,
     read: Vec<(u64, [u32; 3])>,
 }
 
 impl Looked {
+    const EMPTY: Looked = Looked {
+        on: false, stamp: 0, ring: None, seen: RingLooks { mask: 0, laps: [0; victory_core::r2gap::RING_SLABS] },
+        laps: [0; victory_core::r2gap::RING_SLABS], counted: [0; 2], known: Vec::new(), read: Vec::new(),
+    };
+
+    fn begin_owned(&mut self, records: Vec<(u64, [u32; 3])>) {
+        debug_assert!(!self.on && self.read.is_empty());
+        self.read = records;
+        self.begin();
+    }
+
     fn begin(&mut self) {
         self.on = true;
+        self.ring = if ring_looks() { victory_core::r2gap::ring() } else { None };
+        if self.ring.is_some() {
+            // Before the chunk's first read, so a slab entered again after a read shows as another lap.
+            for (s, lap) in self.laps.iter_mut().enumerate() {
+                *lap = victory_core::r2gap::lap(s);
+            }
+        }
         self.stamp = self.stamp.wrapping_add(1);
         if self.known.is_empty() {
-            self.known = vec![(0, 0); 4096];
+            self.known = vec![(0, 0, 0); 4096];
         }
+        // Zero is reserved for stale entries, even after the stamp wraps.
+        if self.stamp == 0 {
+            self.known.fill((0, 0, 0));
+            self.stamp = 1;
+        }
+    }
+
+    fn look(&mut self, handle: u64, words: [u32; 3]) {
+        if !self.on {
+            return;
+        }
+        census::observe(handle, words);
+        if let Some((lo, slab)) = self.ring {
+            // A ring table: not stored. Which slab it is in is all the submission has to look at again.
+            let slab_idx = (handle as usize)
+                .checked_sub(lo)
+                .map(|d| if slab.is_power_of_two() { d >> slab.trailing_zeros() } else { d / slab });
+            if let Some(s) = slab_idx.filter(|&s| s < victory_core::r2gap::RING_SLABS) {
+                if self.seen.mask >> s & 1 == 0 {
+                    self.seen.mask |= 1 << s;
+                    self.seen.laps[s] = self.laps[s];
+                }
+                self.counted[0] += 1;
+                return;
+            }
+            self.counted[1] += 1;
+        }
+        let known = &mut self.known[(handle >> 5) as usize & 4095];
+        if known.0 == handle && known.1 == self.stamp
+            && self.read.get(known.2 as usize).is_some_and(|&(_, seen)| seen == words)
+        {
+            return;
+        }
+        // This is a correctness check, not a faster verification path: do not
+        // discard differing words (or replace an earlier observation).
+        *known = u32::try_from(self.read.len()).map_or((0, 0, 0), |i| (handle, self.stamp, i));
+        self.read.push((handle, words));
+        census::add(census::Metric::Retained, 1);
     }
 
     fn end(&mut self, to: &mut Vec<(u64, [u32; 3])>) {
         self.on = false;
         to.append(&mut self.read);
     }
+
+    fn end_owned(&mut self, to: &mut Vec<(u64, [u32; 3])>) {
+        debug_assert!(self.on && to.is_empty());
+        self.on = false;
+        *to = std::mem::take(&mut self.read);
+    }
+
+    /// After [`Looked::end`]: the slabs this chunk read from go to the recording, the counts to the stats line.
+    fn finish_ring(&mut self, ring: &mut RingLooks) {
+        if self.ring.take().is_some() {
+            ring.merge(&std::mem::take(&mut self.seen));
+            RING_LOOKS[0].fetch_add(u64::from(std::mem::take(&mut self.counted[0])), Relaxed);
+            RING_LOOKS[1].fetch_add(u64::from(std::mem::take(&mut self.counted[1])), Relaxed);
+        }
+    }
 }
 
 thread_local! {
     static LOOKED: std::cell::RefCell<Looked> =
-        const { std::cell::RefCell::new(Looked { on: false, stamp: 0, known: Vec::new(), read: Vec::new() }) };
+        const { std::cell::RefCell::new(Looked::EMPTY) };
+}
+
+/// Whether this chunk is collecting the exact per-record submission
+/// observations. Whole-table reuse may rely on earlier observations only
+/// in this mode: the recording keeps them until verification, not merely
+/// a slab stamp. No change to the verifier's reads or replay decision.
+pub(crate) fn observing_exact_records() -> bool {
+    LOOKED.with_borrow(|looked| looked.on && looked.ring.is_none())
 }
 
 /// A draw or dispatch being translated goes by the descriptor record at
@@ -534,16 +1078,7 @@ pub(crate) fn looked_at(handle: u64, words: [u32; 3]) {
     if !verify() {
         return;
     }
-    LOOKED.with_borrow_mut(|l| {
-        if l.on {
-            let stamp = l.stamp;
-            let known = &mut l.known[(handle >> 5) as usize & 4095];
-            if *known != (handle, stamp) {
-                *known = (handle, stamp);
-                l.read.push((handle, words));
-            }
-        }
-    });
+    LOOKED.with_borrow_mut(|l| l.look(handle, words));
 }
 
 impl Drop for Recording {
@@ -555,6 +1090,14 @@ impl Drop for Recording {
                 // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
+            }
+            if self.abandoned.load(Acquire) && crate::descriptor::stage_lifetime::enabled() {
+                // SAFETY: the last Recording owner is dropping; no translator
+                // can still access its private back list, which is not submitted.
+                let back = unsafe { &*(inner.back as This).cast::<super::List>() };
+                if let Some(s) = back.state.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    s.stage_abandoned();
+                }
             }
             held(&BACKS).push(inner.back);
         }
@@ -615,7 +1158,7 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        match ready.pop_next(prioritize_submitted(), priority_observed()) {
                             Some(r) => break r,
                             None => {
                                 IDLE.fetch_add(1, SeqCst);
@@ -642,9 +1185,9 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out), plus any `(structure, dst)` pairs from `GetBVHCompactedSize`
 /// (`mode == 1`) dispatches recorded in those lists.
-pub(crate) fn submitted(lists: &[This]) -> (Arc<[Arc<Recording>]>, Vec<(u64, u64)>) {
+pub(crate) fn submitted(lists: &[This], origin: u64) -> (Arc<[Arc<Recording>]>, Vec<(u64, u64)>) {
     let mut size_queries = Vec::new();
-    let recordings = submitted_recordings(lists, &mut size_queries);
+    let recordings = submitted_recordings(lists, &mut size_queries, origin);
     if wake_last_list() {
         count_group(&recordings);
     }
@@ -682,7 +1225,7 @@ fn count_group(recordings: &[Arc<Recording>]) {
     group.fetch_sub(1, AcqRel);
 }
 
-fn submitted_recordings(lists: &[This], size_queries: &mut Vec<(u64, u64)>) -> Arc<[Arc<Recording>]> {
+fn submitted_recordings(lists: &[This], size_queries: &mut Vec<(u64, u64)>, origin: u64) -> Arc<[Arc<Recording>]> {
     lists
         .iter()
         .filter(|l| !l.is_null())
@@ -690,6 +1233,12 @@ fn submitted_recordings(lists: &[This], size_queries: &mut Vec<(u64, u64)>) -> A
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
+            if let Some(claim) = front.recording.as_ref().and_then(|r| r.warp_claim.get()) {
+                if front.submitted { claim.poison(); } else { crate::fg_cam::admit_warp_recording(claim, origin); }
+            }
+            if !front.submitted && front.packed_recording_id != 0 {
+                front.packed_first.event(front.packed_recording_id, "submit-name", 0, 0, 0);
+            }
             front.submitted = true;
             if verify()
                 && let Some(recording) = &front.recording
@@ -697,11 +1246,19 @@ fn submitted_recordings(lists: &[This], size_queries: &mut Vec<(u64, u64)>) -> A
                 let schedule = {
                     let mut inner = held(&recording.inner);
                     inner.submitted = true;
+                    if priority_observed() {
+                        // Repeated naming keeps the first admission age.
+                        recording.mark_submit_age();
+                    }
                     !recording.done() && !std::mem::replace(&mut inner.scheduled, true)
                 };
                 if schedule {
                     let mut ready = held(&READY);
-                    ready.push_front(recording.clone());
+                    if prioritize_submitted() {
+                        ready.push_back(recording.clone(), true);
+                    } else {
+                        ready.push_front(recording.clone(), priority_observed());
+                    }
                     drop(ready);
                     WORK.notify_one();
                 }
@@ -719,6 +1276,7 @@ pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
     }
+    census::line(frames);
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     if verify() {
         tracing::info!(
@@ -726,7 +1284,51 @@ pub(crate) fn line(frames: f64) {
             VERIFIED[0].swap(0, Relaxed) as f64 / frames,
             VERIFIED[1].swap(0, Relaxed) as f64 / frames
         );
+        if ring_looks() {
+            let (skipped, kept) = (RING_LOOKS[0].swap(0, Relaxed), RING_LOOKS[1].swap(0, Relaxed));
+            tracing::info!(
+                "descriptor observations of ring tables (VICTORY_THIN_RING_LOOKS): {:.0} a frame not stored nor read again, {:.0} kept ({:.0} % skipped), {:.2} recordings a frame translated anew for a slab entered again",
+                skipped as f64 / frames,
+                kept as f64 / frames,
+                100.0 * skipped as f64 / (skipped + kept).max(1) as f64,
+                RING_LOOKS[2].swap(0, Relaxed) as f64 / frames,
+            );
+        }
+        if looked_move() {
+            tracing::info!(
+                "descriptor observation ownership (VICTORY_THIN_LOOKED_MOVE): {:.0} bytes/frame no longer appended, {:.0} bytes/frame capacity released",
+                LOOKED_MOVE[0].swap(0, Relaxed) as f64 / frames,
+                LOOKED_MOVE[1].swap(0, Relaxed) as f64 / frames,
+            );
+        }
+        if priority_observed() {
+            tracing::info!(
+                "thin submitted-first admission (enabled={}): {:.1} non-front picks, {:.1} chunk-boundary transfers, {:.1} fairness picks, {:.1} decisions bypassing oldest urgent, {:.1} continuations beside older waiter/frame; urgent READY waits {:.1}/frame (of which {:.1} >= 1ms), {:.3} ms sum/frame (overlaps), {:.3} ms maximum single wait in window",
+                prioritize_submitted(),
+                PRIORITY_PICKS.swap(0, Relaxed) as f64 / frames,
+                PRIORITY_YIELDS.swap(0, Relaxed) as f64 / frames,
+                PRIORITY_FAIR.swap(0, Relaxed) as f64 / frames,
+                PRIORITY_INVERSIONS.swap(0, Relaxed) as f64 / frames,
+                PRIORITY_CONTINUATIONS.swap(0, Relaxed) as f64 / frames,
+                PRIORITY_WAIT_COUNT.swap(0, Relaxed) as f64 / frames,
+                PRIORITY_WAIT_OVER_MS.swap(0, Relaxed) as f64 / frames,
+                PRIORITY_WAIT.swap(0, Relaxed) as f64 / 1_000_000.0 / frames,
+                PRIORITY_WAIT_MAX.swap(0, Relaxed) as f64 / 1_000_000.0,
+            );
+        }
     }
+    if crate::host::aside::park_close_on() {
+        tracing::info!(
+            "thin parked CLOSE: {:.1} parked, {:.1} resumed, {:.1} publication races/frame; suspended {:.3} ms sum/frame (overlaps), {:.3} ms max single suspension in window",
+            CLOSE_PARKED.swap(0, Relaxed) as f64 / frames,
+            CLOSE_WAKED.swap(0, Relaxed) as f64 / frames,
+            CLOSE_PARK_RACED.swap(0, Relaxed) as f64 / frames,
+            CLOSE_PARK_US.swap(0, Relaxed) as f64 / 1000.0 / frames,
+            CLOSE_PARK_MAX.swap(0, Relaxed) as f64 / 1000.0,
+        );
+    }
+    #[cfg(feature = "ab")]
+    replay::line(frames);
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
         s[0],
@@ -852,13 +1454,19 @@ const EXTERNAL: u64 = after(17);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
-pub(super) fn put_external(this: This, work: super::External) -> Result<(), super::External> {
+pub(super) fn put_external(this: This, work: super::External, claim: Option<Arc<crate::fg_cam::WarpRecordingClaim>>) -> Result<(), super::External> {
     if !wanted() || !on() {
         return Err(work);
     }
     let front = front(this);
     if front.closed || front.recording.is_none() {
         return Err(work);
+    }
+    if let (Some(recording), Some(claim)) = (&front.recording, claim)
+        && let Err(claim) = recording.warp_claim.set(claim)
+    {
+        claim.poison();
+        if let Some(old) = recording.warp_claim.get() { old.poison(); }
     }
     run_once(front);
     front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
@@ -1030,6 +1638,7 @@ fn pipeline_ahead() -> bool {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let f = front(this);
     f.builder = crate::pipeline::is_builder(pipeline);
+    f.packed_bind(pipeline);
     if pipeline_ahead() {
         crate::pipeline::ask_ahead(pipeline);
     }
@@ -1193,8 +1802,13 @@ fn null_work(op: u64) -> bool {
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
-/// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+/// closed it, and the exact running pass if the terminal CLOSE was deferred.
+/// Once `left` says so only what must not be lost is done. No prefix is
+/// replayed on resumption: the caller keeps the original allocation whole.
+fn translate(
+    list: This, stream: &[u64], left: impl Fn() -> bool,
+    park: impl Fn(This) -> Option<Arc<crate::host::aside::Coming>>,
+) -> (u64, bool, Option<Arc<crate::host::aside::Coming>>) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
@@ -1204,6 +1818,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         calls += 1;
         if calls % 64 == 0 {
             skip = left();
+        }
+        // (A pass of `replay.rs`: the recording's own translation took these already.)
+        #[cfg(feature = "ab")]
+        if (op == UPLOAD || op == EXTERNAL) && replay::replaying() {
+            continue;
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
@@ -1240,6 +1859,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 super::reset(list, allocator, w[0] as This);
             }
             CLOSE => {
+                if i == stream.len() && let Some(coming) = park(list) {
+                    return (calls - 1, false, Some(coming));
+                }
                 super::close(list);
                 closed = true;
             }
@@ -1310,7 +1932,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
-    (calls, closed)
+    (calls, closed, None)
 }
 
 /// The table of a list whose calls are written down: that of the others with
@@ -1387,6 +2009,414 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
 
+    fn ready_pool() -> Ready {
+        Ready { entries: VecDeque::new(), urgent_pops: 0 }
+    }
+
+    fn admit(recording: &Recording) {
+        let mut inner = held(&recording.inner);
+        inner.submitted = true;
+        recording.mark_submit_age();
+    }
+
+    /// A real pass runs on another thread; its result and callback are
+    /// published through the same code as the production aside worker.
+    #[test]
+    fn parked_close_retains_once_stream_and_resource_custody() {
+        use crate::host::aside::{begin_park_test, Refresh, RefreshBatch};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let page: *mut u8 = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast() };
+        assert!(!page.is_null());
+        let shadow = crate::shadow::Shadow::unbacked(0x1000_0000, page, 4096, false);
+        let generation: Arc<[Refresh]> = Arc::from([(shadow.clone(), 0x1000_0000, 0x1000_0010)]);
+        let work = generation.clone();
+        let (started, running) = channel();
+        let (release, wait) = channel();
+        let coming = begin_park_test(move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            RefreshBatch::Shared(work)
+        });
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(coming.running());
+
+        let recording = Arc::new(Recording::new(0, false));
+        recording.once.store(true, Release);
+        // A once-only stream starts only after submission/verification.
+        let dropped = Arc::new(AtomicUsize::new(0));
+        struct Dropped(Arc<AtomicUsize>);
+        impl Drop for Dropped {
+            fn drop(&mut self) { self.0.fetch_add(1, Relaxed); }
+        }
+        let marker = Dropped(dropped.clone());
+        let external: super::super::External = Box::new(move |_| {
+            let _keep = &marker;
+            panic!("hostless fixture must not execute external work")
+        });
+        let chunk = vec![EXTERNAL | 1 << 16, Box::into_raw(Box::new(external)) as u64, CLOSE];
+        let ptr = chunk.as_ptr() as usize;
+        let (calls, closed, pending) = translate(std::ptr::null(), &chunk, || false, |_| Some(coming.clone()));
+        assert_eq!((calls, closed), (1, false));
+        assert_eq!(dropped.load(Relaxed), 1);
+        assert!(Arc::ptr_eq(pending.as_ref().unwrap(), &coming));
+        let (enqueue, ready) = channel();
+        let group = Arc::new(AtomicUsize::new(1));
+        {
+            let mut inner = held(&recording.inner);
+            inner.scheduled = true;
+            inner.submitted = true;
+            inner.verified = true;
+            inner.groups.push(group.clone());
+            inner.kept.push(chunk);
+            assert!(recording.arm_close(&mut inner, pending.as_ref().unwrap(), move |r| { let _ = enqueue.send(r); }));
+            assert!(inner.pending_close && inner.parked_close && inner.scheduled);
+            assert!(!recording.done());
+            assert_eq!(group.load(Relaxed), 1);
+        }
+        drop(pending);
+        let weak = Arc::downgrade(&recording);
+        drop(recording); // callback is now the recording's only strong owner
+        assert!(weak.upgrade().is_some());
+        assert!(ready.try_recv().is_err());
+        release.send(()).unwrap();
+        let resumed = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(Arc::ptr_eq(&resumed, &weak.upgrade().unwrap()));
+        {
+            let inner = held(&resumed.inner);
+            assert!(inner.scheduled && inner.pending_close && !inner.parked_close);
+            assert_eq!(inner.kept[0].as_ptr() as usize, ptr);
+            assert!(inner.chunks.is_empty());
+        }
+        // The result remains owned by Coming until the normal consumer;
+        // the wake did not take or reorder the resource-bearing batch.
+        let found = coming.wait();
+        assert!(matches!(&found, RefreshBatch::Shared(items) if Arc::ptr_eq(items, &generation)));
+        drop(generation);
+        let step = found.into_iter().next().unwrap();
+        assert!(Arc::ptr_eq(&step.0, &shadow));
+        assert_eq!((step.1, step.2), (0x1000_0000, 0x1000_0010));
+        // Hostless CLOSE is still the actual interpreter's close and
+        // completion path, with no chance to run the once-only prefix again.
+        resumed.run_with_verify(true);
+        assert!(resumed.done());
+        assert_eq!(dropped.load(Relaxed), 1);
+        assert_eq!(group.load(Relaxed), 0);
+        assert!(ready.try_recv().is_err());
+    }
+
+    #[test]
+    fn parked_close_abandonment_preserves_single_owner_until_wake() {
+        use crate::host::aside::{begin_park_test, RefreshBatch};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (started, running) = channel();
+        let (release, wait) = channel();
+        let coming = begin_park_test(move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            RefreshBatch::default()
+        });
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        let recording = Arc::new(Recording::new(0, false));
+        let mut front = Front::default();
+        front.recording = Some(recording.clone());
+        let (enqueue, ready) = channel();
+        {
+            let mut inner = held(&recording.inner);
+            inner.scheduled = true;
+            inner.kept.push(vec![CLOSE]);
+            assert!(recording.arm_close(&mut inner, &coming, move |r| { let _ = enqueue.send(r); }));
+        }
+        front.leave();
+        assert!(recording.abandoned.load(Acquire));
+        let weak = Arc::downgrade(&recording);
+        drop(recording);
+        assert!(weak.upgrade().is_some());
+        release.send(()).unwrap();
+        let resumed = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(resumed.abandoned.load(Acquire));
+        assert!(coming.wait().as_slice().is_empty());
+        resumed.run_with_verify(true);
+        {
+            let inner = held(&resumed.inner);
+            assert!(inner.closed && !inner.scheduled && !inner.pending_close && !inner.parked_close);
+            assert!(!resumed.done()); // an abandoned unsubmitted list is not a submission
+        }
+        assert!(ready.try_recv().is_err());
+        drop(resumed);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn parked_close_publication_race_resumes_before_verification_and_replay() {
+        use crate::host::aside::{ready_park_test, RefreshBatch};
+        let coming = ready_park_test(RefreshBatch::default);
+        let recording = Arc::new(Recording::new(0, false));
+        // A real hostless List: CLOSE changes its open state and replay
+        // operates on the same allocation without requiring a GPU device.
+        // Do not call boxed(): it initializes the GPU even for a thin list.
+        let back = Box::new(List {
+            object: Object::new(&super::LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5], reserved: [0; 64], graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128], pipeline_shadow: [0; 8], newer: [0; 256],
+            uploads: Default::default(), host: None,
+            state: crate::light::Light::new(None),
+            earlier: Vec::new(), gate: Vec::new(), open: true, front: false,
+            thin: Default::default(), direct: false,
+        });
+        let back = Box::into_raw(back);
+        let words = [1u32, 2, 4];
+        let group = Arc::new(AtomicUsize::new(1));
+        {
+            let mut inner = held(&recording.inner);
+            inner.back = back as usize;
+            recording.back.store(back as usize, Release);
+            inner.scheduled = true;
+            inner.kept.push(vec![CLOSE]);
+            inner.looked.push((words.as_ptr() as u64, [1, 2, 3]));
+            // Pass published before registration; do not enqueue a second owner.
+            assert!(!recording.arm_close(&mut inner, &coming, |_| panic!("publication race enqueued twice")));
+            assert!(inner.pending_close && !inner.parked_close);
+            inner.submitted = true;
+            inner.groups.push(group.clone());
+            assert!(!inner.verified && !inner.closed && !recording.done());
+        }
+        assert!(coming.wait().as_slice().is_empty());
+        recording.run_with_verify(true);
+        {
+            let mut inner = held(&recording.inner);
+            assert!(inner.verified && inner.closed && !inner.pending_close && !inner.parked_close);
+            assert!(inner.kept.is_empty() && inner.chunks.is_empty());
+            assert_eq!(inner.back, back as usize);
+            assert!(recording.done());
+            assert_eq!(group.load(Relaxed), 0);
+            // Do not put the hostless test fixture in the real BACKS pool.
+            inner.back = 0;
+            recording.back.store(0, Release);
+        }
+        // SAFETY: the recording relinquished the only raw pointer above.
+        let back = unsafe { Box::from_raw(back) };
+        assert!(!back.open);
+    }
+
+    #[test]
+    fn ready_admission_promotes_already_queued_and_preserves_first_age() {
+        let mut pool = ready_pool();
+        let speculative = Arc::new(Recording::new(0, false));
+        let older = Arc::new(Recording::new(0, false));
+        let newer = Arc::new(Recording::new(0, false));
+        for r in [&speculative, &newer, &older] {
+            pool.push_back(r.clone(), true);
+        }
+        admit(&older);
+        admit(&newer);
+        let age = older.submit_age.load(Acquire);
+        let at = older.submitted_at.load(Relaxed);
+        admit(&older);
+        assert_eq!(older.submit_age.load(Acquire), age);
+        assert_eq!(older.submitted_at.load(Relaxed), at);
+        assert!(Arc::ptr_eq(&pool.pop_next(true, true).unwrap(), &older));
+        assert!(Arc::ptr_eq(&pool.pop_next(true, true).unwrap(), &newer));
+        assert!(Arc::ptr_eq(&pool.pop_next(true, true).unwrap(), &speculative));
+        assert!(pool.pop_next(true, true).is_none());
+    }
+
+    #[test]
+    fn ready_admission_keeps_legacy_order_when_disabled() {
+        let mut pool = ready_pool();
+        let a = Arc::new(Recording::new(0, false));
+        let b = Arc::new(Recording::new(0, false));
+        let c = Arc::new(Recording::new(0, false));
+        admit(&a);
+        admit(&c);
+        pool.push_back(a.clone(), false);
+        pool.push_back(b.clone(), false);
+        pool.push_front(c.clone(), false);
+        for r in [&c, &a, &b] {
+            assert!(Arc::ptr_eq(&pool.pop_next(false, false).unwrap(), r));
+        }
+        assert_eq!(pool.urgent_pops, 0);
+    }
+
+    #[test]
+    fn ready_probe_observes_without_changing_legacy_order() {
+        let mut pool = ready_pool();
+        let older = Arc::new(Recording::new(0, false));
+        let younger = Arc::new(Recording::new(0, false));
+        admit(&older);
+        admit(&younger);
+        pool.push_back(older.clone(), true);
+        pool.push_front(younger.clone(), true);
+        assert!(Arc::ptr_eq(&pool.pop_next(false, true).unwrap(), &younger));
+        assert!(Arc::ptr_eq(&pool.pop_next(false, true).unwrap(), &older));
+        assert!(pool.pop_next(false, true).is_none());
+    }
+
+    #[test]
+    fn ready_admission_bounds_speculative_starvation() {
+        let mut pool = ready_pool();
+        let speculative = Arc::new(Recording::new(0, false));
+        pool.push_back(speculative.clone(), true);
+        let urgent: Vec<_> = (0..=URGENT_BURST).map(|_| {
+            let r = Arc::new(Recording::new(0, false));
+            admit(&r);
+            pool.push_back(r.clone(), true);
+            r
+        }).collect();
+        for r in &urgent[..URGENT_BURST] {
+            assert!(Arc::ptr_eq(&pool.pop_next(true, true).unwrap(), r));
+        }
+        assert!(Arc::ptr_eq(&pool.pop_next(true, true).unwrap(), &speculative));
+        assert!(Arc::ptr_eq(&pool.pop_next(true, true).unwrap(), urgent.last().unwrap()));
+        assert!(pool.pop_next(true, true).is_none());
+    }
+
+    #[test]
+    fn ready_admission_transfers_same_recording_without_releasing_schedule() {
+        let mut pool = ready_pool();
+        let older = Arc::new(Recording::new(0, false));
+        let younger = Arc::new(Recording::new(0, false));
+        admit(&older);
+        admit(&younger);
+        let mut owner = held(&younger.inner);
+        owner.scheduled = true;
+        owner.kept.push(vec![1, 2, 3]);
+        owner.chunks.push_back(vec![4, 5]);
+        owner.looked.push((7, [8, 9, 10]));
+        owner.no_inplace = true;
+        assert!(!pool.yield_to_older(&younger));
+        pool.push_back(older.clone(), true);
+        assert!(pool.yield_to_older(&younger));
+        assert!(owner.scheduled);
+        drop(owner);
+        assert!(Arc::ptr_eq(&pool.pop_next(true, true).unwrap(), &older));
+        let resumed = pool.pop_next(true, true).unwrap();
+        assert!(Arc::ptr_eq(&resumed, &younger));
+        let owner = held(&resumed.inner);
+        assert!(owner.scheduled && owner.no_inplace && owner.submitted);
+        assert!(!owner.verified && !resumed.done());
+        assert_eq!(owner.kept, vec![vec![1, 2, 3]]);
+        assert_eq!(owner.chunks.front(), Some(&vec![4, 5]));
+        assert_eq!(owner.looked, vec![(7, [8, 9, 10])]);
+        assert!(pool.pop_next(true, true).is_none());
+        // A younger or unsubmitted waiter cannot preempt an older owner.
+        pool.push_back(younger.clone(), true);
+        let speculative = Arc::new(Recording::new(0, false));
+        pool.push_back(speculative, true);
+        assert!(!pool.yield_to_older(&older));
+    }
+
+    #[test]
+    fn moved_observations_keep_exact_order_and_recording_identity() {
+        let make = || Looked { stamp: u32::MAX - 1, ..Looked::EMPTY };
+        let (mut legacy, mut moved) = (make(), make());
+        let mut expected = [Vec::new(), Vec::new()];
+        let mut actual = [Vec::with_capacity(64), Vec::with_capacity(64)];
+        let ptrs = [actual[0].as_ptr(), actual[1].as_ptr()];
+        let a = [1, 2, 3];
+        let b = [1, 2, 4];
+        for (recording, words) in [(0, a), (1, b), (0, b), (1, a), (0, a)] {
+            legacy.begin();
+            moved.begin_owned(std::mem::take(&mut actual[recording]));
+            // Repeats, an exact direct-map collision, and a return to the
+            // prior words must produce the same observation stream.
+            for (at, seen) in [(32, words), (32, words), (32 + 4096 * 32, a), (32, words), (32, b)] {
+                legacy.look(at, seen);
+                moved.look(at, seen);
+            }
+            legacy.end(&mut expected[recording]);
+            moved.end_owned(&mut actual[recording]);
+            assert_eq!(actual, expected);
+            assert_eq!(actual[recording].as_ptr(), ptrs[recording]);
+            assert!(moved.read.is_empty());
+        }
+        assert!(!records_match(&actual[0], |_| a));
+        assert!(!records_match(&actual[0], |_| b));
+        assert!(!records_match(&actual[1], |_| a));
+    }
+
+    #[test]
+    fn uncached_listed_entry_aba_rejects_the_speculative_recording() {
+        use crate::descriptor::{VIEW_TAG, record_at_observing};
+        let mut table = [[0u32; 8]; 65];
+        let handle = table[64].as_mut_ptr() as u64;
+        let a = [VIEW_TAG, 1, 2];
+        let b = [VIEW_TAG, 3, 4];
+        for middle in [a, b, [0, 5, 6]] {
+            let mut looked = Looked::EMPTY;
+            looked.begin();
+            table[64][..3].copy_from_slice(&a);
+            // Same initial 12-byte record as the table hash.
+            looked.look(handle, record_now(handle));
+            // No cached words at k=64. The actual record reader used
+            // by make_listed_with must publish even a negative tag.
+            table[64][..3].copy_from_slice(&middle);
+            let actual = record_at_observing(handle, |at, words| looked.look(at, words));
+            assert_eq!(actual, (middle[0] == VIEW_TAG).then_some(middle));
+            table[64][..3].copy_from_slice(&a);
+            let mut observations = Vec::new();
+            looked.end(&mut observations);
+            assert_eq!(records_match(&observations, record_now), middle == a);
+            assert_eq!(observations.len(), if middle == a { 1 } else { 2 });
+            if middle != a {
+                // The original, unobserved materialization path would
+                // have certified precisely this ABA.
+                assert!(records_match(&observations[..1], record_now));
+                assert_eq!(observations[1], (handle, middle));
+            }
+        }
+    }
+
+    #[test]
+    fn speculative_descriptor_changes_cannot_be_hidden_by_a_return_to_the_first_words() {
+        let mut l = Looked::EMPTY;
+        let mut observed = Vec::new();
+        let (a, b) = ([1, 2, 3], [1, 2, 4]);
+        let handle = 32;
+        l.begin();
+        l.look(handle, a);
+        l.look(handle, a);
+        l.look(handle, b);
+        l.look(handle, b);
+        l.look(handle, a);
+        l.end(&mut observed);
+        assert_eq!(observed, [(handle, a), (handle, b), (handle, a)]);
+        assert!(!records_match(&observed, |_| a));
+        assert!(!records_match(&observed, |_| b));
+        l.look(handle, b); // outside a speculative chunk
+        assert!(l.read.is_empty());
+
+        // A direct-map collision only loses the deduplication, not the words.
+        observed.clear();
+        l.begin();
+        let other = handle + 4096 * 32;
+        l.look(handle, a);
+        l.look(other, b);
+        l.look(handle, a);
+        l.end(&mut observed);
+        assert_eq!(observed, [(handle, a), (other, b), (handle, a)]);
+        assert!(records_match(&observed, |at| if at == handle { a } else { b }));
+
+        // A stamp from an earlier chunk cannot name an entry in the new
+        // vector, even if its numerical stamp recurs after wrap.
+        observed.clear();
+        l.stamp = u32::MAX;
+        l.known[(handle >> 5) as usize & 4095] = (handle, 1, 0);
+        l.begin();
+        assert_eq!(l.stamp, 1);
+        assert!(l.known.iter().all(|&(_, stamp, _)| stamp == 0));
+        l.look(handle, a);
+        l.end(&mut observed);
+        l.begin();
+        l.look(handle, b);
+        l.end(&mut observed);
+        assert_eq!(observed, [(handle, a), (handle, b)]);
+        assert!(!records_match(&observed, |_| b));
+    }
+
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]
@@ -1402,6 +2432,45 @@ mod tests {
                 "slot {slot} is written down and not there"
             );
         }
+    }
+
+    #[test]
+    fn packed_record_trace_reset_leave_and_rebind_identity() {
+        let mut f = Front::default();
+        let mut a = crate::pipeline::PackedRecordOwner::default();
+        a.request = 8;
+        let mut b = a;
+        b.request = 9;
+        f.packed_bind_owner(a);
+        assert_eq!(f.packed_recording_id, 0); // no recording
+        f.begin(0, std::ptr::null());
+        let abandoned = f.recording.as_ref().unwrap().clone();
+        f.packed_bind_owner(a);
+        let first = f.packed_recording_id;
+        assert_ne!(first, 0);
+        f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        let accepted_words = f.words.len();
+        f.packed_bind_owner(Default::default());
+        assert_eq!(f.packed_owner.request, 0);
+        assert_eq!(f.packed_first.request, 8);
+        f.packed_bind_owner(b);
+        assert_eq!((f.packed_owner.request, f.packed_first.request, f.packed_recording_id), (9, 8, first));
+        f.closed = true; // no hand_over or GPU work
+        f.packed_bind_owner(a);
+        f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        assert_eq!(f.packed_owner.request, 9);
+        assert_eq!(f.words.len(), accepted_words);
+        f.begin(0, std::ptr::null());
+        assert!(abandoned.abandoned.load(Acquire));
+        assert_eq!((f.packed_owner.request, f.packed_first.request, f.packed_recording_id), (0, 0, 0));
+        f.packed_bind_owner(b);
+        assert_ne!(f.packed_recording_id, first);
+        let submitted = f.recording.as_ref().unwrap().clone();
+        f.submitted = true; // model only the title-naming bit
+        f.leave();
+        assert!(!submitted.abandoned.load(Acquire));
+        assert_eq!((f.packed_owner.request, f.packed_first.request, f.packed_recording_id), (0, 0, 0));
+        assert!(f.recording.is_none());
     }
 
     /// Arguments come out of a stream as they went in.
@@ -1456,13 +2525,16 @@ mod tests {
         f.put(Plain::TOPOLOGY as u64, &[4]);
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        let (calls, closed) = translate(std::ptr::null(), &s, || true);
+        let (calls, closed, pending) = translate(std::ptr::null(), &s, || true, |_| None);
         assert_eq!((calls, closed), (3, false));
+        assert!(pending.is_none());
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
         // Not let go of, but without a host list behind it: dropped unrun.
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        assert_eq!(translate(std::ptr::null(), &s, || false), (1, false));
+        let (calls, closed, pending) = translate(std::ptr::null(), &s, || false, |_| None);
+        assert_eq!((calls, closed), (1, false));
+        assert!(pending.is_none());
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
         f.recording = None;
     }

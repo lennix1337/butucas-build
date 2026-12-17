@@ -99,7 +99,8 @@ fn ordered_pieces_hold_the_same_bytes() {
                 (random.next() as u64 % 3, block + from, to - from)
             })
             .collect();
-        let out = ordered(&pieces);
+        let out = ordered_with(&pieces, false);
+        assert_eq!(ordered_with(&pieces, true), out, "stable original indices and ranges");
         let bytes = |copy: u64, at: usize, all: &[Piece]| all.iter().any(|p| p.0 == copy && p.1 <= at && at < p.1 + p.2);
         let landed: Vec<Piece> = out.iter().map(|&(i, at, len)| (pieces[i].0, at, len)).collect();
         for copy in 0..3 {
@@ -120,11 +121,109 @@ fn ordered_pieces_hold_the_same_bytes() {
         }
         let cut: Vec<(usize, usize)> = out.iter().map(|&(_, at, len)| (at, len)).collect();
         let jobs = jobs(&cut);
+        assert_eq!(jobs_from(out.iter().map(|&(_, at, len)| (at, len))), jobs);
         assert_eq!(jobs.iter().cloned().flatten().collect::<Vec<_>>(), (0..cut.len()).collect::<Vec<_>>());
         for w in jobs.windows(2) {
             assert_ne!(cut[w[0].end - 1].0 / BLOCK, cut[w[1].start].0 / BLOCK);
         }
     }
+}
+
+#[test]
+fn compact_landing_order_matches_indices_and_ranges() {
+    let mut random = Random(0x1037c5);
+    for round in 0..500 {
+        let count = round % 173;
+        let pieces: Vec<Piece> = (0..count)
+            .map(|_| {
+                let block = random.next() % 19;
+                // Bucket starts to create ties, overlapping ranges, and gaps.
+                let at = (random.next() % 8) * (BLOCK / 8);
+                let len = (1 + random.next() % (BLOCK / 4)).min(BLOCK - at);
+                let copy = if block.is_multiple_of(3) { (random.next() % 4) as u64 } else { block as u64 };
+                (copy, block * BLOCK + at, len)
+            })
+            .collect();
+        assert_eq!(ordered_with(&pieces, true), ordered_with(&pieces, false));
+    }
+    // Touching and nested pieces, tied starts, then a multi-copy block
+    // after the output cursor has moved back.
+    let pieces = [(1, 16, 16), (1, 0, 16), (1, 0, 8), (1, 24, 16), (3, BLOCK + 16, 8), (2, BLOCK, 32)];
+    assert_eq!(ordered_with(&pieces, true), [(1, 0, 40), (4, BLOCK + 16, 8), (5, BLOCK, 32)]);
+}
+
+/// Ties and overlapping same-copy pieces retain the first stable index;
+/// mixed-copy blocks keep input order even when the addresses decrease.
+#[test]
+fn borrowed_order_retains_exact_indices_and_job_boundaries() {
+    let pieces = [
+        (2, 2 * BLOCK + 20, 12), (1, 12, 8), (1, 12, 16),
+        (1, 8, 4), (3, 2 * BLOCK + 4, 12), (1, BLOCK, BLOCK),
+        (1, 3 * BLOCK, BLOCK), (1, 4 * BLOCK, BLOCK),
+        (1, 5 * BLOCK, BLOCK), (1, 6 * BLOCK, BLOCK),
+    ];
+    let old = ordered_with(&pieces, false);
+    assert_eq!(ordered_with(&pieces, true), old);
+    assert_eq!(old[0], (3, 8, 20));
+    assert_eq!(old[2].0, 0);
+    assert_eq!(old[3].0, 4);
+    let cut: Vec<_> = old.iter().map(|&(_, at, len)| (at, len)).collect();
+    // Independent reference to the original slice algorithm.
+    let mut expected = Vec::new();
+    let (mut from, mut bytes) = (0, 0);
+    for (i, &(at, len)) in cut.iter().enumerate() {
+        if bytes >= JOB && (i == 0 || cut[i - 1].0 / BLOCK != at / BLOCK) {
+            expected.push(from..i);
+            (from, bytes) = (i, 0);
+        }
+        bytes += len;
+    }
+    expected.push(from..cut.len());
+    assert_eq!(jobs_from(old.iter().map(|&(_, at, len)| (at, len))), expected);
+    assert!(jobs_from(std::iter::empty()).is_empty());
+}
+
+/// A run's joined dirty/sent exclusions are the union of its original
+/// ranges. Subtract that union independently for each piece; no assumption
+/// about piece order, overlap, or how far a range crosses a piece.
+#[test]
+fn reused_range_plan_matches_the_per_piece_walk() {
+    let mut random = Random(0x7424_0b65);
+    let mut parts = Vec::new();
+    for _ in 0..400 {
+        let skip: Vec<_> = (0..random.next() % 48).map(|_| {
+            let from = random.next() % (4 * BLOCK);
+            (from, from + 1 + random.next() % BLOCK)
+        }).collect();
+        // Independent reference fold for the normalized union. Only test-sized
+        // inputs, not the production join implementation.
+        let mut joined = skip.clone();
+        joined.sort_unstable();
+        let mut union: Vec<(usize, usize)> = Vec::new();
+        for (a, b) in joined {
+            match union.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => union.push((a, b)),
+            }
+        }
+        for _ in 0..24 {
+            let from = random.next() % (4 * BLOCK);
+            let to = from + 1 + random.next() % (BLOCK - from % BLOCK);
+            let near = skip.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+            let expected: Vec<_> = crate::shadow::outside(from, to, near).into_iter().map(|(a, b)| (a - from, b - from)).collect();
+            unskipped_parts(from, to, &union, &mut parts);
+            assert_eq!(parts, expected, "{from:#x}..{to:#x} skip {skip:?}");
+        }
+    }
+    let union = [(10, 20), (30, 40)];
+    unskipped_parts(20, 30, &union, &mut parts);
+    assert_eq!(parts, [(0, 10)]);
+    unskipped_parts(11, 19, &union, &mut parts);
+    assert!(parts.is_empty());
+    unskipped_parts(15, 35, &union, &mut parts);
+    assert_eq!(parts, [(5, 15)]);
+    unskipped_parts(0, 10, &[], &mut parts);
+    assert_eq!(parts, [(0, 10)]);
 }
 
 /// A piece is left out only if a fetch behind its own flight, or behind a
@@ -211,6 +310,143 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
         let told = written.iter().any(|&(page, at)| page == title.at / BLOCK && at > asked);
         assert!(told || put == 0, "round {round}: {put} bytes, {written:?} after {asked}");
     }
+}
+
+/// The immutable-readback route may omit only equal slices through a
+/// section-owned view. Compare complete title/held bytes with the existing
+/// path, including CPU-side changes, unaligned ends and holes in a piece.
+#[test]
+fn immutable_fetch_omits_equal_beside_slices_without_losing_writes() {
+    const CASE: &str = "VICTORY_TEST_EQUAL_BESIDE_CHILD";
+    const NAME: &str = "land::tests::immutable_fetch_omits_equal_beside_slices_without_losing_writes";
+    const DONE: &str = "VICTORY_TEST_EQUAL_BESIDE_COMPLETED";
+    if std::env::var(CASE).as_deref().ok() != Some(NAME) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CASE, NAME)
+            .env("VICTORY_LAND_NEWER", "1")
+            .env_remove("VICTORY_AB")
+            .output()
+            .expect("start isolated equal-beside test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stdout.lines().any(|line| line == DONE),
+            "equal-beside child: {}\n{stdout}\n{stderr}", output.status);
+        return;
+    }
+    assert!(crate::safecopy::on());
+    assert!(newer(), "the conflict-snapshot path must be enabled");
+    let title = Title::new(2 * BLOCK);
+    let mut random = Random(0x7461_392c);
+    for round in 0..64usize {
+        let from = round % 32;
+        let len = BLOCK - from - (round % 7);
+        let held: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
+        let mut now = held.clone();
+        let mut before = held.clone();
+        for i in (0..len).step_by(31) {
+            if (from + i) / PAGE % 4 == 1 {
+                now[i] ^= 0x33;
+            }
+            if ((from + i) / PAGE).is_multiple_of(3) {
+                before[i] ^= 0x19;
+            }
+        }
+        let parts = [(0, PAGE * 3 - 5), (PAGE * 3 + 17, len)];
+        let mut expected = (0u64, 0u64);
+        for_pages(title.at + from, &parts, |at, n| {
+            if now[at..at + n] == held[at..at + n] {
+                expected.0 += 1;
+                expected.1 += n as u64;
+            }
+        });
+        assert!(expected.0 > 0 && expected.1 > 0 && expected.1 < len as u64);
+        let run = |omit_equal| {
+            let mut h = held.clone();
+            // SAFETY: our view, reset between the two arms; open existing guards.
+            unsafe {
+                crate::watch::writing(title.at, 2 * BLOCK);
+                std::ptr::copy_nonoverlapping(before.as_ptr(), (title.at + from) as *mut u8, len);
+            }
+            let mut notes = Notes::default();
+            TEST_EQUAL_BESIDE.with(|c| c.set((0, 0)));
+            // SAFETY: an immutable source, exclusively owned held bytes, and
+            // disjoint valid parts of our view. On contention the legacy
+            // route remains valid as well.
+            let put = unsafe {
+                piece_at(title.at + from, now.as_ptr(), h.as_mut_ptr(), &parts, true, &mut notes, true,
+                    std::ptr::null(), Source::Fetched { omit_equal, bound_edges: false })
+            };
+            assert_eq!(TEST_EQUAL_BESIDE.with(|c| c.get()), if omit_equal { expected } else { (0, 0) },
+                "round {round}: exact own-view omission evidence (enabled={omit_equal})");
+            notes.flush();
+            (put, h, title.bytes()[from..from + len].to_vec())
+        };
+        assert_eq!(run(false), run(true), "round {round}");
+    }
+    println!("\n{DONE}");
+}
+
+#[test]
+fn immutable_direct_edges_preserve_conflicts_and_partial_parts() {
+    // Isolate the process-wide newer switch, as for the equal-beside test.
+    const CASE: &str = "VICTORY_TEST_LAND_EDGES_CASE";
+    const NAME: &str = "land::tests::immutable_direct_edges_preserve_conflicts_and_partial_parts";
+    const DONE: &str = "VICTORY_TEST_LAND_EDGES_COMPLETED";
+    if std::env::var(CASE).as_deref().ok() != Some(NAME) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CASE, NAME)
+            .env("VICTORY_LAND_NEWER", "1")
+            .env_remove("VICTORY_AB")
+            .output().expect("start isolated direct edges test");
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).lines().any(|line| line == DONE),
+            "child: {}\n{}\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    assert!(crate::safecopy::on());
+    assert!(newer());
+    let title = Title::new(BLOCK);
+    let mut random = Random(0xe11d_2026);
+    // Includes complete pages, a fully equal page, and two disjoint
+    // partial slices in one page that must not use the edge plan.
+    let parts = [(0, 3 * PAGE + 19), (3 * PAGE + 37, 4 * PAGE)];
+    for round in 0..64usize {
+        let mut h = vec![0u8; 4 * PAGE];
+        for b in &mut h { *b = random.next() as u8; }
+        let mut now = h.clone();
+        let mut before = h.clone();
+        for page in [0, 2, 3] {
+            let base = page * PAGE;
+            for i in (base + 1024..base + 1280).step_by(4) {
+                now[i] ^= 0x39;
+                if (i + round).is_multiple_of(3) { before[i] ^= 0x72; }
+                if (i + round).is_multiple_of(7) { before[i] = now[i]; }
+            }
+            before[base + 32] ^= 0x77;
+        }
+        let run = |bound_edges| {
+            let mut held = h.clone();
+            unsafe {
+                crate::watch::writing(title.at, 4 * PAGE);
+                std::ptr::copy_nonoverlapping(before.as_ptr(), title.at as *mut u8, before.len());
+            }
+            let mut notes = Notes::default();
+            let old = STATS[stat::EDGE_PAGES].load(Ordering::Relaxed);
+            let old_bytes = STATS[stat::EDGE_BYTES].load(Ordering::Relaxed);
+            let put = unsafe {
+                piece_at(title.at, now.as_ptr(), held.as_mut_ptr(), &parts, true, &mut notes, false,
+                    std::ptr::null(), Source::Fetched { omit_equal: false, bound_edges })
+            };
+            assert_eq!(STATS[stat::EDGE_PAGES].load(Ordering::Relaxed) - old, if bound_edges { 2 } else { 0 });
+            assert_eq!(STATS[stat::EDGE_BYTES].load(Ordering::Relaxed) - old_bytes,
+                if bound_edges { 2 * (PAGE as u64 - 256) } else { 0 });
+            notes.flush();
+            (put, held, title.bytes()[..before.len()].to_vec())
+        };
+        assert_eq!(run(false), run(true));
+    }
+    println!("\n{DONE}");
 }
 
 /// A piece whose title memory is away only while the runtime changes a
@@ -457,7 +693,7 @@ fn what_landing_costs() {
                             let mut notes = Notes::default();
                             for &(at, now, held) in &landing[jobs[j].clone()] {
                                 // SAFETY: each its own bytes.
-                                unsafe { piece_at(at, now as *const u8, held as *mut u8, &[(0, BLOCK)], true, &mut notes, beside, std::ptr::null()) };
+                                unsafe { piece_at(at, now as *const u8, held as *mut u8, &[(0, BLOCK)], true, &mut notes, beside, std::ptr::null(), Source::Live) };
                             }
                             notes.flush();
                         });

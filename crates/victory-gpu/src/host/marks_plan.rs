@@ -50,6 +50,28 @@ impl CardPlan {
     }
 }
 
+const MAX_BLOCKERS: usize = 8;
+const UNKNOWN: &str = "blocker attribution incomplete";
+
+#[derive(Default)]
+pub(super) struct Blockers {
+    entries: Vec<(&'static str, String)>,
+    overflow: bool,
+}
+
+impl Blockers {
+    fn note(&mut self, why: &'static str, program: String) {
+        if self.overflow || self.entries.iter().any(|(w, p)| *w == why && *p == program) {
+            return;
+        }
+        if self.entries.len() == MAX_BLOCKERS {
+            self.overflow = true;
+        } else {
+            self.entries.push((why, program));
+        }
+    }
+}
+
 /// What the store marks do not vouch for in `runs` (`crate::marks`): the ranges a draw that is
 /// not a marked one declared, per copy, and with the check the marked programs by copy.
 #[derive(Clone, Default)]
@@ -77,9 +99,17 @@ pub(super) fn unmarked_writes(runs: &[&HostList]) -> Unmarked {
                 out.full.len() - 1
             });
             out.full[i].1.push((*address, *address + *len));
+            if crate::marks::blocker_audit() && !deferred.unmarked_why.contains_key(&(key, *address, *len)) {
+                out.why.push((key, *address, *address + *len, UNKNOWN, String::new()));
+            }
         }
-        for (key, (why, program)) in &deferred.unmarked_why {
-            out.why.push((key.0, key.1, key.1 + key.2, why, program.clone()));
+        for (key, blockers) in &deferred.unmarked_why {
+            for (why, program) in &blockers.entries {
+                out.why.push((key.0, key.1, key.1 + key.2, *why, program.clone()));
+            }
+            if blockers.overflow {
+                out.why.push((key.0, key.1, key.1 + key.2, UNKNOWN, String::new()));
+            }
         }
         for by in &deferred.marked_by {
             if !out.by.contains(by) {
@@ -168,7 +198,10 @@ pub(super) fn declared(deferred: &mut Deferred, shadow: &Arc<crate::shadow::Shad
             } else {
                 "the copy has no place in the marks' space"
             };
-            deferred.unmarked_why.entry(key).or_insert_with(|| (why, crate::marks::program()));
+            let blockers = deferred.unmarked_why.entry(key).or_default();
+            if blockers.entries.is_empty() || (crate::marks::blocker_audit() && !blockers.overflow) {
+                blockers.note(why, crate::marks::program());
+            }
         }
         return;
     }
@@ -217,6 +250,148 @@ impl Whys {
     }
 }
 
+const MAX_PIECES: u64 = 8192;
+const MAX_HITS: usize = 64;
+const MAX_PROGRAMS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blocker<'a> {
+    Single(&'static str, &'a str),
+    Multiple,
+    Shared,
+    NonProgram,
+    Unknown,
+}
+
+impl Whys {
+    fn blocker(&self, lo: usize, hi: usize, shared: bool) -> Blocker<'_> {
+        if shared {
+            return Blocker::Shared;
+        }
+        let from = self.reach.partition_point(|&r| r <= lo);
+        let mut found = None;
+        let mut multiple = false;
+        let mut nonprogram = false;
+        for (n, r) in self.ranges[from..].iter().take_while(|r| r.0 < hi).enumerate() {
+            if n >= MAX_HITS || r.2 == UNKNOWN && r.1 > lo {
+                return Blocker::Unknown;
+            }
+            if r.1 <= lo {
+                continue;
+            }
+            if r.3.is_empty() {
+                nonprogram = true;
+                continue;
+            }
+            let item = (r.2, r.3.as_str());
+            if let Some(previous) = found {
+                multiple |= previous != item;
+            } else {
+                found = Some(item);
+            }
+        }
+        if nonprogram { Blocker::NonProgram }
+        else if multiple { Blocker::Multiple }
+        else if let Some((why, program)) = found { Blocker::Single(why, program) }
+        else { Blocker::Unknown }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Count {
+    pieces: u64,
+    bytes: u64,
+}
+
+impl Count {
+    fn add(&mut self, other: Self) {
+        self.pieces = self.pieces.saturating_add(other.pieces);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+    }
+}
+
+/// Only planned whole groups from a successful split and results admission.
+/// Counts hash-read bytes per group occurrence, not unique memory or bus bytes.
+#[derive(Default)]
+pub(super) struct BlockerAudit {
+    counts: [Count; 5],
+    by: std::collections::BTreeMap<(&'static str, String), Count>,
+    unranked: Count,
+    examined: u64,
+    truncated: u64,
+}
+
+impl BlockerAudit {
+    fn rank(&mut self, why: &'static str, program: &str, count: Count) {
+        let key = (why, program.to_owned());
+        if let Some(n) = self.by.get_mut(&key) {
+            n.add(count);
+        } else if self.by.len() < MAX_PROGRAMS {
+            self.by.insert(key, count);
+        } else {
+            self.unranked.add(count);
+        }
+    }
+
+    pub(super) fn observe(&mut self, shadow: &Arc<crate::shadow::Shadow>, span: &crate::shadow::CardSpan, whys: &Whys, shared: &[u32]) {
+        let n = u64::from(span.pieces).min(MAX_PIECES.saturating_sub(self.examined));
+        self.examined += n;
+        self.truncated += u64::from(span.pieces) - n;
+        let start = shadow.span().0 as usize;
+        for i in 0..n as u32 {
+            let piece = span.first + i;
+            let (lo, hi) = shadow.card_piece(span, i);
+            let (read_lo, read_hi) = shadow.card_hashed(piece);
+            let count = Count { pieces: 1, bytes: read_hi.saturating_sub(read_lo) as u64 };
+            let index = match whys.blocker(start + lo, start + hi, shared.binary_search(&piece).is_ok()) {
+                Blocker::Single(why, program) => {
+                    self.rank(why, program, count);
+                    0
+                }
+                Blocker::Multiple => 1,
+                Blocker::Shared => 2,
+                Blocker::NonProgram => 3,
+                Blocker::Unknown => 4,
+            };
+            self.counts[index].add(count);
+        }
+    }
+
+    pub(super) fn publish(self) {
+        if self.examined == 0 && self.truncated == 0 { return; }
+        let Ok(mut totals) = BLOCKER_TOTALS.try_lock() else {
+            BLOCKER_LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        };
+        let totals = totals.get_or_insert_with(Self::default);
+        for (total, part) in totals.counts.iter_mut().zip(self.counts) {
+            total.add(part);
+        }
+        totals.truncated = totals.truncated.saturating_add(self.truncated);
+        totals.unranked.add(self.unranked);
+        for ((why, program), count) in self.by {
+            totals.rank(why, &program, count);
+        }
+    }
+}
+
+static BLOCKER_TOTALS: std::sync::Mutex<Option<BlockerAudit>> = std::sync::Mutex::new(None);
+static BLOCKER_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn blocker_line(frames: f64) -> Option<String> {
+    if !crate::marks::blocker_audit() { return None; }
+    let total = BLOCKER_TOTALS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let lost = BLOCKER_LOST.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let mut by: Vec<_> = total.by.into_iter().collect();
+    by.sort_unstable_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then_with(|| a.0.cmp(&b.0)));
+    let fmt = |c: Count| format!("{:.1} groups/{:.2} MB", c.pieces as f64 / frames, c.bytes as f64 / frames / 1e6);
+    let top = by.iter().take(8).map(|((why, program), c)| format!("{} [{}] {}", fmt(*c), why, program)).collect::<Vec<_>>();
+    Some(format!("store marks blocker audit: planned whole groups/frame (potential read bound, not savings): sole={} multiple={} shared={} nonprogram={} unknown={} truncated={} lost_plans={} unranked={}; top retained: {}",
+        fmt(total.counts[0]), fmt(total.counts[1]), fmt(total.counts[2]),
+        fmt(total.counts[3]), fmt(total.counts[4]), total.truncated, lost,
+        fmt(total.unranked), top.join("; ")))
+}
+
 /// Counts, for the census, the pieces of `span` of `shadow` that `crate::marks::split` reads whole,
 /// by why: the range that touches the piece (of those, the first by why), else a piece more than
 /// one declared range lies in (`shared`).
@@ -238,5 +413,42 @@ pub(super) fn census(shadow: &Arc<crate::shadow::Shadow>, span: &crate::shadow::
             }
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod blocker_tests {
+    use super::*;
+
+    fn whys(mut ranges: Vec<(usize, usize, &'static str, String)>) -> Whys {
+        ranges.sort_unstable();
+        let mut end = 0;
+        let reach = ranges.iter().map(|r| { end = end.max(r.1); end }).collect();
+        Whys { ranges, reach }
+    }
+
+    #[test]
+    fn sole_blocker_requires_every_overlapping_declaration() {
+        let row = |a, b, why, program: &str| (a, b, why, program.to_owned());
+        let one = whys(vec![row(0, 8, "typed", "a"), row(4, 16, "typed", "a"), row(16, 24, "typed", "b")]);
+        assert_eq!(one.blocker(4, 16, false), Blocker::Single("typed", "a"));
+        assert_eq!(one.blocker(4, 17, false), Blocker::Multiple);
+        assert_eq!(one.blocker(4, 16, true), Blocker::Shared);
+        assert_eq!(one.blocker(24, 32, false), Blocker::Unknown);
+        let other = whys(vec![row(0, 8, "typed", "a"), row(0, 8, "copy", "")]);
+        assert_eq!(other.blocker(0, 8, false), Blocker::NonProgram);
+        let incomplete = whys(vec![row(0, 8, "typed", "a"), row(0, 8, UNKNOWN, "")]);
+        assert_eq!(incomplete.blocker(0, 8, false), Blocker::Unknown);
+    }
+
+    #[test]
+    fn bounded_range_overflow_is_not_a_sole_blocker() {
+        let mut blockers = Blockers::default();
+        blockers.note("typed", "a".into());
+        blockers.note("typed", "a".into());
+        assert_eq!(blockers.entries.len(), 1);
+        for n in 0..MAX_BLOCKERS { blockers.note("typed", n.to_string()); }
+        assert!(blockers.overflow);
+        assert_eq!(blockers.entries.len(), MAX_BLOCKERS);
     }
 }

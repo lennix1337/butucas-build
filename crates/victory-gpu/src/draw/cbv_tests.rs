@@ -295,10 +295,10 @@ fn setup() -> (&'static Host, DebugCapture, TablePlan) {
         eprintln!("CBV snapshot adapter {:04x}:{:04x} {}",
             description.VendorId, description.DeviceId, String::from_utf16_lossy(&description.Description[..end]));
     }
-    let plan = TablePlan::new(&[UsedResource {
+    let plan = TablePlan::new_with_root_cbvs(&[UsedResource {
         kind: ResourceType::Cbv, root: RootType::Table, table_offset_dwords: 0,
         lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
-    }], &[], &[]);
+    }], &[], &[], &[]);
     (host, debug, plan)
 }
 
@@ -481,7 +481,7 @@ fn plan_of(constants: u32, views: u32) -> TablePlan {
             lower_bound: j, stride: if j < constants { 0 } else { 16 }, dwords: 4, user_data: 0, slot: 0,
         })
         .collect();
-    TablePlan::new(&used, &[], &[])
+    TablePlan::new_with_root_cbvs(&used, &[], &[], &[])
 }
 
 #[test]

@@ -44,6 +44,8 @@ VICTORY_CARD_BEHIND=1
 VICTORY_SECTION_MB=16
 # list threads: what a list holds is looked up once (-12 to -21 ms of their CPU a frame, -1.0 to -1.5 ms p50: s2, v1).
 VICTORY_LIST_HOLDS=1
+# bounded exact typed resource memo within the existing list lifetime.
+VICTORY_LIST_RESOURCE_KEEP=1
 # a table entry is read once (-8 ms of CPU a frame, -0.9 ms p50: v1).
 VICTORY_TABLE_ENTRY_ONCE=1
 # a table named before is not named again (-7 ms of CPU a frame, -0.6 ms p50: v1).
@@ -52,6 +54,10 @@ VICTORY_TABLE_NAMED=1
 VICTORY_READY_VIEWS=1
 # exact scalar-state deduplication and cached depth-bounds interface; enabled at the owner's request, live gain not measured.
 VICTORY_FIXED_STATE_DEDUPE=1
+# exact redundant bind/indirect work removed; live frame gain not measured.
+VICTORY_DRAW_BIND_LEAN=1
+# walk the sorted declarations in ascending slot order without repeating binary searches.
+VICTORY_TABLE_ENTRY_CURSOR=1
 # transient oversized CPU texture reads; retain at most 2 MiB of small scratch, live gain not measured.
 VICTORY_TEXTURE_READ_CAP=1
 # reviewed lazy descriptor backing and transfer of owned COM references; live gain not measured.
@@ -60,6 +66,17 @@ VICTORY_KEPT_MOVE=1
 # cap idle snapshot scratch under RAM pressure and idle mip textures; owner requested, live effect unmeasured.
 VICTORY_SNAPSHOT_PRESSURE_CAP=1
 VICTORY_MIPS_KEPT_CAP=1
+# reviewed LARP memory options; enabled at the owner's request, live gains unmeasured.
+VICTORY_MIPS_GOING_FIFO=1
+VICTORY_MIPS_TRIM_ONCE=1
+VICTORY_MIPS_BC_BASE=1
+VICTORY_MIPS_OVERBUDGET_DRAIN=1
+VICTORY_UPLOAD_SINGLEFLIGHT=1
+VICTORY_SPARSE_SPARE_TRIM=1
+# bounded mip resource creation in existing texture pool holes, without early publication.
+VICTORY_MIPS_MAKE_AHEAD=1
+# exact completed-upload retirement, without enabling the diagnostic holder census.
+VICTORY_MIPS_UNSENT_REAP=1
 # audio deadlines and adaptive physical RAM admission; owner requested, live effect unmeasured.
 VICTORY_XMA_SPLIT=1
 VICTORY_SOUND_THREADS=1
@@ -92,6 +109,8 @@ VICTORY_UNDER_SPREAD=1
 VICTORY_CLEAN_FAST=1
 # retired in batches, copies claimed without a park (-7 and -4 ms of CPU a frame, -0.5 and -0.9 ms p50: a4, a5).
 VICTORY_RETIRE_BATCH=1
+# Release explicit COM resource references by their own eligible burial stamp.
+VICTORY_RETIRE_FENCE_KEYED=1
 VICTORY_CLAIM_PARK=1
 # smaller gains of the same runs, on because they are gains.
 VICTORY_STALE_FROM_SPANS=1
@@ -107,6 +126,9 @@ VICTORY_SCRATCH_BAR_MB=1024
 # The stand-in for the traced bounce light at 1.5 of its estimate: at 0.8 the sunset cell's walls, bunk and posters stayed
 # near black against the console's picture; at 1.5 they show (amb-a15 against lt-play, same scene, same 33 ms p50).
 VICTORY_AMBIENT=1.5
+# Recompute all camera-space lighting points for each diffuse/reflection gather.
+# Half-rate updates retained stale, unreprojected rows when the camera moved.
+VICTORY_AMBIENT_GATHER_HALF=0
 # Without rays the title's reflection miss program writes the sky's light (10 to 30 against 0.01 to 0.3 in a room) for every
 # reflection ray that found nothing: noisy white floors, glass and halos round bright doors indoors (docs/interior-light.md,
 # steps 1 and 2; VICTORY_REFLECT_FIX=1 below runs those passes since 28/11, and the launcher never set the stand-in for them).
@@ -258,7 +280,6 @@ VICTORY_STORE_BESIDE=1
 VICTORY_RECT_GS_WRITTEN=1
 VICTORY_DERIVED_PIPELINES=1
 VICTORY_LOG_ASYNC=1
-VICTORY_RTV_STRIDE_112=1
 VICTORY_HEAP_PASS_WARM=1
 VICTORY_TEXTURE_FIRST_UPLOAD=1
 VICTORY_FLIP_REQUEUE=1
@@ -297,6 +318,12 @@ VICTORY_SCREEN_RECTS=1
 VICTORY_AMBIENT_MARCH=1
 # the ambient stand-in eases in over this many ms after a cut (dg-ambient); not run in the game yet.
 VICTORY_AMBIENT_SETTLE=250
+# keep room indirect light when turning a third-person camera away from a lamp or window:
+# slow 12 s decay on darkening (no 1-frame cut wipe), 0.5 room-mean floor, and a minimum
+# slow-mean luminance floor so rooms/corridors without direct light on screen never collapse to black.
+VICTORY_AMBIENT_DECAY_MS=12000
+VICTORY_AMBIENT_ROOM=0.5
+VICTORY_AMBIENT_MIN=0.025
 # a compute draw waits its budget for its pipeline instead of being dropped (dg-pipelines); not run in the game yet.
 VICTORY_PIPELINE_COMPUTE_WAIT=1
 # a refused pipeline is retried in a simpler form (dg-pipelines; the review said Wine/Proton mostly); not run in the game yet.
@@ -307,6 +334,8 @@ VICTORY_SCC_WAVE=1
 VICTORY_WAVE_RECOVER=1
 # the wave-wide form as a last resort: off, its group barriers held the card 22 ms a frame (51 ms p50 with it, 26 without: d2, d3, d4 against d5).
 VICTORY_WAVE_WIDE_LAST=0
+# selected lighting programs redirect inactive LDS reads; title facts identify the programs.
+VICTORY_IDLE_LDS_READS=1
 # the paired form of console wave64 compute: off, foliage and hair vanished with it (77 bad frames of 1000 against 3) and the card took longer (docs/findings.md, 30/11).
 VICTORY_PAIRED_LANES=0
 # The title's fences set when a submission is sent, not when the card has run it: off, foliage, hair and ground markings vanish for a frame
@@ -322,6 +351,9 @@ VICTORY_MARKS=0
 VICTORY_PLACED_BEHIND=1
 # the spans of the heap's copies kept as slots change (-0.5, -0.1 ms, p99 -2: p0ab2, p0ab3).
 VICTORY_INDEX_HEAP_SPANS=1
+# Avoid self-requeue of buffer views (LARP #3728 equivalent); periodic rechecks stay.
+# Previous A/B was flat (-0.27 then +0.05 ms); enabled at the owner's request.
+VICTORY_HEAP_QUIET=1
 VICTORY_PRESENT_BEHIND=1
 VICTORY_SUBMIT_HIGH=1
 # the threads that translate lists run at the highest priority of the class (-0.64 and -0.59 ms, 92 and 87 pairs: cpuf2, vm1).
@@ -357,6 +389,8 @@ VICTORY_TEXTURE_ROOM_PERCENT=80
 # VICTORY_TEXTURE_MAX_DIM=2048 (off): levels over 2048 texels take no card memory; sharper textures at 4K output need it unset.
 VICTORY_TITLE_PRIORITIES=0
 VICTORY_PIPELINE_BOOK=1
+# exact previous-book shader containers backed by an immutable read-only file; no private payload copy on a hit.
+VICTORY_SHADER_FILE_BACKING=1
 VICTORY_PORT_CONSTANTS=0
 VICTORY_PORT_JOURNAL=1
 VICTORY_SLOT_BATCH=1
@@ -409,7 +443,6 @@ VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1
 VICTORY_PIPELINE_PIECES_ONLY=graphics
 VICTORY_REFRESH_SET=1
 VICTORY_TITLE_WRITE_RANGE=1
-VICTORY_UNDER_PARTS=1
 VICTORY_SEND_THREAD=1
 # Walk multi-texture enhanced barrier groups at 64-byte stride and elide global UAV drains on non-UAV texture transitions (f23ab3-1204-1010, 54 spinning pairs: mean -0.33, p50 -0.15, p90 -0.40, p95 -0.70, p99 -2.20 ms, 0 crashes, 0 freezes).
 VICTORY_ENHANCED_TEX_CLEAN=1
@@ -437,9 +470,190 @@ VICTORY_SWEEP_NO_SETTLE=1
 VICTORY_HEAP_PASS_CLAIM=1
 VICTORY_WRITTEN_SKIP_UNGUARDED=1
 VICTORY_HOLES_SHARED=1
-VICTORY_DSTORAGE_WORKERS=6
+# use up to the former six workers, with a lower startup cap when physical RAM is scarce.
+VICTORY_DSTORAGE_AVAILABLE_CAP=6
+# classify both store flags in one shader decode and cache builder detection.
+VICTORY_PIPELINE_CLASSIFY_ONCE=1
+# exact layout and instruction-window reuse; synthetic tests passed, live gain unmeasured.
+VICTORY_RECT_INPUT_LAYOUT=1
+VICTORY_CONSOLE_DECODE_CACHE=1
+VICTORY_RAW_CBV_DIAMOND=1
+# reviewed memory policies; owner requested activation, long-session A/B pending.
+VICTORY_FETCH_IDLE_TRIM=1
+VICTORY_ALLOCATOR_IDLE_TRIM=1
+VICTORY_PSO_INTERN=1
+VICTORY_LIBRARY_TRIM_ALL=1
+# certified shader transformations and external exact selections; live fidelity unmeasured.
+VICTORY_RCP_QUANTIZED=1
+VICTORY_MASK_RESTRICT=1
+VICTORY_EMPTY_EXEC_SKIP=1
+VICTORY_EXEC_LOAD_SKIPS=1
+VICTORY_WATER_TILE_ALLOC=1
+VICTORY_LDS_MIXED_GUARD=selected
+# Keep all cross-half LDS meetings in split wave64 shaders (fixes RT dark-area glow on NVIDIA; larpcity/larp#5531).
+VICTORY_LDS_MEET_ALL=1
+VICTORY_WATER_INIT=1
+VICTORY_WATER_RESTORE=1
 # The title's mip streaming on our pager, geometry pieces and video planes on the card, larger title capacities, ported from CNF-Larp (smoke-A-base vs smoke-B-mem, one pair of 100 s runs, last 30 s: frame mean 36.0 -> 30.8 ms, peak working set 23.2 -> 20.8 GB, least free RAM 0.3 -> 1.4 GB, 0 crashes). Set any to 0 to take it out.
 VICTORY_STREAM_PAGER=1
 VICTORY_PIECES=1
 VICTORY_VIDEO_PLANES=1
 VICTORY_CAPACITIES=1
+# Owner-authorized local player trial: the seven-candidate memory arm had the
+# best observed p50/p95 and no >100 ms intervals in the diagnostic ladder.
+# Not a qualified gameplay A/B or a permanent performance verdict; each can
+# still be overridden with 0. See docs/live-ladder-2026-12-08.md.
+VICTORY_SHADOW_IDLE_BATCH=1
+VICTORY_CARD_FILL_IDLE_TRIM=1
+VICTORY_TEXTURE_VIRGIN_LEAN=1
+VICTORY_MIPS_STAGING_POOL=1
+VICTORY_MIPS_COMPACT=1
+VICTORY_POOL_FENCED_SWEEP=1
+VICTORY_PIPELINE_IDLE_S=30
+# Retire cheap idle PSOs only when host headroom is low. Never retire a PSO
+# again after it was reloaded. Keep the short threshold under pressure so a
+# memory-limited machine does not retain ten minutes of unused PSOs.
+VICTORY_PIPELINE_IDLE_PRESSURE=1
+# Do not amplify host paging with speculative pipeline compiles. Demanded
+# work remains eligible; two ordinary workers can still drain early work.
+VICTORY_PIPELINE_PLAY_SPECULATIVE_CAP=1
+# Revised read-ahead has a nonblocking producer and bounded active leases.
+VICTORY_TEXTURE_READ_PARALLEL=1
+VICTORY_SHADER_CACHE_META=1
+# One separate diagnostic flight for a severe world frametime window.
+VICTORY_FLIGHT_ON_SEVERE_DROP=1
+# Owner-authorized LARP 1.3.0 / main player trial. Code defaults remain off;
+# fresh shader/PSO preparation and live root-budget/visual checks are required.
+VICTORY_USER_ZERO=1
+VICTORY_SLFG_CAMERA=1
+VICTORY_PIPELINE_SHADER_DEDUPE=1
+# XeLL follows the actual title input call path as its job migrates across
+# workers. Applies only with XeSS-FG; 0 restores the thread-only policy.
+VICTORY_XESS_CALLSITE=1
+# Prefer exact title simulation-to-token binding only with a validated local
+# xess-serial-trace.txt certificate (569/569 eligible frames, no latency loss).
+# Missing/invalid certificates retain the original callsite policy; unresolved
+# per-frame serials do not switch policies. Set 0 to force the original policy.
+VICTORY_XESS_SERIAL=1
+# The dispatch-selected camera is independently verified against the local
+# certificate, actual projection/jitter and current or latest VP. 594/594
+# SDK frames generated in the rotating XeSS SR 720p -> 1440p capture.
+# Missing/invalid evidence retains the previous conservative camera route.
+VICTORY_XESS_DISPATCH_CAMERA=1
+VICTORY_SLFG_DISPATCH_CAMERA=1
+# Owner-authorized cumulative performance trial (10 Dec). Both memory-arm
+# pairs improved p50; the translation arm improved the first admitted p99.
+# These are bundle observations, not individual or final p99 qualification.
+# Keep all seven independently overridable with 0; no raw-run default change.
+VICTORY_ALLOCATOR_THREAD_AFFINITY=1
+VICTORY_SHADOW_DROP_UNLOCKED=1
+VICTORY_MIPS_RETIRE_UNIQUE=1
+VICTORY_LAZY_FAULT_INDEX=1
+VICTORY_THIN_SUBMITTED_FIRST=1
+VICTORY_THIN_PARK_CLOSE=1
+VICTORY_WATCH_SCAN_REUSE=1
+# Shader-written pieces of pages shown through several views stay on the card until the CPU touches them
+# (docs/render/06-landing.md); on for the owner's test of 10/12, not run in the game before it. 0 turns it off.
+VICTORY_LAZY_LANDING_ALIASED=1
+# AVX2 conflict resolution for VICTORY_LAND_NEWER=1 (sparse skips the 4 KiB page copy when no dword conflicts)
+# and AVX2 lane schedule for BCPack streaming decodes (offline x86-64-v3 bench: BC1 +13.2%, BC4 +12.5%, BC7 +24.5%).
+# Raw-run code defaults remain off; each is independently reversible with 0.
+VICTORY_LAND_NEWER_VECTOR=1
+VICTORY_LAND_PATCH_SPARSE=1
+VICTORY_BCPACK_AVX2=1
+# Owner-requested local player trial (13 Dec): GPU ambient/barrier/state-quiet,
+# fused AVX2 landing, staged descriptor tables, and reviewed sync/refresh/dstorage/bcpack paths.
+# Raw-run code defaults remain off; each switch is independently reversible with 0.
+VICTORY_AMBIENT_FAST=1
+VICTORY_REC_STATE_QUIET=1
+VICTORY_ENHANCED_TEX_SRV_UAV=1
+VICTORY_BARRIER_SETTLE_BATCH=1
+VICTORY_TEX_READ_SUPERSET=1
+VICTORY_LAND_NEWER_FUSED=1
+VICTORY_TABLE_STAGE=1
+VICTORY_STORE_MARKS_ZERO_EXIT=1
+VICTORY_SYNC_IN_PLACE=1
+VICTORY_SYNC_FINE=1
+VICTORY_HEAP_SYNC_EARLY_BACKOFF=1
+VICTORY_REFRESH_RANGED_SPARSE=1
+VICTORY_NOTES_GROUP_QUERY=1
+VICTORY_FRONT_SPAN_INDEX=1
+VICTORY_SUMMARY_FUSED_SPANS=1
+VICTORY_LAND_RANGE_PLAN=1
+VICTORY_DSTORAGE_CACHED_FILE_SIZE=1
+VICTORY_DSTORAGE_SOURCE_SCRATCH=1
+VICTORY_DSTORAGE_LIST_COMPARE_LEAN=1
+VICTORY_BCPACK_AVX2_FUSED_PLAIN=1
+# Track all uncommitted MEM_RESERVE|MEM_FREE holes in g.held (14,803 -> 0 VirtualQuery/frame, -11.9 ms CPU, -3.6 ms p95 in rt-native-holes vs rt-native-diag2).
+VICTORY_KNOWN_HOLES_ALL=1
+# Leave uncommitted SEC_RESERVE alias-pool pieces on the card without VirtualProtect; lands on demand if xmem::touched commits a page (rt-native-pool-active: fetched 29.2 -> 14.8 MB/frame, merge 6.73 -> 2.15 ms, 0 faults, p95 46.4 -> 44.0 ms).
+VICTORY_LAZY_POOL_RESERVED=1
+# PR #6 exact CPU planning cuts (65,536-mask and landing-order equivalence verified).
+VICTORY_REFRESH_MASK_RUNS=1
+VICTORY_LAND_COMPACT_ORDER=1
+# Preload known compute PSOs into the pipeline library on start (avoids in-game compute PSO stalls).
+VICTORY_PRELOAD_COMPUTE=1
+# Preload every known pipeline in Step 2 of `victory preload` (set 0 to warm only previously drawn pipelines).
+VICTORY_PRELOAD_ALL=1
+# Verified RT Native GPU/CPU cuts (rt-native-proved-1214 / rt-native-typed-1214: 5,024 indirect clamps/frame skipped,
+# -52% whole-piece compares 1,549 -> 735, sweeps off submit thread; p50 34.8 -> 33.2 ms, p95 44.0 -> 43.2 ms, p99 52.1 -> 48.7 ms, max 62.5 -> 59.5 ms).
+VICTORY_CLAMP_PROVED=1
+VICTORY_STORE_MARKS_NARROW=1
+VICTORY_PLACED_PRECISE=1
+VICTORY_SWEEP_WORKER=1
+# Batch LIST_VIEWS lookups, ascending-shard Made locks, and CopyDescriptors across direct-table chunks (rt-native-v5-pgo-1214: p50 31.4 ms, p95 44.7 -> 43.2 ms, p99 54.0 -> 50.1 ms, VRAM 9.6 -> 9.4 GB).
+VICTORY_DIRECT_COPY_BATCH=1
+# Host DXR 1.1 ray tracing with per-slot store_marks in out/rt shaders and root CBVs preserved
+# (rt-host-marks-check-1214-1214-1452: CHECK 0.00 misses, pieces_whole 59,336 -> ~455/frame,
+# p50 31.7 -> 29.8 ms, p95 46.1 -> 39.0 ms, p99 59.3 -> 48.2 ms, 0 world freezes, VRAM 9.4 -> 8.1 GB, RAM 14.4 -> 12.8 GB).
+VICTORY_RT_HOST=1
+VICTORY_RT_HOST_ROOT_CBV=1
+VICTORY_RT_HOST_LEASE_FALLBACK=1
+# Offline durable store IDs treated as owned (`*` = all queried durables, or comma-separated IDs; code default empty).
+VICTORY_STORE_OWNED=*
+
+# Owner-requested cumulative player trial (14/12): all implemented tenfold
+# round 1-8 candidates enabled for live testing, with their prerequisites.
+# Keep exact admission/fallback checks and all quality/synchronization settings.
+# This is trial activation, not a claim of measured gameplay improvement.
+# Round 1: descriptor identity, indirect batching, native BLAS backing.
+VICTORY_DIRECT_IDENTITY=1
+VICTORY_INDIRECT_BATCH_FAST_RETURN=1
+VICTORY_RT_HOST_BLAS_LEASE_BUILD=1
+# Round 2: readiness, refresh, masked stores, scratch and upload reuse.
+VICTORY_DIRECT_READY_SLOTS=1
+VICTORY_REFRESH_WORD_RUNS=1
+VICTORY_UNDER_MASKSTORE_SKIP=1
+VICTORY_INDIRECT_BATCH_REUSE_SCRATCH=1
+VICTORY_INDIRECT_BATCH_SKIP_EMPTY_GROUPS=1
+VICTORY_RT_LIVE_UPLOAD_REUSE=1
+VICTORY_MIP_READER_FINISHED_UPLOAD=1
+# Round 3: read-only ring-plan reuse.
+VICTORY_DIRECT_RING_READY=1
+# Round 4: shared detile, table keys, compact payloads and compare pieces.
+VICTORY_MIPS_SINGLE_DETILE=1
+VICTORY_FRESH_RING_KEYS=1
+VICTORY_RT_COMPACT_PAYLOAD=1
+VICTORY_CARD_COMPARE_SHARE=1
+# Round 5: cache reads and refusal-only recovery (global paired lanes stay off).
+VICTORY_SHADER_CACHE_DIRECT_READ=1
+VICTORY_PAIRED_REFUSAL=1
+# Round 6: private input chunks, immutable RT uploads and root payloads.
+VICTORY_DSTORAGE_PRIVATE_ZLIB_CHUNKS=1
+VICTORY_RT_LIST_LIVE_UPLOAD=1
+VICTORY_ROOT_WORD_PAYLOADS=1
+# Round 7: reload coalescing, stock scratch, learned waits and RT holds.
+VICTORY_SHADER_RELOAD_SINGLE_FLIGHT=1
+VICTORY_MESH_STOCK_BACKED=1
+VICTORY_MESH_STOCK_SCRATCH=1
+VICTORY_CRITICAL_PSO_LEARN=1
+VICTORY_CRITICAL_GRAPHICS_WAIT_SUM=1
+VICTORY_RT_POSITION_HOLD_REUSE=1
+# Round 8: immutable PSO parts, overwritten mip transfers and BC7 scratch.
+# BC7 trades 50% lower logical intermediate extent for -5.6% synthetic throughput.
+VICTORY_PSO_IMMUTABLE_PARTS=1
+VICTORY_MIP_UPLOAD_OVERWRITE=1
+VICTORY_BCPACK_FUSED_BC7=1
+# Under memory pressure, reclaim only cold, GPU-retired card-step backing
+# that no descriptor or other owner still retains. Keep two warm spares.
+VICTORY_CARD_STEPS_IDLE_TRIM=1

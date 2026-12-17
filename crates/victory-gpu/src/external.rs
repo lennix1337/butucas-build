@@ -74,6 +74,68 @@ impl<'a> Work<'a> {
     pub fn written(&self, resource: usize) {
         crate::texture::host_written(resource as This);
     }
+
+    /// Diagnostic join only: the successful SR recording's observation and
+    /// exact existing output allocation, not its eventual displayed content.
+    pub fn note_warp_recording(&self, serial: u64, claim: Option<&std::sync::Arc<crate::fg_cam::WarpRecordingClaim>>, resource: usize, output: &Texture) {
+        if serial == 0 || !self.ordered_direct() {
+            if let Some(claim) = claim { claim.poison(); }
+            return;
+        }
+        use windows::core::Interface;
+        let Some(copy) = crate::resource::made_copy(resource as This).filter(|c| c.texture.as_raw() == output.as_raw()) else {
+            if let Some(claim) = claim { claim.poison(); }
+            return;
+        };
+        if let Some(claim) = claim { self.list.mark_warp_recording(claim.clone(), serial, copy.serial); }
+        if !crate::fg_cam::warp_provenance_enabled() { return; }
+        let Some(recording) = self.list.warp_workload_recording() else { return; };
+        if crate::fg_cam::warp_provenance_row() {
+            tracing::info!(serial, recording, output_copy = copy.serial, "warp diagnostic SR recorded (join V2 recording, not present)");
+        }
+    }
+
+    /// Keep a library's temporal context alive until this recording is
+    /// discarded or its GPU work has retired, including detached lists.
+    pub fn hold(&self, context: Box<dyn std::any::Any + Send>) {
+        self.list.hold(context);
+    }
+
+    pub fn ordered_direct(&self) -> bool {
+        crate::queue::line_on() && self.list.engine == crate::host::two_queues::Engine::Direct
+            && !crate::host::async_compute::tracking()
+    }
+
+    pub fn mark_xess_sr(&self, ticket: crate::xess::sr::Submission) {
+        self.list.mark_xess_sr(ticket);
+    }
+
+    /// Opt-in GPU timestamps around the actual SR Execute recording, not
+    /// texture preparation, output restoration or FG. The caller owns the
+    /// direct list until the synchronous SDK call returns. Off on the
+    /// ordinary player path; reuse the flight recorder's bounded query pool.
+    pub fn time_xess_sr<T>(&self, evaluate: impl FnOnce() -> T) -> T {
+        let mut probe = if crate::host::stamps::pass_trace() && self.ordered_direct() {
+            crate::host::stamps::probe(self.list())
+        } else { None };
+        let result = evaluate();
+        crate::host::stamps::mark(&mut probe, self.list(), crate::flight::P_XESS_SR);
+        crate::host::stamps::finish(probe, self.list());
+        result
+    }
+
+    /// The replacement library may have recorded a partial dispatch. It is
+    /// unsafe to submit this list or silently present an unwritten output.
+    pub fn fail_xess_sr(&self, why: &str) -> ! {
+        crate::host::fail(format_args!("XeSS-SR failed: {why}; select DLSS SR and report the log"))
+    }
+
+    /// Publish the successfully evaluated NGX inputs with their host list;
+    /// frame generation may use them only after that list is submitted.
+    pub fn note_xess(&self, presents: u64, depth: (usize, &Texture), motion: (usize, &Texture),
+        camera: crate::streamline::plan::Camera, frame_ms: f32) {
+        crate::streamline::note_xess(self.list, presents, (depth.0 as This, depth.1), (motion.0 as This, motion.1), camera, frame_ms);
+    }
 }
 
 /// The host D3D12 device, made on first use; `None` without a host GPU.
@@ -84,25 +146,39 @@ pub fn host_device() -> Option<ID3D12Device> {
 /// Records `job` into title list `list` (its address) where the title's
 /// commands stand now; false if it has none to record into.
 pub fn record(list: usize, job: Job) -> bool {
-    crate::list::external(
+    record_warp(list, None, job)
+}
+
+/// Carries the same exact observation claim into the immutable title
+/// recording and the native SR closure. Non-thin routes refuse the claim.
+pub fn record_warp(list: usize, claim: Option<std::sync::Arc<crate::fg_cam::WarpRecordingClaim>>, job: Job) -> bool {
+    crate::list::external_warp(
         list as This,
         Box::new(move |host| {
             job(&Work::new(host));
             true
         }),
+        claim,
     )
 }
 
-/// A title texture's host copy, moved to the host resource `state` in
-/// `list`, and the state it is in: `state` without the bits the host copy
-/// cannot take (see `host::legal_state`). What the list records next finds
-/// it there and must leave it there. The list holds the texture until it is
-/// reset. `None` for a buffer.
+/// A title texture's host copy, prepared for `state`, and its actual state
+/// at this point in `list`. A wider read state or a fixed rest state may
+/// have been retained. SDK barriers must use that actual state and restore
+/// it. The list holds this exact copy until reset. `None` for a buffer.
 pub(crate) fn host_texture(list: &HostList, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
-    let texture = crate::resource::host_resource(resource)?.clone();
-    crate::list::ensure_state(list, resource, state);
-    let state = crate::host::legal_state(&texture, state);
-    Some((texture, state))
+    let copy = crate::resource::host_copy(resource)?;
+    crate::list::ensure_state_copy(list, copy.clone(), state);
+    let actual = list.recorded_texture_state(&copy)?;
+    Some((copy.texture.clone(), actual))
+}
+
+/// A requested read can use a retained read superset, but a write or COMMON
+/// must match exactly. The SDK still receives the actual state, not the
+/// subset. Limit supersets to the texture read states we can identify.
+pub(crate) const fn state_covers(actual: u32, wanted: u32) -> bool {
+    const TEXTURE_READS: u32 = 0x20 | 0x40 | 0x80 | 0x800 | 0x2000;
+    actual == wanted || (wanted != 0 && actual & !TEXTURE_READS == 0 && wanted & !actual == 0)
 }
 
 /// Prepares a title-authored input with the alias, upload and depth twin
@@ -128,4 +204,25 @@ pub(crate) fn output_written(resource: This) {
 pub fn finish_submitted() {
     crate::queue::before_sync();
     crate::host::settle_for_fence();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::state_covers;
+
+    #[test]
+    fn sdk_state_covers_only_exact_or_known_texture_read_supersets() {
+        assert!(state_covers(0xc0, 0x40));
+        assert!(state_covers(0xc0, 0x80));
+        assert!(state_covers(0x8e0, 0x40));
+        assert!(state_covers(0x8, 0x8));
+        assert!(state_covers(0, 0));
+        assert!(!state_covers(0x40, 0xc0));
+        assert!(!state_covers(0, 0x40));
+        assert!(!state_covers(0xc0, 0));
+        assert!(!state_covers(0x48, 0x8));
+        assert!(!state_covers(0x48, 0x40));
+        assert!(!state_covers(0x440, 0x40));
+        assert!(!state_covers(0x80000040, 0x40));
+    }
 }

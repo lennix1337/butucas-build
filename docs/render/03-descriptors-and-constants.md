@@ -8,24 +8,66 @@ The title keeps its descriptors in its own memory, as 32-byte records in view he
 
 The same layer turns the title's constant buffers into something D3D12 accepts. The console wants a constant buffer on 16 bytes, D3D12 on 256. A table that holds constant buffers is therefore made again for each draw, in extra "dynamic" slots past the title's own, and the constant bytes go into scratch memory of the list on 256 bytes.
 
+`VICTORY_DRAW_BIND_LEAN=1` avoids searching the freshly made table offsets for
+non-table words and uses the host-copy offset already recorded in `Shadow`
+where it is equivalent to a GPU-address query. No descriptor refresh or
+resource hold is skipped.
+
+`VICTORY_TABLE_ENTRY_CURSOR=1` walks the sorted first-declaration index once
+in ascending slot order. The table reader's readiness key includes the
+translation identity, root slot, store classification and tested depth;
+the readiness stamp includes the list epoch and buffer/texture generations.
+Deferred staging is not treated as ready. Full table hashes include slots
+above 63 without an out-of-range bit shift.
+
+`VICTORY_LIST_RESOURCE_KEEP=1` memoizes exact typed resource pointers in a
+lazy 512-slot cache for each recording. A miss retains a strong COM reference
+in the existing list hold vector, and a hit avoids another reference. A cache
+collision is a miss, not an equality claim; the cache and holds die together
+on reset. Descriptor heaps and other generic holds retain their original path.
+
+`VICTORY_STAGE_LIFETIME=1` (off) observes a recording's serial from its first
+bind through reset, abandonment or existing completion paths. The owner moves
+with the draw state into the last detached part. The periodic line reports
+live count, peak, oldest age and ended-owner prefix. It is not a verified GPU
+completion watermark and does not control descriptor reuse. See the
+[architecture migration plan](../architecture-overhaul-2026-12-09.md).
+
+`VICTORY_NATIVE_STAGE_EPOCH=1` (off, native index ABI only) also retains
+unpublished native kept entries until older recording owners end, in addition
+to existing age and host retirement. It bounds admitted live and retiring
+objects to 32,768 and falls back to list-owned descriptors on refusal. Only
+materialized resources are admitted. `VICTORY_NATIVE_PRIOR_FILL=1` (off,
+requires epoch lease) reuses an immutable vector only for a fully resolved
+declared SRV table with matching exact record words, indices and recording
+shape. Resolution and readiness/mirror work still execute. These migration
+steps do not have qualified frame-time wins yet.
+
+`VICTORY_NATIVE_STAGE_LOCAL=1` (off, requires epoch and active lease) replaces
+the 131,072-entry legacy readiness cache with 4,096 bounded local entries.
+Exact publication and record identity, heap generation, recording, depth and
+source-change stamps gate hits. A miss performs uncached readability checks;
+the older hash-only readiness cache cannot certify the new entry. Cache
+storage and hit counts are logged; live frame-time benefit remains unmeasured.
+
 ## 2. Where it sits
 
 Input, from the title (any title thread, inferred; the code does not name the callers):
 - Device calls: `descriptor.rs::create_heap`, `create_cbv`, `create_srv`, `create_uav`, `create_placed_srv`, `create_placed_uav`, `create_sampler`, `create_sampler_x`, `create_rtv`, `create_dsv`, `copy_simple`, `copy`. Wired in `device.rs` (the method table, slots 0x70 to 0xa0 and 0x1e8, 0x230, 0x238).
 - Raw writes: the title copies records into its placed shader-visible view heap as bytes, with no call. Only the write watch (`watch.rs`, through `Heap::written`) or renderer port 2 (`port_descriptors.rs`) reveals them.
-- Draws and dispatches recorded on list threads, which ask for tables: `draw.rs::State::tables`, `State::table_entry`.
+- Draws and dispatches recorded on list threads, which ask for tables: `draw/tables.rs::State::tables`, `State::table_entry`.
 
 Output, to the card:
-- The host heap (an `ID3D12DescriptorHeap`, shader-visible) with a descriptor in each slot, made by `descriptor/host.rs::HostHeap::mirror` and the make functions behind it.
+- The host heap (an `ID3D12DescriptorHeap`, shader-visible) with a descriptor in each slot, made by `descriptor/host/mirror.rs::HostHeap::mirror` and the make functions behind it (`descriptor/host/make_views.rs`, `buffers.rs`, `desc.rs`).
 - Table offsets that the bind code writes into the host root signature (the bind itself is part 02).
-- Constant bytes in scratch memory, filled at submission: `host.rs::HostList::defer_constants`, `Host` step runner (the `Step::Fill` arm in `host.rs`), `host/card_steps.rs`.
+- Constant bytes in scratch memory, filled at submission: `host/deferred_work.rs::HostList::defer_constants`, `Host` step runner (the `Step::Fill` arm in `host/deferred_work.rs`), `host/card_steps.rs`.
 
 Entry points by job:
-- Make the host slot of a title slot: `descriptor/host.rs::HostHeap::mirror` (`mirror_inner`).
+- Make the host slot of a title slot: `descriptor/host/mirror.rs::HostHeap::mirror` (`mirror_inner`).
 - Find raw writes and make their slots: `descriptor.rs::sync_heaps`, started by `begin_sync_heaps` and `begin_sync_heaps_after`.
-- A draw's tables: `draw.rs::State::tables`, `descriptor/host.rs::HostHeap::dynamic_waiting`, `make_listed_with`, `listed_run_write`, `flush_copies`.
-- Constants: `host.rs::HostList::scratch_cached` / `scratch_held`, `defer_constants`, `defer_constants_viewed`, `defer_fill`, `fill_scratch`; `host/card_steps.rs::views`; `descriptor.rs::constant_slot` and `constant_slots`.
-- Texture slots shown late: `descriptor/host.rs::show_after`, `show_new_later`, `HostHeap::texture_slot_flip`, `texture_slot_show_after`, `mirror_after`, `texture_slots_flip`.
+- A draw's tables: `draw/tables.rs::State::tables`, `descriptor/host/slots.rs::HostHeap::dynamic_waiting`, `descriptor/host/listed.rs`: `make_listed_with`, `listed_run_write`, `flush_copies`.
+- Constants: `host/list_scratch.rs::HostList::scratch_cached` / `scratch_held`, `defer_constants`, `defer_constants_viewed`, `defer_fill`, `fill_scratch`; `host/card_steps.rs::views`; `descriptor.rs::constant_slot` and `constant_slots`.
+- Texture slots shown late: `descriptor/host/flip.rs`: `show_after`, `show_new_later`, `HostHeap::texture_slot_flip`, `texture_slot_show_after`, `mirror_after`, `texture_slots_flip`.
 - Samplers: `sampler.rs::console` (console description to host description), `pipeline/host.rs::SamplerTail` and `sampler_block` (static samplers of a stage as a table in a tail of the sampler heap; part 08 owns them).
 
 ## 3. Threads
@@ -37,7 +79,7 @@ Entry points by job:
 - The texture pass thread flips slots (`texture_slots_flip`) and sets `IN_TEXTURE_PASS` so lock waits are counted apart (part 07).
 
 Locks, outermost to innermost as far as the code shows (inferred order; no document states it):
-- `SHADER_HEAPS` (std RwLock): shared while a registered heap is used (title writes, `sync_heaps`, `constant_slot(s)`); exclusive only when a heap is made or dropped. `Heap::drop` takes it, so a heap cannot go while a round uses it.
+- `SHADER_HEAPS` (std RwLock): shared while a registered heap is used (title writes, `sync_heaps`, `constant_slot(s)`); exclusive only when a heap is made or dropped. `Heap::drop` takes it, so a heap cannot go while a round uses it. After unregistering, it forgets the exact host generation's native free-slot pool. At `HostHeap` drop the diagnostic GPU range moves from the live registry to a bounded history of 64 scalar records; no COM object is held by the history. DRED prefers a containing live range and explicitly labels historical ranges as wrapper dropped, COM lifetime unknown. The pending write vector is relinquished on terminal host initialization, including failure.
 - `VIEWS` (`sharded::RwLock`): shared for every lookup (`view_at`), exclusive for a new entry or a released resource (`forget`). Waits are counted in `LOCK_WAITS` (the "views" half).
 - `HostHeap::made`: 512 padded mutexes, one per slot hash (`Made::lock_as`; `VICTORY_MADE_SPREAD` picks the hash). A slot is made under its lock.
 - `HostHeap::textures` (queue of textures picked by index) and its `deferred` side queue (`VICTORY_QUEUE_DEFER`). Counted by `queue_site` in `QUEUE_LOCK`.
@@ -147,13 +189,13 @@ For each root table group of the draw's plan (`State::tables`):
    - Any other view: `make_at` or the listed path; texture views are told to the queue (`texture_slot_tabled`) and made in place for shaders that pick by index (`mirror_after`, which may defer the show with `VICTORY_SHOW_AFTER`).
    - No view: a null slot, and `E-GPU-DRAW-TABLE-ENTRY-WITHOUT-VIEW` once if the shader reads the entry.
 8. Return (root parameter, first slot × 32) pairs; the bind code turns them into host GPU handles with `HostHeap::gpu_handle`.
-8a. With `VICTORY_THIN_VERIFY` (launcher 1): each descriptor record this translation reads (the slot's three-word record, `descriptor.rs` and two places in `draw.rs` call `thin::looked_at(handle, words)`) is noted once a chunk with its words. The title may write those slots again until it submits the list, so the records are read again at the submission (`thin::Recording::run`, `record_now`); if one is another, the recording is translated anew (02, section 5.2 steps 6a to 6c). Without it the draw gets another draw's constants or views (79 lists a second, lk2-1201-1508).
+8a. With `VICTORY_THIN_VERIFY` (launcher 1): each descriptor record this translation reads (the slot's three-word record, `descriptor.rs` and two places in `draw.rs` call `thin::looked_at(handle, words)`) is noted once a chunk with its words. The title may write those slots again until it submits the list, so the records are read again at the submission (`thin::Recording::run`, `record_now`); if one is another, the recording is translated anew (02, section 5.2 steps 6a to 6c). With `VICTORY_THIN_RING_LOOKS` (off) the records inside a table of the ring (`r2gap`) are neither stored nor read again: the title writes such a table once, before any word names it, so only a slab entered again (a lap count a slab) can change them. Without it the draw gets another draw's constants or views (79 lists a second, lk2-1201-1508).
 9. When the list has run: `State::tables_done` gives the slots back (`release_dynamic`) and clears `fresh_tables`, `rests`; the list's holds go to the retire queue (`let_go_holds`). At a cut of the list (`State::replay`) `fresh_tables` is cleared too (`CBV_SNAPSHOTS[1]`).
 
 ### 5.4 Submission
 
 1. Before the lists are sent, the submitting thread asks for a round: `begin_sync_heaps` (or `begin_sync_heaps_after(mark)` when renderer port 7, `port_journal`, knows the round the title's submit needs; `round_after_now` is asked at the title's submit). With `VICTORY_HEAP_SYNC_FIRST` (off) the round starts before the steps are planned.
-2. The step runner (host.rs, the `Step::Fill` arm) does fills (4.5 step 5a), or `card_steps` does them on the card (5b). `FillTo::View` fills that are viewed are skipped.
+2. The step runner (host/deferred_work.rs, the `Step::Fill` arm) does fills (4.5 step 5a), or `card_steps` does them on the card (5b). `FillTo::View` fills that are viewed are skipped.
 3. `SyncedHeaps::on_card` turns the wait into a queue wait on `ROUNDS_FENCE` (with `VICTORY_HEAPS_ON_CARD`), else the thread waits (`drop`).
 4. `descriptor::make_waiting` makes the slots that waited for a texture's host copy, before the lists that may read them run.
 5. Slots queued by `show_after` / `show_new_later` are flipped (made from the new record) by `texture_slots_flip` once their submission has finished (`crate::host::submissions().1`).
@@ -184,6 +226,8 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 | VICTORY_DYNAMIC_SLOTS | 524288 | most dynamic slots; on a capped host only if set, up to half the heap | once |
 | VICTORY_DYNAMIC_WAIT | 1 | a refused table waits up to 4 ms for slots | toggled |
 | VICTORY_LT_DYNAMIC_STRIPES | not set (1) | 2 to 8 locks for the dynamic ring | once |
+| VICTORY_TYPED_VIEW_SLACK | not set (on; `=0` off) | a typed buffer view (not raw, not structured) reaches 4 KiB past the title's last element, within its host copy (`descriptor/host.rs::with_slack`): the console does not stop a typed access there, the host dropped writes and read zero (squares in the sky) | toggled! |
+| VICTORY_THIN_RING_LOOKS | not set (off) | records in ring tables are not stored nor looked at again at the submission; a lap count a slab is (section 5.3 step 8a, 02 step 6a) | toggled_off! |
 | VICTORY_SHOW_AFTER | 1 | a slot that would show a texture new to it shows the neutral texture until its upload has run | once |
 | VICTORY_SHOW_NEW_LATER | not set (off) | same for textures made while earlier submissions may still read the slot | once, ab-pickable |
 | VICTORY_FLIP_REQUEUE, VICTORY_FLIP_CHANGED_REQUEUE | 1, 1 | late flips asked again; dropped-as-changed ones made due in the queue | asked_for |
@@ -234,6 +278,9 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 | VICTORY_UPLOAD_LOW | not set (on) | list upload memory placed in [4 GiB, 2^37) so address reads work | once |
 | VICTORY_SWEEP_SLOT_SHOWN | not set (off) | the sweep also lets go of what free dynamic slots show | once |
 | VICTORY_LT_VIEW_CACHE | not set (off) | per-thread cache of the views a record names | asked_for |
+| VICTORY_DIRECT_IDENTITY | not set (off) | With direct copy batching, resolves bounded chunks of exact producer identities under one registry read; duplicate identities reuse the resolved view. No registry guard survives recording. | once |
+| VICTORY_DIRECT_RING_READY | not set (off) | With direct readiness slots, staged entry-once and exact thin-list observations, omits an entire repeated read-only direct-plan walk on an exact ring/heap/epoch/plan receipt. The previous complete observation remains verified at submission; partial, indexed, mutable and non-ring paths retain their normal work. | once |
+| VICTORY_FRESH_RING_KEYS | not set (off) | List-local bounded index of exact producer ring allocation to existing fresh-table key; complete readiness and CBV write receipt required to omit the repeated hash/record pass. Original submission verification remains. | once |
 | VICTORY_NATIVE_DRAW | not set (off) | native draw path; adds words to the record (not covered here) | once |
 
 ## 7. Invariants and races

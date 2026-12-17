@@ -993,19 +993,60 @@ pub(crate) enum Reader {
 /// where a program was declared to write the piece: its bytes on the card
 /// are not the system copy's), else `at`.
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
+    readable_piece(at, len, reader).0
+}
+
+/// The identity of the piece behind a system address recorded for a later read.
+#[derive(Clone, Copy)]
+pub(crate) struct PieceRead {
+    base: u64,
+    id: u64,
+}
+
+impl PieceRead {
+    fn contains(self, s: &State, from: usize, len: usize) -> bool {
+        s.pieces.get(&self.base).is_some_and(|p| {
+            p.id == self.id && from.checked_sub(p.system)
+                .and_then(|offset| offset.checked_add(len))
+                .is_some_and(|end| end <= p.used)
+        })
+    }
+
+    /// The pager invalidates the piece before decommit or reuse. Hold STATE
+    /// only over the physical read; do not enter the pager or materialize views.
+    pub(crate) fn copy(self, from: usize, dst: &mut [u8]) -> bool {
+        let g = state();
+        if !g.as_ref().is_some_and(|s| self.contains(s, from, dst.len())) {
+            return false;
+        }
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut done = 0;
+        // SAFETY: dst is writable; the kernel checks readability. The piece
+        // identity remains valid until STATE is released.
+        let ok = unsafe {
+            ReadProcessMemory(GetCurrentProcess(), from as *const _, dst.as_mut_ptr().cast(), dst.len(), &mut done)
+        } != 0 && done == dst.len();
+        drop(g);
+        ok
+    }
+}
+
+/// Resolve the system address and its generation in the same lookup.
+pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<PieceRead>) {
     if !holds(at, len) {
-        return at;
+        return (at, None);
     }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
-        return at;
+        return (at, None);
     };
     add(READS + reader as usize, 1);
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    p.system as u64 + (at - a)
+    (p.system as u64 + (at - a), Some(PieceRead { base: *a, id: p.id }))
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -1270,5 +1311,27 @@ mod initial_upload_tests {
         assert_eq!(state.meeting(system, system + 16), vec![address]);
         assert!(state.resting.is_empty());
         assert_eq!(state.finish_initial(address, 2, true), Some(address));
+    }
+
+    #[test]
+    fn deferred_piece_read_rejects_reuse_and_padding() {
+        let mut s = State::default();
+        let base = 0x10000;
+        let system = REACH;
+        let make = |id| Piece {
+            id, slot: 0, offset: 0, len: UNIT, system, used: 48,
+            object: 1, kind: Kind::Placed, written: false, span: None,
+        };
+        s.pieces.insert(base, make(1));
+        let read = PieceRead { base, id: 1 };
+        assert!(read.contains(&s, system + 16, 32));
+        assert!(!read.contains(&s, system + 16, 33));
+        assert!(!read.contains(&s, system - 1, 1));
+        assert!(!read.contains(&s, system, usize::MAX));
+        s.pieces.remove(&base);
+        assert!(!read.contains(&s, system, 48));
+        s.pieces.insert(base, make(2));
+        assert!(!read.contains(&s, system, 48));
+        assert!(PieceRead { base, id: 2 }.contains(&s, system, 48));
     }
 }

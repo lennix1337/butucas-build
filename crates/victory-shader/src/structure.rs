@@ -23,6 +23,8 @@ use crate::fast::Map;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 
+mod mask_restrict;
+
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Bool(u32);
@@ -401,8 +403,64 @@ impl Bools {
     }
 
     pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
+        // VICTORY_BDD_READONLY_IMPLIES=1 (off): test implication without
+        // creating nodes. Keep the original path if the bounded search gives up.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("VICTORY_BDD_READONLY_IMPLIES").is_some_and(|v| v == "1"))
+            && !self.overflow
+            && let Some(result) = self.implies_readonly(a, b, 1 << 16)
+        {
+            return result;
+        }
+        self.implies_build(a, b)
+    }
+
+    fn implies_build(&mut self, a: Bool, b: Bool) -> bool {
         let nb = self.not(b);
         self.and(a, nb) == Bool::FALSE
+    }
+
+    /// Whether `a => b`, without constructing `!b` or `a && !b`.
+    /// Reduced nonterminals have both a satisfying and a falsifying assignment.
+    /// For other pairs, implication holds iff it holds under both cofactors of
+    /// their least variable. A skipped variable has two identical cofactors.
+    /// A full or collided memo only repeats work; a budget exhaustion has no answer.
+    fn implies_readonly(&self, a: Bool, b: Bool, mut budget: usize) -> Option<bool> {
+        fn terminal(a: Bool, b: Bool) -> Option<bool> {
+            if a == Bool::FALSE || b == Bool::TRUE || a == b {
+                Some(true)
+            } else if a == Bool::TRUE || b == Bool::FALSE {
+                Some(false)
+            } else {
+                None
+            }
+        }
+
+        const MEMO: usize = 256;
+        type Entry = Option<(Bool, Bool, bool)>;
+        fn go(bs: &Bools, a: Bool, b: Bool, budget: &mut usize, memo: &mut [Entry; MEMO]) -> Option<bool> {
+            if let Some(result) = terminal(a, b) {
+                return Some(result);
+            }
+            let at = mix(a.0, b.0, 0) & (MEMO - 1);
+            if let Some((ma, mb, result)) = memo[at]
+                && (ma, mb) == (a, b)
+            {
+                return Some(result);
+            }
+            *budget = budget.checked_sub(1)?;
+            let v = bs.nodes[a.0 as usize].0.min(bs.nodes[b.0 as usize].0);
+            let (a0, a1) = bs.split(a, v);
+            let (b0, b1) = bs.split(b, v);
+            let result = go(bs, a0, b0, budget, memo)? && go(bs, a1, b1, budget, memo)?;
+            memo[at] = Some((a, b, result));
+            Some(result)
+        }
+
+        if let Some(result) = terminal(a, b) {
+            return Some(result);
+        }
+        go(self, a, b, &mut budget, &mut [None; MEMO])
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -487,7 +545,20 @@ impl Bools {
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        // VICTORY_BDD_BATCH_GIVEN=1 (off): find forced literals in one walk
+        // and restrict them together. Fall back before changing nodes if the walk is too large.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("VICTORY_BDD_BATCH_GIVEN").is_some_and(|v| v == "1"))
+            && !self.overflow
+            && let Some(result) = self.given_batch(b, known)
+        {
+            return result;
+        }
+        self.given_each(b, known)
+    }
+
+    fn given_each(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
@@ -498,6 +569,101 @@ impl Bools {
             }
         }
         b
+    }
+
+    /// A variable is forced iff every satisfying path tests it and takes
+    /// the same edge. Each reachable non-false child can reach TRUE because
+    /// the diagram is reduced. A skipped variable is free on that path;
+    /// account for all gaps (including the prefix and the suffix) by intervals.
+    fn forced_literals(&self, known: Bool, limit: usize) -> Option<Vec<u8>> {
+        let n = self.atoms.len();
+        if n > limit || known == Bool::FALSE {
+            return None;
+        }
+        if known == Bool::TRUE {
+            return Some(Vec::new());
+        }
+        let root = self.nodes[known.0 as usize].0 as usize;
+        if root >= n {
+            return None;
+        }
+        let mut branches = vec![0u8; n];
+        let mut gaps = vec![0i32; n + 1];
+        gaps[0] += 1;
+        gaps[root] -= 1;
+        let mut seen = HashSet::new();
+        let mut todo = vec![known];
+        while let Some(node) = todo.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            if seen.len() > limit {
+                return None;
+            }
+            let (v, lo, hi) = self.nodes[node.0 as usize];
+            let v = v as usize;
+            for (bit, child) in [(1, lo), (2, hi)] {
+                if child == Bool::FALSE {
+                    continue;
+                }
+                let next = if child == Bool::TRUE { n } else { self.nodes[child.0 as usize].0 as usize };
+                if v >= n || next <= v || next > n {
+                    return None;
+                }
+                branches[v] |= bit;
+                gaps[v + 1] += 1;
+                gaps[next] -= 1;
+                if child != Bool::TRUE {
+                    todo.push(child);
+                }
+            }
+        }
+        let mut skipped = 0;
+        for (branch, gap) in branches.iter_mut().zip(gaps) {
+            skipped += gap;
+            if skipped != 0 || *branch == 3 {
+                *branch = 0;
+            }
+        }
+        // Trailing unrestricted variables cannot change any subtree.
+        branches.truncate(branches.iter().rposition(|&v| v != 0).map_or(0, |v| v + 1));
+        Some(branches)
+    }
+
+    fn restrict_many(&mut self, b: Bool, forced: &[u8], memo: &mut Map<Bool, Bool>) -> Bool {
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v as usize >= forced.len() {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let r = match forced[v as usize] {
+            1 => self.restrict_many(lo, forced, memo),
+            2 => self.restrict_many(hi, forced, memo),
+            _ => {
+                let lo = self.restrict_many(lo, forced, memo);
+                let hi = self.restrict_many(hi, forced, memo);
+                self.mk(v, lo, hi)
+            }
+        };
+        memo.insert(b, r);
+        r
+    }
+
+    fn given_batch(&mut self, mut b: Bool, known: Bool) -> Option<Bool> {
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return Some(b);
+        }
+        if known == Bool::FALSE {
+            // Every literal is implied by FALSE; given_each tests true first.
+            while b != Bool::FALSE && b != Bool::TRUE {
+                b = self.nodes[b.0 as usize].2;
+            }
+            return Some(b);
+        }
+        let forced = self.forced_literals(known, 1 << 16)?;
+        Some(self.restrict_many(b, &forced, &mut Map::default()))
     }
 }
 
@@ -534,6 +700,7 @@ pub struct Structured {
     pub masks: HashMap<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
+    mask_at: Option<mask_restrict::MaskAt>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: HashMap<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
@@ -547,6 +714,9 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
+    /// Certified scalar constant-load skips taken together by each host wave.
+    /// Kept separate from guest-wide branches: these need no cross-half exchange.
+    pub(crate) load_skips: HashSet<usize>,
     /// Scalar mask SCC branches emitted wave-wide (`VICTORY_SCC_WAVE=1`; empty without it).
     /// Their edges give no facts about a lane's own bit. Kept apart from supplied `wide`
     /// branches so the lowerer's existing convergence checks for exchanges stay conservative.
@@ -569,6 +739,9 @@ impl Structured {
     /// else the other) has `live` set. Asked on a copy of the diagrams, which a lowering holds only by reference.
     pub(crate) fn edge_implies(&self, n: usize, when: Bool, taken: bool, live: Bool) -> bool {
         let mut b = self.bools.clone();
+        if self.load_skips.contains(&n) {
+            return b.implies(self.reach[n], live);
+        }
         let w = if taken { when } else { b.not(when) };
         let at = b.and(self.reach[n], w);
         b.implies(at, live)
@@ -586,6 +759,10 @@ impl Structured {
 thread_local! {
     /// Set by [`with_per_lane`]: no branch is taken wave-wide of its own accord.
     static PER_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Exact certified branches are tied to their original immutable SSA
+    // instruction identity, not their byte offsets or another cloned IR.
+    static EXACT_SCC_SPLIT: std::cell::Cell<[*const Inst; 2]> =
+        const { std::cell::Cell::new([std::ptr::null(); 2]) };
     /// A test's choice for [`scc_wave_on`], for its thread only.
     #[cfg(test)]
     pub(crate) static TEST_SCC_WAVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -599,6 +776,9 @@ thread_local! {
 /// every program with such a branch, and has not run in the game. Read once; part of the
 /// shader cache key. Ported from DoubleGhosty 9a4aa8d3, bd8b4f52 and d2f23973.
 pub(crate) fn scc_wave_on() -> bool {
+    // The retry must expose the exact wave-wide votes to the certificates,
+    // even when a diagnostic profile has SCC_WAVE disabled.
+    if crate::emit::graphics_recovery_active() { return true; }
     #[cfg(test)]
     if let Some(on) = TEST_SCC_WAVE.get() {
         return on;
@@ -629,9 +809,56 @@ thread_local! {
     pub(crate) static NO_MASK_SELECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// VICTORY_EXECZ_MASK_PHI=1: drop a lane-mask phi's unused incoming
+/// value on an EXECZ edge, only when its sole consumer masks it with the
+/// very same EXEC. ORN2/NAND are true and AND is false irrespective
+/// of the old SGPR contents. Graphics Wave64 only; cache-keyed, default off.
+fn execz_mask_phi_on() -> bool {
+    if crate::emit::graphics_recovery_active() { return true; }
+    #[cfg(test)]
+    if let Some(on) = TEST_EXECZ_MASK_PHI.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXECZ_MASK_PHI").is_some_and(|v| v == "1"))
+}
+
+// The adjacent-clipping extension has a local synthetic proof, but has
+// not yet admitted its real target. Keep it independent of the qualified
+// EXECZ phi cases until the remaining refusal is resolved.
+fn execz_adjacent_clip_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EXECZ_ADJACENT_CLIP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXECZ_ADJACENT_CLIP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_EXECZ_MASK_PHI: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_EXECZ_ADJACENT_CLIP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether a [`with_per_lane`] translation is running on this thread.
 pub(crate) fn per_lane() -> bool {
     PER_LANE.get()
+}
+
+/// Only the two previously certified raw branch instructions may use
+/// their lane projection. Cloned/rebuilt programs receive no permission.
+pub(crate) fn per_lane_scc(i: &Inst) -> bool {
+    per_lane() || EXACT_SCC_SPLIT.get().contains(&(i as *const Inst))
+}
+
+pub(crate) fn with_exact_scc_split<T>(branches: [&Inst; 2], f: impl FnOnce() -> T) -> T {
+    struct Restore([*const Inst; 2]);
+    impl Drop for Restore {
+        fn drop(&mut self) { EXACT_SCC_SPLIT.set(self.0); }
+    }
+    let _restore = Restore(EXACT_SCC_SPLIT.replace(branches.map(|i| i as *const Inst)));
+    f()
 }
 
 /// Runs `f` with the branches on a mask operation's SCC split per lane, each lane by its own
@@ -663,8 +890,26 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    structure_with_branches(program, wide, &HashSet::new())
+}
+
+/// The certified constant-load skips retain their CFG edges, but reaching
+/// their body no longer proves that this lane has its own EXEC bit set.
+pub(crate) fn structure_load_skips(
+    program: &Program,
+    skips: &HashSet<usize>,
+) -> Result<Structured, ShaderError> {
+    structure_with_branches(program, &HashSet::new(), skips)
+}
+
+fn structure_with_branches(
+    program: &Program,
+    wide: &HashSet<usize>,
+    load_skips: &HashSet<usize>,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
+    l.load_skips = load_skips.clone();
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -726,6 +971,7 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    load_skips: HashSet<usize>,
     /// See [`Structured::wave_scc`].
     wave_scc: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
@@ -815,6 +1061,7 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            load_skips: HashSet::new(),
             wave_scc: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
@@ -894,7 +1141,7 @@ impl<'a> Lanes<'a> {
                 self.when[b] = Some(self.branch(last));
                 self.wave_any[b] = self.wave_kind(last);
                 if scc_wave_on()
-                    && !PER_LANE.get()
+                    && !per_lane_scc(last)
                     && matches!(last.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
                     && let Some(scc) = last.read(Reg::Scc)
                     && self.scc_lane.contains_key(&scc)
@@ -911,7 +1158,7 @@ impl<'a> Lanes<'a> {
 
     /// `c` narrowed by the branch at the end of `q` towards one successor.
     fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
-        if self.wide.contains(&q) || self.wave_scc.contains(&q) {
+        if self.wide.contains(&q) || self.wave_scc.contains(&q) || self.load_skips.contains(&q) {
             // the wave's decision: it says nothing about this lane's own bit
             return c;
         }
@@ -982,6 +1229,167 @@ impl<'a> Lanes<'a> {
         (wrong, new_derived)
     }
 
+    /// Prove that a pair is the same raw value through bit-exact copies
+    /// and phis whose every incoming pair is identical. Do not use
+    /// edge-conditioned BDD equality: a host lane may skip a body that
+    /// a native wave executes, and a restored EXEC could re-enable it.
+    fn execz_same_pair(&self, value: Key, target: Key, fuel: &mut usize) -> bool {
+        if value == target {
+            return true;
+        }
+        if *fuel == 0 {
+            return false;
+        }
+        *fuel -= 1;
+        let lo = self.phis.get(&value.0).copied();
+        let hi = self.phis.get(&value.1).copied();
+        let block = match (lo, hi) {
+            (Some((a, _)), Some((b, _))) if a != b => return false,
+            (Some((b, _)), _) | (_, Some((b, _))) => Some(b),
+            _ => None,
+        };
+        if let Some(b) = block {
+            let block = &self.p.blocks[b];
+            let arg = |phi: Option<(usize, usize)>, own: Value, n: usize| {
+                phi.map_or(own, |(_, i)| block.phis[i].args[n])
+            };
+            // Refuse loop-carried equality: an identical SSA name can refer
+            // to a different dynamic iteration on a back edge.
+            return !block.preds.is_empty()
+                && block.preds.iter().all(|&q| self.index[q] < self.index[b])
+                && (0..block.preds.len()).all(|n| {
+                self.execz_same_pair(
+                    (arg(lo, value.0, n), arg(hi, value.1, n)), target, fuel)
+            });
+        }
+        let Some(&(b, i)) = self.defs.get(&value.0) else { return false; };
+        if self.defs.get(&value.1) != Some(&(b, i)) {
+            return false;
+        }
+        let inst = &self.p.blocks[b].insts[i];
+        let Fields::Sop { dst: Some(Operand::Scalar { code: dst, .. }), src, .. }
+            = &inst.fields else { return false; };
+        if self.key(|r| inst.write(r), *dst) != Some(value) {
+            return false;
+        }
+        let source = match (inst.name(), src.as_slice()) {
+            ("s_mov_b64", [Operand::Scalar { code, .. }]) if *code != NULL => {
+                self.key(|r| inst.read(r), *code)
+            }
+            // Only the saved SGPR destination, not the new EXEC result.
+            ("s_and_saveexec_b64", [_]) if *dst != EXEC && *dst != NULL => {
+                self.key(|r| inst.read(r), EXEC)
+            }
+            _ => None,
+        };
+        source.is_some_and(|k| self.execz_same_pair(k, target, fuel))
+    }
+
+    /// The raw paired phi is used only by ORN2(M, EXEC), AND(M, EXEC),
+    /// or NAND(M, EXEC)
+    /// in the join, optionally after independent scalar loads and waits.
+    /// A direct taken EXECZ edge tests that exact EXEC pair; its result is
+    /// therefore independent of M, even when M is ordinary scalar data.
+    /// The phi itself is not a numeric value we are free to change elsewhere.
+    fn execz_dead_mask_edge(&self, pj: &PhiJoin) -> Option<usize> {
+        if !self.p.graphics || !self.p.wave64 || !execz_mask_phi_on() {
+            return None;
+        }
+        let join = &self.p.blocks[pj.block];
+        let (use_i, use_inst) = join.insts.iter().enumerate()
+            .find(|(_, inst)| inst.reads.iter().any(|&(_, v)| v == pj.id))?;
+        // A preceding scalar AND may clip another saved mask at this same
+        // join. It neither changes EXEC nor observes the phi being proved
+        // (the complete raw-use check below excludes that). Its SCC and
+        // result are left to ordinary lowering.
+        if join.insts[..use_i].iter().any(|inst| {
+            let prior_clip = execz_adjacent_clip_on() && inst.name() == "s_and_b64"
+                && matches!(&inst.fields, Fields::Sop {
+                    dst: Some(Operand::Scalar { code, dwords: 2 }), src, ..
+                } if *code < 105
+                    && matches!(src.as_slice(),
+                        [Operand::Scalar { code: EXEC, dwords: 2 }, Operand::Scalar { .. }]
+                        | [Operand::Scalar { .. }, Operand::Scalar { code: EXEC, dwords: 2 }]));
+            inst.write(Reg::S(EXEC)).is_some()
+                || inst.write(Reg::S(EXEC + 1)).is_some()
+                || !(matches!(&inst.fields, Fields::Smem { .. })
+                    && inst.name().starts_with("s_load_dword")
+                    || matches!(inst.name(), "s_clause" | "s_waitcnt" | "s_nop")
+                    || prior_clip)
+        }) {
+            return None;
+        }
+        let Fields::Sop { src, .. } = &use_inst.fields else {
+            return None;
+        };
+        let [Operand::Scalar { code: a, .. }, Operand::Scalar { code: b, .. }] = src.as_slice() else {
+            return None;
+        };
+        let code = match (use_inst.name(), *a, *b) {
+            ("s_orn2_b64" | "s_and_b64" | "s_nand_b64", _, EXEC) => a,
+            ("s_and_b64" | "s_nand_b64", EXEC, _) => b,
+            _ => return None,
+        };
+        if *code == EXEC || *code == NULL {
+            return None;
+        }
+        let pair = self.key(|r| use_inst.read(r), *code)?;
+        let exec = self.key(|r| use_inst.read(r), EXEC)?;
+        if pair.0 != pj.id || pair.0 == pair.1 {
+            return None;
+        }
+        let &(lb, li) = self.phis.get(&pair.0)?;
+        let &(hb, hi) = self.phis.get(&pair.1)?;
+        if lb != pj.block || hb != pj.block {
+            return None;
+        }
+        let (lo, hi) = (&join.phis[li], &join.phis[hi]);
+        if lo.reg != Reg::S(*code) || hi.reg != Reg::S(code.checked_add(1)?) {
+            return None;
+        }
+        if lo.args.len() != pj.args.len() || hi.args.len() != pj.args.len()
+            || lo.args.iter().zip(&hi.args).zip(&pj.args).any(|((&l, &h), &a)| (l, h) != a)
+        {
+            return None;
+        }
+        // Use raw SSA identity, including preservation reads and both words.
+        // No phi, other instruction, or numeric use can observe the substitution.
+        for (b, block) in self.p.blocks.iter().enumerate() {
+            if block.phis.iter().any(|phi| phi.args.iter().any(|v| *v == pair.0 || *v == pair.1)) {
+                return None;
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                if (b, i) != (pj.block, use_i)
+                    && inst.reads.iter().any(|&(_, v)| v == pair.0 || v == pair.1)
+                {
+                    return None;
+                }
+            }
+        }
+        let mut edge = None;
+        for (n, &(q, taken)) in self.incoming[pj.block].iter().enumerate() {
+            if !taken || self.index[q] >= self.index[pj.block] || self.wide.contains(&q)
+                || self.wave_scc.contains(&q) || self.load_skips.contains(&q)
+            {
+                continue;
+            }
+            let from = &self.p.blocks[q];
+            let last = from.insts.last()?;
+            if matches!(from.exit, Exit::Branch { taken, .. } if taken == pj.block)
+                && last.name() == "s_cbranch_execz"
+                && self.key(|r| last.read(r), EXEC).is_some_and(|tested| {
+                    self.execz_same_pair(exec, tested, &mut 128)
+                })
+            {
+                // Keep the rule single-edge. Other incoming paths are left intact.
+                if edge.replace(n).is_some() {
+                    return None;
+                }
+            }
+        }
+        edge
+    }
+
     fn finish(
         mut self,
         execs: &[Vec<Option<Bool>>],
@@ -990,15 +1398,26 @@ impl<'a> Lanes<'a> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
         let mut phi_masks = HashMap::with_capacity(phi_joins.len());
         for pj in phi_joins {
+            let dead = self.execz_dead_mask_edge(&pj);
             let incoming: Vec<Bool> = pj
                 .args
-                .into_iter()
+                .iter()
+                .copied()
                 .enumerate()
                 .map(|(n, a)| {
                     let (q, taken) = self.incoming[pj.block][n];
                     let e = self.edge(cond[q], q, taken);
                     let m = self.mask(a).0;
-                    self.b.given(m, e)
+                    if dead == Some(n)
+                        && self.b.support(m).iter().any(|a| matches!(a, Atom::Opaque(_)))
+                    {
+                        // ORN2, NAND or AND uses the same EXEC, so choosing false for this
+                        // otherwise unmaterializable incoming bit changes no
+                        // result, including in a lane-local host EXECZ split.
+                        Bool::FALSE
+                    } else {
+                        self.b.given(m, e)
+                    }
                 })
                 .collect();
             phi_masks.insert(pj.id, incoming);
@@ -1066,6 +1485,7 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
+        let mask_at = mask_restrict::collect(self.p, cond, &self.masks, &mut self.b);
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
@@ -1075,8 +1495,10 @@ impl<'a> Lanes<'a> {
                 .map(|&(lo, hi)| (hi, lo))
                 .collect(),
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
+            mask_at,
             active: self.active,
             wide: self.wide,
+            load_skips: self.load_skips,
             wave_scc: self.wave_scc,
             wave_any: self.wave_any,
             scc_some: self
@@ -1845,6 +2267,119 @@ mod tests {
         assert_eq!(b.nodes, old.nodes);
     }
 
+    #[test]
+    fn readonly_implication_matches_all_three_variable_truth_tables() {
+        fn make(b: &mut Bools, v: u32, assignment: u32, table: u8) -> Bool {
+            if v == 3 {
+                return if table & (1 << assignment) != 0 { Bool::TRUE } else { Bool::FALSE };
+            }
+            let lo = make(b, v + 1, assignment, table);
+            let hi = make(b, v + 1, assignment | (1 << v), table);
+            b.mk(v, lo, hi)
+        }
+
+        let mut b = Bools::new();
+        for v in 0..3 {
+            b.atom(Atom::Constant(1 << v), 0);
+        }
+        let roots: Vec<_> = (0..=u8::MAX).map(|table| make(&mut b, 0, 0, table)).collect();
+        let mut old = b.clone();
+        let before = b.clone();
+        for (i, &a) in roots.iter().enumerate() {
+            for (j, &c) in roots.iter().enumerate() {
+                let expected = i & !j == 0;
+                assert_eq!(b.implies_readonly(a, c, 1 << 16), Some(expected), "{i:08b} => {j:08b}");
+                assert_eq!(old.implies_build(a, c), expected);
+            }
+        }
+        assert!(!old.overflow);
+        assert_eq!(b.nodes, before.nodes);
+        assert_eq!(b.unique, before.unique);
+        assert_eq!(b.memo, before.memo);
+        assert_eq!(b.overflow, before.overflow);
+    }
+
+    #[test]
+    fn readonly_implication_budget_is_not_a_proof() {
+        let mut b = Bools::new();
+        let x = b.atom(Atom::Constant(1), 0);
+        let y = b.atom(Atom::Constant(2), 0);
+        let both = b.and(x, y);
+        assert_eq!(b.implies_readonly(both, x, 0), None);
+        assert_eq!(b.implies_readonly(both, x, 1), Some(true));
+        assert_eq!(b.implies_readonly(x, both, 0), None);
+        assert_eq!(b.implies_readonly(x, both, 1), Some(false));
+        assert_eq!(b.implies_readonly(x, x, 0), Some(true));
+        assert_eq!(b.implies_readonly(Bool::TRUE, x, 0), Some(false));
+    }
+
+    #[test]
+    fn batched_given_matches_all_three_variable_truth_tables() {
+        fn make(b: &mut Bools, v: u32, assignment: u32, table: u8) -> Bool {
+            if v == 3 {
+                return if table & (1 << assignment) != 0 { Bool::TRUE } else { Bool::FALSE };
+            }
+            let lo = make(b, v + 1, assignment, table);
+            let hi = make(b, v + 1, assignment | (1 << v), table);
+            b.mk(v, lo, hi)
+        }
+        let mut b = Bools::new();
+        for v in 0..3 {
+            b.atom(Atom::Constant(1 << v), 0);
+        }
+        let roots: Vec<_> = (0..=u8::MAX).map(|table| make(&mut b, 0, 0, table)).collect();
+        let mut old = b.clone();
+        let before = b.nodes.len();
+        for (k, &known) in roots.iter().enumerate() {
+            // A literal is forced if the truth table contains no satisfying
+            // assignment with its opposite value. FALSE chooses all true.
+            let mut force_true = 0usize;
+            let mut force_false = 0usize;
+            for v in 0..3 {
+                let bit = 1 << v;
+                if !(0..8).any(|a| k & (1 << a) != 0 && a & bit == 0) {
+                    force_true |= bit;
+                } else if !(0..8).any(|a| k & (1 << a) != 0 && a & bit != 0) {
+                    force_false |= bit;
+                }
+            }
+            for (i, &f) in roots.iter().enumerate() {
+                let expected = (0..8).fold(0, |table, a| {
+                    let input = (a | force_true) & !force_false;
+                    table | (((i >> input) & 1) << a)
+                });
+                assert_eq!(b.given_batch(f, known), Some(roots[expected]), "{i:08b} given {k:08b}");
+                assert_eq!(old.given_each(f, known), roots[expected]);
+            }
+        }
+        assert_eq!(b.nodes.len(), before);
+        assert!(!b.overflow && !old.overflow);
+    }
+
+    #[test]
+    fn batched_given_accounts_for_skipped_variables_and_walk_limit() {
+        let mut b = Bools::new();
+        let x = b.atom(Atom::Constant(1), 0);
+        let y = b.atom(Atom::Constant(2), 0);
+        let z = b.atom(Atom::Constant(4), 0);
+        let yz = b.and(y, z);
+        let known = b.ite(x, yz, z);
+        // Both paths require z; only x's true branch requires y.
+        assert_eq!(b.forced_literals(known, 3), Some(vec![0, 0, 2]));
+        assert_eq!(b.forced_literals(known, 2), None);
+        let parity = b.xor(x, yz);
+        // Three atoms fit, but four or more reachable nodes do not.
+        assert_eq!(b.forced_literals(parity, 3), None);
+        assert_eq!(b.forced_literals(parity, 16), Some(Vec::new()));
+        // The prefix is free when the condition starts at the last variable.
+        assert_eq!(b.forced_literals(z, 3), Some(vec![0, 0, 2]));
+        // The suffix is free when the condition reaches TRUE early.
+        assert_eq!(b.forced_literals(x, 3), Some(vec![2]));
+        let not_y = b.not(y);
+        assert_eq!(b.forced_literals(not_y, 3), Some(vec![0, 1]));
+        assert_eq!(b.given_batch(yz, Bool::FALSE), Some(Bool::TRUE));
+    }
+
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     fn build(words: &[u32], wave64: bool) -> Program {
@@ -2260,6 +2795,192 @@ mod tests {
         assert_eq!(p.blocks[0].exit.successors(), [2, 4]);
         assert_eq!(p.blocks[1].preds, [2]);
         assert!(structure(&p).is_ok());
+    }
+
+    #[test]
+    fn execz_mask_phi_only_drops_an_unobservable_opaque_input() {
+        // Constructed program: s[6:7] holds ordinary scalar data until a
+        // guarded compare overwrites it. ORN2 makes those old bits irrelevant
+        // only on the direct EXECZ edge, under the exact same EXEC.
+        let prefix = [
+            0xBE86_0408, // s_mov_b64 s[6:7], s[8:9]
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        ];
+        let tail = [
+            0x8B86_7E06, // s_orn2_b64 s[6:7], s[6:7], exec
+            0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+            0x8AFE_067E, // s_andn2_b64 exec, exec, s[6:7]
+            0x7E00_0281, // v_mov_b32 v0, 1
+            S_ENDPGM,
+        ];
+        let inspect = |extra_use: bool, changed_exec: bool, on: bool| {
+            let mut words = prefix.to_vec();
+            let body = if changed_exec {
+                vec![0xD485_0006, 0x0002_0480, 0xBEFE_0404]
+            } else {
+                vec![0xD485_0006, 0x0002_0480] // v_cmp_ne_i32 s[6:7], 0, v2
+            };
+            words.push(0xBF88_0000 | body.len() as u32); // s_cbranch_execz -> join
+            words.extend(body);
+            if extra_use {
+                words.push(0xBE8A_0406); // s_mov_b64 s[10:11], s[6:7]
+            }
+            words.extend(tail);
+            // Make the extra copied mask observable, so SSA cannot drop it.
+            if extra_use {
+                let end = words.pop().unwrap();
+                words.extend([0xBEFE_040A, 0x7E00_0282, end]);
+            }
+            let mut p = build(&words, true);
+            p.graphics = true;
+            let id = p.blocks.iter().flat_map(|b| &b.phis)
+                .find(|phi| phi.reg == Reg::S(6)).expect("paired join").value;
+            let old = TEST_EXECZ_MASK_PHI.replace(Some(on));
+            let s = structure(&p);
+            TEST_EXECZ_MASK_PHI.set(old);
+            let s = s.unwrap();
+            let edges = s.phi_masks.get(&id).expect("mask phi");
+            edges.iter().any(|&e| s.bools.support(e).iter().any(|a| matches!(a, Atom::Opaque(_))))
+        };
+        assert!(inspect(false, false, false), "original opaque incoming");
+        assert!(!inspect(false, false, true), "same EXEC makes the incoming dead");
+        assert!(inspect(true, false, true), "raw phi escapes to another use");
+        assert!(inspect(false, true, true), "EXEC changed across the body");
+    }
+
+    #[test]
+    fn execz_mask_phi_and_with_independent_prefix() {
+        // Synthetic mask join: preserve the raw paired incoming value on
+        // every edge other than the direct skip with identical EXEC.
+        let inspect = |op: u32, prefix: &[u32], escape: bool, on: bool| {
+            let mut words = vec![
+                0xBE86_0408, // s_mov_b64 s[6:7], s[8:9]
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+                0xBF88_0002, // s_cbranch_execz -> join
+                0xD485_0006, 0x0002_0480, // v_cmp_ne_i32 s[6:7], 0, v2
+            ];
+            words.extend_from_slice(prefix);
+            words.extend([
+                op,         // s_and_b64 s[10:11], s[6:7], exec (or swapped)
+                0xBEFE_0404, // restore EXEC
+                0x87FE_7E0A, // s_and_b64 exec, s[10:11], exec
+                0x7E00_0281, // v_mov_b32 v0, 1
+            ]);
+            if escape {
+                words.extend([0xBEFE_0406, 0x7E00_0282]);
+            }
+            words.push(S_ENDPGM);
+            let mut p = build(&words, true);
+            p.graphics = true;
+            let id = p.blocks.iter().flat_map(|b| &b.phis)
+                .find(|phi| phi.reg == Reg::S(6)).expect("paired join").value;
+            let old = TEST_EXECZ_MASK_PHI.replace(Some(on));
+            let result = structure(&p);
+            TEST_EXECZ_MASK_PHI.set(old);
+            let s = result.unwrap();
+            s.phi_masks[&id].iter().any(|&e| {
+                s.bools.support(e).iter().any(|a| matches!(a, Atom::Opaque(_)))
+            })
+        };
+        let and = 0x878A_7E06;
+        let swapped = 0x878A_067E;
+        let nop = [0xBF80_0000]; // s_nop 0
+        assert!(inspect(and, &nop, false, false));
+        assert!(!inspect(and, &nop, false, true));
+        assert!(!inspect(swapped, &nop, false, true));
+        assert!(!inspect(and, &[], false, true));
+        assert!(inspect(and, &nop, true, true), "raw phi escapes");
+        assert!(inspect(and, &[0xBEFE_0404], false, true), "different EXEC");
+    }
+
+    #[test]
+    fn execz_mask_phi_adjacent_independent_clips() {
+        let inspect = |first: u32, escape: bool, on: bool| {
+            let mut words = vec![
+                0xBE86_0408, // ordinary scalar pair s[6:7]
+                0xBE8C_0410, // ordinary scalar pair s[12:13]
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBE84_246A, // save and narrow EXEC
+                0xBF88_0004, // direct EXECZ -> join
+                0xD485_0006, 0x0002_0480, // v_cmp_ne_i32 s[6:7], 0, v2
+                0xD485_000C, 0x0002_0680, // v_cmp_ne_i32 s[12:13], 0, v3
+                first,
+                0x878A_7E0C, // clip second mask to unchanged EXEC
+                0xBEFE_0404, // restore
+            ];
+            // Both outputs are live, so neither clip is dead code.
+            words.extend([
+                0x878E_7E0E, // use first mask
+                0x878A_7E0A, // use second mask
+                0x88FE_0A0E, // combine clipped masks in EXEC
+                0x7E00_0281,
+            ]);
+            if escape {
+                words.extend([0xBEFE_040C, 0x7E00_0282]); // raw second phi escape
+            }
+            words.push(S_ENDPGM);
+            let mut p = build(&words, true);
+            p.graphics = true;
+            let ids: Vec<_> = [6, 12].into_iter().map(|code| {
+                p.blocks.iter().flat_map(|b| &b.phis)
+                    .find(|phi| phi.reg == Reg::S(code)).expect("paired join").value
+            }).collect();
+            let old = TEST_EXECZ_MASK_PHI.replace(Some(on));
+            let old_adjacent = TEST_EXECZ_ADJACENT_CLIP.replace(Some(on));
+            let result = structure(&p);
+            TEST_EXECZ_MASK_PHI.set(old);
+            TEST_EXECZ_ADJACENT_CLIP.set(old_adjacent);
+            let s = result.unwrap();
+            ids.iter().map(|id| s.phi_masks[id].iter().any(|&e| {
+                s.bools.support(e).iter().any(|a| matches!(a, Atom::Opaque(_)))
+            })).collect::<Vec<_>>()
+        };
+        let first = 0x878E_7E06; // s_and_b64 s[14:15], s[6:7], exec
+        assert_eq!(inspect(first, false, false), [true, true]);
+        assert_eq!(inspect(first, false, true), [false, false]);
+        assert_eq!(inspect(first, true, true), [false, true]);
+    }
+
+    #[test]
+    fn execz_mask_phi_nested_restores_exact_exec() {
+        let inspect = |op: u32, restore: u32, on: bool| {
+            let words = [
+                0xBE86_0408, // s_mov_b64 s[6:7], s[8:9]
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+                0xBF88_0005, // outer EXECZ -> join
+                0xD485_0006, 0x0002_0480, // v_cmp_ne_i32 s[6:7], 0, v2
+                0xBE8C_2406, // s_and_saveexec_b64 s[12:13], s[6:7]
+                0x7E02_0281, // v_mov_b32 v1, 1
+                restore,    // restore exact outer EXEC or a wider saved mask
+                op,         // AND/NAND s[10:11], s[6:7], exec
+                0xBEFE_0404,
+                0x87FE_7E0A, // consume result
+                0x7E00_0281,
+                S_ENDPGM,
+            ];
+            let mut p = build(&words, true);
+            p.graphics = true;
+            let id = p.blocks.iter().flat_map(|b| &b.phis)
+                .find(|phi| phi.reg == Reg::S(6)).expect("paired join").value;
+            let old = TEST_EXECZ_MASK_PHI.replace(Some(on));
+            let result = structure(&p);
+            TEST_EXECZ_MASK_PHI.set(old);
+            let s = result.unwrap();
+            s.phi_masks[&id].iter().any(|&e| {
+                s.bools.support(e).iter().any(|a| matches!(a, Atom::Opaque(_)))
+            })
+        };
+        let and = 0x878A_7E06;
+        let nand = 0x8C8A_7E06;
+        let same = 0xBEFE_040C;
+        let wider = 0xBEFE_0404;
+        assert!(inspect(and, same, false));
+        assert!(!inspect(and, same, true));
+        assert!(!inspect(nand, same, true));
+        assert!(inspect(and, wider, true), "restore must not enable skipped lanes");
     }
 
     #[test]

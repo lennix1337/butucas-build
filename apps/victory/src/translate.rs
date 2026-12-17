@@ -11,7 +11,7 @@ use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
 use victory_shader::{
-    Container, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
+    Container, HwStage, NativeProgram, RootType, ShaderError, ir,
 };
 use victory_shader::{io, resource};
 
@@ -270,8 +270,9 @@ fn may_hold_shaders(entry: &walkdir::DirEntry) -> bool {
         && entry.metadata().map_or(0, |m| m.len()) <= MAX_FILE
 }
 
-/// The bytes of the title's files that hold shaders, read four at a time.
-fn files_with_shaders(paths: &[PathBuf]) -> Vec<Vec<u8>> {
+/// Find candidate carriers, largest first. Keep only paths until their batch
+/// is needed, not the contents of every file with a shader in it.
+fn shader_files(paths: &[PathBuf]) -> Vec<(u64, PathBuf)> {
     let mut files: Vec<(u64, PathBuf)> = paths
         .iter()
         .flat_map(|root| walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok))
@@ -279,6 +280,29 @@ fn files_with_shaders(paths: &[PathBuf]) -> Vec<Vec<u8>> {
         .map(|entry| (entry.metadata().map_or(0, |m| m.len()), entry.into_path()))
         .collect();
     files.sort_by(|a, b| b.cmp(a));
+    files
+}
+
+/// A batch of carriers fits within the byte budget, except a single file
+/// larger than it. This keeps the existing maximum supported file size and
+/// never drops a candidate. The limit is on file bytes, not total process
+/// memory (translation and decompression need additional scratch).
+const PRECOMPILE_BATCH_BYTES: u64 = 256 << 20;
+const PRECOMPILE_BATCH_FILES: usize = 1024;
+
+fn batch_end(files: &[(u64, PathBuf)], budget: u64) -> usize {
+    let mut bytes = 0u64;
+    for (i, (len, _)) in files.iter().take(PRECOMPILE_BATCH_FILES).enumerate() {
+        if i != 0 && bytes.saturating_add(*len) > budget {
+            return i;
+        }
+        bytes = bytes.saturating_add(*len);
+    }
+    files.len().min(PRECOMPILE_BATCH_FILES)
+}
+
+/// The bytes of one batch's files that hold shaders, read four at a time.
+fn files_with_shaders(files: &[(u64, PathBuf)]) -> Vec<Vec<u8>> {
     let next = AtomicUsize::new(0);
     let found = Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -299,10 +323,16 @@ fn files_with_shaders(paths: &[PathBuf]) -> Vec<Vec<u8>> {
 
 /// Use the requested offline translation target or the caller's defaults.
 pub(crate) fn configure_host(default_wave: u32, default_rdna: bool) {
-    let wave = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()).unwrap_or(default_wave);
-    let rdna = std::env::var_os("VICTORY_HOST_RDNA").map_or(default_rdna, |v| v == "1");
+    // An explicitly requested NVIDIA target has its own defaults. Never
+    // infer the vendor from wave size (other GPUs can also have wave32).
+    let nvidia = std::env::var_os("VICTORY_HOST_NVIDIA").is_some_and(|v| v == "1");
+    let wave = ["VICTORY_HOST_MAX_WAVE", "VICTORY_HOST_WAVE"].into_iter()
+        .find_map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(if nvidia { 32 } else { default_wave });
+    let rdna = std::env::var_os("VICTORY_HOST_RDNA").map_or(default_rdna && !nvidia, |v| v == "1");
     victory_shader::emit::set_host_max_wave(wave);
     victory_shader::emit::set_host_rdna(rdna);
+    victory_shader::emit::set_host_nvidia(nvidia);
 }
 
 pub fn run(
@@ -315,6 +345,14 @@ pub fn run(
     // Dumped shaders and validator reports are game-derived (rule #1).
     if let Some(dir) = std::env::var_os("VICTORY_EMIT_DUMP") {
         victory_core::ensure_outside_repo(Path::new(&dir))?;
+    }
+    let production = std::env::var_os("VICTORY_TRANSLATE_PRODUCTION").is_some_and(|v| v == "1");
+    if production {
+        anyhow::ensure!(
+            !std::env::var_os("VICTORY_TRANSLATE_HEAP_PAIR").is_some_and(|v| v == "1"),
+            "production translation must select its own retry layout"
+        );
+        println!("translation  production container translator (stage census not run)");
     }
     let paths = crate::default_paths(paths)?;
     configure_host(0, false);
@@ -386,38 +424,40 @@ pub fn run(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
     );
-    println!(
-        "programs     {} translated of {} ({} IR instructions)",
-        t.translated, t.programs, t.instructions
-    );
-    println!(
-        "structured   {} of {} ({} vector instructions, {} guarded, {} on opaque masks; \
-         branches {} per lane, {} uniform)",
-        t.structured,
-        t.translated,
-        t.vector,
-        t.guarded,
-        t.opaque,
-        t.lane_branches,
-        t.uniform_branches
-    );
-    println!(
-        "resources    {} of {} tracked (descriptors {} loaded, {} built, {} constant; \
-         {} scalar accesses; {} with a computed term)",
-        t.tracked, t.translated, t.loaded, t.built, t.constant, t.scalar, t.dynamic
-    );
-    println!(
-        "  used-resource entries {}: {} not traced {:?}; {} traced parameters not listed",
-        t.used,
-        t.untraced_used.values().sum::<usize>(),
-        t.untraced_used,
-        t.unlisted
-    );
-    println!(
-        "I/O          {} of {} vertex and pixel programs raised ({} interpolations, \
-         {} vertex values; exports {:?}, {} still f16 pairs)",
-        t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
-    );
+    if !production {
+        println!(
+            "programs     {} translated of {} ({} IR instructions)",
+            t.translated, t.programs, t.instructions
+        );
+        println!(
+            "structured   {} of {} ({} vector instructions, {} guarded, {} on opaque masks; \
+             branches {} per lane, {} uniform)",
+            t.structured,
+            t.translated,
+            t.vector,
+            t.guarded,
+            t.opaque,
+            t.lane_branches,
+            t.uniform_branches
+        );
+        println!(
+            "resources    {} of {} tracked (descriptors {} loaded, {} built, {} constant; \
+             {} scalar accesses; {} with a computed term)",
+            t.tracked, t.translated, t.loaded, t.built, t.constant, t.scalar, t.dynamic
+        );
+        println!(
+            "  used-resource entries {}: {} not traced {:?}; {} traced parameters not listed",
+            t.used,
+            t.untraced_used.values().sum::<usize>(),
+            t.untraced_used,
+            t.unlisted
+        );
+        println!(
+            "I/O          {} of {} vertex and pixel programs raised ({} interpolations, \
+             {} vertex values; exports {:?}, {} still f16 pairs)",
+            t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
+        );
+    }
     println!(
         "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
         t.emitted, t.emit_programs, t.validated, t.pipelines
@@ -430,7 +470,7 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
-    if emit::store_marks() {
+    if !production && emit::store_marks() {
         for (kind, [marked, partial, none]) in ["compute", "vertex, pixel and mesh"].into_iter().zip(t.marks) {
             println!(
                 "store marks  {kind} programs: {marked} marked, {partial} with a store that cannot be marked (translated as without), {none} with nothing to mark"
@@ -474,6 +514,17 @@ pub fn run(
             println!("pair {v} + {p}: {made}");
         }
     }
+    let emitted = t.emitted + t.cs_emitted + t.ms_emitted + t.gs_emitted;
+    let validated = t.validated + t.cs_validated + t.ms_validated + t.gs_validated;
+    let attempted = t.containers.saturating_sub(t.duplicates);
+    let production_ok = attempted > 0 && emitted == attempted && t.failed.is_empty()
+        && (!validate || validated == emitted)
+        && (!pipelines || (t.pipelines == t.emitted && t.cs_pipelines == t.cs_emitted
+            && t.ms_pipelines == t.ms_emitted && t.gs_emitted == 0));
+    if production {
+        println!("production   {emitted}/{attempted} containers emitted; {validated} validated; {} offline pipelines (non-GS)",
+            t.pipelines + t.cs_pipelines + t.ms_pipelines);
+    }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -484,6 +535,8 @@ pub fn run(
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
+    anyhow::ensure!(!production || production_ok,
+        "production diagnostic incomplete (including missing requested checks or unsupported GS pipeline qualification)");
     Ok(())
 }
 
@@ -495,49 +548,59 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let started = std::time::Instant::now();
-    let files = files_with_shaders(&paths);
-    // The largest first, so that the last to be done are small.
-    let mut jobs: Vec<Source> = files.iter().flat_map(|data| sources(data)).collect();
-    jobs.sort_by_key(|job| std::cmp::Reverse(job.size()));
-    println!("{} shader containers found, {:.0} s", jobs.len(), started.elapsed().as_secs_f64());
-    let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let files = shader_files(&paths);
+    let done = AtomicUsize::new(0);
     let seen = Mutex::new(HashSet::new());
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
-    std::thread::scope(|s| {
-        for _ in 0..threads.min(jobs.len()) {
-            s.spawn(|| {
-                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Some(bytes) = job.bytes() else { continue };
-                    let hash = blake3::hash(&bytes);
-                    if !lock(&seen).insert(hash) {
-                        continue;
-                    }
-                    // A translator panic (an assert in the lowering) fails
-                    // this container, not the whole batch.
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        victory_hle::modules::d3d12x::precompile(&bytes)
-                    })) {
-                        Ok(Ok(_)) => {
-                            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                            if n.is_multiple_of(1000) {
-                                use std::io::Write;
-                                println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                                let _ = std::io::stdout().flush();
+    let mut remaining = files.as_slice();
+    let mut containers = 0usize;
+    while !remaining.is_empty() {
+        let end = batch_end(remaining, PRECOMPILE_BATCH_BYTES);
+        let carriers = files_with_shaders(&remaining[..end]);
+        remaining = &remaining[end..];
+        // Largest shaders first within each batch; keep global deduplication
+        // and accounting. All borrowed jobs finish before carriers are freed.
+        let mut jobs: Vec<Source> = carriers.iter().flat_map(|data| sources(data)).collect();
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.size()));
+        containers += jobs.len();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(jobs.len()) {
+                s.spawn(|| {
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let Some(bytes) = job.bytes() else { continue };
+                        let hash = blake3::hash(&bytes);
+                        if !lock(&seen).insert(hash) {
+                            continue;
+                        }
+                        // A translator panic (an assert in the lowering) fails
+                        // this container, not the whole batch.
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            victory_hle::modules::d3d12x::precompile(&bytes)
+                        })) {
+                            Ok(Ok(_)) => {
+                                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n.is_multiple_of(1000) {
+                                    use std::io::Write;
+                                    println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                    let _ = std::io::stdout().flush();
+                                }
+                            }
+                            Ok(Err(why)) => {
+                                let mut failed = lock(&failed);
+                                failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                            }
+                            Err(_) => {
+                                let mut failed = lock(&failed);
+                                failed.entry("translation panicked".into()).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
                             }
                         }
-                        Ok(Err(why)) => {
-                            let mut failed = lock(&failed);
-                            failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                        }
-                        Err(_) => {
-                            let mut failed = lock(&failed);
-                            failed.entry("translation panicked".into()).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                        }
                     }
-                }
-            });
-        }
-    });
+                });
+            }
+        });
+    }
+    println!("{containers} shader containers found, {:.0} s", started.elapsed().as_secs_f64());
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     // Containers that hold no program (nothing in them to draw) are counted apart: they are
     // not translations lost, unlike the stages of a kind the translator does not handle.
@@ -614,14 +677,51 @@ fn translate(
             let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
         }
     }
-    if !lock(seen).insert(code) {
+    // An original container may have an exact restoration that a container
+    // with the same native part does not. Keep both in the offline validation.
+    let production = std::env::var_os("VICTORY_TRANSLATE_PRODUCTION").is_some_and(|v| v == "1");
+    let identity = if production || victory_shader::patch::decal_on() || victory_shader::patch::on() {
+        blake3::hash(&bytes)
+    } else { code };
+    if !lock(seen).insert(identity) {
         t.duplicates += 1;
         if t.list {
             t.lines.push(format!("{}  duplicate", example()));
         }
         return;
     }
-    let programs = match native_programs(dxil) {
+    // Validate the exact HostShader returned by the production entry point,
+    // not a forced stage form or an existing cache entry. The real retry
+    // order (heap pair, BFM, marks, etc.) stays inside emit::translate.
+    if production {
+        match emit::with_shader(&hash, || emit::translate(&bytes)) {
+            Ok(shader) => {
+                let stage = shader.stage;
+                *counter(t, stage, 0) += 1;
+                *counter(t, stage, 1) += 1;
+                let label = || format!("{} {:?} production", example(), stage);
+                if t.list {
+                    t.lines.push(format!("{}  dxil blake3={}", label(), blake3::hash(&shader.dxil).to_hex()));
+                }
+                check(shader, &container, t, checks, label);
+            }
+            Err(ShaderError::Unsupported { offset, what }) => {
+                t.fail(format!("production: {what}"), || format!("{} at {offset:#x}", example()));
+            }
+            Err(e) => t.fail(format!("production: {e}"), example),
+        }
+        return;
+    }
+    // Explicit diagnostic arm: the ordinary stage census does not run the
+    // production translate_forms() retry. Scope the existing paired layout
+    // across parsing, lowering, and offline checks; never guess a heap.
+    let parse = || victory_shader::native::container_programs(&bytes, &container);
+    let paired = std::env::var_os("VICTORY_TRANSLATE_HEAP_PAIR").is_some_and(|v| v == "1");
+    let programs = match if paired {
+        victory_shader::native::pieces::with_heap_pair(parse)
+    } else {
+        parse()
+    } {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
@@ -629,7 +729,12 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    emit::with_shader(&hash, || translate_programs(&container, programs, &example, t, checks));
+    let run = || emit::with_shader(&hash, || translate_programs(&container, programs, &example, t, checks));
+    if paired {
+        victory_shader::native::pieces::with_heap_pair(run);
+    } else {
+        run();
+    }
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -739,7 +844,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
-                            check(shader, t, checks, label);
+                            check(shader, container, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
                             .fail(format!("emit: {what}"), || {
@@ -808,6 +913,7 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
+    source: &Container,
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
@@ -848,7 +954,7 @@ fn check(
     // behind)
     if let Some((h, stub_ps)) = checks.host.as_ref().filter(|_| shader.stage != HwStage::Gs) {
         let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
+            HwStage::Vs => h.pipeline_piece(source, &shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
@@ -1162,6 +1268,25 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn carrier_batches_keep_all_files_and_isolate_oversized_ones() {
+        use super::{PRECOMPILE_BATCH_FILES, batch_end};
+        use std::path::PathBuf;
+        let files: Vec<_> = [900, 300, 200, 100, 50, 0].into_iter()
+            .enumerate().map(|(i, size)| (size, PathBuf::from(i.to_string()))).collect();
+        let mut remaining = files.as_slice();
+        let mut batches = Vec::new();
+        while !remaining.is_empty() {
+            let end = batch_end(remaining, 512);
+            batches.push(remaining[..end].iter().map(|(n, _)| *n).collect::<Vec<_>>());
+            remaining = &remaining[end..];
+        }
+        assert_eq!(batches, [vec![900], vec![300, 200], vec![100, 50, 0]]);
+        let zero = vec![(0, PathBuf::new()); PRECOMPILE_BATCH_FILES + 1];
+        assert_eq!(batch_end(&zero, 512), PRECOMPILE_BATCH_FILES);
+        assert_eq!(batch_end(&[], 512), 0);
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {

@@ -38,15 +38,62 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    free: Free,
+}
+
+/// Free-list bookkeeping independent of the D3D12 heap's lifetime.
+struct Free {
     /// Free pieces: offset to length, none touching another.
-    free: BTreeMap<u64, u64>,
+    pieces: BTreeMap<u64, u64>,
     /// Their bytes.
-    free_bytes: u64,
+    bytes: u64,
+}
+
+impl Free {
+    fn first_taken(size: u64, len: u64) -> Self {
+        let mut pieces = BTreeMap::new();
+        if size > len {
+            pieces.insert(len, size - len);
+        }
+        Self { pieces, bytes: size - len }
+    }
+
+    fn fit(&self, len: u64) -> Option<(u64, u64)> {
+        self.pieces.iter().find(|&(_, &n)| n >= len).map(|(&at, &n)| (at, n))
+    }
+
+    fn take(&mut self, at: u64, n: u64, len: u64) {
+        self.pieces.remove(&at);
+        if n > len {
+            self.pieces.insert(at + len, n - len);
+        }
+        self.bytes -= len;
+    }
+
+    fn give_back(&mut self, mut at: u64, mut len: u64) {
+        self.bytes += len;
+        if let Some((&before, &n)) = self.pieces.range(..at).next_back()
+            && before + n == at
+        {
+            self.pieces.remove(&before);
+            at = before;
+            len += n;
+        }
+        if let Some(&n) = self.pieces.get(&(at + len)) {
+            self.pieces.remove(&(at + len));
+            len += n;
+        }
+        self.pieces.insert(at, len);
+    }
+
+    fn empty(&self, size: u64) -> bool {
+        self.bytes == size
+    }
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free.empty(HEAP)
     }
 }
 
@@ -112,18 +159,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
+                let (at, n) = h.free.fit(len)?;
+                Some((h.free.bytes, i, at, n))
             })
             .min_by_key(|&(free, ..)| free);
         if let Some((_, i, at, n)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
+            h.free.take(at, n, len);
             return Some((h.heap.clone(), i, at));
         }
         if !pool.can_grow(crate::host::coarse_ms()) {
@@ -157,11 +200,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::residency::set_heap(device, &heap, crate::residency::Priority::Critical);
     crate::host::name(&heap, || "a heap of reserved buffers' tiles".into());
-    let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
-    }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free: Free::first_taken(HEAP, len) };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -180,24 +219,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
+        h.free.give_back(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
@@ -210,6 +237,40 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP);
         drop(h);
     }
+}
+
+fn spare_pressure(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[budget, used, ..]| budget != 0 && used.saturating_add(HEAP) > budget / 10 * 8)
+}
+
+/// VICTORY_SPARSE_SPARE_TRIM=1 (off, live under AB): when the existing pool
+/// sweep reports little local headroom, drop the unused sparse heap too.
+/// `Tiles::drop` has already returned every piece; no mapping is changed.
+/// The sample is read-only, with no budget reservation and no DXGI call
+/// under POOLS. The ordinary return path keeps its one-spare rule.
+pub(crate) fn trim_empty(memory: Option<[u64; 4]>) {
+    if !crate::asked_for!("VICTORY_SPARSE_SPARE_TRIM") || !spare_pressure(memory) {
+        return;
+    }
+    let released = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Card as usize];
+        pool.heaps.iter_mut().find(|h| h.as_ref().is_some_and(Heap::empty)).and_then(Option::take)
+    };
+    if let Some(heap) = released {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP);
+        drop(heap);
+    }
+}
+
+#[test]
+fn spare_pressure_requires_a_known_budget() {
+    let gib = 1u64 << 30;
+    assert!(!spare_pressure(None));
+    assert!(!spare_pressure(Some([0, 0, 0, 0])));
+    assert!(!spare_pressure(Some([8 * gib, 6 * gib, 0, 0])));
+    assert!(spare_pressure(Some([8 * gib, 7 * gib, 0, 0])));
+    assert!(spare_pressure(Some([8 * gib, u64::MAX, 0, 0])));
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved
@@ -268,6 +329,24 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_pieces_split_and_merge_on_both_sides() {
+        let mut free = Free::first_taken(8 * STEP, 2 * STEP);
+        let (at, n) = free.fit(2 * STEP).unwrap();
+        assert_eq!(at, 2 * STEP);
+        free.take(at, n, 2 * STEP);
+        let (at, n) = free.fit(2 * STEP).unwrap();
+        free.take(at, n, 2 * STEP);
+        assert_eq!(free.bytes, 2 * STEP);
+        free.give_back(2 * STEP, 2 * STEP);
+        assert!(free.fit(3 * STEP).is_none());
+        free.give_back(4 * STEP, 2 * STEP);
+        assert_eq!(free.fit(6 * STEP), Some((2 * STEP, 6 * STEP)));
+        free.give_back(0, 2 * STEP);
+        assert!(free.empty(8 * STEP));
+        assert_eq!(free.pieces, BTreeMap::from([(0, 8 * STEP)]));
+    }
 
     #[test]
     fn memory_failure_allows_growth_again_after_backoff() {

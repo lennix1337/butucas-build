@@ -170,6 +170,26 @@ process-specific fault attribution. Overlay DXGI Present and sampled
 CPU/scheduler activity in WPA; correlate QPC/UTC boundaries with the same
 clock domain, while checking the title's list/submit and the host's send/relay
 spans from flight. Do not sum overlapping threads to obtain frame latency.
+
+For translation and paging together, add `VICTORY_FLIGHT_QPC_ANCHOR=1` to
+that capture. Retain a flight dump covering the short ETW interval. After
+`frame_diagnose.py`, join the retained dump and ETW by the same base-frame
+rows, naming the list threads present in the dump:
+
+```bash
+python scripts/capture/cpu_chain_diagnose.py <capture-dir> \
+  --flight <capture-dir>/flight-<pid>-<reason>-<n>.json \
+  --translation-thread victory-list-0 --translation-thread victory-list-1
+```
+
+`cpu_chain_diagnose/frames.csv` puts process `hard_faults` and
+`translation_observed_wall_ms` beside `frame_ms`. The latter is the union of
+the selected list threads' retained translation spans clipped to the frame,
+so concurrent spans are not counted twice. Blank cells lack common coverage;
+zero is not proof that no work occurred. Check ETW losses and the selected
+streams before interpreting slow rows. This join does not prove dependency,
+page ownership, or time that removing the fault or span would save.
+
 If a particular GPU command remains suspect, collect a **separate** diagnostics
 trace (with its own overhead) rather than claiming it is release frame time.
 

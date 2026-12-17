@@ -16,6 +16,10 @@ impl HostList {
         self.deferred().indirect_trace.snapshots.push(snapshot);
     }
 
+    pub(crate) fn keep_decal_capture(&self, snapshot: std::sync::Arc<crate::draw::decal_capture::Snapshot>) {
+        self.deferred().indirect_trace.decal.push(snapshot);
+    }
+
     pub(crate) fn keep_direct_trace(&self, direct: trace::Direct) {
         self.deferred().indirect_trace.direct.push(direct);
     }

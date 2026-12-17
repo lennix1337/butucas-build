@@ -2222,7 +2222,7 @@ break fence order when residency is explicitly enabled.
 **New deterministic production correctness correction for joined
 CPU copies:** `VICTORY_JOIN_COPIES=1` is set in the player's
 defaults at `apps/victory/play-defaults.txt:17`. Before this
-round, `host.rs::HostList::defer_copy` merged two consecutive
+round, `host/deferred_work.rs::HostList::defer_copy` merged two consecutive
 non-overlapping `Step::Copy` ranges and returned after only
 adding the second `written` entry. Unlike the unjoined branch,
 it did **not** call `Deferred::title_written`, leaving
@@ -2719,7 +2719,7 @@ claim that the driver stopped failing.
 **NEW bounded causal exclusions:** the device-removed shutdown review
 found no proven new lock-order inversion or recoverable D3D12 GPU
 command fault in the preserved 2005/2127 logs.
-`host.rs::fail` remains intentionally terminal after removal,
+`host/counters.rs::fail` remains intentionally terminal after removal,
 and `host/send_thread.rs` and `host/paged.rs` retain existing
 failed-signal/fence handling; no speculative device recreation,
 fence bypass, async Present reorder or retry of an SDK token was

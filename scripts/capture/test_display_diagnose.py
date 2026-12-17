@@ -36,6 +36,14 @@ def sample_rows(n: int = 110, *, mode: str = "Hardware: Independent Flip") -> li
 
 
 class DisplayDiagnoseTests(unittest.TestCase):
+    def test_statistics_reuses_order_without_mutating_samples(self) -> None:
+        for values in ([], [12.0], [32.0, 1.0, 16.0, 16.0], list(range(101, 0, -1))):
+            original = values.copy()
+            report = display.statistics(values)
+            for key, q in (("p50_ms", .5), ("p95_ms", .95), ("p99_ms", .99)):
+                self.assertEqual(report[key], display.percent(original, q))
+            self.assertEqual(values, original)
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

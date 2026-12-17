@@ -112,8 +112,9 @@ pub(crate) enum Why {
     Tiles,
     Handoff,
     Ours,
+    Rt,
 }
-const WHYS: usize = 7;
+const WHYS: usize = 8;
 
 /// What is known of a submission when it is sent.
 pub(crate) struct Ask<'a> {
@@ -355,6 +356,8 @@ pub(crate) struct Probe {
     holds: u8,
     textures: Vec<usize>,
     tiles: u64,
+    pub(super) rt_read: bool,
+    pub(super) rt_write: bool,
 }
 
 impl Probe {
@@ -383,6 +386,8 @@ impl Probe {
 pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     let mut holds = 0;
     let mut textures = Vec::new();
+    let mut rt_read = false;
+    let mut rt_write = false;
     for list in runs {
         let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
         for (key, (first, last, copy)) in states.iter() {
@@ -396,6 +401,9 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
         if !list.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             holds |= TWINS;
         }
+        let deferred = list.deferred();
+        rt_read |= deferred.rt_read;
+        rt_write |= deferred.rt_write;
     }
     textures.sort_unstable();
     textures.dedup();
@@ -404,6 +412,8 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
         holds,
         textures,
         tiles: TILES.load(Relaxed),
+        rt_read,
+        rt_write,
     }
 }
 

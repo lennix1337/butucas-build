@@ -36,6 +36,35 @@ fn playstation_movie_at_start(choice: Option<&str>, sony_connected: bool) -> boo
     }
 }
 
+/// A bare filename has an empty parent, not a usable directory path.
+#[cfg(any(windows, test))]
+fn title_directory(exe: &Path) -> &Path {
+    exe.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(test)]
+mod title_directory_tests {
+    use super::title_directory;
+    use std::path::Path;
+
+    #[test]
+    fn bare_executable_resolves_for_canonical_title_dll_loading() {
+        let dir = title_directory(Path::new("game.exe"));
+        assert_eq!(dir, Path::new("."));
+        assert_eq!(std::fs::canonicalize(dir).unwrap(), std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn explicit_parent_is_preserved() {
+        let exe = Path::new("sub").join("game.exe");
+        assert_eq!(title_directory(&exe), Path::new("sub"));
+        let exe = std::env::temp_dir().join("game.exe");
+        assert_eq!(title_directory(&exe), std::env::temp_dir());
+    }
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -71,12 +100,45 @@ pub fn run(
     // only if it offers one of them does the title render through its
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
-    let available = victory_hle::streamline::init(&asked);
+    let xess = std::env::var_os("VICTORY_XESS_FG").is_some_and(|v| v == "1");
+    let xess_sr = victory_gpu::xess::sr::asked();
+    let ngx = std::env::var_os("VICTORY_DLSS").is_some_and(|v| v == "ngx");
+    if xess || xess_sr {
+        // XeSS owns the DXGI swap chain and uses XeLL. Streamline's manual
+        // hooks need their own Present, even for SR, so use native NGX SR.
+        anyhow::ensure!(!xess_sr || !ngx, "Select exactly one SR backend: XeSS SR or DLSS NGX");
+        anyhow::ensure!(!xess || xess_sr || (ngx && victory_gpu::dlss::built_in()), "XeSS-FG needs XeSS SR or a build with native DLSS NGX (VICTORY_DLSS=ngx)");
+        anyhow::ensure!(
+            !asked.any() && !asked.present_hook && asked.reflex.is_none() && !asked.rr
+                && std::env::var_os("VICTORY_FRAME_GEN").is_none_or(|v| v != "1"),
+            "XeSS-FG cannot share presentation or latency reduction with Streamline, DLSS-FG or Reflex"
+        );
+        if xess_sr {
+            println!("upscaling      Intel XeSS SR requested");
+        }
+        if xess {
+            println!("frame generation Intel XeSS-FG and XeLL requested (validated when the swap chain is made)");
+        }
+    }
+    // Native Frame Warp qualification must not let Streamline initialize.
+    // Actual native startup is deferred until all environment settings have
+    // been established below, before the first SR query.
+    let warp_requested = std::env::var_os("VICTORY_FRAME_WARP_RUNTIME_DIR").is_some();
+    let native_reflex_requested = victory_gpu::native_reflex::requested();
+    anyhow::ensure!(!native_reflex_requested || warp_requested,
+        "native Reflex currently requires the Frame Warp qualification path");
+    if warp_requested {
+        anyhow::ensure!(ngx, "Frame Warp qualification requires VICTORY_DLSS=ngx");
+        anyhow::ensure!(matches!(console, Console::SeriesX), "Frame Warp qualification requires the Series X render path");
+        anyhow::ensure!(!asked.any() && !asked.present_hook && asked.reflex.is_none() && !asked.rr && !xess && !xess_sr,
+            "Frame Warp qualification cannot share Streamline, Reflex or XeSS ownership");
+    }
+    let available = if warp_requested { Default::default() } else { victory_hle::streamline::init(&asked) };
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
+    let upscaler = (available.dlss || available.framegen || fsr_path || xess || xess_sr || warp_requested).then_some(asked.mode);
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
     }
@@ -119,8 +181,14 @@ pub fn run(
     // `VICTORY_DLSS=ngx`: the title is made to upscale with FSR, whose calls DLSS
     // serves straight through NGX, at the mode's render size; its changed image
     // has a folder of its own. (`VICTORY_DLSS=1` is the Streamline path above.)
-    let ngx = std::env::var_os("VICTORY_DLSS").is_some_and(|v| v == "ngx");
-    let images = if let Some(mode) = ngx.then(crate::upscale::Mode::from_env).transpose()?.flatten() {
+    // For XeSS on Series X use the same verified output and scene patches
+    // as Streamline SR, instead of the older Series S NGX-only image patch.
+    let legacy_ngx_image = ngx && !warp_requested && !(xess && matches!(console, Console::SeriesX));
+    anyhow::ensure!(
+        !legacy_ngx_image || !std::env::var("VICTORY_DISPLAY_WIDE").is_ok_and(|s| s.trim().eq_ignore_ascii_case("host")),
+        "monitor-native output needs the Series X output patch, not the legacy NGX image"
+    );
+    let images = if let Some(mode) = legacy_ngx_image.then(crate::upscale::Mode::from_env).transpose()?.flatten() {
         crate::upscale::prepare(&mut prepared, mode)?;
         cfg.cache_subdir(&format!("images/dlss-{}", mode.name()))?
     } else if native_1440p {
@@ -143,6 +211,10 @@ pub fn run(
         unsafe {
             std::env::set_var("VICTORY_DISPLAY_MODE", format!("{out_w}x{out_h}"));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
+            if asked_wide.is_some() {
+                // Resolve "host" to the exact output for window and UI aspect calculations.
+                std::env::set_var("VICTORY_DISPLAY_WIDE", format!("{out_w}x{out_h}"));
+            }
             // the interface is a 16:9 canvas; stretched over 32:9 it is
             // unreadable, so the wide path keeps it at 16:9 in the middle
             // (`crate::compose::ui_band`, used by draw.rs).
@@ -170,6 +242,9 @@ pub fn run(
             }
             other => {
                 if let Some((_, Err(e))) = other {
+                    if xess || xess_sr || warp_requested {
+                        return Err(e.context("The selected native SDK requires the title's FidelityFX render path"));
+                    }
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
                 println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
@@ -187,6 +262,9 @@ pub fn run(
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
             }
             Err(e) => {
+                if xess || xess_sr || warp_requested {
+                    return Err(e.context("The selected native SDK requires the title's FidelityFX render path"));
+                }
                 println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 cfg.cache_subdir("images")?
             }
@@ -226,13 +304,7 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
-    let resolver = HleResolver::new(if strict {
-        HostPolicy::none()
-    } else {
-        HostPolicy::default()
-    });
-    let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = title_directory(exe);
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -244,6 +316,40 @@ pub fn run(
         // SAFETY: nothing else runs yet; the window's caption reads this later.
         unsafe { std::env::set_var("VICTORY_CAPTION", name.map_or_else(|| "Butuca's Build".to_owned(), |n| format!("Butuca's Build | {n}"))) };
     }
+    // All launch environment settings have now been established. The SR
+    // SDK may start its own threads, so never mutate env after this point.
+    if native_reflex_requested {
+        anyhow::ensure!(execute, "native Reflex qualification requires an executing run");
+        anyhow::ensure!(victory_gpu::native_reflex::startup_from_env().map_err(anyhow::Error::msg)?,
+            "native Reflex driver initialization was not admitted");
+        println!("reflex         native NVAPI admitted; sleep is enabled only by certified input, full frame markers not qualified");
+    }
+    if warp_requested {
+        anyhow::ensure!(execute, "Frame Warp qualification requires an executing run");
+        anyhow::ensure!(victory_gpu::dlss::latewarp_startup_from_env().map_err(anyhow::Error::msg)?,
+            "native Frame Warp runtime was not admitted");
+        victory_gpu::dlss::available().map_err(anyhow::Error::msg)?;
+        println!("frame warp     native runtime admitted; qualification only, ordinary presentation until exact camera, resource and UI provenance is established");
+    }
+    if xess_sr {
+        victory_gpu::xess::sr::available().map_err(anyhow::Error::msg)?;
+        let output = if native_1440p {
+            let (w, h) = asked_wide.unwrap_or((native_1440p::WIDTH, native_1440p::HEIGHT));
+            [w, h]
+        } else if matches!(console, Console::SeriesX) {
+            [3840, 2160]
+        } else {
+            [1920, 1080]
+        };
+        victory_gpu::xess::sr::validate_size(asked.mode.render_size(output), output).map_err(anyhow::Error::msg)?;
+        println!("upscaling      XeSS SR device and render-size preflight passed");
+    }
+    let resolver = HleResolver::new(if strict {
+        HostPolicy::none()
+    } else {
+        HostPolicy::default()
+    });
+    let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
@@ -261,6 +367,9 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
+    for (line, warning) in victory_hle::pagefile::report() {
+        println!("{}{line}", if warning { "WARNING        " } else { "memory         " });
+    }
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -394,13 +503,24 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         title_race_hooks(&image, &original_hash);
+        heap_feed_hooks(&image, &original_hash);
         let pager = stream_hooks(&image, &original_hash)?;
-        crate::pieces::install(&image, &original_hash, pager)?;
+        // SAFETY: all ownership entries are still quiescent. Check the
+        // observer before pieces replaces any of its overlapping entries.
+        let ownership = unsafe { victory_loader::ownership_observer::prepare(image.base(), image.info().size_of_image as usize, &original_hash) };
+        let pieces = crate::pieces::install(&image, &original_hash, pager)?;
+        if let Some(ownership) = ownership {
+            // SAFETY: same quiescent image, pieces reports its actual result.
+            unsafe { victory_loader::ownership_observer::finish(ownership, pieces) };
+        }
         // `VICTORY_COPYBACK`, `VICTORY_VIDEO_PLANES`, `VICTORY_CAPACITIES` (each off unless 1).
         crate::port_hooks::install(&image, &original_hash, pager);
         // `VICTORY_TITLE_TABLES`, `VICTORY_TABLE_FILL`, `VICTORY_GLOBAL_TABLES` (each off unless 1):
         // hooks of the title's descriptor tables (`victory_gpu::title_tables`).
         title_table_hooks(&image, &original_hash);
+        // Diagnostic semantic observation, independently of host RT.
+        // SAFETY: the title is mapped and has not begun executing.
+        unsafe { rt_observe::install(image.base(), image.info().size_of_image as usize, &original_hash) };
     }
     // `VICTORY_CB_ALIGN256=1` (off by default, read here once): the title's constant blocks start on
     // 256 bytes (its allocator asked for 16), so a constant buffer view can read one where it lies
@@ -496,6 +616,12 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    #[cfg(windows)]
+    {
+        let ((loaded, requested), (retained, graphics_requested)) = victory_gpu::pipeline::prepare_critical();
+        if requested != 0 { println!("critical compute: {loaded}/{requested} live PSOs retained before title startup"); }
+        if graphics_requested != 0 { println!("critical graphics: {retained}/{graphics_requested} live PSOs retained before title startup"); }
+    }
     // Which processors title threads run on, before anything starts one (`VICTORY_PLACEMENT`).
     #[cfg(windows)]
     victory_hle::modules::placement::start();
@@ -525,6 +651,8 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    #[cfg(windows)]
+    rt_observe::report();
     println!("title exited with {code}");
     Ok(())
 }
@@ -643,6 +771,22 @@ fn title_race_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
             println!("reflex tick: asked for and not hooked (facts missing or bytes differ); the pad reading opens the simulation");
         }
     }
+    // `VICTORY_RANGE_LOCK` (on unless 0): the range allocator's `slot_ensure` under the allocator's lock.
+    // The three addresses (lock functions and token) are stored first: the hook cannot run without them.
+    if races::range_lock_on() {
+        let at = |key: &str| victory_core::title::number(key).and_then(|n| usize::try_from(n).ok()).filter(|rva| *rva < size);
+        let placed = [at("races.range_lock_fn"), at("races.range_unlock_fn"), at("races.range_lock")].into_iter().collect::<Option<Vec<_>>>().is_some_and(|a| {
+            let hook = races::range_slot_ensuring as *const () as usize;
+            races::range_lock_at(base + a[0], base + a[1], base + a[2]);
+            // SAFETY: as above.
+            unsafe { entry(base, size, hash, "races.range_ensure", hook, &races::RANGE_ENSURE) }
+        });
+        if placed {
+            println!("title races:   range allocator slot_ensure hooked");
+        } else {
+            println!("title races:   range allocator slot_ensure not hooked (facts missing or bytes differ): its race can hang the title");
+        }
+    }
     if races::phase_wait_on() {
         let heartbeat = victory_core::title::number("races.heartbeat").and_then(|n| usize::try_from(n).ok());
         let placed = heartbeat.filter(|rva| rva.saturating_add(8) <= size).is_some_and(|rva| {
@@ -653,6 +797,47 @@ fn title_race_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
         });
         said("render phase wait", placed);
     }
+}
+
+/// `VICTORY_HEAP_FEED` (on unless `0`): the title's own statements that a range of its graphics heap is written,
+/// heard by seventeen hooks (`victory_gpu::heap_events`, `victory_gpu::heapfeed`). They go in all or none: every
+/// place and every structure offset is a fact of the title folder (`heapfeed.*`), and every place is compared before
+/// the first is written. With one missing or different nothing is hooked, the layer is not told, and the heap is asked
+/// of the write watch as before. A hook placed while a later one fails stays a pass-through (the layer is told only
+/// when the last is in).
+#[cfg(windows)]
+fn heap_feed_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
+    use victory_gpu::heap_events as feed;
+    use victory_loader::title_detour::{entry, present};
+    if !feed::wanted() {
+        println!("heap feed:     off (VICTORY_HEAP_FEED=0); the heap is asked of the write watch");
+        return;
+    }
+    let (base, size) = (image.base(), image.info().size_of_image as usize);
+    let hooks = match feed::prepare(base) {
+        Ok(hooks) => hooks,
+        Err(missing) => {
+            println!("heap feed:     not hooked (facts missing: {missing}); the heap is asked of the write watch");
+            return;
+        }
+    };
+    // SAFETY: the image is mapped and nothing of it has run; `present` only reads it.
+    if let Some(bad) = hooks.iter().find(|h| !unsafe { present(base, size, hash, h.key) }) {
+        println!("heap feed:     not hooked (facts missing or bytes differ at {}); the heap is asked of the write watch", bad.key);
+        return;
+    }
+    for hook in &hooks {
+        // SAFETY: as above; no title code runs yet, and each hook has the signature of the function it stands for.
+        if !unsafe { entry(base, size, hash, hook.key, hook.hook, hook.original) } {
+            println!(
+                "heap feed:     not hooked ({} could not be placed); the hooks before it only call the title's function, the heap is asked of the write watch",
+                hook.key
+            );
+            return;
+        }
+    }
+    feed::all_placed();
+    println!("heap feed:     installed {} hooks (VICTORY_HEAP_FEED=0 turns it off)", hooks.len());
 }
 
 /// `VICTORY_STREAM_PAGER=1` (the title's streaming pager replaced by `victory_hle::modules::pager`, and with it the
@@ -901,8 +1086,13 @@ fn absent_title_dlls(
 ) -> Vec<String> {
     let mut absent: Vec<String> = Vec::new();
     for &dll in imported {
-        let known = |list: &[&str]| list.iter().any(|m| m.eq_ignore_ascii_case(dll));
-        if wanted(dll) && !known(mapped) && !absent.iter().any(|a| a.eq_ignore_ascii_case(dll)) {
+        let same = |other: &str| {
+            match (victory_loader::title_dll_name(dll), victory_loader::title_dll_name(other)) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => dll.eq_ignore_ascii_case(other),
+            }
+        };
+        if wanted(dll) && !mapped.iter().any(|m| same(m)) && !absent.iter().any(|a| same(a)) {
             absent.push(dll.to_owned());
         }
     }
@@ -1065,6 +1255,14 @@ mod absent_tests {
     }
 
     #[test]
+    fn title_dll_aliases_share_one_missing_or_mapped_identity() {
+        let wanted = |_: &str| true;
+        assert!(absent_title_dlls(&["./Own.dll"], &["own.dll"], &wanted).is_empty());
+        assert_eq!(absent_title_dlls(&["./Own.dll", "own.dll"], &[], &wanted), ["./Own.dll"]);
+        assert_eq!(absent_title_dlls(&["../own.dll"], &["own.dll"], &wanted), ["../own.dll"]);
+    }
+
+    #[test]
     fn a_complete_package_has_nothing_absent() {
         let wanted = |dll: &str| dll.starts_with("Title");
         assert!(absent_title_dlls(&["Title.dll", "Host.dll"], &["TITLE.DLL"], &wanted).is_empty());
@@ -1154,6 +1352,10 @@ mod prompt_choice_tests {
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
 }
+
+#[cfg(windows)]
+#[path = "rt_observe.rs"]
+mod rt_observe;
 
 /// The title's two functions every block of its structure memory comes from and goes back
 /// through, as they were.

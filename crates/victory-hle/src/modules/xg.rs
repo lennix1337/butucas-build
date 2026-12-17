@@ -545,7 +545,12 @@ extern "system" fn tiling(
             *s = [l.block[0] * block, l.block[1] * block, l.block[2]];
         }
         if let Some(n) = count.as_mut() {
-            let wanted = (standard * l.slices).saturating_sub(first).min(*n);
+            let available = (standard * l.slices).saturating_sub(first);
+            if out.is_null() {
+                *n = available;
+                return S_OK;
+            }
+            let wanted = available.min(*n);
             for i in 0..wanted {
                 // Entry i is subresource first + i, packed mips included
                 // (zeroed); only the count stops at the standard ones.
@@ -963,6 +968,18 @@ mod tests {
             (2, 1, 8, 1)
         );
         assert_eq!((shape, n, subs[0].start), ([256, 256, 1], 1, 1));
+        // A count-only query must not write through a null output pointer.
+        for (first, expected) in [(0, 1), (1, 0), (u32::MAX, 0)] {
+            for room in [0, 4] {
+                let mut count = room;
+                assert_eq!(
+                    tiling(c, std::ptr::null_mut(), std::ptr::null_mut(),
+                        std::ptr::null_mut(), &mut count, first, std::ptr::null_mut()),
+                    S_OK
+                );
+                assert_eq!(count, expected);
+            }
+        }
         assert_eq!(release(c), 0);
 
         // 4 KiB modes have no 64 KiB tiling.

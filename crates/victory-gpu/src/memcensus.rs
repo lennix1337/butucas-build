@@ -102,6 +102,11 @@ pub fn set_heap_probe(f: fn() -> String) {
     let _ = HEAP_PROBE.set(f);
 }
 
+/// Lightweight allocator accounting, independent of hot-path census flags.
+pub(crate) fn heap_sample() -> Option<String> {
+    HEAP_PROBE.get().map(|probe| probe())
+}
+
 /// Registered by the binary using mimalloc; a positive identifies a page, never an entire reservation.
 pub fn set_heap_region_probe(f: fn(usize) -> bool) {
     if on() {

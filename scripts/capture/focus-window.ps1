@@ -9,29 +9,39 @@ $ErrorActionPreference = 'Stop'
 $capture = [IO.Path]::GetFullPath($CaptureDir)
 $pidFile = Join-Path $capture 'game.pid'
 $t0File = Join-Path $capture 't0'
+$ticksFile = Join-Path $capture 'game.started-ticks'
 if (-not (Test-Path -LiteralPath $pidFile -PathType Leaf) -or
-    -not (Test-Path -LiteralPath $t0File -PathType Leaf)) {
+    -not (Test-Path -LiteralPath $t0File -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $ticksFile -PathType Leaf)) {
     throw 'NO_CAPTURE_MARKERS: cannot authorize foreground activation'
 }
 $writtenPid = 0
 $t0 = [long]0
+$ticks = [long]0
 if (-not [int]::TryParse((Get-Content -LiteralPath $pidFile -Raw).Trim(), [ref] $writtenPid) -or
     -not [long]::TryParse((Get-Content -LiteralPath $t0File -Raw).Trim(), [ref] $t0) -or
-    $writtenPid -ne $GamePid -or $t0 -le 0) {
+    -not [long]::TryParse((Get-Content -LiteralPath $ticksFile -Raw).Trim(), [ref] $ticks) -or
+    $writtenPid -ne $GamePid -or $t0 -le 0 -or $ticks -le 0) {
     throw 'PID_OR_TIME_MARKERS_MISMATCH'
 }
-$game = Get-Process -Id $GamePid -ErrorAction Stop
-$actual = [IO.Path]::GetFullPath($game.Path)
 $profile = Split-Path $capture -Parent
 $runner = [IO.Path]::GetFullPath((Join-Path $profile 'runner\victory.exe'))
 $fresh = [IO.Path]::GetFullPath((Join-Path $capture 'victory.exe'))
-if ($actual -ine $runner -and $actual -ine $fresh) {
-    throw "WRONG_EXECUTABLE: PID $GamePid path=$actual"
+function OwnedGame {
+    $game = Get-Process -Id $GamePid -ErrorAction Stop
+    $actual = [IO.Path]::GetFullPath($game.Path)
+    if ($actual -ine $runner -and $actual -ine $fresh) {
+        throw "WRONG_EXECUTABLE: PID $GamePid path=$actual"
+    }
+    $created = $game.StartTime.ToUniversalTime()
+    if ($created.Ticks -ne $ticks) { throw 'WRONG_PROCESS_CREATION_TICKS' }
+    $started = [DateTimeOffset]::new($created).ToUnixTimeSeconds()
+    if ($started -lt ($t0 - 2) -or $started -gt ($t0 + 30)) {
+        throw "WRONG_PROCESS_START: $started != capture $t0"
+    }
+    return $game
 }
-$started = [DateTimeOffset]::new($game.StartTime.ToUniversalTime()).ToUnixTimeSeconds()
-if ($started -lt ($t0 - 2) -or $started -gt ($t0 + 30)) {
-    throw "WRONG_PROCESS_START: $started != capture $t0"
-}
+$game = OwnedGame
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -52,10 +62,7 @@ function ForegroundPid {
     return [long] $id
 }
 for ($attempt = 0; $attempt -lt 3; $attempt++) {
-    if ((ForegroundPid) -eq $GamePid) {
-        Write-Output "FOREGROUND_CONFIRMED: game PID $GamePid"
-        return
-    }
+    $game = OwnedGame
     $game.Refresh()
     if ($game.HasExited) { throw 'GAME_EXITED_DURING_FOCUS' }
     $handle = $game.MainWindowHandle
@@ -64,6 +71,11 @@ for ($attempt = 0; $attempt -lt 3; $attempt++) {
     $frontPid = [uint32]0
     $targetThread = [VIctoryCaptureForeground]::GetWindowThreadProcessId($handle, [ref] $targetPid)
     if ($targetPid -ne $GamePid) { throw 'MAIN_WINDOW_PID_MISMATCH' }
+    if ((ForegroundPid) -eq $GamePid) {
+        [void](OwnedGame)
+        Write-Output "FOREGROUND_CONFIRMED: game PID $GamePid"
+        return
+    }
     $frontThread = [VIctoryCaptureForeground]::GetWindowThreadProcessId(
         [VIctoryCaptureForeground]::GetForegroundWindow(), [ref] $frontPid)
     $current = [VIctoryCaptureForeground]::GetCurrentThreadId()
@@ -85,5 +97,6 @@ for ($attempt = 0; $attempt -lt 3; $attempt++) {
     }
     Start-Sleep -Milliseconds 250
 }
+[void](OwnedGame)
 if ((ForegroundPid) -ne $GamePid) { throw "FOREGROUND_NOT_ACQUIRED: expected PID $GamePid" }
 Write-Output "FOREGROUND_CONFIRMED: game PID $GamePid"

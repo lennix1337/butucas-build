@@ -156,6 +156,14 @@ fn texture_barrier_needs_uav_wait(words: [u32; 4]) -> bool {
     {
         return true;
     }
+    // `VICTORY_ENHANCED_TEX_SRV_UAV=1` (off by default, live with `VICTORY_AB`):
+    // when a texture's prior access is a known non-UAV state (e.g. SRV, COPY, DEPTH),
+    // `HostList::transition` (`ensure_state`) already records the explicit
+    // `... -> UNORDERED_ACCESS` transition barrier on bind; a legacy global UAV
+    // barrier does not order non-UAV reads before UAV writes and only stalls SMs.
+    if access_before & UNORDERED_ACCESS == 0 && crate::toggled_off!("VICTORY_ENHANCED_TEX_SRV_UAV") {
+        return false;
+    }
     (access_before & UNORDERED_ACCESS != 0) || (access_after & UNORDERED_ACCESS != 0)
 }
 

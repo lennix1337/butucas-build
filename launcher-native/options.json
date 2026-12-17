@@ -1,0 +1,754 @@
+[
+  {
+    "id": "engine",
+    "tab": 0,
+    "label": "Motor",
+    "first": null,
+    "values": [
+      {
+        "label": "VIctory",
+        "key": "victory",
+        "note": "O motor padrão deste launcher."
+      },
+      {
+        "label": "Larp",
+        "key": "larp",
+        "note": "Fork comunitário (CNF), instalado e atualizado pelo GitHub. Usa o console abaixo e o seu próprio options.ini."
+      }
+    ]
+  },
+  {
+    "id": "console",
+    "tab": 0,
+    "label": "Console",
+    "first": null,
+    "values": [
+      {
+        "label": "Series S",
+        "key": "series-s",
+        "note": "O perfil medido: o mais leve, cena em 1080p."
+      },
+      {
+        "label": "Series X",
+        "key": "series-x",
+        "note": "!Imagem maior e mais pesada. Pouco rodado nesta linha."
+      }
+    ]
+  },
+  {
+    "id": "res",
+    "tab": 0,
+    "label": "Resolução",
+    "first": null,
+    "values": [
+      {
+        "label": "1920×1080",
+        "key": "1080",
+        "note": "A saída do Series S, esticada até a janela."
+      },
+      {
+        "label": "2560×1440",
+        "key": "1440",
+        "note": "!Saída 1440p do Series X."
+      },
+      {
+        "label": "3440×1440",
+        "key": "3440x1440",
+        "note": "!Ultrawide 21:9; a interface fica em 16:9 no meio."
+      },
+      {
+        "label": "5120×1440",
+        "key": "5120x1440",
+        "note": "!Super ultrawide 32:9."
+      },
+      {
+        "label": "3840×2160",
+        "key": "4k",
+        "note": "!A saída original do Series X: muito pesada."
+      },
+      {
+        "label": "Monitor (1440p)",
+        "key": "monitor-native",
+        "note": "A resolução física do monitor escolhido; somente altura 1440 e largura múltipla de 8 entre 2560 e 7680."
+      }
+    ]
+  },
+  {
+    "id": "sr",
+    "tab": 0,
+    "label": "Reconstrução de imagem",
+    "first": null,
+    "values": [
+      {
+        "label": "NVIDIA DLSS",
+        "key": "dlss",
+        "note": "O caminho NVIDIA original."
+      },
+      {
+        "label": "Intel XeSS",
+        "key": "xess",
+        "note": "!XeSS SR independente da geração de quadros; requer libxess.dll oficial."
+      }
+    ]
+  },
+  {
+    "id": "dlss",
+    "tab": 0,
+    "label": "Modo de reconstrução",
+    "first": null,
+    "values": [
+      {
+        "label": "Performance",
+        "key": "performance",
+        "note": "Metade da resolução por eixo. O padrão medido."
+      },
+      {
+        "label": "Balanced",
+        "key": "balanced",
+        "note": "59% da resolução por eixo."
+      },
+      {
+        "label": "Quality",
+        "key": "quality",
+        "note": "$Mais nítido (67% por eixo) e mais pesado para a placa."
+      },
+      {
+        "label": "Nativo (DLAA/XeSS)",
+        "key": "dlaa",
+        "note": "$Resolução cheia: o mais nítido e o mais pesado."
+      },
+      {
+        "label": "Ultra Perf",
+        "key": "ultra",
+        "note": "Um terço da resolução: o mais leve e o mais borrado."
+      },
+      {
+        "label": "Desligado",
+        "key": "off",
+        "note": "$O FSR do próprio jogo: cerca de 7 ms por quadro mais lento."
+      }
+    ]
+  },
+  {
+    "id": "model",
+    "tab": 0,
+    "label": "Modelo do DLSS",
+    "first": null,
+    "values": [
+      {
+        "label": "Padrão",
+        "key": "",
+        "note": "O do launcher: M, o Transformer de segunda geração."
+      },
+      {
+        "label": "E (CNN fast)",
+        "key": "e",
+        "note": "!CNN, mais leve na placa em 4K. Sem comparação de imagem aqui."
+      },
+      {
+        "label": "K",
+        "key": "k",
+        "note": "!Transformer. Ainda sem comparação de imagem aqui."
+      },
+      {
+        "label": "J",
+        "key": "j",
+        "note": "!Transformer, mais estável e mais suave. Sem comparação aqui."
+      },
+      {
+        "label": "M",
+        "key": "m",
+        "note": "!Segunda geração do Transformer. Sem comparação aqui."
+      },
+      {
+        "label": "L",
+        "key": "l",
+        "note": "!Segunda geração, para Ultra Performance. Sem comparação aqui."
+      }
+    ]
+  },
+  {
+    "id": "mip",
+    "tab": 0,
+    "label": "Nitidez das texturas",
+    "first": null,
+    "values": [
+      {
+        "label": "Do jogo",
+        "key": "",
+        "note": "As texturas leem no ajuste original do jogo."
+      },
+      {
+        "label": "Pelo DLSS",
+        "key": "auto",
+        "note": "!Texturas mais nítidas que o DLSS refina, pela escala do modo. Ainda sem comparação de imagem."
+      }
+    ]
+  },
+  {
+    "id": "aniso",
+    "tab": 0,
+    "label": "Filtro anisotrópico",
+    "first": null,
+    "values": [
+      {
+        "label": "Do jogo",
+        "key": "",
+        "note": "Os filtros originais do jogo."
+      },
+      {
+        "label": "4×",
+        "key": "4",
+        "note": "!Texturas em ângulo (chão, paredes) mais nítidas. Sem prova e sem medida de custo."
+      },
+      {
+        "label": "8×",
+        "key": "8",
+        "note": "!Como 4×, com mais amostras. Sem prova."
+      },
+      {
+        "label": "16×",
+        "key": "16",
+        "note": "!O máximo. Sem prova; pode custar placa."
+      }
+    ]
+  },
+  {
+    "id": "light",
+    "tab": 0,
+    "label": "Luz indireta estimada",
+    "first": null,
+    "values": [
+      {
+        "label": "Forte",
+        "key": "1.5",
+        "note": "Perto do console em interiores."
+      },
+      {
+        "label": "Média",
+        "key": "1",
+        "note": "Mais contraste."
+      },
+      {
+        "label": "Fraca",
+        "key": "0.8",
+        "note": "Interiores bem escuros."
+      }
+    ]
+  },
+  {
+    "id": "water",
+    "tab": 0,
+    "label": "Água",
+    "first": null,
+    "values": [
+      {
+        "label": "Desempenho",
+        "key": "0",
+        "note": "Sem o passe de luz da água do jogo: mais FPS, água sem acabamento."
+      },
+      {
+        "label": "Completa",
+        "key": "1",
+        "note": "!Liga a luz da água. Cerca de 15 ms a mais por quadro com água na tela. Visual ainda não confirmado; a primeira abertura recompila os shaders."
+      }
+    ]
+  },
+  {
+    "id": "hdr",
+    "tab": 0,
+    "label": "HDR10",
+    "first": null,
+    "values": [
+      {
+        "label": "Desligado",
+        "key": "",
+        "note": "SDR."
+      },
+      {
+        "label": "Ligado",
+        "key": "1",
+        "note": "!O HDR do Windows precisa estar ligado."
+      }
+    ]
+  },
+  {
+    "id": "screen",
+    "tab": 0,
+    "label": "Janela",
+    "first": null,
+    "values": [
+      {
+        "label": "Borderless",
+        "key": "1",
+        "note": "Sem borda, do tamanho do monitor escolhido."
+      },
+      {
+        "label": "Janela",
+        "key": "0",
+        "note": "Janela normal."
+      }
+    ]
+  },
+  {
+    "id": "monitor",
+    "tab": 0,
+    "label": "Monitor",
+    "first": null,
+    "values": [
+      {
+        "label": "Principal",
+        "key": "",
+        "note": "O monitor principal do Windows."
+      }
+    ]
+  },
+  {
+    "id": "vsync",
+    "tab": 0,
+    "label": "V-Sync",
+    "first": null,
+    "values": [
+      {
+        "label": "Desligado",
+        "key": "0",
+        "note": "Apresentação como antes."
+      },
+      {
+        "label": "Ligado",
+        "key": "1",
+        "note": "Sincroniza com o monitor; pode aumentar a latência. Apenas sem geração de quadros."
+      }
+    ]
+  },
+  {
+    "id": "aspect",
+    "tab": 0,
+    "label": "Proporção",
+    "first": null,
+    "values": [
+      {
+        "label": "Manter",
+        "key": "1",
+        "note": "Imagem sem distorção; barras pretas se o monitor for mais largo."
+      },
+      {
+        "label": "Esticar",
+        "key": "0",
+        "note": "Enche a tela e distorce em monitor ultrawide."
+      }
+    ]
+  },
+  {
+    "id": "cap",
+    "tab": 1,
+    "label": "Limite de FPS",
+    "first": null,
+    "values": [
+      {
+        "label": "60",
+        "key": "16.667",
+        "note": "O ritmo medido."
+      },
+      {
+        "label": "30",
+        "key": "33.333",
+        "note": "O ritmo do jogo no console."
+      },
+      {
+        "label": "120",
+        "key": "8.333",
+        "note": "!Sem ganho em cena pesada."
+      }
+    ]
+  },
+  {
+    "id": "fg",
+    "tab": 1,
+    "label": "Geração de quadros",
+    "first": null,
+    "values": [
+      {
+        "label": "Desligada",
+        "key": "0",
+        "note": "Só quadros de verdade."
+      },
+      {
+        "label": "DLSS 2×",
+        "key": "2",
+        "note": "$Dobra os quadros mostrados com o jogo em foco; a resposta do controle não melhora."
+      },
+      {
+        "label": "DLSS 3×",
+        "key": "3",
+        "note": "!Precisa de RTX 50."
+      },
+      {
+        "label": "DLSS 4×",
+        "key": "4",
+        "note": "!Precisa de RTX 50."
+      },
+      {
+        "label": "XeSS 2×",
+        "key": "xess",
+        "note": "!Intel XeSS-FG 3.0.2. Use XeSS SR ou DLSS via NGX. O Reflex fica desligado."
+      },
+      {
+        "label": "XeSS adaptativo",
+        "key": "xess-adaptive",
+        "note": "!Modo adaptativo do SDK, experimental; mede os quadros efetivamente apresentados."
+      }
+    ]
+  },
+  {
+    "id": "xessui",
+    "tab": 1,
+    "label": "HUD com XeSS-FG",
+    "first": null,
+    "values": [
+      {
+        "label": "Automático",
+        "key": "auto",
+        "note": "O caminho seguro do SDK."
+      },
+      {
+        "label": "Interpolar HUD",
+        "key": "interpolate",
+        "note": "!Pode causar artefatos na interface."
+      }
+    ]
+  },
+  {
+    "id": "xessdefer",
+    "tab": 3,
+    "label": "XeSS: marcação adiada",
+    "first": null,
+    "values": [
+      {
+        "label": "Desligada",
+        "key": "0",
+        "note": "Caminho padrão."
+      },
+      {
+        "label": "Ligada",
+        "key": "1",
+        "note": "!Experimental; somente com XeSS-FG."
+      }
+    ]
+  },
+  {
+    "id": "fgui",
+    "tab": 1,
+    "label": "Interface com geração de quadros",
+    "first": null,
+    "values": [
+      {
+        "label": "Tamanho da tela",
+        "key": "1",
+        "note": "A interface é redesenhada no tamanho da tela: sem aviso de tamanho."
+      },
+      {
+        "label": "Do jogo",
+        "key": "0",
+        "note": "!A interface fica no tamanho do jogo; o DLSS pode reclamar."
+      }
+    ]
+  },
+  {
+    "id": "lod",
+    "tab": 1,
+    "label": "Detalhe ao longe",
+    "first": null,
+    "values": [
+      {
+        "label": "Cheio",
+        "key": "1",
+        "note": "$A distância do próprio jogo: mais geometria ao longe, mais placa."
+      },
+      {
+        "label": "Curto",
+        "key": "0.3",
+        "note": "Cerca de 1,6 ms a menos no p95 que Metade."
+      },
+      {
+        "label": "Metade",
+        "key": "0.5",
+        "note": "Cerca de 3 ms a menos por quadro que o jogo cheio."
+      },
+      {
+        "label": "75%",
+        "key": "0.75",
+        "note": "Entre os dois."
+      }
+    ]
+  },
+  {
+    "id": "card",
+    "tab": 1,
+    "label": "Placa de vídeo",
+    "first": null,
+    "values": [
+      {
+        "label": "Automática",
+        "key": "",
+        "note": "A primeira que o Windows lista."
+      }
+    ]
+  },
+  {
+    "id": "prompts",
+    "tab": 2,
+    "label": "Botões nos avisos da tela",
+    "first": null,
+    "values": [
+      {
+        "label": "Automático",
+        "key": "auto",
+        "note": "Os avisos mostram os botões do aparelho que você usou por último: teclado, Xbox ou PlayStation."
+      },
+      {
+        "label": "Xbox",
+        "key": "xbox",
+        "note": "Sempre A B X Y (os ícones do próprio jogo)."
+      },
+      {
+        "label": "PlayStation",
+        "key": "ps",
+        "note": "Sempre ✕ ○ □ △."
+      },
+      {
+        "label": "Teclado",
+        "key": "keys",
+        "note": "Sempre as teclas escolhidas abaixo e o mouse."
+      }
+    ]
+  },
+  {
+    "id": "mouse",
+    "tab": 2,
+    "label": "Mouse na câmera",
+    "first": null,
+    "values": [
+      {
+        "label": "Ligado",
+        "key": "1",
+        "note": "O mouse vira a câmera. Botão esquerdo = RT, direito = LT, do meio = R3, roda = setas cima e baixo. Alt solta o cursor."
+      },
+      {
+        "label": "Desligado",
+        "key": "0",
+        "note": "O mouse fica livre; a câmera só mexe pelas teclas ou pelo controle."
+      }
+    ]
+  },
+  {
+    "id": "sens",
+    "tab": 2,
+    "label": "Sensibilidade",
+    "first": "3",
+    "values": [
+      {
+        "label": "1",
+        "key": "1",
+        "note": "Lenta. No jogo, F1 muda na hora."
+      },
+      {
+        "label": "2",
+        "key": "2",
+        "note": "No jogo, F1 muda na hora."
+      },
+      {
+        "label": "3",
+        "key": "3",
+        "note": "O padrão. No jogo, F1 muda na hora."
+      },
+      {
+        "label": "4",
+        "key": "4",
+        "note": "No jogo, F1 muda na hora."
+      },
+      {
+        "label": "5",
+        "key": "5",
+        "note": "Rápida. No jogo, F1 muda na hora."
+      }
+    ]
+  },
+  {
+    "id": "inverty",
+    "tab": 2,
+    "label": "Inverter eixo Y do mouse",
+    "first": null,
+    "values": [
+      {
+        "label": "Não",
+        "key": "",
+        "note": "Mouse para cima olha para cima."
+      },
+      {
+        "label": "Sim",
+        "key": "1",
+        "note": "Mouse para cima olha para baixo."
+      }
+    ]
+  },
+  {
+    "id": "rt",
+    "tab": 3,
+    "label": "Ray tracing",
+    "first": null,
+    "values": [
+      {
+        "label": "Desligado",
+        "key": "0",
+        "note": "Uma estimativa faz a luz indireta."
+      },
+      {
+        "label": "Do jogo",
+        "key": "1",
+        "note": "!Lento, e interiores saem escuros."
+      },
+      {
+        "label": "Nativo",
+        "key": "native",
+        "note": "!Nunca testado de ponta a ponta: pode fechar o jogo."
+      }
+    ]
+  },
+  {
+    "id": "reflex",
+    "tab": 3,
+    "label": "NVIDIA Reflex",
+    "first": null,
+    "values": [
+      {
+        "label": "Desligado",
+        "key": "",
+        "note": ""
+      },
+      {
+        "label": "Ligado",
+        "key": "on",
+        "note": "!Sem teste: precisa do DLSS pelo Streamline (Series X)."
+      },
+      {
+        "label": "Boost",
+        "key": "boost",
+        "note": "!Sem teste: o mesmo, mais o modo Boost."
+      }
+    ]
+  },
+  {
+    "id": "framewarp",
+    "tab": 3,
+    "label": "NVIDIA Frame Warp",
+    "first": "off",
+    "values": [
+      {
+        "label": "Desligado",
+        "key": "off",
+        "note": "Sem admissão do runtime Frame Warp. As opções de FG e Reflex continuam independentes."
+      },
+      {
+        "label": "Qualificação (experimental)",
+        "key": "qualify",
+        "note": "!Somente diagnóstico de câmera/UI e admissão NGX. Não aplica Warp ou Reflex à imagem do jogo. Requer Series X com DLSS ativo, FG e Reflex desligados, e runtime local validado."
+      }
+    ]
+  },
+  {
+    "id": "tudo",
+    "tab": 3,
+    "label": "Conjunto não rodado",
+    "first": null,
+    "values": [
+      {
+        "label": "Desligado",
+        "key": "",
+        "note": "Só o que já foi medido."
+      },
+      {
+        "label": "Ligado",
+        "key": "1",
+        "note": "!Tudo o que foi compilado e ainda não rodou no jogo, junto. Se algo quebrar, não se sabe qual."
+      }
+    ]
+  },
+  {
+    "id": "fps",
+    "tab": 4,
+    "label": "Contador de FPS",
+    "first": null,
+    "values": [
+      {
+        "label": "Translúcido",
+        "key": "2",
+        "note": "Só o número, no canto superior direito."
+      },
+      {
+        "label": "Caixa",
+        "key": "1",
+        "note": "Caixa preta à esquerda, com o que está carregando."
+      },
+      {
+        "label": "Desligado",
+        "key": "0",
+        "note": "F3 ainda abre o painel completo."
+      }
+    ]
+  },
+  {
+    "id": "stats",
+    "tab": 4,
+    "label": "Painel de números",
+    "first": null,
+    "values": [
+      {
+        "label": "Escondido",
+        "key": "",
+        "note": "F3 abre e fecha durante o jogo."
+      },
+      {
+        "label": "Aberto",
+        "key": "1",
+        "note": "Os números da corrida sobre a imagem desde o começo."
+      }
+    ]
+  },
+  {
+    "id": "measure",
+    "tab": 4,
+    "label": "Medir",
+    "first": null,
+    "values": [
+      {
+        "label": "Desligado",
+        "key": "",
+        "note": "Nada é gravado."
+      },
+      {
+        "label": "Gravar quadros",
+        "key": "1",
+        "note": "O Windows pede permissão de administrador ao jogar. O PresentMon grava os quadros e, ao fechar o jogo, a pasta com o CSV e o resumo abre para você enviar."
+      }
+    ]
+  },
+  {
+    "id": "log",
+    "tab": 4,
+    "label": "Janela de log",
+    "first": null,
+    "values": [
+      {
+        "label": "Mostrar",
+        "key": "1",
+        "note": "Terminal com cores: FPS e avisos ao vivo."
+      },
+      {
+        "label": "Minimizada",
+        "key": "0",
+        "note": "O terminal abre minimizado."
+      }
+    ]
+  }
+]

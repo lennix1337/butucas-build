@@ -5,7 +5,7 @@
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
 //! ```text
-//! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
+//! ray valid (no NaN among t min, t max, origin, direction; max(t min, 0) <= t max):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
 //!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
 //!     hit = CommittedStatus(q) == triangle
@@ -31,6 +31,21 @@
 use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
+
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`.
+const SKIP_PROCEDURAL: u32 = 0x200;
+/// `RAY_FLAG_SKIP_TRIANGLES`: with it set, adding [`SKIP_PROCEDURAL`] would be both skips at once,
+/// which D3D12 does not define.
+const SKIP_TRIANGLES: u32 = 0x100;
+
+/// The flags a site's query is allocated and traced with: the site's, and no procedural
+/// primitives. Every host structure holds triangles only (`rt::Refusal::Procedural`: a title
+/// description with procedural geometry gets no host structure), so the flag changes no result;
+/// it tells the compiler and the traversal hardware that no intersection shader can run, which
+/// a triangle-only query can then drop from its walk. Source: larp 7e0a7f08.
+fn query_flags(site: &sites::Site) -> u32 {
+    if site.flags & SKIP_TRIANGLES == 0 { site.flags | SKIP_PROCEDURAL } else { site.flags }
+}
 
 /// What [`Lower::ray_query`] gives.
 struct Traced {
@@ -117,11 +132,11 @@ impl<'a> Lower<'a> {
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, site.tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags);
+        let flags = self.s.m.i32(query_flags(site));
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
@@ -190,15 +205,36 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
+    /// DXR requires a nonnegative TMin. Keep the original NaN check before
+    /// clamping, and test the clamped value against TMax.
+    fn ray_valid(&mut self, tmin: V, source: Tmin, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
         let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
+        let mut valid = self.s.m.bool(true);
+        let tmin = if matches!(source, Tmin::Const(f) if f >= 0.0 && !f.is_sign_negative()) {
+            tmin
+        } else {
+            valid = self.s.m.cmp(c, pred::ORD, tmin, tmin);
+            let zero = self.s.m.f32(0);
+            let positive = self.s.m.cmp(c, pred::OGT, tmin, zero);
+            self.s.m.select(c, positive, tmin, zero)
+        };
+        let ordered_interval = self.s.m.cmp(c, pred::OLE, tmin, tmax);
+        valid = self.s.m.bin(c, Bin::And, valid, ordered_interval);
         for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
-            valid = self.s.m.bin(c, Bin::And, valid, ordered);
+            let finite = self.is_finite_f32(c, v);
+            valid = self.s.m.bin(c, Bin::And, valid, finite);
         }
-        valid
+        (valid, tmin)
+    }
+
+    /// Whether an f32 value is finite (neither NaN nor +/-Inf), tested on its
+    /// bits so fast-math cannot fold it away (ported from larpcity/larp#1482).
+    fn is_finite_f32(&mut self, c: usize, f: V) -> V {
+        let bits = self.s.m.cast(c, Cast::Bitcast, f, self.s.t.i32);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        self.s.m.cmp(c, pred::IULT, abs, inf)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -224,12 +260,13 @@ impl<'a> Lower<'a> {
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, mut ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let flags = self.s.m.i32(site.flags);
+        let flags = self.s.m.i32(query_flags(site));
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, site.tmin, tmax, origin, direction);
+        ray[6] = self.as_int(tmin);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,

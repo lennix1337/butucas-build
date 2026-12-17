@@ -57,19 +57,27 @@ pub(super) fn lane_uniform(
                 _ => continue,
             };
             let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
-                }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
                 Operand::Scalar { code, .. } if code != NULL => {
                     inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
                 }
                 _ => true,
             });
-            if alike {
+            // SSA also reads the old destination for EXEC-masked writes. Here the guard
+            // is absent, so that read does not matter for a complete overwrite.
+            // The arithmetic operands still include every dword and implicit swap reads.
+            // MACs, half operations (conservatively including full-width conversions)
+            // and relative destinations can use old destination bits even with full EXEC.
+            let operands = crate::ir::operand_reads(p, inst);
+            let keeps_dst = name.contains("16")
+                || matches!(name, "v_mac_f32" | "v_fmac_f32" | "v_fmac_legacy_f32"
+                    | "v_dot4c_i32_i8" | "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32");
+            let vector_inputs_alike = inst.reads.iter().all(|(r, v)| {
+                !matches!(r, Reg::V(_))
+                    || !(operands.contains(r) || keeps_dst && inst.writes.iter().any(|w| w.0 == *r))
+                    || same.contains(v)
+            });
+            if alike && vector_inputs_alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
             }
         }
@@ -514,4 +522,41 @@ pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (u
         return Err((0, MIXED));
     }
     pass(&mut kind, &mut firsts, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lane_uniform_rejects_per_lane_accumulator() {
+        let words = [
+            0xbefe_04c1u32, // s_mov_b64 exec, -1
+            0x7e02_02f2, // v_mov_b32 v1, 1.0
+            (0x2b << 25) | (1 << 9) | 242, // v_fmac_f32 v0, 1.0, v1 (per-lane v0)
+            (0x2b << 25) | (1 << 17) | (1 << 9) | 242, // v_fmac_f32 v1, 1.0, v1 (uniform v1)
+            0xbf81_0000,
+        ];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = crate::ir::build(&bytes, true, 8).expect("ir");
+        let st = crate::structure::structure(&p).expect("structure");
+        let all = vec![true; p.blocks.len()];
+        let uniform = lane_uniform(&p, &st, &all, false, &HashSet::new());
+        let insts = &p.blocks[0].insts;
+        let mov_i = insts.iter().position(|i| i.name() == "v_mov_b32").unwrap();
+        let mov = &insts[mov_i];
+        let fmac = &insts[mov_i + 1];
+        let uniform_fmac = &insts[mov_i + 2];
+        assert!(st.guards[0][mov_i..=mov_i + 2].iter().all(Option::is_none),
+            "all three vector writes must be unguarded");
+        assert_eq!(fmac.name(), "v_fmac_f32");
+        assert_eq!(uniform_fmac.name(), "v_fmac_f32");
+        assert!(fmac.read(Reg::V(0)).is_some(), "implicit accumulator read");
+        let mov_value = mov.write(Reg::V(1)).unwrap();
+        assert_eq!(fmac.read(Reg::V(1)), Some(mov_value));
+        assert_eq!(uniform_fmac.read(Reg::V(1)), Some(mov_value));
+        assert!(uniform.contains(&mov_value), "constant overwrite is uniform");
+        assert!(!uniform.contains(&fmac.write(Reg::V(0)).unwrap()), "per-lane accumulator");
+        assert!(uniform.contains(&uniform_fmac.write(Reg::V(1)).unwrap()), "uniform accumulator");
+    }
 }

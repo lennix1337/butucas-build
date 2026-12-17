@@ -13,8 +13,8 @@ use anyhow::{Result, bail};
 use victory_pe::ImageInfo;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+    VirtualAlloc, VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -147,10 +147,17 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
     let mut old = 0;
     // SAFETY: `block` is our allocation of one page.
     if unsafe { VirtualProtect(block as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
-        bail!(
-            "VirtualProtect(TLS thunks) failed: {}",
-            std::io::Error::last_os_error()
-        );
+        let err = std::io::Error::last_os_error();
+        // SAFETY: the fresh page has no patched call sites yet.
+        unsafe { VirtualFree(block.cast(), 0, MEM_RELEASE) };
+        bail!("VirtualProtect(TLS thunks) failed: {err}");
+    }
+    // SAFETY: the page is executable and has not yet been published.
+    if unsafe { FlushInstructionCache(GetCurrentProcess(), block.cast(), 4096) } == 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: no patched call site can reach this page yet.
+        unsafe { VirtualFree(block.cast(), 0, MEM_RELEASE) };
+        bail!("FlushInstructionCache(TLS thunks) failed: {err}");
     }
     Ok(block as usize)
 }

@@ -28,6 +28,8 @@ Este projeto não inclui o jogo e não ajuda a conseguir cópias. Leia [LEGAL.md
 | Mensagens da última partida | `%LOCALAPPDATA%\victory\logs\last-run.log` | Launcher, aba **Pastas**, **Abrir pasta dos logs**. Cada partida apaga o log da anterior |
 | Mensagens da preparação de shaders | `<pasta de dados>\last-preload-auto.log` | Só se pedirem |
 | Arquivos da NVIDIA (DLSS) | `nvidia-sdk\Streamline\bin\x64` na pasta do programa | Aba **Pastas**, **Baixar arquivos da NVIDIA** |
+| Reconstrução de imagem | `panel.json`, aba **Imagem** | **NVIDIA DLSS** (padrão original) ou **Intel XeSS** (experimental), com modo de resolução independente |
+| Geração de quadros | `panel.json`, aba **Desempenho** | **Desligada**, **DLSS 2×–4×**, **XeSS 2×** ou **XeSS adaptativo** (experimental); reinicie para aplicar opções XeSS. HUD Auto preserva planos de interface quando disponíveis; Interpolar pode causar artefatos |
 | Local de saves e caches | pasta de dados e pasta de cache (acima). Padrão: `%LOCALAPPDATA%\victory\data` e `...\cache` | aba **Pastas**. Trocar não move o que já existe: copie a pasta antiga para a nova antes |
 
 Em `local.cmd` cada linha tem a forma `@if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=D:\Jogos\minha-copia"`. Uma variável já definida no Windows vence a linha do arquivo.
@@ -38,13 +40,22 @@ Variáveis `VICTORY_*` que importam a um jogador (o painel já escolhe todas; s�
 |---|---|
 | `VICTORY_CONSOLE` | `series-s` (padrão, mais leve) ou `series-x` |
 | `VICTORY_DLSS`, `VICTORY_DLSS_MODE` | liga o DLSS e escolhe o modo (`performance`, `balanced`, `quality`, `dlaa`) |
+| `VICTORY_XESS_SR=1`, `VICTORY_DLSS=0` | XeSS SR independente de FG; requer `libxess.dll` assinada pela Intel. `VICTORY_DLSS_MODE` define a resolução interna; o SDK escolhe a qualidade compatível |
+| `VICTORY_XESS_FG=1`, `VICTORY_XESS_DIR` | XeSS-FG 2× com XeSS SR ou DLSS SR via NGX; requer `libxess_fg.dll` e `libxell.dll`. FG NVIDIA, Reflex e proxy Streamline desligados. SDK 3.0.2 em `third_party\xess\bin` ou na pasta indicada; o launcher oferece o download oficial |
+| `VICTORY_XESS_ADAPTIVE=1` | Modo adaptativo de FG, experimental e opcional |
+| `VICTORY_XESS_UI=auto/interpolate`, `VICTORY_XESS_DEFER_TAG=1` | Auto tenta preservar o HUD, Interpolar pode causar artefatos; marcação adiada experimental, desligada por padrão |
 | `VICTORY_FRAME_INTERVAL_MS` | limite de FPS em milissegundos por quadro (16.667 = 60 FPS) |
 | `VICTORY_FULLSCREEN` | `1` tela cheia sem borda, `0` janela |
+| `VICTORY_MONITOR` | Nome do monitor do Windows ou índice de enumeração a partir de 1; padrão: principal |
+| `VICTORY_VSYNC` | `1` sincroniza a apresentação nativa com o monitor, sem geração de quadros; padrão: desligado |
+| `VICTORY_DISPLAY_WIDE=host` | Resolução física do monitor escolhido, se compatível com a saída Series X de altura 1440 e largura múltipla de 8 entre 2560 e 7680 |
 | `VICTORY_HDR` | `1` liga o HDR (o HDR do Windows precisa estar ligado) |
 | `VICTORY_ADAPTER` | nome da placa de vídeo a usar, quando há mais de uma |
 | `VICTORY_LOD_SCALE` | distância de detalhe (`0.3` padrão, `1` cheio) |
 | `VICTORY_PRELOAD_AUTO=0` | não prepara os shaders antes de jogar (a primeira partida fica pior) |
 | `VICTORY_LOG_WINDOW=0` | não abre a janela de mensagens |
+
+CLI: `victory play --xess-sr --dlss performance` usa XeSS SR; acrescente `--xess-fg` ou `--xess-adaptive` para FG; `--xess-ui interpolate` e `--xess-defer-tag` são opcionais. Na telemetria, BASE FPS mede quadros renderizados e GEN FPS vem dos contadores de apresentações do SDK (N/A se incompletos), sem multiplicador presumido nem alegação de latência ou scanout físico.
 
 ## Os seis problemas mais comuns
 
@@ -55,7 +66,7 @@ Variáveis `VICTORY_*` que importam a um jogador (o painel já escolhe todas; s�
 | "Não achei uma placa NVIDIA RTX" ou erro de driver | O programa só roda em placa NVIDIA RTX. Instale ou atualize o driver em https://www.nvidia.com/drivers e reinicie o PC. Em PC com duas placas, escolha a NVIDIA em **Desempenho**, **Placa de vídeo** |
 | A primeira partida demora ou parece parada | Na primeira vez (e depois de atualizar o programa ou o driver) o programa prepara os shaders, o que pode levar vários minutos. Não feche a janela. As partidas seguintes começam bem mais rápido |
 | O jogo fecha sozinho, trava ou a imagem sai escura ou errada | 1) Painel: **Restaurar padrão** e deixe a aba **Experimental** toda desligada. 2) Feche outros programas: com pouca memória livre o PC engasga. 3) Abra a aba **Pastas** e confira se tudo está em verde. 4) Jogue de novo, depois **Copiar diagnóstico** e cole na conversa |
-| Cerca de 20 FPS, ou a CPU em 100 % | 1) Veja a faixa acima das abas: "A pasta do título está incompleta" quer dizer que algumas otimizações ficam desligadas até a pasta do título ser atualizada (**Copiar diagnóstico** lista as chaves que faltam). 2) Veja o aviso de RAM (menos de 16 GB fica lento). 3) Feche o navegador e outros programas. 4) No Gerenciador de Tarefas, Desempenho, Memória, se "Confirmado" estiver perto do limite, o arquivo de paginação do sistema é pequeno demais: em Configurações avançadas do sistema, Desempenho, Memória virtual, escolha tamanho gerenciado pelo Windows em um SSD com espaço livre e reinicie |
+| Cerca de 20 FPS, ou a CPU em 100 % | 1) Veja o aviso de RAM (menos de 16 GB fica lento). 2) Feche o navegador e outros programas. 3) No Gerenciador de Tarefas, Desempenho, Memória, se "Confirmado" estiver perto do limite, o arquivo de paginação do sistema é pequeno demais: em Configurações avançadas do sistema, Desempenho, Memória virtual, escolha tamanho gerenciado pelo Windows em um SSD com espaço livre e reinicie. 4) Use **Copiar diagnóstico** para informar problemas internos de compatibilidade; os dados padrão já estão incorporados. |
 
 ## Motor Larp (opcional)
 

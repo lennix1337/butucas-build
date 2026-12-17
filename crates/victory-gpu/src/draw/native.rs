@@ -19,6 +19,8 @@ use std::sync::{Mutex, OnceLock};
 
 use super::*;
 
+mod prior;
+
 /// Entries of a block, and the blocks of the index buffer (64 MB).
 const BLOCK: u32 = 4096;
 const BLOCKS: u32 = 4096;
@@ -103,6 +105,7 @@ pub(super) struct Native {
     pub(super) note: bool,
     /// Root slot, slot of the table, heap index.
     pub(super) made: Vec<(u8, u32, u32)>,
+    prior_fills: Option<Box<prior::Fills>>,
 }
 
 impl Native {
@@ -118,6 +121,9 @@ impl Native {
         self.serial = 0;
         self.views.clear();
         self.made.clear();
+        if let Some(mut fills) = self.prior_fills.take() {
+            fills.clear();
+        }
     }
 
     /// `n` entries: the first, and where the CPU writes it.
@@ -417,6 +423,7 @@ impl State {
         let null = victory_shader::emit::view_heap_limit();
         let note = self.native.note;
         let census = native_census::on();
+        let prior_on = prior::on() && crate::descriptor::stage_lifetime::native_epoch() && self.stage_live.active();
         if self.native.serial == 0 {
             static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             self.native.serial = NEXT.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
@@ -425,6 +432,11 @@ impl State {
         self.native.made.clear();
         for group in &plan.groups {
             let slot = group.slot;
+            let previous = if prior_on {
+                self.native.prior_fills.as_mut().and_then(|fills| fills.take(compute, slot))
+            } else {
+                None
+            };
             // (Anything that cannot be made: block 0, null views.)
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 made.push((slot, 0));
@@ -488,6 +500,17 @@ impl State {
                 }
             }
             let read = |k: u32| if n <= 64 { wanted >> k & 1 != 0 } else { named_slot(k) };
+            // Only fully declared SRV tables are eligible. In particular a
+            // constant's recorded window, an indexed read or a refused view
+            // must not be carried by this first migration.
+            let mut prior = (prior_on && !note && !group.has_cbv && !group.has_uav
+                && selected.is_empty() && n <= prior::MAX_WORDS && group.named.is_some()
+                && (0..n).filter(|&k| read(k)).all(|k| group.entry(k).is_some_and(|u| u.kind == ResourceType::Srv)))
+                .then(|| prior::Build::new(prior::Shape {
+                    plan: plan.identity, compute, slot, heap: std::ptr::from_ref(heap) as usize,
+                    host: host.id(), list: std::ptr::from_ref(list) as usize, recording: self.native.serial,
+                    epoch: list.epoch(), count: n, mask: wanted & (u64::MAX >> (64 - n)),
+                }, null));
             let key = {
                 let mut h = RecordHash::default();
                 if wanted != u64::MAX {
@@ -496,8 +519,11 @@ impl State {
                 for k in (0..n).filter(|&k| read(k)) {
                     // SAFETY: a descriptor slot in title memory.
                     let w = unsafe { (crate::native_r2::seen(table + u64::from(k) * 32) as *const [u32; 4]).read_unaligned() };
-                    if described.is_some() {
+                    if described.is_some() || prior.is_some() {
                         crate::list::thin::looked_at(table + u64::from(k) * 32, [w[0], w[1], w[2]]);
+                    }
+                    if let Some(build) = prior.as_mut() {
+                        build.observe(k, [w[0], w[1], w[2]], crate::descriptor::is_constant(w[2]));
                     }
                     // (Of constants, which window: [`constant_made`].)
                     let window = if crate::descriptor::is_constant(w[2]) { w[3].wrapping_mul(0x9e37_79b1) } else { 0 };
@@ -505,7 +531,7 @@ impl State {
                 }
                 (table, n, h.0)
             };
-            let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let reader = table_reader(plan, group, STORES.get(), TESTED_DEPTH.get().0);
             let written = if cbv_snapshots() { list.writes_recorded() } else { 0 };
             if let Some(known) = self.fresh_tables.get_mut(&key)
                 && known.written != written
@@ -530,7 +556,7 @@ impl State {
                 }
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
-                    && known.epoch == list.epoch()
+                    && known.stamp == ready_stamp(list)
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
@@ -540,6 +566,7 @@ impl State {
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
+                let deferred_before = once && crate::residency::take_staging_deferred();
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -559,14 +586,12 @@ impl State {
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                if once && let Some(known) = self.fresh_tables.get_mut(&key) {
-                    let epoch = list.epoch();
-                    if known.epoch != epoch {
-                        known.epoch = epoch;
-                        known.ready.clear();
-                    }
-                    if known.ready.len() < 16 {
-                        known.ready.push((reader, depth));
+                if once {
+                    let deferred = crate::residency::take_staging_deferred();
+                    if deferred_before || deferred {
+                        crate::residency::note_staging_deferred();
+                    } else if let Some(known) = self.fresh_tables.get_mut(&key) {
+                        known.remember_ready(ready_stamp(list), reader, depth);
                     }
                 }
                 made.push((slot, first * 32));
@@ -580,7 +605,7 @@ impl State {
             if census {
                 native_census::add(&native_census::TABLES, 2);
             }
-            self.fresh_tables.insert(key, FreshTable { first, made: wanted, epoch: 0, ready: Vec::new(), written });
+            self.fresh_tables.insert(key, FreshTable { first, made: wanted, stamp: (0, 0, 0, 0), ready: Vec::new(), written });
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
             if let Some(title) = title_first {
                 for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
@@ -594,18 +619,28 @@ impl State {
             let mut scratch_cache: Option<(ID3D12Resource, u64)> = None;
             let mut out_of_slots = false;
             for k in 0..n {
+                let mut observed = None;
                 let index = if !read(k) {
                     Err(false)
                 } else {
                     let handle = table + u64::from(k) * 32;
-                    self.native_entry(list, heap, host, group, &selected, k, handle, title_first, &mut scratch_cache)
+                    self.native_entry(list, heap, host, group, &selected, k, handle, title_first, &mut scratch_cache, prior.as_ref().map(|_| &mut observed))
                 };
                 out_of_slots |= index == Err(true);
+                #[cfg(feature = "diagnostics")]
+                if let Some(probe) = super::interface::ui_probe_event() {
+                    tracing::info!(probe, slot, entry = k, heap = host.id(), result = ?index,
+                        "Frame Warp UI probe: native index-table entry (Err(false) uses null)");
+                }
                 if note && let Ok(index) = index {
                     self.native.made.push((slot, k, index));
                 }
-                // SAFETY: entry `k < n` of the run, this list's.
-                unsafe { at.add(k as usize).write(index.unwrap_or(null)) };
+                if let Some(build) = prior.as_mut() {
+                    build.resolved(k, index, observed);
+                } else {
+                    // SAFETY: entry `k < n` of the run, this list's.
+                    unsafe { at.add(k as usize).write(index.unwrap_or(null)) };
+                }
             }
             if out_of_slots {
                 // As a table that found no dynamic slots: the draw is dropped.
@@ -613,6 +648,30 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             }
+            let first = if let Some(mut build) = prior {
+                build.shape.epoch = list.epoch();
+                let chosen = self.native.prior_fills.get_or_insert_with(Default::default).finish(&build, previous, first);
+                if chosen == first {
+                    for (k, index) in build.indices().enumerate() {
+                        // SAFETY: the reserved run has exactly these n words.
+                        unsafe { at.add(k).write(index) };
+                    }
+                } else {
+                    // No entry resolution reserves index words. This last
+                    // reservation was never written or exposed to a draw.
+                    // The old run is immutable in this state's retained blocks.
+                    debug_assert_eq!(self.native.next, first + n);
+                    if self.native.next == first + n {
+                        self.native.next = first;
+                    }
+                    if let Some(known) = self.fresh_tables.get_mut(&key) {
+                        known.first = chosen;
+                    }
+                }
+                chosen
+            } else {
+                first
+            };
             made.push((slot, first * 32));
         }
         made
@@ -632,13 +691,30 @@ impl State {
         handle: u64,
         title_first: Option<u32>,
         scratch_cache: &mut Option<(ID3D12Resource, u64)>,
+        observed: Option<&mut Option<[u32; 3]>>,
     ) -> Result<u32, bool> {
-        let Some(words) = crate::descriptor::record_at(handle) else {
+        let record = if observed.is_some() && handle != 0 {
+            // SAFETY: a descriptor slot in the validated title table. Keep
+            // even a negative tag observation: a later restore of the first
+            // read's words must not certify a null descriptor made here.
+            let words = unsafe { (crate::native_r2::seen(handle) as *const [u32; 3]).read_unaligned() };
+            crate::list::thin::looked_at(handle, words);
+            crate::descriptor::is_view_tag(words).then_some(words)
+        } else {
+            crate::descriptor::record_at(handle)
+        };
+        let Some(words) = record else {
             if group.entry(k).is_some() {
                 once!(id = "E-GPU-DRAW-NATIVE-ENTRY-WITHOUT-VIEW", "a table entry without a view (native)");
             }
             return Err(false);
         };
+        #[cfg(feature = "diagnostics")]
+        if let Some(probe) = super::interface::ui_probe_event() {
+            tracing::info!(probe, slot = group.slot, entry = k, ?words,
+                view = ?crate::descriptor::view_at(words[1], words[2]),
+                "Frame Warp UI probe: native entry source record (generation, not physical content proof)");
+        }
         if crate::descriptor::is_constant(words[2])
             && let Some(index) = constant_index(handle, host, [words[1], words[2]])
         {
@@ -646,10 +722,18 @@ impl State {
         }
         let named = group.entry(k).map(|u| u.kind);
         let shown = named.is_some() || selected.binary_search(&k).is_ok();
-        if matches!(named, None | Some(ResourceType::Srv)) && native_kept::on() {
+        if matches!(named, None | Some(ResourceType::Srv)) && native_kept::on()
+            && (!crate::descriptor::stage_lifetime::native_epoch() || self.stage_live.active())
+        {
             let at = (std::ptr::from_ref(heap) as usize, host.id());
-            if let Some((index, kept, tell)) = native_kept::entry(list, words, at, host, shown, self.native.serial, title_first.map(|t| t + k)) {
-                if kept.texture
+            if let Some((index, texture, tell, materialized)) = native_kept::entry(list, words, at, host, shown, (self.native.serial, self.stage_live.serial()), title_first.map(|t| t + k)) {
+                // Only an admitted shared stage entry may carry a vector.
+                // The fallback creates a list-owned descriptor but cannot
+                // distinguish a refused view from a successfully made one.
+                if materialized && let Some(observed) = observed {
+                    *observed = Some(words);
+                }
+                if texture
                     && let Some(title) = title_first
                     && (tell || crate::descriptor::host::tabled_reread() && shown && host.texture_slot_queued(title + k))
                 {

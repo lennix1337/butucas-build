@@ -73,6 +73,7 @@ These are facts a run cost hours to learn. Check them before you trust a number.
 - `capture.sh` copies the exe to one fixed path (`<data dir>\profile\runner\victory.exe`) because the driver's shader cache is keyed by exe path. A fresh path each run measured a cold driver cache, with compiler threads at about 0.75 of a core (prof2-1128-0019). `FRESH_PATH=1` restores the cold behaviour on purpose.
 - The script waits up to one minute for `rustc`, `cargo` or `link` and then measures anyway. Read its "a build ran during the measure" note and treat flagged numbers as void, not as slightly worse. Clean0 fell to 1 to 18 fps during six parallel builds. Core1 against core0 (39.8 against 34.3 ms) was inconclusive for this reason.
 - The lock `<data dir>\capture.lock` and the ticket queue in `capture.queue\` order the runs. Do not key trigger scripts off the word "exited", because embedded log text contained it.
+- `CAPTURE_ROOT=/e/victory-next-1211/profile` moves new capture directories and the fixed runner to E: without moving the existing data or shader/pipeline cache. The lock and ticket queue remain global on D: across both volumes. Roots must be simple absolute drive paths, and existing capture names are refused. The live ladder also refuses an existing save destination rather than deleting it. Compare arms from the same runner path; moving the runner can independently cool the driver cache. New PGO builds, raw profiles and merged profiles may likewise use a separate `PGO` directory on E:.
 - Run folders hold `game.log`, `window`, `gpu.txt` (nvidia-smi dmon), `paging.csv`, `mem.txt`, `screen.png` and `report.md`. Lighting and missing geometry are judged from `screen.png`, taken mid-measure. `mem.txt` shows whether the card is full.
 - The player's log is `VICTORY_LOG=warn`: only what should not happen. A window of the world (5 s) whose p95 frame time is over the target (16.7 ms, or the cap's interval) is one `E-GPU-PERF-DROP` line when its run ends (at, for, windows, worst p50/p95/p99/max across those windows, cause=pipeline|paging|phase:..., the pipelines waited for by key, shader hashes, compile ms and why not ready, the phases threads were in); a freeze is one `E-GPU-FREEZE-FREEZE-OVER-FRAME-TOOK` line with the same names; `E-GPU-PERF-SUMMARY` every 5 minutes if anything was bad (counts of each warning id). This worst-window p99 is not the percentile of every frame in a whole run; the complete run still needs frame-time data. Diagnostics runs add `victory_gpu::frames=info`.
 - Release builds print only the frame lines (`VICTORY_FRAME_TIMES=1`). The rate line comes every 5 s so that three agreeing lines mean a steady world.
@@ -86,6 +87,40 @@ These are facts a run cost hours to learn. Check them before you trust a number.
 
 ## A/B and measuring
 
+The owner-authorized live ladder in `AGENTS.md` is an exception to the old
+one-run confirmation rule. `LIVE_LADDER=1 RELEASE=1 FRAME_DIAGNOSE=1` uses a
+fresh marker to stop scripted menu input and publish a horizontal right-stick
+value after two successive world draw samples. It waits for the input
+publication acknowledgement and at least 30 seconds of rotating gameplay,
+then checks the recent world samples again. Keep the same save copy, path,
+cache warmup, preset, measurement duration and build for runtime switch
+comparisons. Do not repeat a qualified original baseline: promote the accepted
+configuration and its saved capture instead. `ladder_receipt.py` verifies
+the QPC interval coverage, sampled foreground ownership and world/PSO evidence
+offline; it does not certify visual equivalence or displayed frame intervals.
+The native timing gate in the receipt requires complete adjacent QPC interval
+coverage, zero reported FG counters, p95 <= 16.667 ms and no interval > 50 ms.
+It now uses the entire verified gameplay scope, not just the settled window.
+The runner records world-entry, required-end and pre-inspection nanosecond
+markers and waits briefly for the last timing batch without exceeding the
+game deadline. The analysis includes the interval crossing world entry,
+checks adjacent ticks, anchored continuity and coverage through the required
+end, and reports the unobserved tail to inspection separately. World freeze
+warnings in that scope also refuse the hitch gate. Historical camera-start
+markers give retrospective lower-bound results only; missing explicit
+boundaries cannot qualify. The original 30-second window remains in the
+receipt as `settled_window_goal`, never as the complete timing gate.
+It is separate from eligibility for visual review; a slow baseline can still
+be useful. Memory reductions must be compared with matched captures using
+private commit, working set, local/nonlocal GPU memory and paging, not sums of
+overlapping accounting categories. No numerical memory target has been set.
+For diagnosis only, `VICTORY_SUBMIT_LOCK_FLIGHT=1` records slow actual lock
+holders and `VICTORY_HITCH_FLIGHT_50=1` requests bounded immediate flight dumps
+after world intervals > 50 ms (with severe-drop flight logging enabled).
+Do not use instrumented dump runs as clean performance acceptance runs.
+Startup-only options, persistent reclamation and build-profile changes need
+separate controlled processes rather than ineffective live toggles.
+
 - Only an in-run A/B (`VICTORY_AB`) is trusted. Separate runs drifted by several ms. In ab-spread (43 pairs) two switches moved the frame by +0.74 and -0.24 ms against a standard deviation of 2.8 ms. A single-run A/B has noise of about 1.4 to 3 ms, so anything under about 1 ms is inside it.
 - Merge only if median and p90 are both not worse and the pair count supports it. Report the median of pair differences (`scripts/capture/abfx.py`).
 - Switches that act at load cannot be flipped live: `WINDOWS_ROOM`, `POOL_RELOCATE`, `RECT_GS_WRITTEN`, `FIRSTLANE_FUSE`, `GI_RES_SHIFT`, `GI_PATH`, `CASCADES_MAX`, the memory and arena switches, `HEAP_KEEP_FREE` and `DSTORAGE_WORKERS`. They need separate runs at the same `AT`, or all together in one run against a base (the list is from the draft; only `POOL_RELOCATE` was re-confirmed to exist). A switch read through a raw `OnceLock` or `std::env::var` is not A/B-able either. Only readers that call `ab::pick` or `ab::bit` join the A/B.
@@ -98,6 +133,11 @@ These are facts a run cost hours to learn. Check them before you trust a number.
 - Standing bars: under 5 % is noise, under 1 ms is not worth merging, under 20 to 30 % is not worth building a merge or cache. Quote the bar when you reject an idea. A result goes into `docs/findings.md` with the run name, the switch, how many pairs were better and whether the screenshot was whole. Keep the patch of a dropped idea in `<data dir>\patches\<topic>-<short hash>.patch`.
 
 ## Profiling and reading a trace
+
+`scripts/pgo.sh use-fat` is an experimental Fat LTO + PGO candidate inspired by
+VODKA. It consumes the same local profile as `use` but writes the executable and
+symbols under `$PGO/use-fat`, preserving the ordinary Thin LTO build. It is not
+the player build until a matching warm workload demonstrates a benefit.
 
 - For the opt-in per-present QPC logger, offline `frame_diagnose.py` (frame CSV/p99.9), and short WPR hard-fault/DXGI traces, use [per-frame-profiling.md](per-frame-profiling.md). It separates direct observations, clock-bracket UTC estimates and five-second correlations; no new game run is implied.
 - The 04/12 QUICK-versus-PGO 60-second comparison is **not a valid A/B**: the player began gameplay during the PGO capture, its end screenshot shows the weapon wheel, and build profiles/scenes differ. Neither a gain nor a regression is demonstrated by those percentiles. See [native-frame-followup-2026-12-04.md](native-frame-followup-2026-12-04.md).
@@ -116,3 +156,100 @@ These are facts a run cost hours to learn. Check them before you trust a number.
 `python -I scripts/capture/display_diagnose.py --plan` prints the protocol without starting the title, PresentMon or ETW. After a **separately authorized** capture, use an existing PresentMon 2.6 CSV from the data directory with `--pid`, `--swapchain`, `--skip-seconds` and `--duration-seconds`; append `--foreground-confirmed` **only when the operator actually kept and verified the window in focus throughout the selected interval**. The analyzer rejects mixed processes, swap chains and present modes. It separates CPU/DXGI present intervals (`MsBetweenPresents`) from observed display-change intervals (`MsBetweenDisplayChange`), reports coverage and p50/p95/p99, and only qualifies an independent-flip display-change p99 with at least 100 valid intervals and 95% coverage. Composed modes do not prove direct title scanout. Display-change timestamps are not raw scanout timestamps, and neither they nor the Streamline SDK frame counter identify whether each change was FG-generated.
 
 For the current Series X / 1440p / DLSS Performance E / LOD 0.75 / FG2 / Reflex off preset, record the panel **and** the process-applied settings, foreground focus, monitor refresh/mode, A/B switch phase, DXGI display-change intervals, the QPC native-base frame intervals, SDK FG counts, paging/hard faults and GPU busy/queue stamps together. Require matching scene/window and no other process/build or mode transitions. The old LOD1/Reflex Boost capture, and any historical PresentMon CSV without verified focus or matching FG2 preset, cannot certify the current goal of displayed p99 <= 16.67 ms with no stutter.
+
+### XeSS 2x continuity gate (9/12)
+
+`VICTORY_XESS_CADENCE_TRACE=1` records the three present-level correlation events without unwinding input stacks, with a separate world-only 40,000-event cap. `python -B scripts/capture/xess_cadence.py <game.log> --first <base frame> --last <base frame>` joins the correlation eligibility, tag-history and SDK status by the exact present ID. Choose a contiguous independently verified gameplay interval, after history bootstrap. The receipt requires two SDK-reported frames for every base frame, rejects missing/duplicate records, counts each rejection reason and the longest consecutive loss. It exits nonzero for an incomplete 2x interval. It does not qualify gameplay, focus, visual quality, actual scanouts or native performance on its own. A genuine camera cut or proxy resize can require one history-bootstrap frame by SDK contract; do not interpolate across it or silently remove it from an interval.
+
+Diagnostic baseline `xess-callsite-1209-1321` (quick, DLAA 1440p, fixed XeSS FG, trace frames 1729–3325): 1,001 of 1,597 base frames generated one additional frame (62.7%, 1.627x). There were 338 source-only misses, 27 latency-only misses, 23 with both missing, and 208 SDK history resets; the longest missed-generation streak was 209 base frames. All 208 reset statuses were SDK result 3, with no SDK error; 75 had no prior accepted history and 133 had a consecutive prior frame but a mismatched previous camera. This diagnostic interval includes unqualified transitions; it does not establish gameplay-only or displayed-frame continuity.
+
+Follow-up `xess-stable2x-trace-1209-1209-1355` (quick, same graphics settings, scripted camera trigger acknowledged, 30 s settle, 20 s measurement): frames 3070–3502 had 256/433 additional SDK frames (59.1%, 1.591x), 172 history resets, five missing latency chains and zero missing sources. Longest missing-generation streak was six frames. Base p50/p95/p99 45.9/61.4/77.6 ms; no reported crash or freeze. The run reacquired focus at window start but did not certify continuous focus or actual scanouts. Snapshot allocation was 90 MiB with zero busy rejections during the measured interval. Do not compare the 20 s rotating interval directly with the earlier unqualified trace. The first attempt lacked XeSS diagnostics because release capture.sh uses `CAPTURE_LOG`, overriding `VICTORY_LOG`; its cadence is unqualified. The result does not qualify 2x.
+
+Player configuration follow-up `xess-sr-stable-player-1209-1418` (quick, Series X, XeSS SR 720p to 1440p, fixed XeFG, deferred tags, certified `VICTORY_XESS_SERIAL=1`, camera trigger and 30 s settle): 337/569 additional SDK frames (59.2%, 1.592x), all 569 sources and latency chains eligible, 232 history resets, longest miss streak three. Base QPC p50/p95/p99 33.7/53.3/64.3 ms (568 intervals), no crash or freeze. Four successive active-world latency windows had 1118/1118 exact serial bindings without SDK marker errors. Invalid serials during startup and render-only transitions do not qualify; do not synthesize a simulation start. Snapshot allocation was 33.75 MiB, with no busy misses in the measurement window. The older installed player binary's manual run had 168 busy misses across eight snapshot windows. This result isolates the remaining measured loss to camera-history validation; it is not 2x or a scanout measurement. The local certificate must be validated before choosing serial mode, and absent/invalid certificates use the original callsite policy.
+
+Camera-record evidence `xess-sr-camera-record-1209-1424`: 325/558 generated, 233 history resets, no missing input or latency in the measured window. The 23 sampled selected camera records agreed with the global or latest saved unjittered VP (maximum relative error about 1.1e-7); an unmatched dispatch's pixel jitter independently identified the selected rather than updater record. The global updater can repeat/advance independently of rendered dispatches. The exact selected record is now validated twice, including the selectors, projection, near/far/FOV, jitter, position and full/rotation-only VP; local instruction certificates remain outside Git.
+
+`xess-sr-certified-camera-1209-1431` (same player graphics settings, quick, `VICTORY_XESS_DISPATCH_CAMERA=1`): frames 3053–3646, 594/594 additional SDK frames, exactly 2.000x, zero resets, zero missing generation streak, all 594 dispatch-certified. Base QPC p50/p95/p99 32.4/48.6/57.4 ms (593 intervals); no reported crash or freeze, 12.0 GB private, 24.2 GB committed, 8.1 GB VRAM. The sampled window was foreground at start, camera trigger acknowledged with 30 s settle, 20 s measurement. This qualifies SDK generation continuity in this measured gameplay interval, not physical scanouts or every possible cut/scene. The launcher requests this certified route by default; unsupported/unverified views keep the prior conservative route. Real cuts, context changes, skipped dispatches/presents, size/UI changes and SDK failures still invalidate history.
+
+Installed PGO confirmation `xess-pgo-stable2x-1209-1441`: same saved panel choices, launcher defaults (no camera or serial override), frames 3097–3715, 619/619 additional SDK frames, exactly 2.000x, all 619 dispatch-certified and continuous, zero history resets and zero missing-generation streak. Base QPC p50/p95/p99 31.1/46.1/52.9 ms (619 intervals), throughput 30.97 base FPS; no reported crash or freeze. Foreground verified at window start, acknowledged rotating camera with 30 s settle, 20 s measurement; continuous focus, visual fidelity and physical scanouts are not certified. Capture binary SHA-256 matches the installed release executable. PGO compilation succeeded with two stale-profile control-flow hash mismatch warnings; affected profile counters were discarded by the compiler.
+
+### Native p99 follow-up (9/12)
+
+Same installed PGO and saved Series X, LOD 1, XeSS SR Balanced 1280x720 to
+2560x1440, 16.667 ms target; temporary `VICTORY_XESS_FG=0` verified in the
+process, no change to saved player graphics or FG choices. Warm cache reused
+(`PRELOAD=0`); each process had an acknowledged camera trigger, 30 s rotating
+settle and a 20 s foreground-at-start window. No elevated profiling.
+
+| Capture | Pool checker | QPC intervals | p50 / p95 / p99 / max (ms) | Base throughput |
+| --- | --- | ---: | --- | ---: |
+| `nativep99-pgo-checkon-1209-1454` | 1 (eight hooks installed) | 752 | 26.2 / 38.2 / 45.7 / 60.8 | 37.58 FPS |
+| `nativep99-pgo-checkoff-1209-1456` | 0 | 749 | 26.6 / 34.9 / 39.8 / 46.6 | 37.43 FPS |
+| `nativep99-pgo-worldtrace-1209-1500` | 0, intrusive trace | 719 | 27.3 / 38.2 / 44.5 / 56.3 | 35.94 FPS |
+
+The first two captures have the same executable SHA-256 as the 1441 FG
+receipt. The allocator checker only inspects the title's nodes, retains
+diagnostic copies and logs corruption; it does not repair allocations.
+The local ignored launcher configuration now requests checker off by
+default, with the explicit `VICTORY_POOL_CHECK=1` override retained. The
+observed p99 reduction is 5.9 ms (12.9%), with unchanged median throughput
+within noise, and no reported freezes/crashes in either run. These separate
+process windows start at 96 s and 101 s respectively, not an identical
+in-run A/B. The result does not certify all scenes or a 60 FPS native p99.
+The checker-off window still has 737/749 intervals above 16.667 ms.
+
+`VICTORY_DROP_REASONS=1` classifies almost all steady-world discarded calls
+as disabled RT structure-builder stages (roughly 400–430/frame), with one
+additional dispatch missing a host pipeline per frame and zero queued PSOs.
+This distinguishes the categories but does not establish whether the latter
+is intentionally left out, nor certify full Series X visual fidelity.
+
+The third run uses `AT=115`, `FLIGHT_DUMP_AT=110,120`,
+`VICTORY_SUBMIT_GATHER_FLIGHT=1`, `VICTORY_FLIGHT_QPC_ANCHOR=1`,
+`VICTORY_GPU_PASS_TRACE=1` and `VICTORY_GPU_PASS_TRACE_START=1` with the
+`victory_gpu::gpu_pass=info` log target. Its window is at 121–141 s, and both
+late flight snapshots were copied for the verified process. The probes are
+diagnostic; do not use their p99 as a neutral performance comparison.
+
+The `at-3` snapshot provides 1,477 QPC anchors and 186 selected frame
+intervals with at least eight submit phases (p50/p95/p99 27.1/38.8/43.9
+ms). The submitter's interval-clipped inclusive unions have p50/p95
+14.59/19.42 ms for joined submission, 7.79/12.25 ms for refresh ahead,
+7.48/12.07 ms for spreading work, 3.39/5.92 ms for its own copy refresh,
+2.33/3.09 ms for write-watch asking, and 0.61/1.07 ms for gathering. These
+overlap and are not additive. `at-2` precedes the selected QPC window;
+its independent 182 retained present-marker intervals are a separate
+sample. Landing merge interval unions in the two retained marker samples
+have p50/p95 11.46/17.87 and 10.42/16.13 ms respectively, also overlapping
+other workers and stages. Skipping failed accesses is not sound: normal
+title allocation, capacity commits and VEH materialization can occur
+outside the mapping read guard. Exact SIMD of the newer-byte comparison
+has not met the measured-work model for a 0.3 ms critical-path gain.
+
+GPU logging parsed 9,371 events without parser errors. Only 90 of the 719
+selected intervals have sampled direct-queue submission brackets, so the
+per-frame union (p50/p95 8.37/15.33 ms) is incomplete. Ten `at-3` bins
+covering 356 CPU presents report a median 21.65 ms/frame of sampled title
+direct plus compute-kind GPU work (same direct queue), versus at most
+0.234 ms/frame in own present/send/fetch. The title-kind total can include
+upscaling; it is not a complete per-frame GPU busy or shader attribution.
+Even the observed title cost exceeds the 16.667 ms budget. The trace does
+not identify the missing dispatch's pipeline identity, the individual
+shader cost, the exact XeSS SR GPU duration, or the no-copy refresh costs.
+No GPU, landing, refresh, fence or descriptor shortcut is qualified by
+these observations. Retain the certified FG path and full requested
+graphics settings; investigate per-pipeline GPU timing and helper-side
+refresh costs rather than suppressing work or weakening coherency.
+
+Post-change functional FG check `xess-pgo-pooloff-verify-1209-1505` used
+the saved fixed XeSS FG 2x settings and the new local checker-off default
+without explicitly overriding either. Same installed executable hash,
+foreground at window start and acknowledged rotating camera with 30 s
+settle. Frames 3195–3777: 583/583 additional SDK frames (2.000x), all
+583 dispatch-certified and continuous, zero resets or missed-generation
+streaks. Base QPC p50/p95/p99/max 31.9/52.4/63.1/72.9 ms, throughput
+29.18 FPS, no reported freeze/crash. This confirms the measured FG
+continuity is preserved, not an FG-on performance improvement: its p99
+is worse than the earlier 1441 window, with different scene/run timing
+and available RAM (minimum 5797 MiB); causal attribution is unavailable.
+Physical scanout and full visual parity remain unverified.

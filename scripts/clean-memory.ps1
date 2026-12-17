@@ -4,9 +4,8 @@
 # streaming freeze and p95 60.5 ms against 46.1 for the next run of the exe.
 #
 # In order:
-# 1. Stray processes of -Runner (the exe about to start, left over by an
-#    earlier preload or run) are ended. Other victory processes, another
-#    person's game, are never touched.
+# 1. An existing process of -Runner blocks cleanup. Path identity alone
+#    cannot distinguish an abandoned runner from a player's active game.
 # 2. Every process's working set is trimmed (EmptyWorkingSet). The pages go
 #    to the standby or modified lists, where they are still in memory, so a
 #    process that needs one gets it back without the disk.
@@ -18,7 +17,43 @@
 #
 # Steps 3 and 4 need an elevated shell (the profile privilege); without it they
 # are skipped and said so. -Full also purges the whole standby list.
-param([string]$Runner, [switch]$Full, [switch]$Quiet)
+param([string]$Runner, [switch]$Full, [switch]$Quiet, [switch]$IfLow)
+
+# The player session of 12/12 started with 20.4 GiB available and 14.7 GiB
+# committed; trimming 107 processes added 2.3 GiB to the modified list and
+# did not reduce commitment. Skip this intrusive operation when both forms
+# of headroom are ample. This is a launch policy, not a measured RAM saving.
+# Unavailable counters retain the old low-headroom cleanup path.
+function Test-EnoughRoom($m) {
+    return ($null -ne $m -and $m.AvailableMBytes -ge (20 * 1024) -and
+        $m.CommitLimit -gt $m.CommittedBytes -and
+        ($m.CommitLimit - $m.CommittedBytes) -ge 24GB)
+}
+function Get-Room {
+    try { Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop | Select-Object -First 1 }
+    catch { $null }
+}
+function Format-Room($m) {
+    if ($null -eq $m) { return 'memory figures not read' }
+    '{0:N1} GB available, {1:N1} GB modified, {2:N1} GB committed' -f ($m.AvailableMBytes / 1024), ($m.ModifiedPageListBytes / 1GB), ($m.CommittedBytes / 1GB)
+}
+function Say($s) { if (-not $Quiet) { Write-Output $s } }
+
+if ($Runner) {
+    $exe = [System.IO.Path]::GetFullPath($Runner)
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($exe)
+    $active = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -ieq $exe } catch { $false } })
+    if ($active.Count -ne 0) {
+        Say 'memory cleanup refused: matching runner is active; no process stopped'
+        exit 2
+    }
+}
+$memory = Get-Room
+$before = Format-Room $memory
+if ($IfLow -and -not $Full -and (Test-EnoughRoom $memory)) {
+    Say "memory cleanup skipped: sufficient startup headroom; $before"
+    exit 0
+}
 
 Add-Type -ErrorAction SilentlyContinue -TypeDefinition @'
 using System;
@@ -44,26 +79,6 @@ public static class VictoryMem {
 }
 '@
 
-# The CIM class and its properties have the same English names on every Windows language; the counter paths of
-# Get-Counter ('\Memory\Available MBytes') are translated, and a Portuguese Windows answered nothing (NullArray).
-function Get-Room {
-    try {
-        $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop | Select-Object -First 1
-        '{0:N1} GB available, {1:N1} GB modified, {2:N1} GB committed' -f ($m.AvailableMBytes / 1024), ($m.ModifiedPageListBytes / 1GB), ($m.CommittedBytes / 1GB)
-    } catch {
-        'memory figures not read'
-    }
-}
-function Say($s) { if (-not $Quiet) { Write-Output $s } }
-
-$before = Get-Room
-$stray = @()
-if ($Runner) {
-    $exe = [System.IO.Path]::GetFullPath($Runner)
-    $stray = @(Get-Process victory -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -ieq $exe } catch { $false } })
-}
-foreach ($p in $stray) { try { $p.Kill(); $p.WaitForExit(5000) | Out-Null } catch { } }
-
 $trimmed = 0
 foreach ($p in Get-Process) {
     try { if ([VictoryMem]::EmptyWorkingSet($p.Handle)) { $trimmed++ } } catch { }
@@ -78,4 +93,4 @@ if ([VictoryMem]::Privilege('SeProfileSingleProcessPrivilege')) {
     $notes += 'not elevated: modified list and standby left as they were'
 }
 Start-Sleep -Milliseconds 500
-Say ("memory cleaned: {0} stray victory ended, {1} working sets trimmed, {2}; before {3}; after {4}" -f $stray.Count, $trimmed, ($notes -join ', '), $before, (Get-Room))
+Say ("memory cleaned: 0 stray victory ended, {0} working sets trimmed, {1}; before {2}; after {3}" -f $trimmed, ($notes -join ', '), $before, (Format-Room (Get-Room)))

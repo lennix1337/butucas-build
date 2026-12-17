@@ -506,14 +506,83 @@ pub(crate) fn read_ahead() -> bool {
 }
 
 /// Bytes of staging buffers queued for reading at most: past it a buffer
-/// is read at its submission, as before.
+/// is read at its submission, as before. Parallel reads count active jobs
+/// and the larger of source bytes or staging footprint against the limit.
 const READ_MOST: u64 = 64 << 20;
 
-/// The buffers to read and their bytes; the two threads wait on it.
-static READS: (Mutex<(VecDeque<Arc<Staging>>, u64)>, Condvar) = (Mutex::new((VecDeque::new(), 0)), Condvar::new());
+/// VICTORY_TEXTURE_READ_PARALLEL=1 (off): scale the opportunistic workers
+/// to the host, without waiting on a staging buffer a submission owns.
+/// The submission still performs its normal refresh and freshness checks.
+fn parallel_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_READ_PARALLEL").is_some_and(|v| v == "1"))
+}
+
+fn read_worker_count(logical_cpus: usize) -> usize {
+    (logical_cpus / 8 + 1).min(4)
+}
+
+struct ReadQueue<T> {
+    pending: VecDeque<(T, u64)>,
+    bytes: u64,
+}
+
+impl<T> ReadQueue<T> {
+    const fn new() -> Self {
+        Self { pending: VecDeque::new(), bytes: 0 }
+    }
+
+    fn push(&mut self, item: T, bytes: u64) -> Result<(), T> {
+        if !fits(self.bytes, bytes) {
+            return Err(item);
+        }
+        self.bytes += bytes;
+        self.pending.push_back((item, bytes));
+        Ok(())
+    }
+
+    fn pop(&mut self, count_active: bool) -> Option<(T, u64)> {
+        let (item, bytes) = self.pending.pop_front()?;
+        if !count_active {
+            self.finish(bytes);
+        }
+        Some((item, bytes))
+    }
+
+    fn finish(&mut self, bytes: u64) {
+        self.bytes -= bytes;
+    }
+}
+
+/// The buffers to read and their byte allowance, shared by the workers.
+static READS: (Mutex<ReadQueue<Arc<Staging>>>, Condvar) = (Mutex::new(ReadQueue::new()), Condvar::new());
+
+/// Return the active job's allowance even if its refresh unwinds.
+struct ReadLease(u64);
+
+impl Drop for ReadLease {
+    fn drop(&mut self) {
+        READS.0.lock().unwrap_or_else(|e| e.into_inner()).finish(self.0);
+    }
+}
 /// Since the last line: buffers queued, read here, their MB in bytes, filled
-/// first by a submission, held back by the guards, turned away full.
-static READ_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// first by a submission, held back by the guards, turned away full or busy.
+static READ_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The parallel workers also take this mutex when their active leases end.
+/// A speculative enqueue must not wait for one of them to be scheduled.
+/// The ordinary path retains its old behavior.
+fn enqueue_lock<T>(queue: &Mutex<T>, parallel: bool) -> Option<std::sync::MutexGuard<'_, T>> {
+    if parallel {
+        match queue.try_lock() {
+            Ok(queue) => Some(queue),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    } else {
+        Some(queue.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 /// Queues `staging` for a read ahead of its submission ([`read_ahead`]),
 /// on the pass's thread; never waits. Not queued when full, or when the
@@ -521,23 +590,33 @@ static READ_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(crate) fn read_soon(staging: Arc<Staging>) {
     static STARTED: OnceLock<bool> = OnceLock::new();
     let started = *STARTED.get_or_init(|| {
-        (0..2).fold(false, |any, n| {
-            let spawned = std::thread::Builder::new().name(format!("textures read ahead {n}")).spawn(read_worker).is_ok();
+        let parallel = parallel_reads();
+        let count = if parallel {
+            std::thread::available_parallelism().map_or(2, |n| read_worker_count(n.get()))
+        } else {
+            2
+        };
+        (0..count).fold(false, |any, n| {
+            let spawned = std::thread::Builder::new().name(format!("textures read ahead {n}")).spawn(move || read_worker(parallel)).is_ok();
             any | spawned
         })
     });
     if !started {
         return;
     }
-    let bytes = staging.read as u64;
+    let parallel = parallel_reads();
+    let bytes = if parallel { (staging.read as u64).max(staging.bytes) } else { staging.read as u64 };
     {
-        let mut reads = READS.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !fits(reads.1, bytes) {
+        let Some(mut reads) = enqueue_lock(&READS.0, parallel) else {
+            READ_STATS[6].fetch_add(1, Relaxed);
+            return;
+        };
+        if let Err(staging) = reads.push(staging, bytes) {
+            drop(reads);
+            drop(staging);
             READ_STATS[5].fetch_add(1, Relaxed);
             return;
         }
-        reads.1 += bytes;
-        reads.0.push_back(staging);
     }
     READ_STATS[0].fetch_add(1, Relaxed);
     READS.1.notify_one();
@@ -550,19 +629,19 @@ fn fits(queued: u64, bytes: u64) -> bool {
 
 /// A thread of [`read_soon`]'s: reads one buffer at a time, under the
 /// buffer's own lock, as the submission would.
-fn read_worker() {
+fn read_worker(parallel: bool) {
     loop {
-        let staging = {
+        let (staging, bytes) = {
             let mut reads = READS.0.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(staging) = reads.0.pop_front() {
-                    reads.1 = reads.1.saturating_sub(staging.read as u64);
-                    break staging;
+                if let Some(next) = reads.pop(parallel) {
+                    break next;
                 }
                 reads = READS.1.wait(reads).unwrap_or_else(|e| e.into_inner());
             }
         };
-        match staging.refresh_soon() {
+        let lease = if parallel { Some(ReadLease(bytes)) } else { None };
+        match staging.refresh_soon(parallel) {
             Some(true) => {
                 READ_STATS[1].fetch_add(1, Relaxed);
                 READ_STATS[2].fetch_add(staging.read as u64, Relaxed);
@@ -574,6 +653,8 @@ fn read_worker() {
                 READ_STATS[4].fetch_add(1, Relaxed);
             }
         }
+        drop(staging);
+        drop(lease);
     }
 }
 
@@ -582,15 +663,15 @@ pub(crate) fn read_ahead_line(frames: f64) {
     if !read_ahead() || frames <= 0.0 {
         return;
     }
-    let [queued, read, bytes, first, held, full] = [0, 1, 2, 3, 4, 5].map(|i| READ_STATS[i].swap(0, Relaxed) as f64 / frames);
+    let [queued, read, bytes, first, held, full, busy] = [0, 1, 2, 3, 4, 5, 6].map(|i| READ_STATS[i].swap(0, Relaxed) as f64 / frames);
     // like the lines next to it, say nothing in menus and quiet frames
-    if queued + read + first + held + full == 0.0 {
+    if queued + read + first + held + full + busy == 0.0 {
         return;
     }
     tracing::info!(
         "texture uploads of the lists read ahead of their submission (VICTORY_TEXTURE_READ_AHEAD=1), per frame: {queued:.1} queued, \
          {read:.1} read ahead ({:.1} MB), {first:.1} the submission filled first, {held:.1} held back (read once no more, exact \
-         or uploaded), {full:.1} left to the submission with the queue full",
+         uploaded or busy), {full:.1} left to the submission with the queue full, {busy:.1} with the queue mutex busy",
         bytes / 1e6
     );
 }
@@ -697,6 +778,52 @@ mod tests {
         assert!(fits(READ_MOST - 1, 1));
         assert!(!fits(READ_MOST, 1));
         assert!(!fits(1, u64::MAX));
+    }
+
+    #[test]
+    fn parallel_worker_count_scales_conservatively() {
+        for (cpus, expected) in [(1, 1), (7, 1), (8, 2), (15, 2), (16, 3), (23, 3), (24, 4), (64, 4)] {
+            assert_eq!(read_worker_count(cpus), expected);
+        }
+    }
+
+    #[test]
+    fn active_parallel_reads_still_use_the_queue_allowance() {
+        let mut reads = ReadQueue::new();
+        assert_eq!(reads.push(1, READ_MOST / 2), Ok(()));
+        assert_eq!(reads.push(2, READ_MOST / 2), Ok(()));
+        let first = reads.pop(true).unwrap();
+        let second = reads.pop(true).unwrap();
+        assert_eq!((first.0, second.0), (1, 2));
+        assert_eq!(reads.push(3, 1), Err(3));
+        reads.finish(second.1);
+        assert_eq!(reads.push(3, READ_MOST / 2), Ok(()));
+        assert_eq!(reads.push(4, 1), Err(4));
+        reads.finish(first.1);
+        assert_eq!(reads.pop(true), Some((3, READ_MOST / 2)));
+        reads.finish(READ_MOST / 2);
+        assert_eq!(reads.bytes, 0);
+    }
+
+    #[test]
+    fn ordinary_reads_return_the_queue_allowance_on_pop() {
+        let mut reads = ReadQueue::new();
+        assert_eq!(reads.push(1, READ_MOST), Ok(()));
+        assert_eq!(reads.pop(false), Some((1, READ_MOST)));
+        assert_eq!(reads.push(2, READ_MOST), Ok(()));
+    }
+
+    #[test]
+    fn parallel_enqueue_does_not_wait_on_the_queue_mutex() {
+        let queue = Mutex::new(ReadQueue::new());
+        let held = queue.lock().unwrap();
+        assert!(enqueue_lock(&queue, true).is_none());
+        assert_eq!(held.bytes, 0);
+        drop(held);
+        let mut free = enqueue_lock(&queue, true).unwrap();
+        assert_eq!(free.push(1, READ_MOST), Ok(()));
+        drop(free);
+        assert_eq!(enqueue_lock(&queue, false).unwrap().pop(false), Some((1, READ_MOST)));
     }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of

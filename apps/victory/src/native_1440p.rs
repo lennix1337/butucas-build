@@ -54,6 +54,14 @@ pub(super) fn wide_asked() -> Result<Option<(u32, u32)>> {
     let Ok(asked) = std::env::var("VICTORY_DISPLAY_WIDE") else {
         return Ok(None);
     };
+    // clancy-larp c34dd8e5: monitor-native output, restricted to the sizes
+    // our existing title patch actually supports.
+    #[cfg(windows)]
+    if asked.trim().eq_ignore_ascii_case("host") {
+        let (w, h) = victory_gpu::monitor::current_mode()
+            .ok_or_else(|| anyhow::anyhow!("VICTORY_DISPLAY_WIDE=host: the monitor's physical mode is unknown"))?;
+        return wide_of(&format!("{w}x{h}")).map(Some);
+    }
     wide_of(&asked).map(Some)
 }
 

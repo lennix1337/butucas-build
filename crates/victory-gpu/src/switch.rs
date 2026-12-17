@@ -126,6 +126,69 @@ macro_rules! asked_for {
     }};
 }
 
+/// Read once; this candidate omits only materialization of pure root words.
+#[cfg(windows)]
+pub(crate) fn root_word_payloads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on("VICTORY_ROOT_WORD_PAYLOADS");
+        crate::flight::read("VICTORY_ROOT_WORD_PAYLOADS", if on { "on" } else { "off" });
+        on
+    })
+}
+
+// Single read sites for the round-4 switches. Keep their existing value
+// semantics (including live AB where it was already supported).
+#[cfg(windows)]
+pub(crate) fn fresh_ring_keys() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on("VICTORY_FRESH_RING_KEYS");
+        crate::flight::read("VICTORY_FRESH_RING_KEYS", if on { "on" } else { "off" });
+        on
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn mip0_single_detile() -> bool {
+    crate::toggled_off!("VICTORY_MIPS_SINGLE_DETILE")
+}
+
+#[cfg(windows)]
+pub(crate) fn rt_compact_payload() -> bool {
+    crate::asked_for!("VICTORY_RT_COMPACT_PAYLOAD")
+}
+
+#[cfg(windows)]
+pub(crate) fn card_compare_share() -> bool {
+    crate::asked_for!("VICTORY_CARD_COMPARE_SHARE")
+}
+
+#[cfg(windows)]
+pub(crate) fn card_compare_share_census() -> bool {
+    crate::asked_for!("VICTORY_CARD_COMPARE_SHARE_CENSUS")
+}
+
+/// Report actual configured switches, including paths that have not yet
+/// been visited. AB-capable switches report their sampled value here;
+/// the flight's read registry still distinguishes "ab" from fixed values.
+/// Only log the first sample or a change (never per draw).
+#[cfg(windows)]
+pub(crate) fn round4_line() {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    let values = [
+        mip0_single_detile(), fresh_ring_keys(), rt_compact_payload(),
+        card_compare_share(), card_compare_share_census(),
+    ];
+    let bits = values.iter().enumerate().fold(0u8, |bits, (i, &on)| bits | (u8::from(on) << i));
+    if LAST.swap(bits, Relaxed) != bits {
+        let [mip, fresh, rt, compare, census] = values.map(|on| if on { "on" } else { "off" });
+        tracing::info!(target: "victory_gpu::flight",
+            "round4 effective switches: VICTORY_MIPS_SINGLE_DETILE={mip} VICTORY_FRESH_RING_KEYS={fresh} VICTORY_RT_COMPACT_PAYLOAD={rt} VICTORY_CARD_COMPARE_SHARE={compare} VICTORY_CARD_COMPARE_SHARE_CENSUS={census}; admission is measured separately");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;

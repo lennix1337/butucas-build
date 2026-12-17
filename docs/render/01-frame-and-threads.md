@@ -31,11 +31,11 @@ Entry points of a frame (no line numbers, they rot):
 | submit | `queue.rs::execute_tagged` → `queue/behind.rs::submit` (`Job::Lists`) |
 | signal, wait | `queue.rs::signal`, `wait` → `queue/behind.rs::signal`, `wait` |
 | the line | `queue/behind.rs::Lane::serve` → `step` → `Job::go` |
-| prepare | `host.rs::Host::execute_parts` → `send_late` → `submit_cut` |
+| prepare | `host/submit.rs::Host::execute_parts` → `send_late` → `submit_cut` |
 | send | `host/send_thread.rs::hand_over` → `worker` → `Job::run` |
-| land | `host.rs::relay_worker` → `Host::relay_land` (and `late_helper`) |
-| tell the title | `host.rs::relay_land` (end), `fence.rs::set`, `queue.rs::Written::write` |
-| present | `queue.rs::present` → `behind::present` → `Job::Present` → `queue.rs::show_planes` → `host.rs::Host::present_planes_with` |
+| land | `host/relay.rs::relay_worker` → `Host::relay_land` (and `late_helper`) |
+| tell the title | `host/relay.rs::relay_land` (end), `fence.rs::set`, `queue.rs::Written::write` |
+| present | `queue.rs::present` → `behind::present` → `Job::Present` → `queue.rs::show_planes` → `host/present.rs::Host::present_planes_with` |
 | frame pacing | `frame.rs::wait` (on the title's thread) |
 
 Without `VICTORY_THIN` (and without `VICTORY_ASYNC_SUBMIT`) the title's own thread records and submits inline (`list.rs` tables, `queue.rs::submit_cut`, `Host::execute`).
@@ -66,17 +66,17 @@ Frame chain (what the frame waits for):
 |---|---|---|---|---|
 | `victory-submit` | `queue/behind.rs::started` → `Lane::serve` | the line: takes the oldest free entry of each queue, prepares and sends it | above normal at start; `VICTORY_SUBMIT_HIGH` (launcher 1) lifts it to time critical; fast cores level 1; `placement::place_submit`, `cores::place_split` | `Lane.work` condvar (empty) or 1 ms timeout (entries not free); inside a submission: submission lock, `send_thread::wait_idle`, `relay_wait`, `wide` joins, write watch |
 | `victory-list-{i}` | `list/thin.rs::start` | translate recorded list calls into host list recording (`Recording::run`); with `VICTORY_THIN_VERIFY` they also look at the recording's descriptor records again after the submission (`Recording::run`, `thin::looked_at`) | normal; `VICTORY_LIST_HIGH` (launcher 1) = highest of the class; fast cores level 3 (not at default) | `READY` queue + `WORK` condvar; 10 ms sleep loop for the 4 extra threads of `ab` builds |
-| `victory-wide-{i}` | `shadow.rs::workers` | fork-join pool for refreshes, snapshots, merges (`shadow::wide`); the submitting thread is one more worker | raised; fast cores level 2 | `Workers.more` condvar after a short spin (`VICTORY_WIDE_SPIN_ON`) |
+| `victory-wide-{i}` | `shadow/wide.rs::workers` | fork-join pool for refreshes, snapshots, merges (`shadow::wide`); the submitting thread is one more worker | raised; fast cores level 2 | `Workers.more` condvar after a short spin (`VICTORY_WIDE_SPIN_ON`) |
 | `victory-send` | `host/send_thread.rs::start` → `worker` | puts a submission's lists on the host queue, signals its fence, runs the "tail" (card copies) and queued Present | raised only for jobs with a tail; fast cores level 1; split core | `STATE` + `WORK` condvar; never the queue-order, submission or line locks (module doc) |
-| `victory-relay` | `host.rs::late_threads` → `relay_worker` | lands flights in line order: fetch from the card, merge into title memory, tell the title | not set by the thread (inherits); fast cores level 1; `placement::place_relay`; split core | `RELAY_MOVED` on `LINE` (empty line) or the host fence by event (`WaitForSingleObject INFINITE`) |
-| `victory-late-wait` | `host.rs::late_helper` | with the relay: after a landing, resets and recycles landed lists and looks at what queues hold; without the relay it also waits for the card and settles | inherits; fast cores level 1; split core | `LINE_MOVED` for a poke |
+| `victory-relay` | `host/late_helper.rs::late_threads` → `relay_worker` | lands flights in line order: fetch from the card, merge into title memory, tell the title | not set by the thread (inherits); fast cores level 1; `placement::place_relay`; split core | `RELAY_MOVED` on `LINE` (empty line) or the host fence by event (`WaitForSingleObject INFINITE`) |
+| `victory-late-wait` | `host/late_helper.rs::late_helper` | with the relay: after a landing, resets and recycles landed lists and looks at what queues hold; without the relay it also waits for the card and settles | inherits; fast cores level 1; split core | `LINE_MOVED` for a poke |
 | `victory-land-{i}`, `victory-take-{i}`, `victory-under-{i}` | `land.rs::Pool::new` | helper pools for landing pieces, for the send thread's pairs, and for title bytes under flights' writes (`each_under`, 6 threads with the caller) | `land`: raised; `take`/`under`: fast cores level 3 | pool condvar `more` |
 | `victory-aside` | `host/aside.rs::queue` | the heap-view pass of a list, run while the title records (`VICTORY_HEAP_PASS_ASIDE`, on) | raised; fast cores level 1 | an mpsc channel; the submitting thread waits for its result at a list's close (`Coming`) |
 | `victory-heap-sync` | `descriptor.rs::begin_sync_heaps` | mirrors the title's descriptor heap pages to host heaps in rounds (`VICTORY_HEAP_SYNC_EARLY` default 4 ms) | raised; fast cores level 1 | `SYNC_ROUNDS` condvar; the submitting thread waits for a round before it sends |
 | `victory-lists-ahead` | `list.rs::top_up` | keeps 16 to 32 idle host lists ready (`SPARE_LOW`, `SPARE_HIGH`) | off-chain (`register_off_chain_thread`) | a sync channel |
-| `victory-bury` | `host.rs::bury` | drops retired objects `bury_lag()` submissions late (64; 16 on a PC with little RAM) | off-chain | an mpsc channel |
+| `victory-bury` | `host/retire_queue.rs::bury` | drops retired objects `bury_lag()` submissions late (64; 16 on a PC with little RAM) | off-chain | an mpsc channel |
 | `victory-card-awake` | `host/awake.rs::start` | keeps the card clocked up with a compute queue (`VICTORY_CARD_AWAKE`; stops after 0.25 s without submissions per docs/field-notes.md) | normal | its own stop flag |
-| `victory-card-clock` | `host.rs::card_clock` | started at the first send in every build (inferred from the code): waits for a fence the send signals and times the card's idle | normal | the clock fence |
+| `victory-card-clock` | `host/card_work.rs::card_clock` | started at the first send in every build (inferred from the code): waits for a fence the send signals and times the card's idle | normal | the clock fence |
 
 Helpers that feed the frame but are off its critical chain:
 
@@ -87,15 +87,15 @@ Helpers that feed the frame but are off its critical chain:
 | `uploads ahead {0,1}`, `textures read ahead {0,1}` | `texture/ahead.rs` | first uploads on a copy queue and reads ahead (`VICTORY_UPLOAD_AHEAD`, `VICTORY_TEXTURE_READ_AHEAD`) | queues |
 | `victory-blocks-ahead` | `pool/mod.rs::nudge_blocks` | makes pool blocks ahead (`VICTORY_BLOCKS_AHEAD`) | channel |
 | `victory-arenas` | `memory.rs::wake_ahead` | makes by-address arenas ahead | condvar |
-| `victory-pretake`, `victory-picked` | `shadow.rs::pretake_per_frame`, `picked.rs::ask` | take copies once (below normal; `VICTORY_PRETAKE`), ask which shaders store through picked views (below normal) | sleep 20 ms, channel |
+| `victory-pretake`, `victory-picked` | `shadow/pretake.rs::pretake_per_frame`, `picked.rs::ask` | take copies once (below normal; `VICTORY_PRETAKE`), ask which shaders store through picked views (below normal) | sleep 20 ms, channel |
 | `victory-send-ahead`, `victory-send-gone` | `host/send.rs` | make the first send's memory ahead; drop big send blocks (`VICTORY_FIRST_SEND_AHEAD`) | none |
-| `victory-window`, `victory-caption` | `host.rs::window`, `present_planes_with` | the window's message pump; sets the caption so presenting never waits for it | message loop; 100 ms sleep |
+| `victory-window`, `victory-caption` | `host/meter_window.rs::window`, `present_planes_with` | the window's message pump; sets the caption so presenting never waits for it | message loop; 100 ms sleep |
 | `victory-freeze`, `victory-freeze-card` | `freeze.rs::presented` | freeze watchdog, started at the first present when `VICTORY_FREEZE_MS` (default 250) is above 0 | sleep |
 | `settings menu keys` | `host/menu.rs::keys` | polls the F1 menu keys every 10 ms | sleep |
 
 Thread counts, from the code (inferred where it reads the CPU count): `victory-wide` starts `n/4` (2 to 6) threads, and `n/2` (2 to 10) with `VICTORY_WIDE_MORE`, so 8 on 16 logical CPUs; the land pool has `n/4` (1 to 4) threads counting its caller; pipeline workers are two thirds of the CPUs (2 to 16).
 
-Off by default or diagnostics only: `victory-beside-{0,1}` (`host/beside.rs`, `VICTORY_FILLS_BESIDE`, `VICTORY_WRITES_BESIDE`), `victory-front-{n}` (`host/front_ahead.rs`, `VICTORY_FRONT_AHEAD`), `victory-stale` (`host/stale_beside.rs`, `VICTORY_STALE_BESIDE`), `victory-dirty-pump` (`dirty.rs`), `victory-ask-early` (`watch.rs`, early asking, off unless an interval is set), `victory-memory-map` (`copystat.rs`), `victory-card-split` (`host/card_split.rs`), `victory-burn-{i}` (`cores.rs`), `victory-card-burn` (`host/burn.rs`), `victory-freeze-look` (`freeze.rs`), `victory-sample` and `victory-timeline` (`timeline/record.rs`), `slot check` (`book.rs`), `card accounting` (`resource.rs`), `pop watch` (`popwatch.rs`).
+Off by default or diagnostics only: `victory-beside-{0,1}` (`host/beside.rs`, `VICTORY_FILLS_BESIDE`, `VICTORY_WRITES_BESIDE`), `victory-front-{n}` (`host/front_ahead.rs`, `VICTORY_FRONT_AHEAD`), `victory-stale` (`host/stale_beside.rs`, `VICTORY_STALE_BESIDE`), `victory-dirty-pump` (`dirty.rs`), `victory-ask-early` (`watch.rs`, early asking, off unless an interval is set), `victory-memory-map` (`copystat.rs`), `victory-card-split` (`host/card_split.rs`), `victory-burn-{i}` (`cores.rs`), `victory-card-burn` (`host/burn.rs`), `victory-freeze-look` (`freeze.rs`), `victory-sample` and `victory-timeline` (`timeline/record.rs`), `slot check` (`book.rs`), `card accounting` (`resource/census.rs`), `pop watch` (`popwatch.rs`).
 
 Other crates: `victory-log` (victory-core, async log writer, `VICTORY_LOG_ASYNC`), `title-main` (victory-loader), `victory-apu` (below normal), `victory XMA decoder`, `dstorage {i}`, `mapping {i}` (`VICTORY_MAP_THREADS`), `victory-mouse`, `victory dualshock 4`, `victory-image-watch`, `victory-soft-views`, `victory timing probe` (victory-hle).
 
@@ -104,7 +104,7 @@ Other crates: `victory-log` (victory-core, async log writer, `VICTORY_LOG_ASYNC`
 - `Lane` mutex (`queue/behind.rs`): title threads push entries; the line's thread takes them. Title threads wait in `room` (more than `VICTORY_SUBMIT_DEPTH` submissions in the line) and in `wait_presents` (more than `VICTORY_SUBMIT_FRAMES` presents).
 - Submission lock (`Host::hold(HOLD_SUBMIT)`, a mutex of `Host`): one submission is prepared at a time, from preparing to the send. `victory-submit` holds it; settles by other threads take it too (`HOLD_SYNC`, `HOLD_VALUE`, `HOLD_CARD_DONE` ...).
 - `QUEUE_ORDER` lock: held by the submitting thread while it waits for the send thread in `wait_idle`. So the send thread must never take it.
-- `LINE` mutex (`host.rs`): the flights in the air. Pushed by the submitting thread, drained by `relay_worker`; `LINE_MOVED`, `RELAY_MOVED`, `LINE_LANDED` condvars.
+- `LINE` mutex (`host/line.rs`): the flights in the air. Pushed by the submitting thread, drained by `relay_worker`; `LINE_MOVED`, `RELAY_MOVED`, `LINE_LANDED` condvars.
 - Threads that read memory a flight may write (title threads included) wait in `relay_wait` for the relay to land (`Host::settle` with the relay does not settle by itself: it waits for `victory-relay`).
 - `victory-relay` takes neither the submission lock nor anything a caller of `settle` may hold (`relay_worker` doc).
 
@@ -118,19 +118,19 @@ Structs, in the order a frame meets them:
 | `Recording` | `list/thin.rs` | `inner.chunks` (streams to translate), `kept` (translated, kept until the end), `back` (the list of ours the calls replay onto), `done` (translated to its end), `abandoned` (the title reset it without submitting) |
 | `Job` | `queue/behind.rs` | one entry of the line: `Wait`, `Value`, `Run`, `Lists` (a submission still being translated), `Joined`, `Signal`, `Present` |
 | `Lane` / `State` | `queue/behind.rs` | `items` (all queues, in the title's call order), `floors`/`met` (marks for the port journal), `presents`, `runs`, `asked`/`served` (look tickets) |
-| `HostList` | `host.rs` | the host D3D12 list plus `deferred` (steps for submission time: copies, fills, constants, refreshes), `scratch`, `states` (texture states assumed), `twins`, `prelude` |
+| `HostList` | `host/lists.rs` | the host D3D12 list plus `deferred` (steps for submission time: copies, fills, constants, refreshes), `scratch`, `states` (texture states assumed), `twins`, `prelude` |
 | `Shadow` | `shadow.rs` | the host copy of a title buffer: `data` (our PC memory), `buffer`, `copied` (per page: the write-watch asking after which it was copied), `pending` (ranges shaders of unlanded flights may write), `flights` (how many flights declared each), `before` (snapshot for compare), `card` (the copy's card side) |
 | `Batch` | `host/refresh.rs` | one submission's refresh plan (`refresh_front`, `flush`) |
-| `CardPlan` | `host.rs` | what a submission sends to copies in the card's memory: `ranges`, `check` (the compare list), `sends` (send memory), `up` (copy-queue slot), `sent_as` (send number for ordering) |
+| `CardPlan` | `host/card_work.rs` | what a submission sends to copies in the card's memory: `ranges`, `check` (the compare list), `sends` (send memory), `up` (copy-queue slot), `sent_as` (send number for ordering) |
 | `send_thread::Job` | `host/send_thread.rs` | `lists`, `cuts` (where parts begin), `fence` (value to signal), `sent_as`, `before` (queued Work), `tail` |
-| `Flight` | `host.rs` | a submission on the card not yet landed: `number`, `fence`, `lists`, `order`, `card`, `back` (declared ranges), `own` (lists of ours that ran ahead), `texture_back_ranges` |
-| `Late`, `Line` | `host.rs` | `Late::Run(Flight)`, `Late::Write` (a bottom-of-pipe write), `Late::Signal` (a fence); `Line.written` = title ranges flights may write, `lists` = host lists in the air, `landed` = lists to recycle, `in_hand` = writes taken out but not yet published |
+| `Flight` | `host/line.rs` | a submission on the card not yet landed: `number`, `fence`, `lists`, `order`, `card`, `back` (declared ranges), `own` (lists of ours that ran ahead), `texture_back_ranges` |
+| `Late`, `Line` | `host/line.rs` | `Late::Run(Flight)`, `Late::Write` (a bottom-of-pipe write), `Late::Signal` (a fence); `Line.written` = title ranges flights may write, `lists` = host lists in the air, `landed` = lists to recycle, `in_hand` = writes taken out but not yet published |
 
 Where the bytes are, hop by hop (docs/04-memory-copies.md has the full rules):
 
 1. Title memory (PC address space the title writes; guarded or write-watched by `watch.rs`).
 2. The list stream (`Front.words`): our PC memory, argument words and copies of small arrays; moved by the title's recording thread once; read by a `victory-list` thread. Upload memory of `allocate_upload` is PC memory the title writes and the card reads at the same address (`upload.rs`); it is not copied at the call.
-3. Our PC copy: `Shadow.data`, refreshed from title memory by `Shadow::update` / `host.rs::copy_mapped` on the submitting thread and on `victory-wide` (one hop; `host/refresh.rs`).
+3. Our PC copy: `Shadow.data`, refreshed from title memory by `Shadow::update` / `host/copy_mapped.rs::copy_mapped` on the submitting thread and on `victory-wide` (one hop; `host/refresh.rs`).
 4. For copies with a card side (`shadow::cards`, `VICTORY_CARD_BUFFERS` on by default): changed ranges go PC copy → send memory (`host/send.rs::take`, upload heap, frozen at prepare) → card (`host/upq.rs` copy queue, or `card_before` on the direct queue).
 5. The card runs the lists. Shaders write copies in the card's memory or the PC copies.
 6. Back: a compare pass on the card finds changed 64 KiB pieces; those are fetched into read-back memory and merged into title memory by `victory-relay` with the `land` pool (`Shadow::card_merge`, `land.rs`). PC copies that shaders wrote are compared on the CPU against `before` and merged (`hand_back`, `Shadow::relay_merge`).
@@ -283,6 +283,7 @@ What must hold:
 - A failed spawn of `victory-relay` is fatal (`late_threads`); a panic on `victory-submit` or a list thread calls `host::fail`.
 - Helper priority never goes above the submitting thread's last reported priority (`cores::note_submitter`). Do not raise a helper above it (docs/field-notes.md).
 - No title thread may stand for 30 s (the title's watchdog). Pipeline and translation work goes to workers.
+- The title's range allocator (the free lists `VICTORY_POOL_CHECK` watches) is only whole while its recursive lock is held across `slot_ensure`, which checks a range's size before the lock: `VICTORY_RANGE_LOCK` (on, `title_races.rs`) takes it around that function. Without it two workers on one slot can link a node twice (a hang until the watchdog, or the free-list crash of 5/12).
 
 Known faults and measured dead ends in this area (heading in docs/findings.md unless said):
 
@@ -298,13 +299,13 @@ Known faults and measured dead ends in this area (heading in docs/findings.md un
 
 Log lines (grep these exact words; most need a diagnostics or `ab` build, the first two work in release with `VICTORY_FRAME_TIMES=1` and `VICTORY_LOG=warn,victory_gpu::frames=info`):
 
-- `{fps} fps, {ms} ms/frame (release)` and `frame times, ms:` (`frames.rs`); in diagnostics builds the frame-rate line of `host.rs::Meter::frame`.
+- `{fps} fps, {ms} ms/frame (release)` and `frame times, ms:` (`frames.rs`); in diagnostics builds the frame-rate line of `host/meter_window.rs::Meter::frame`.
 - `list calls translated by threads of ours per frame (VICTORY_THIN)` (`list/thin.rs::line`).
 - `submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT)`, `that thread stood`, `submissions that took nothing more along` (`queue/behind.rs::line`).
 - `submissions sent by a thread of their own per frame (VICTORY_SEND_THREAD=1)` and its follow-up lines (`host/send_thread.rs::line`).
-- `submissions sent ahead per frame`, `the relay per frame (VICTORY_RELAY=1)`, `the submission lock held per frame, by holder` (`host.rs::late_line`).
+- `submissions sent ahead per frame`, `the relay per frame (VICTORY_RELAY=1)`, `the submission lock held per frame, by holder` (`host/late_line.rs::late_line`).
 - `prep model`, `model:`, `prep tickets a frame` (`host/prep.rs::line`, needs `VICTORY_PREP_MODEL=1`).
-- `the card's clock per frame` (`host.rs::card_clock_line`); `fork-joins on the kept threads, per frame` (`shadow.rs::wide_line`).
+- `the card's clock per frame` (`host/card_clock.rs::card_clock_line`); `fork-joins on the kept threads, per frame` (`shadow/wide.rs::wide_line`).
 - `frame pacing: times between frame beginnings` (`VICTORY_TIMER_LOG=1`).
 - Start-up lines: `list calls are written down and translated by threads of ours`, `submissions are prepared and sent by a thread of ours`, `submissions are sent to the card without a wait for each`, `what shaders wrote is copied back by a thread of its own`. A missing one means that path is off.
 - Warnings: `E-GPU-QUEUE-BEHIND-QUEUE-STILL-STOOD-WAIT` (a queue stood at a wait at a present), `E-GPU-FREEZE-STANDING`.
@@ -353,7 +354,12 @@ Frame path (core):
 | `list.rs` | allocators and command lists; detach, cut at waits, recycle; non-thin tables |
 | `list/thin.rs` | thin lists: calls written as words, translated by `victory-list` threads |
 | `list/enhanced.rs` | what the title's enhanced barrier groups ask the card to wait for |
-| `host.rs` | the host device and queue, submit/send/flight/landing/present, settle, retire; 14k lines |
+| `host.rs` | the `Host` struct, how the device is made, the list of the children below (about 750 lines) |
+| `host/lists.rs`, `host/texture_states.rs`, `host/deferred_work.rs`, `host/list_scratch.rs`, `host/list_keep.rs`, `host/diag_notes.rs`, `host/list_timing.rs` | `HostList`: making, closing and resetting a list, texture states and twin copies, the work deferred to the submission, scratch, what it keeps alive |
+| `host/submit.rs`, `host/joins.rs`, `host/blocked.rs`, `host/card_work.rs`, `host/card_before.rs`, `host/card_clock.rs` | the submission: `execute*`, `submit_cut`, joining, what a late list may not run past, the card's compare work |
+| `host/line.rs`, `host/late_switches.rs`, `host/early_signals.rs`, `host/settle.rs`, `host/late_helper.rs`, `host/relay.rs` | the line of flights, its switches, early signals, settling, the late and relay threads and the landing |
+| `host/memory_pools.rs`, `host/copy_mapped.rs`, `host/keep_policy.rs`, `host/retire_queue.rs`, `host/device.rs` | upload/read-back/scratch pools, copies of title bytes, keep and retire policy, device and view heaps |
+| `host/meter_window.rs`, `host/probes.rs`, `host/counters.rs`, `host/flight_trail.rs`, `host/removal_log.rs`, `host/split_stats.rs` | the window and meter, clocks, counters, the trail and the device-removal log, the split of a submission's time |
 | `host/prep.rs` | submission group tickets and the preparing-time model |
 | `host/refresh.rs` | `Batch`: front refresh and mid-submission flush of host copies |
 | `host/send.rs` | submission's own send memory, frozen at prepare |
@@ -396,7 +402,10 @@ Frame path (core):
 | `safecopy.rs` | copies between our and title memory that fail instead of faulting |
 | `land.rs`, `land/tests.rs` | landing pool: merge pieces into title memory |
 | `lazy.rs`, `lazy/tests.rs` | what shaders wrote left on the card until the CPU touches it |
-| `watch.rs`, `watch/bits.rs`, `watch/notes.rs`, `watch/writers.rs` | write tracking of title memory: write watch, guards, bitsets, journal, writers |
+| `watch.rs`, `watch/bits.rs`, `watch/notes.rs`, `watch/writers.rs` | write tracking of title memory: the constants and re-exports (about 120 lines), bitsets, notes, writers |
+| `watch/journal.rs`, `watch/asking.rs`, `watch/standing.rs`, `watch/noted_writes.rs` | the journal of title writes, asking the write watch (`ask_once`, union, early), standing and carried asks, reading the journal |
+| `watch/block_state.rs`, `watch/ring_soft.rs`, `watch/holes.rs`, `watch/guard_book.rs`, `watch/landed.rs`, `watch/protecting.rs`, `watch/install_hook.rs` | guards of view memory: block bit sets, resting blocks, holes, the book of guards, our own landings, protecting and opening, the fault handler |
+| `watch/writing.rs`, `watch/mapping.rs` | the title's writes and mapping calls reported to the watch |
 | `dirty.rs` | dirty-event epochs and the write-behind pump |
 | `inplace.rs` | host heap opened on title memory |
 | `titlewrite.rs`, `titlewrite/decode.rs` | title stores into guarded memory done in its place |
@@ -406,11 +415,16 @@ Memory and copies:
 
 | File | One line |
 |---|---|
-| `shadow.rs` | host copies of title buffers: refresh, declare, merge back |
+| `shadow.rs` | the `Shadow` and `Card` structs and their accessors (about 600 lines) |
+| `shadow/update.rs`, `shadow/stale.rs`, `shadow/under_writes.rs`, `shadow/pretake.rs`, `shadow/snapshots.rs` | refreshing a copy from title memory: pages, stale pages under flights, the first whole copy |
+| `shadow/copy_back.rs`, `shadow/merge_back.rs`, `shadow/word_runs.rs`, `shadow/land_pieces.rs`, `shadow/relay_prep.rs` | what shaders wrote coming back: copy-back, merges, word compares, the per-copy landing, the preparation of a submission |
+| `shadow/card_room.rs`, `shadow/card_sent.rs`, `shadow/card_side.rs`, `shadow/hot_move.rs`, `shadow/write_combined.rs` | the card side of a copy: limits and room, what was sent, spans and pieces, hot copies, write-combined ranges |
+| `shadow/registry.rs`, `shadow/lookup.rs`, `shadow/loose.rs`, `shadow/shadow_keep.rs`, `shadow/let_go.rs` | which copy covers an address, loose and exact copies, the life of a copy and giving back idle ones |
+| `shadow/wide.rs`, `shadow/fanout.rs`, `shadow/snapshot_pool.rs`, `shadow/diff.rs` | the fork-join pool, the snapshot pool, byte differences |
 | `memory.rs` | title memory by raw address (ray tracing arenas) |
 | `upload.rs` | memory `allocate_upload` hands out |
 | `pool/mod.rs`, `pool/allocator.rs`, `pool/reclaim.rs` | blocks for textures, staging, pooled copies; range allocator; return on release |
-| `resource.rs` | heaps, committed and placed resources, sizes |
+| `resource.rs`, `resource/` | heaps, committed and placed resources, sizes (`create`, `memory`, `hosted`, `host_texture`, `room`, `census`, `placed`, `layout`, `formats`, `twins`, `footprints`) |
 | `residency.rs` | host-memory admission and pressure |
 | `book.rs` | who has what card memory (diagnostics) |
 | `hot.rs` | which windows of title memory get a card side |
@@ -426,9 +440,9 @@ Descriptors, draws, pipelines:
 
 | File | One line |
 |---|---|
-| `descriptor.rs`, `descriptor/host.rs` | descriptor heaps, host heaps mirrored at the title's slots |
+| `descriptor.rs`, `descriptor/host.rs`, `descriptor/host/` | descriptor heaps, host heaps mirrored at the title's slots (`slots`, `mirror`, `listed`, `flip`, `spans`, `queue`, `texture_slots`, `keep`, `nulls`, `make_views`, `buffers`, `desc`, `view_words`) |
 | `root.rs`, `sampler.rs`, `signature.rs`, `query.rs`, `primitive.rs` | root signatures, samplers, command signatures, query heaps, rectangle lists |
-| `draw.rs` | state of a list and what a draw brings; 7k lines |
+| `draw.rs`, `draw/` | state of a list and what a draw brings (`bind`, `tables`, `marks`, `calls`, `interface`, `dispatch`, `indirect`, `bake`, `heap_textures`, `heap_buffers`, `ready`, `describe`) |
 | `draw/dedupe.rs`, `draw/heap_sweep.rs`, `draw/native.rs`, `draw/native_census.rs`, `draw/native_kept.rs`, `draw/batch_tests.rs`, `draw/cbv_tests.rs`, `draw/heap_sweep_tests.rs` | root dedupe, heap span index, native tables (off) and their census, tests |
 | `indirect.rs`, `indirect/batch.rs`, `indirect/merge.rs`, `indirect/bench.rs`, `indirect/trace.rs`, `indirect/stats.rs`, `indirect/stats/*` | clamped indirect execution, batching, merge, bench, trace, statistics probe |
 | `pipeline.rs`, `pipeline/host.rs`, `pipeline/make.rs`, `pipeline/pieces.rs`, `pipeline/known.rs`, `pipeline/library.rs`, `pipeline/failures.rs` | pipeline states, host pipelines, workers, pipelines from pieces, book on disk, driver library, failure notes |

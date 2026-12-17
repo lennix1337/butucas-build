@@ -169,6 +169,7 @@ fn pass_label(label: u8) -> &'static str {
         crate::flight::P_SEND_HASHES => "send_hashes",
         crate::flight::P_PRESENT_COMPOSE => "present_compose",
         crate::flight::P_PRESENT_REST => "present_rest",
+        crate::flight::P_XESS_SR => "xess_sr",
         _ => "unknown",
     }
 }

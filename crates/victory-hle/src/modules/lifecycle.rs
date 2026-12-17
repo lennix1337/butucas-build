@@ -168,9 +168,14 @@ fn fullscreen(hwnd: HWND) {
     }
     // SAFETY: this thread owns the newly created top-level window.
     unsafe {
+        let selected = victory_gpu::monitor::chosen();
+        let (left, top) = selected.map_or((0, 0), |m| (m.area.left, m.area.top));
         let (width, height) = std::env::var("VICTORY_FULLSCREEN_RES")
             .ok().as_deref().and_then(parse_window_limit)
-            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
+            .unwrap_or_else(|| selected.map_or_else(
+                || (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)),
+                |m| (m.area.right - m.area.left, m.area.bottom - m.area.top),
+            ));
         let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
         let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
         wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
@@ -178,9 +183,9 @@ fn fullscreen(hwnd: HWND) {
         let wide = kept_width(width, height);
         let x = (width - wide) / 2;
         if x > 0 {
-            backdrop(hwnd, width, height);
+            backdrop(hwnd, left, top, width, height);
         }
-        wm::SetWindowPos(hwnd, std::ptr::null_mut(), x, 0, wide, height,
+        wm::SetWindowPos(hwnd, std::ptr::null_mut(), left + x, top, wide, height,
             wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
     }
 }
@@ -213,7 +218,7 @@ fn backdrop_follows(hwnd: HWND) {
 }
 
 /// Makes a black window over the whole screen, kept right behind `hwnd` ([`backdrop_follows`]).
-unsafe fn backdrop(hwnd: HWND, width: i32, height: i32) {
+unsafe fn backdrop(hwnd: HWND, left: i32, top: i32, width: i32, height: i32) {
     const CLASS: PCWSTR = w!("victory.backdrop");
     // SAFETY: the caller's thread owns `hwnd`; a window of a class of ours with the system's procedure.
     unsafe {
@@ -226,7 +231,7 @@ unsafe fn backdrop(hwnd: HWND, width: i32, height: i32) {
         wm::RegisterClassW(&class);
         let behind = wm::CreateWindowExW(
             wm::WS_EX_NOACTIVATE | wm::WS_EX_TOOLWINDOW, CLASS, std::ptr::null(), wm::WS_POPUP,
-            0, 0, width, height, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+            left, top, width, height, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
         );
         if behind.is_null() {
             return;
@@ -344,12 +349,17 @@ pub extern "system" fn CreateWindowExA(
 /// limit without changing the title's render targets.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
     let mut area = RECT::default();
-    // SAFETY: `area` receives the primary monitor's work area.
-    let known =
-        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+    let selected = if parent.is_null() { victory_gpu::monitor::chosen() } else { None };
+    let known = if let Some(m) = selected {
+        area = RECT { left: m.work.left, top: m.work.top, right: m.work.right, bottom: m.work.bottom };
+        1
+    } else {
+        // SAFETY: `area` receives the primary monitor's work area.
+        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) }
+    };
     let limit = window_limit();
     let fitted = fit_with_limit(&area, width, height, limit);
-    if !parent.is_null() || known == 0 || fitted == (width, height) {
+    if !parent.is_null() || known == 0 || width <= 0 || height <= 0 || (fitted == (width, height) && selected.is_none()) {
         return (x, y, width, height);
     }
     tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
@@ -463,9 +473,9 @@ extern "system" fn window_proc(
         }
         _ => {}
     }
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A user close (close button, Alt+F4, window or taskbar menu) or a direct
+    // WM_CLOSE must suspend and end the title instead of destroying just its window.
+    if (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize) || message == wm::WM_CLOSE {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -543,7 +553,7 @@ const RELAUNCHED_FROM: &str = "VICTORY_RELAUNCHED_FROM";
 /// Starts `victory` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -565,6 +575,11 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
         }
         command.spawn()
     });
+    if duplicated && !me.is_null() {
+        // The child has its own inherited copy now, or spawn failed.
+        // SAFETY: DuplicateHandle made this process's copy above.
+        unsafe { CloseHandle(me) };
+    }
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunched"),
         Err(e) => tracing::warn!(%e, id = "E-HLE-LIFECYCLE-RELAUNCH-FAILED-TITLE-JUST", "relaunch failed; the title just ends"),

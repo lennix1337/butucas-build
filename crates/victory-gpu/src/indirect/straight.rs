@@ -118,9 +118,9 @@ pub(crate) fn proved() -> bool {
     crate::toggled_off!("VICTORY_CLAMP_PROVED") && enhanced_barriers()
 }
 
-/// An execution read, where it lies, a range a title barrier made readable only (19), or one it made readable and
-/// writable that no shader has written since (20).
-pub(crate) fn proved_read(volatile: bool) {
+/// A selection candidate has a covering title barrier (19: read-only, 20: also writable).
+/// It is counted before the layout and quiet guards, so this is not an admitted or recorded straight read.
+pub(crate) fn proved_candidate(volatile: bool) {
     COUNTS[19 + usize::from(volatile)].fetch_add(1, Relaxed);
 }
 
@@ -356,21 +356,61 @@ pub(crate) fn wait(list: &HostList, buffer: &ID3D12Resource) {
         (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST).0 as u32,
         D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32,
     ];
-    list.keep(buffer);
+    list.keep_resource(buffer);
     // SAFETY: an open list; the buffer is held by it.
     unsafe { list.list.buffer_barriers(&[(buffer, scope)]) };
     COUNTS[1].fetch_add(1, Relaxed);
 }
 
-/// The frame line: how many executions read the title's records, per frame.
+/// Actual host ExecuteIndirect commands recorded, split by the argument backing.
+/// This is not a GPU completion receipt: a closed list can still be abandoned.
+/// Merged calls contribute one command and the number of records they name.
+struct Recorded {
+    counts: [AtomicU64; 4],
+}
+
+impl Recorded {
+    const fn new() -> Self {
+        Self { counts: [const { AtomicU64::new(0) }; 4] }
+    }
+
+    fn add(&self, straight: bool, records: u32) {
+        let i = if straight { 0 } else { 2 };
+        self.counts[i].fetch_add(1, Relaxed);
+        self.counts[i + 1].fetch_add(u64::from(records), Relaxed);
+    }
+
+    fn drain(&self) -> [u64; 4] {
+        std::array::from_fn(|i| self.counts[i].swap(0, Relaxed))
+    }
+}
+
+static RECORDED: Recorded = Recorded::new();
+
+/// VICTORY_INDIRECT_PATH_CENSUS=1: count actual recording, including held
+/// merges, separately from selector admission and clamp-pass diagnostics.
+pub(crate) fn recorded(straight: bool, records: u32) {
+    if crate::asked_for!("VICTORY_INDIRECT_PATH_CENSUS") {
+        RECORDED.add(straight, records);
+    }
+}
+
+/// The frame line: selector candidates and admissions, per frame.
 pub(crate) fn line(frames: f64) {
+    let [direct_calls, direct_records, scratch_calls, scratch_records] =
+        RECORDED.drain().map(|n| n as f64 / frames);
+    if direct_calls + scratch_calls != 0.0 {
+        tracing::info!(
+            "host ExecuteIndirect recorded per frame (not GPU completion): title backing {direct_calls:.0} calls, {direct_records:.0} maximum records; compatibility scratch {scratch_calls:.0} calls, {scratch_records:.0} maximum records"
+        );
+    }
     let [straight, waited, layout, recent, unnamed, groups, never, other, cleared, no_bytes, overlap, no_copy, unwritable, idle, written, carried, global, ranged, after_global, clean, volatile] =
         std::array::from_fn::<f64, 21, _>(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
     if !on() && straight + layout + recent + unnamed + groups == 0.0 {
         return;
     }
     tracing::info!(
-        "indirect executions that read the title's records without a clamp (VICTORY_CLAMP_SKIP: now {}, VICTORY_CLAMP_GONE: now {}), per frame: \
+        "indirect selections admitted to read the title's records without a clamp (VICTORY_CLAMP_SKIP: now {}, VICTORY_CLAMP_GONE: now {}), per frame: \
          {straight:.0}, {waited:.0} of them after a wait of ours; clamped as before for their layout or copy {layout:.0}, \
          while or within {} s of a pipeline being made {recent:.0}, for a copy the title's barriers did not name for indirect reads {unnamed:.0}; \
          title barrier groups made buffer barriers that name indirect reads {groups:.0}; of the unnamed: no barrier ever named the copy {never:.0}, \
@@ -378,11 +418,26 @@ pub(crate) fn line(frames: f64) {
          for an overlapping buffer or window {overlap:.0}, for no host copy {no_copy:.0}; of the straight, on copies no shader can write (made without \
          unordered access) {unwritable:.0}; of the clamped, on copies shaders can write: none declared yet {idle:.0}, declared {written:.0}; of the straight, on a copy the title names in another list or an earlier frame {carried:.0}; \
          title barriers made one global barrier for the front end {global:.0}; of the straight, on a record in an address range a title barrier named (VICTORY_CLAMP_RANGE: now {}) {ranged:.0}; of the clamped, after a global title barrier that names indirect reads in the same list {after_global:.0}; \
-         VICTORY_CLAMP_PROVED: now {}, of the straight, on a range a title barrier made readable only {clean:.0}, on one it made readable and writable at once with no shader write since {volatile:.0}",
+         VICTORY_CLAMP_PROVED: now {}, barrier-proof candidates before layout and pipeline quiet checks: readable only {clean:.0}, readable and writable with no shader write since {volatile:.0}",
         if on() { "on" } else { "off" },
         if gone() { "on" } else { "off" },
         quiet_for() / 1000,
         if range_on() { "on" } else { "off" },
         if proved() { "on" } else { "off" },
     );
+}
+
+#[cfg(test)]
+mod recorded_tests {
+    use super::Recorded;
+
+    #[test]
+    fn physical_commands_distinguish_backing_and_merged_records() {
+        let counts = Recorded::new();
+        counts.add(true, 1);
+        counts.add(true, 5);
+        counts.add(false, 3);
+        assert_eq!(counts.drain(), [2, 6, 1, 3]);
+        assert_eq!(counts.drain(), [0; 4]);
+    }
 }

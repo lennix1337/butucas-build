@@ -266,8 +266,18 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     }
     // Sixteen bits of a number only the card knows may be signed.
     assert!(program([0xF020_1108, 0x8002_0300], 0x7E06_0302).is_err()); // v3 = v2
-    // A store of two channels says nothing about the view.
-    assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
+    // The atomic proves this is a single-channel integer view. Extra
+    // channels are ignored, and an omitted red channel is written as zero.
+    for (mask, expected) in [(3u32, 10), (2, 1)] {
+        let shader = program([0xF020_1008 | mask << 8, 0x0002_0300], 0x7E06_0289).expect("translates");
+        let texel = [[0.0; 4]; 1];
+        let views = [View::UintTextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+        for (label, got) in run(&shader, &views) {
+            assert_eq!(got[0], expected, "{label}");
+        }
+    }
+    assert!(program([0xF020_1008, 0x0002_0300], 0x7E06_0289).is_err());
+    assert!(program([0xF020_1308, 0x8002_0300], 0x7E06_0289).is_err());
 }
 
 /// A load past the wave's cache (GLC) of a buffer other groups write: its
@@ -346,6 +356,36 @@ fn a_picked_buffer_is_read_at_its_raw_twin() {
             assert_eq!(got[..2], [0, expected], "{label}: twins from {first}, byte {at}");
         }
     }
+}
+
+/// A table's buffer read as raw bytes is read at its raw twin too.
+#[test]
+fn picked_scalar_raw_load_keeps_the_heap_buffer_binding() {
+    let load = [
+        0xBE86_0301u32, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xBE8C_03A0, // s_mov_b32 s12, 32
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], s12
+        0x1800_0000,
+        0xF420_0144, // s_buffer_load_dword s5, s[8:11], 4
+        0xFA00_0004,
+        0xBE84_0380, // s_mov_b32 s4, 0
+    ];
+    let words = [TABLE, &load, STORE].concat();
+    let emit = |on| {
+        let a = super::shader::RAW_VIEWS_HERE.replace(Some(4));
+        let b = super::shader::CONSTANTS_RAW_HERE.replace(Some(true));
+        let c = lower::TEST_RAW_CBV_DIAMOND.replace(Some(on));
+        let shader = build(&words, (8, 0));
+        lower::TEST_RAW_CBV_DIAMOND.set(c);
+        super::shader::CONSTANTS_RAW_HERE.set(b);
+        super::shader::RAW_VIEWS_HERE.set(a);
+        shader.expect("translates")
+    };
+    let (before, after) = (emit(false), emit(true));
+    assert!(before.root_srvs.contains(&super::SLOT_STRIDES));
+    assert_eq!(before.root_srvs, after.root_srvs);
+    assert_ne!(before.dxil, after.dxil);
 }
 
 /// A table's buffer read as raw bytes is read at its raw twin too.

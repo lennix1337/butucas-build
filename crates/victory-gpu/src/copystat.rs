@@ -445,10 +445,34 @@ fn big(at: *mut u8, size: usize, made: bool) {
 
 /// The sizes of our own big blocks alive, largest first, in MB.
 fn big_blocks() -> String {
-    let mut sizes: Vec<u64> = BIG_BYTES.iter().map(|b| b.load(Relaxed)).filter(|&b| b != 0).collect();
-    sizes.sort_unstable_by(|a, b| b.cmp(a));
-    let text: Vec<String> = sizes.iter().map(|b| format!("{:.2}", *b as f64 / (1 << 20) as f64)).collect();
-    if text.is_empty() { "none".into() } else { text.join(", ") }
+    format_big_blocks(snapshot(&BIG_BYTES))
+}
+
+fn snapshot<const N: usize>(values: &[AtomicU64; N]) -> [u64; N] {
+    std::array::from_fn(|i| values[i].load(Relaxed))
+}
+
+fn format_big_blocks(mut sizes: [u64; 64]) -> String {
+    use std::fmt::Write as _;
+    let mut len = 0;
+    for i in 0..sizes.len() {
+        if sizes[i] != 0 {
+            sizes[len] = sizes[i];
+            len += 1;
+        }
+    }
+    if len == 0 {
+        return "none".into();
+    }
+    sizes[..len].sort_unstable_by(|a, b| b.cmp(a));
+    let mut text = String::with_capacity(len * 24);
+    for (i, size) in sizes[..len].iter().enumerate() {
+        if i != 0 {
+            text.push_str(", ");
+        }
+        let _ = write!(&mut text, "{:.2}", *size as f64 / (1 << 20) as f64);
+    }
+    text
 }
 
 /// The system's allocator with every block counted in [`OWN`] (two atomic
@@ -540,6 +564,27 @@ mod own_tests {
     use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
+    fn fixed_snapshots_and_big_block_format_match_previous_output() {
+        let counters: [super::AtomicU64; 8] =
+            std::array::from_fn(|i| super::AtomicU64::new(i as u64 * 10));
+        assert_eq!(super::snapshot(&counters), [0, 10, 20, 30, 40, 50, 60, 70]);
+        let legacy = |values: [u64; 64]| {
+            let mut sizes: Vec<_> = values.into_iter().filter(|&v| v != 0).collect();
+            sizes.sort_unstable_by(|a, b| b.cmp(a));
+            let text: Vec<_> = sizes.iter().map(|b| format!("{:.2}", *b as f64 / (1 << 20) as f64)).collect();
+            if text.is_empty() { "none".into() } else { text.join(", ") }
+        };
+        for values in [
+            [0; 64],
+            [u64::MAX; 64],
+            std::array::from_fn(|i| if i % 3 == 0 { 0 } else { (i as u64 + 32) * (1 << 20) + 12345 }),
+            std::array::from_fn(|i| u64::from(i == 63) * (32 << 20)),
+        ] {
+            assert_eq!(super::format_big_blocks(values), legacy(values));
+        }
+    }
+
+    #[test]
     fn realloc_big_preserves_reused_address_and_failed_allocation() {
         use super::{BIG, BIG_AT, BIG_BYTES, big, realloc_big};
         // Unique live stack addresses stand in for allocator addresses. They
@@ -609,7 +654,7 @@ mod own_tests {
 
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
-pub(crate) fn process_memory() -> (u64, u64) {
+pub(crate) fn process_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -619,20 +664,20 @@ pub(crate) fn process_memory() -> (u64, u64) {
         ..Default::default()
     };
     // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0;
+    ok.then_some((c.WorkingSetSize as u64, c.PagefileUsage as u64))
 }
 
 /// The PC's memory in bytes: physical memory free, and what is left to
 /// commit.
-fn system_memory() -> (u64, u64) {
+fn system_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
-    unsafe { GlobalMemoryStatusEx(&mut m) };
-    (m.ullAvailPhys, m.ullAvailPageFile)
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
 }
 
 /// Whether the address space is walked for the memory map line
@@ -923,16 +968,22 @@ fn log_memory_map() {
 fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
-    let (working, private) = process_memory();
-    let (free, left) = system_memory();
+    let process = process_memory();
+    let system = system_memory();
+    // keep the original numeric fields for older log readers; the flags
+    // distinguish a failed OS query from a real (possibly rounded) zero.
+    let (working, private) = process.unwrap_or_default();
+    let (free, left) = system.unwrap_or_default();
+    let process_memory_ok = u8::from(process.is_some());
+    let system_memory_ok = u8::from(system.is_some());
     let copies = crate::shadow::memory();
     let staged = crate::texture::memory();
     let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
-    let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Relaxed)).collect();
+    let made = snapshot(&crate::host::MADE);
     let windows = crate::shadow::windows();
     let stagings = crate::texture::let_go();
     let census = crate::resource::census();
-    let kinds: Vec<u64> = crate::resource::KINDS.iter().map(|k| k.load(Relaxed)).collect();
+    let kinds = snapshot(&crate::resource::KINDS);
     let card = crate::host::host()
         .and_then(|h| h.video_memory())
         .unwrap_or_default();
@@ -1085,7 +1136,7 @@ fn log_memory() {
          outside buffers {:.0} MB; snapshot buffers kept: {} reserving {:.0} MB; staging of \
          textures: {} alive {:.0} MB, {} kept by their texture; host textures: {} alive {:.0} MB, \
          {} placed in title memory; made so far: {} upload buffers {:.0} MB, {} shared buffers \
-         {:.0} MB, {} card buffers {:.0} MB",
+         {:.0} MB, {} card buffers {:.0} MB; process_memory_ok={process_memory_ok} system_memory_ok={system_memory_ok}",
         mb(private),
         mb(working),
         mb(free),
@@ -1116,10 +1167,10 @@ fn log_memory() {
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.
-    let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
+    let alive = snapshot(&crate::host::ALIVE);
     let window = crate::shadow::window_use();
     let views = crate::descriptor::views_kept();
-    let own: Vec<u64> = (0..8).map(owned).collect();
+    let own: [u64; 8] = std::array::from_fn(owned);
     tracing::info!(
         "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
         alive[0],

@@ -43,6 +43,8 @@ const KEPT: &[&str] = &[
     "VICTORY_CACHE_DIR",
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
+    "VICTORY_DLSS_DIR",
+    "VICTORY_XESS_DIR",
     "VICTORY_LOG",
     "VICTORY_PRELOAD_AUTO",
 ];
@@ -72,6 +74,21 @@ pub(crate) struct Play {
     /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
     framegen: Option<u32>,
+    /// Use Intel XeSS SR instead of DLSS, at the --dlss mode's input extent.
+    #[arg(long, conflicts_with = "framegen")]
+    xess_sr: bool,
+    /// Intel XeSS-FG 2x instead of NVIDIA frame generation.
+    #[arg(long, conflicts_with_all = ["framegen", "xess_adaptive"])]
+    xess_fg: bool,
+    /// Experimental adaptive XeSS frame generation.
+    #[arg(long, conflicts_with = "framegen")]
+    xess_adaptive: bool,
+    /// XeSS-FG HUD treatment (interpolate may affect the HUD).
+    #[arg(long, value_parser = ["auto", "interpolate"])]
+    xess_ui: Option<String>,
+    /// Experimental deferred XeSS-FG resource tagging.
+    #[arg(long)]
+    xess_defer_tag: bool,
     /// Frame generation not made ready at the start.
     #[arg(long)]
     no_framegen_ready: bool,
@@ -189,9 +206,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    let raw = |key: &str| o.more.iter().filter_map(|m| m.split_once('=')).rev().find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim());
+    let saved_fg = saved("VICTORY_MENU_FRAMEGEN");
+    let adaptive = raw("VICTORY_XESS_ADAPTIVE").map_or(o.xess_adaptive || (!o.xess_fg && o.framegen.is_none() && saved_fg == Some("xess-adaptive")), |v| v == "1");
+    let xess_requested = raw("VICTORY_XESS_FG").map_or(o.xess_fg || adaptive || (o.framegen.is_none() && saved_fg.is_some_and(|v| v.starts_with("xess"))), |v| v == "1");
+    let selected_xess_sr = raw("VICTORY_XESS_SR").map_or(o.xess_sr || (o.framegen.is_none() && saved("VICTORY_MENU_SR") == Some("xess")), |v| v == "1");
+    let xess_sr = selected_xess_sr && dlss != "off";
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
-    if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
+    if let Some(saved) = saved_fg.filter(|v| !v.starts_with("xess")) {
         let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
         framegen = n.is_some();
         if let Some(n) = n.filter(|n| *n >= 2) {
@@ -227,7 +250,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     let (mut dlss_on, mut framegen_x) = (false, None);
-    if dlss != "off"
+    if xess_sr {
+        dlss_on = true;
+        set("VICTORY_DLSS", "0");
+        set("VICTORY_DLSS_MODE", dlss);
+    } else if xess_requested && dlss != "off" {
+        dlss_on = true;
+        set("VICTORY_DLSS", "ngx");
+        set("VICTORY_DLSS_MODE", dlss);
+    } else if dlss != "off"
         && let Some(dir) = streamline
     {
         dlss_on = true;
@@ -249,7 +280,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
-    for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
+    set("VICTORY_XESS_FG", if xess_requested { "1" } else { "0" });
+    set("VICTORY_XESS_SR", if xess_sr { "1" } else { "0" });
+    set("VICTORY_XESS_ADAPTIVE", if adaptive { "1" } else { "0" });
+    set("VICTORY_XESS_UI", o.xess_ui.as_deref().or(saved("VICTORY_XESS_UI")).unwrap_or("auto"));
+    set("VICTORY_XESS_DEFER_TAG", if o.xess_defer_tag || saved("VICTORY_XESS_DEFER_TAG") == Some("1") { "1" } else { "0" });
+    for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_") && !["VICTORY_XESS_FG", "VICTORY_XESS_SR", "VICTORY_XESS_ADAPTIVE", "VICTORY_XESS_UI", "VICTORY_XESS_DEFER_TAG"].contains(&k.as_str())) {
         if v.is_empty() {
             s.remove(k);
         } else {
@@ -259,14 +295,52 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    // After the saved switches and explicit overrides: only one present proxy can own the swap chain.
+    let xess = s.get("VICTORY_XESS_FG").is_some_and(|v| v == "1");
+    let xess_sr = s.get("VICTORY_XESS_SR").is_some_and(|v| v == "1") && dlss != "off";
+    s.insert("VICTORY_XESS_SR".to_owned(), if xess_sr { "1" } else { "0" }.to_owned());
+    if xess_sr {
+        dlss_on = true;
+        s.insert("VICTORY_DLSS".to_owned(), "0".to_owned());
+        s.entry("VICTORY_DLSS_MODE".to_owned()).or_insert_with(|| dlss.to_owned());
+    } else if xess {
+        dlss_on = s.get("VICTORY_DLSS").map_or(dlss != "off", |v| v == "1" || v == "ngx");
+        s.insert("VICTORY_DLSS".to_owned(), if dlss_on { "ngx" } else { "0" }.to_owned());
+        if dlss_on {
+            s.entry("VICTORY_DLSS_MODE".to_owned()).or_insert_with(|| dlss.to_owned());
+        }
+    }
+    if xess || xess_sr {
+        for key in ["VICTORY_FRAMEGEN", "VICTORY_FRAME_GEN", "VICTORY_REFLEX", "VICTORY_STREAMLINE_PRESENT", "VICTORY_DLSS_RR"] {
+            s.insert(key.to_owned(), "0".to_owned());
+        }
+    }
     // For the menu: what it shows as the current choices.
+    if !xess {
+        s.insert("VICTORY_XESS_ADAPTIVE".to_owned(), "0".to_owned());
+        s.insert("VICTORY_XESS_DEFER_TAG".to_owned(), "0".to_owned());
+        s.insert("VICTORY_XESS_UI".to_owned(), "auto".to_owned());
+    }
+    let adaptive = s.get("VICTORY_XESS_ADAPTIVE").is_some_and(|v| v == "1");
+    let menu_dlss = if (xess || xess_sr) && dlss_on {
+        s.get("VICTORY_DLSS_MODE").filter(|v| DLSS_MODES.contains(&v.as_str())).cloned().unwrap_or_else(|| dlss.to_owned())
+    } else if dlss_on { dlss.to_owned() } else { "off".to_owned() };
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
-    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { "off" });
-    set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
+    set("VICTORY_MENU_SR", if selected_xess_sr { "xess" } else { "dlss" });
+    set("VICTORY_MENU_DLSS", &menu_dlss);
+    set("VICTORY_MENU_FRAMEGEN", &if xess { if adaptive { "xess-adaptive" } else { "xess" }.to_owned() } else { framegen_x.unwrap_or(0).to_string() });
     set("VICTORY_MENU_FPS", &fps.to_string());
     (s, series_s)
+}
+
+fn validate_xess_settings(s: &BTreeMap<String, String>, ngx_built_in: bool) -> Result<()> {
+    if s.get("VICTORY_XESS_FG").is_some_and(|v| v == "1") && !s.get("VICTORY_XESS_SR").is_some_and(|v| v == "1") {
+        anyhow::ensure!(ngx_built_in, "XeSS-FG with DLSS SR needs standalone NGX; this build has none. Choose XeSS SR instead");
+        anyhow::ensure!(s.get("VICTORY_DLSS").is_some_and(|v| v == "ngx"), "XeSS-FG requires super resolution; choose a mode instead of off");
+    }
+    Ok(())
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
@@ -408,11 +482,41 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         .find(|(k, _)| k == "VICTORY_MENU_DLSS")
         .map_or(o.dlss.as_str(), |(_, v)| v.as_str())
         != "off";
-    if wants_dlss && !o.dry_run && streamline_dir(&here).is_none() {
+    // The selected XeSS provider uses NGX SR instead of the Streamline download.
+    let (probe, _) = settings(o, &menu, None);
+    let xess_fg = probe.get("VICTORY_XESS_FG").is_some_and(|v| v == "1");
+    let xess_sr = probe.get("VICTORY_XESS_SR").is_some_and(|v| v == "1");
+    let xess = xess_fg || xess_sr;
+    if wants_dlss && !xess && !o.dry_run && streamline_dir(&here).is_none() {
         offer_dlss();
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    validate_xess_settings(&s, victory_gpu::dlss::built_in())?;
+    if xess {
+        let repo = here.parent().and_then(Path::parent).unwrap_or(&here);
+        let cwd = std::env::current_dir()?;
+        let has_xess = |d: &Path| (!xess_fg || (d.join("libxess_fg.dll").is_file() && d.join("libxell.dll").is_file())) && (!xess_sr || d.join("libxess.dll").is_file());
+        let path = s.get("VICTORY_XESS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+            .or_else(|| std::env::var_os("VICTORY_XESS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
+            .or_else(|| [here.clone(), repo.join("third_party/xess/bin"), cwd.join("third_party/xess/bin")].into_iter().find(|d| has_xess(d)))
+            .unwrap_or_else(|| cwd.join("third_party/xess/bin"));
+        let path = cwd.join(path);
+        anyhow::ensure!(has_xess(&path), "XeSS SDK 3.0.2 DLLs missing in {}; run scripts/xess/fetch.ps1 or set VICTORY_XESS_DIR", path.display());
+        s.insert("VICTORY_XESS_DIR".to_owned(), path.to_string_lossy().into_owned());
+        if s.get("VICTORY_DLSS").is_some_and(|v| v == "ngx") && !s.contains_key("VICTORY_DLSS_DIR") {
+            let path = std::env::var_os("VICTORY_DLSS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+                .or_else(|| [here.clone(), repo.join("third_party/dlss/lib/Windows_x86_64/rel"), repo.join("third_party/streamline/bin/x64"), cwd.join("third_party/dlss/lib/Windows_x86_64/rel"), cwd.join("third_party/streamline/bin/x64")].into_iter().chain(streamline).find(|d| d.join("nvngx_dlss.dll").is_file()));
+            if let Some(path) = path {
+                s.insert("VICTORY_DLSS_DIR".to_owned(), path.to_string_lossy().into_owned());
+            }
+        }
+        if let Some(dir) = s.get("VICTORY_DLSS_DIR").filter(|_| !xess_sr) {
+            let path = cwd.join(dir);
+            anyhow::ensure!(path.join("nvngx_dlss.dll").is_file(), "DLSS SR DLL missing in {}; check VICTORY_DLSS_DIR", path.display());
+            s.insert("VICTORY_DLSS_DIR".to_owned(), path.to_string_lossy().into_owned());
+        }
+    }
     let title = title_dir(&here, exe.parent(), s.get("VICTORY_TITLE_DIR").map(PathBuf::from))?;
     s.insert("VICTORY_TITLE_DIR".to_owned(), title.to_string_lossy().into_owned());
     if o.dry_run {
@@ -476,6 +580,11 @@ mod tests {
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
             framegen: None,
+            xess_sr: false,
+            xess_fg: false,
+            xess_adaptive: false,
+            xess_ui: None,
+            xess_defer_tag: false,
             no_framegen_ready: false,
             fps: 60,
             more: Vec::new(),
@@ -506,6 +615,30 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_performance_trial_defaults_can_be_disabled_individually() {
+        let switches = [
+            "VICTORY_ALLOCATOR_THREAD_AFFINITY",
+            "VICTORY_SHADOW_DROP_UNLOCKED",
+            "VICTORY_MIPS_RETIRE_UNIQUE",
+            "VICTORY_LAZY_FAULT_INDEX",
+            "VICTORY_THIN_SUBMITTED_FIRST",
+            "VICTORY_THIN_PARK_CLOSE",
+            "VICTORY_WATCH_SCAN_REUSE",
+        ];
+        let (s, _) = settings(&options(), &[], Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_THIN_VERIFY").map(String::as_str), Some("1"));
+        for switch in switches {
+            assert_eq!(s.get(switch).map(String::as_str), Some("1"), "{switch}");
+            let mut o = options();
+            o.more.push(format!("{switch}=0"));
+            let (overridden, _) = settings(&o, &[], Some(Path::new("x")));
+            for other in switches {
+                assert_eq!(overridden.get(other).map(String::as_str), Some(if other == switch { "0" } else { "1" }), "{other}");
+            }
+        }
+    }
+
+    #[test]
     fn dlss_without_framegen_keeps_streamline_presents_and_allows_an_override() {
         let mut options = options();
         options.no_framegen_ready = true;
@@ -517,6 +650,81 @@ mod tests {
         options.more.push("VICTORY_STREAMLINE_PRESENT=0".to_owned());
         let (s, _) = settings(&options, &[], Some(Path::new("x")));
         assert_eq!(s.get("VICTORY_STREAMLINE_PRESENT").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn xess_owns_the_present_even_with_old_nvidia_settings() {
+        let mut o = options();
+        o.xess_fg = true;
+        o.more.push("VICTORY_FRAMEGEN=1".to_owned());
+        let menu = parse_menu("VICTORY_MENU_FRAMEGEN=6\nVICTORY_REFLEX=boost\nVICTORY_FRAME_GEN=1\nVICTORY_STREAMLINE_PRESENT=1\nVICTORY_DLSS_RR=1\n");
+        let (s, _) = settings(&o, &menu, None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_XESS_FG"), get("VICTORY_MENU_FRAMEGEN")), (Some("1"), Some("xess")));
+        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("ngx"), Some("quality")));
+        assert!(validate_xess_settings(&s, true).is_ok());
+        assert!(validate_xess_settings(&s, false).is_err());
+        assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
+        for k in ["VICTORY_FRAMEGEN", "VICTORY_FRAME_GEN", "VICTORY_REFLEX", "VICTORY_STREAMLINE_PRESENT", "VICTORY_DLSS_RR"] {
+            assert_eq!(get(k), Some("0"), "{k}");
+        }
+    }
+
+    #[test]
+    fn saved_xess_requires_dlss_and_can_be_switched_back() {
+        let menu = parse_menu("VICTORY_MENU_FRAMEGEN=xess\nVICTORY_MENU_DLSS=off\n");
+        let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_XESS_FG").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_DLSS").map(String::as_str), Some("0"));
+        assert!(validate_xess_settings(&s, true).is_err());
+        let mut o = options();
+        o.framegen = Some(2);
+        let menu = parse_menu("VICTORY_MENU_FRAMEGEN=xess\n");
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_XESS_FG").map(String::as_str), Some("0"));
+        assert_eq!(s.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("2"));
+        assert!(validate_xess_settings(&s, false).is_ok());
+    }
+
+    #[test]
+    fn explicit_xess_off_restores_the_streamline_path() {
+        let mut o = options();
+        o.more.push("VICTORY_XESS_FG=0".to_owned());
+        let menu = parse_menu("VICTORY_MENU_FRAMEGEN=xess\n");
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_STREAMLINE_PRESENT").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn xess_sr_is_independent_of_ng_x_and_generation() {
+        let mut o = options();
+        o.xess_sr = true;
+        let (s, _) = settings(&o, &[], None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_XESS_SR"), get("VICTORY_DLSS")), (Some("1"), Some("0")));
+        assert_eq!((get("VICTORY_XESS_FG"), get("VICTORY_XESS_ADAPTIVE")), (Some("0"), Some("0")));
+        assert_eq!((get("VICTORY_MENU_SR"), get("VICTORY_MENU_DLSS")), (Some("xess"), Some("quality")));
+        assert!(validate_xess_settings(&s, false).is_ok());
+        for key in ["VICTORY_FRAMEGEN", "VICTORY_FRAME_GEN", "VICTORY_REFLEX", "VICTORY_STREAMLINE_PRESENT", "VICTORY_DLSS_RR"] { assert_eq!(get(key), Some("0"), "{key}"); }
+    }
+
+    #[test]
+    fn saved_xess_adaptive_hud_and_defer_survive_restart() {
+        let menu = parse_menu("VICTORY_MENU_SR=xess\nVICTORY_MENU_DLSS=performance\nVICTORY_MENU_FRAMEGEN=xess-adaptive\nVICTORY_XESS_UI=interpolate\nVICTORY_XESS_DEFER_TAG=1\n");
+        let (s, _) = settings(&options(), &menu, None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_XESS_SR"), get("VICTORY_XESS_FG")), (Some("1"), Some("1")));
+        assert_eq!((get("VICTORY_XESS_ADAPTIVE"), get("VICTORY_MENU_FRAMEGEN")), (Some("1"), Some("xess-adaptive")));
+        assert_eq!((get("VICTORY_XESS_UI"), get("VICTORY_XESS_DEFER_TAG")), (Some("interpolate"), Some("1")));
+        assert!(validate_xess_settings(&s, false).is_ok());
+        let mut o = options();
+        o.more.push("VICTORY_XESS_FG=0".to_owned());
+        let (s, _) = settings(&o, &menu, None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_XESS_SR"), get("VICTORY_XESS_FG")), (Some("1"), Some("0")));
+        assert_eq!((get("VICTORY_XESS_ADAPTIVE"), get("VICTORY_XESS_DEFER_TAG"), get("VICTORY_XESS_UI")), (Some("0"), Some("0"), Some("auto")));
     }
 
     #[test]

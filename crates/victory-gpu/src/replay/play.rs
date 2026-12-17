@@ -31,6 +31,7 @@ use super::wire::{
 };
 
 mod bound;
+pub mod dispatch_census;
 pub mod diverge;
 pub mod look;
 mod merge;
@@ -456,6 +457,9 @@ pub struct Options {
     pub shaders: Option<PathBuf>,
     /// With `compare`: the folder the shaders of the second are from.
     pub shaders_b: Option<PathBuf>,
+    /// Each named shader must be substituted, without falling back to the
+    /// recorded PSO, in every pipeline that uses it in each supplied arm.
+    pub require_shaders: Vec<String>,
     /// Run the frame unchanged first, and compare.
     pub compare: bool,
     /// The debug layer, if it is installed.
@@ -495,6 +499,7 @@ impl Default for Options {
             skip_shaders: Vec::new(),
             shaders: None,
             shaders_b: None,
+            require_shaders: Vec::new(),
             compare: false,
             debug: false,
             breadcrumbs: false,
@@ -565,8 +570,22 @@ pub struct Report {
     pub picture: Option<(f64, bool)>,
     /// Of each loop's picture: dB against the presented one, and its hash.
     pub pictures: Vec<(f64, String)>,
+    /// Count exact recorded-byte matches (including non-RGB components), not
+    /// merely equal RGB hashes. A missing readback does not count as a match.
+    pub exact_pictures: usize,
+    // Retain the final readback of this arm, not the other arm's live image.
+    last_picture: Option<Picture>,
     /// Things to know: from the capture and the replay.
     pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Picture {
+    db: f64,
+    exact: bool,
+    hash: String,
+    recorded_hash: String,
+    rgb: Vec<u8>,
 }
 
 impl Report {
@@ -639,6 +658,9 @@ impl Report {
                 kinds.len(),
                 all.join(", ")
             );
+        }
+        if !self.pictures.is_empty() {
+            let _ = writeln!(t, "  exact recorded-byte pictures: {}/{} loops", self.exact_pictures, self.frame_ms.len());
         }
         for n in &self.notes {
             let _ = writeln!(t, "  note: {n}");
@@ -721,6 +743,16 @@ pub fn title_shaders(folder: &Path) -> Result<std::collections::BTreeSet<(String
     Ok(all)
 }
 
+/// Exact runtime or recorded DXIL digest, never a substring match.
+pub fn exact_shader_hashes(hashes: &[String]) -> Result<std::collections::BTreeSet<String>> {
+    let mut out = std::collections::BTreeSet::new();
+    for h in hashes {
+        anyhow::ensure!(h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()), "expected a 16-hex shader hash, got {h:?}");
+        out.insert(h.to_ascii_lowercase());
+    }
+    Ok(out)
+}
+
 /// The hash by which the runtime names the title's shader that code blob
 /// `blob` of pipeline `p` is the translation of.
 fn title_hash(p: &wire::Pipeline, blob: u32) -> Option<&str> {
@@ -737,6 +769,19 @@ fn title_hash(p: &wire::Pipeline, blob: u32) -> Option<&str> {
     };
     let at = p.name.find(stage)? + stage.len();
     p.name.get(at..at + 16)
+}
+
+fn shader_hash(frame: &Frame, p: &wire::Pipeline, blob: u32) -> Option<String> {
+    title_hash(p, blob).map(str::to_owned).or_else(|| {
+        frame.codes.get(blob as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect())
+    })
+}
+
+fn unchanged_image(folder: &Path, image: Option<&Path>) -> PathBuf {
+    let Some(path) = image else { return folder.join("replay-unchanged.png") };
+    let mut stem = path.file_stem().unwrap_or_default().to_os_string();
+    stem.push("-unchanged.png");
+    path.with_file_name(stem)
 }
 
 /// Writes the DXIL of the pipelines whose name has `text` in it to `shaders`
@@ -826,7 +871,7 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
     let mut out = Vec::new();
     if options.compare && (options.edited() || options.shaders_b.is_some()) {
         // Turn by turn: what else the machine does falls on both.
-        let image = Some(player.folder.join("replay-unchanged.png"));
+        let image = Some(unchanged_image(&player.folder, options.image.as_deref()));
         let plain = Options {
             image,
             ..options.plain()
@@ -836,7 +881,7 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
         let _pipelines = match &options.shaders_b {
             Some(folder) => {
                 let kept = std::mem::take(&mut player.pipelines);
-                player.make_pipelines(Some(folder))?;
+                player.make_pipelines(Some(folder), &options.require_shaders)?;
                 kept
             }
             None => HashMap::new(),
@@ -847,8 +892,17 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             stamps_a.push(player.once(&plain, &mut a)?);
             stamps_b.push(player.once(options, &mut b)?);
         }
-        out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
-        out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
+        out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a, false)?));
+        let mut report = player.finish(options, b, &stamps_b, false)?;
+        // The merger and debug queue belong to the shared player, not either
+        // arm. Do not attribute their accumulated counts to the first arm.
+        if player.merging {
+            report.notes.extend(player.merge_notes(options.loops.max(1).saturating_mul(2))?.into_iter().map(|n| format!("combined A/B: {n}")));
+        }
+        if let Some(q) = &player.info {
+            report.notes.extend(debug_messages(q).into_iter().map(|n| format!("combined A/B: {n}")));
+        }
+        out.push(("with the experiments".into(), report));
         return Ok(out);
     }
     let what = if options.edited() {
@@ -1087,7 +1141,7 @@ impl Player {
         let mut at = Instant::now();
         player.make_resources(options.buffers, &options.only_buffers)?;
         step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref())?;
+        player.make_pipelines(options.shaders.as_deref(), &options.require_shaders)?;
         step("pipelines", &mut at);
         player.make_descriptors(options.index_identity)?;
         step("descriptors", &mut at);
@@ -1435,7 +1489,23 @@ impl Player {
         Ok(())
     }
 
-    fn make_pipelines(&mut self, shaders: Option<&Path>) -> Result<()> {
+    fn make_pipelines(&mut self, shaders: Option<&Path>, required: &[String]) -> Result<()> {
+        let required = exact_shader_hashes(required)?;
+        let mut overrides = HashMap::new();
+        if !required.is_empty() {
+            let dir = shaders.context("--require-shader needs --shaders in every compared arm")?;
+            for hash in &required {
+                let bytes = std::fs::read(dir.join(format!("{hash}.dxil")))
+                    .with_context(|| format!("required shader {hash} in {}", dir.display()))?;
+                anyhow::ensure!(!bytes.is_empty(), "required shader {hash} is empty");
+                let count = self.frame.pipelines.iter().filter(|p| p.parts.iter().any(|part| match part {
+                    wire::Part::Code { blob, .. } => shader_hash(&self.frame, p, *blob).as_deref() == Some(hash.as_str()),
+                    _ => false,
+                })).count();
+                anyhow::ensure!(count != 0, "required shader {hash} is not in a recorded pipeline");
+                overrides.insert(hash.clone(), (bytes, count));
+            }
+        }
         for (id, blob) in &self.frame.roots {
             if self.roots.contains_key(id) {
                 // (Made for another set of shaders: the root signatures are the same.)
@@ -1502,14 +1572,20 @@ impl Player {
                         let taken = std::cell::Cell::new(false);
                         let mut m = super::pso::make(&device, &p.parts, root, |i| {
                             let other = shaders.and_then(|dir| {
-                                let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
-                                let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
+                                let hash = shader_hash(frame, p, i)?;
+                                if let Some((bytes, _)) = overrides.get(&hash) {
+                                    return Some(bytes.clone());
+                                }
                                 std::fs::read(dir.join(format!("{hash}.dxil"))).ok()
                             });
                             taken.set(taken.get() || other.is_some());
                             other.or_else(|| recorded(i))
                         });
-                        if taken.get() && m.is_err() {
+                        let must = !required.is_empty() && p.parts.iter().any(|part| match part {
+                            wire::Part::Code { blob, .. } => shader_hash(frame, p, *blob).is_some_and(|h| required.contains(&h)),
+                            _ => false,
+                        });
+                        if taken.get() && m.is_err() && !must {
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
                             m = super::pso::make(&device, &p.parts, root, recorded);
@@ -1538,6 +1614,14 @@ impl Player {
                 kept.into_inner()
             );
             self.note(n);
+        }
+        if !required.is_empty() && !refused.is_empty() {
+            let (id, e) = &refused[0];
+            bail!("required shader replay: {} pipelines could not be made; first {}: {e}", refused.len(), self.pipeline_name(*id));
+        }
+        for hash in &required {
+            let (bytes, count) = &overrides[hash];
+            self.note(format!("required shader {hash}: {} pipelines admitted, override blake3 {}, folder {}", count, blake3::hash(bytes).to_hex(), shaders.expect("required folder checked").display()));
         }
         if let Some((id, e)) = refused.first() {
             let n = format!(
@@ -4097,7 +4181,7 @@ impl Player {
         for _ in 0..o.loops.max(1) {
             stamps.push(self.once(o, &mut made)?);
         }
-        self.finish(o, made, &stamps)
+        self.finish(o, made, &stamps, true)
     }
 
     /// The lists for a run as the options say.
@@ -4122,8 +4206,10 @@ impl Player {
         self.restore(o.restore)?;
         self.fresh = false;
         let stamps = self.send(built, o)?;
-        if let Some((db, _, hash, _)) = self.picture_now()? {
-            report.pictures.push((db, hash));
+        report.last_picture = self.picture_snapshot()?;
+        if let Some(picture) = &report.last_picture {
+            report.pictures.push((picture.db, picture.hash.clone()));
+            report.exact_pictures += usize::from(picture.exact);
         }
         let ms = |a: u32, b: u32| {
             stamps[b as usize].saturating_sub(stamps[a as usize]) as f64 * 1e3 / self.frequency
@@ -4156,16 +4242,16 @@ impl Player {
     }
 
     /// The report after the last run.
-    fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>]) -> Result<Report> {
+    fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>], own_notes: bool) -> Result<Report> {
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
         }
-        if self.merging {
+        if own_notes && self.merging {
             let notes = self.merge_notes(o.loops)?;
             report.notes.extend(notes);
         }
         self.picture(o, &mut report)?;
-        if let Some(q) = &self.info {
+        if own_notes && let Some(q) = &self.info {
             report.notes.extend(debug_messages(q));
         }
         Ok(report)
@@ -4235,6 +4321,10 @@ impl Player {
     /// The presented picture as it is now: dB against the recorded one,
     /// whether its bytes are the same, its hash, and its pixels.
     fn picture_now(&mut self) -> Result<Option<(f64, bool, String, Vec<u8>)>> {
+        Ok(self.picture_snapshot()?.map(|p| (p.db, p.exact, p.hash, p.rgb)))
+    }
+
+    fn picture_snapshot(&mut self) -> Result<Option<Picture>> {
         let Some(p) = self.frame.presents.last().cloned() else {
             return Ok(None);
         };
@@ -4250,14 +4340,15 @@ impl Player {
             &mut recorded,
             p.file,
         )?;
-        let was = gpu::rgb(p.width, p.height, p.pitch, p.format, &recorded).unwrap_or_default();
+        let was = gpu::rgb(p.width, p.height, p.pitch, p.format, &recorded).context("recorded picture layout is invalid")?;
         let hash = blake3::hash(&rgb).to_hex().to_string();
-        Ok(Some((
-            gpu::psnr(&rgb, &was),
-            rows_equal(&p, &bytes, &recorded),
+        Ok(Some(Picture {
+            db: gpu::psnr(&rgb, &was),
+            exact: rows_equal(&p, &bytes, &recorded),
             hash,
+            recorded_hash: blake3::hash(&was).to_hex().to_string(),
             rgb,
-        )))
+        }))
     }
 
     /// Saves the presented picture and compares it with the recorded one.
@@ -4266,36 +4357,21 @@ impl Player {
             report.notes.push("no picture was presented".into());
             return Ok(());
         };
-        let Some(bytes) = self.contents(p.res)? else {
-            report
-                .notes
-                .push("the presented texture is not there".into());
-            return Ok(());
-        };
-        let Some(rgb) = gpu::rgb(p.width, p.height, p.pitch, p.format, &bytes) else {
-            report
-                .notes
-                .push("the presented format is not shown".into());
+        let Some(picture) = report.last_picture.take() else {
+            report.notes.push("the presented texture or format is not available".into());
             return Ok(());
         };
         let path = o
             .image
             .clone()
             .unwrap_or_else(|| self.folder.join("replay.png"));
-        std::fs::write(&path, crate::capture::png(p.width, p.height, &rgb))?;
-        let mut recorded = vec![0; bytes.len()];
-        read_at(
-            &File::open(self.folder.join("present.bin"))?,
-            &mut recorded,
-            p.file,
-        )?;
-        let was = gpu::rgb(p.width, p.height, p.pitch, p.format, &recorded).unwrap_or_default();
-        report.picture = Some((gpu::psnr(&rgb, &was), rows_equal(&p, &bytes, &recorded)));
+        std::fs::write(&path, crate::capture::png(p.width, p.height, &picture.rgb))?;
+        report.picture = Some((picture.db, picture.exact));
         report.notes.push(format!(
             "picture {} (blake3 {}; recorded {})",
             path.display(),
-            &blake3::hash(&rgb).to_hex()[..16],
-            &blake3::hash(&was).to_hex()[..16]
+            &picture.hash[..16],
+            &picture.recorded_hash[..16]
         ));
         Ok(())
     }
@@ -4375,12 +4451,16 @@ struct Sends {
 fn rows_equal(p: &wire::Present, a: &[u8], b: &[u8]) -> bool {
     let texel = match p.format {
         9..=14 => 8,
-        _ => 4,
+        23..=25 | 27..=32 | 87 | 88 | 90..=93 => 4,
+        _ => return false,
     };
+    let Some(row) = (p.width as usize).checked_mul(texel) else { return false };
+    let pitch = p.pitch as usize;
+    if row == 0 || p.height == 0 || row > pitch { return false; }
     (0..p.height as usize).all(|y| {
-        let from = y * p.pitch as usize;
-        let to = from + p.width as usize * texel;
-        a.get(from..to) == b.get(from..to)
+        let Some(from) = y.checked_mul(pitch) else { return false };
+        let Some(to) = from.checked_add(row) else { return false };
+        matches!((a.get(from..to), b.get(from..to)), (Some(a), Some(b)) if a == b)
     })
 }
 
@@ -4644,17 +4724,47 @@ mod tests {
             delta_ms: vec![0.5; 3],
             submits: vec![(2, 9.0)],
             picture: Some((40.0, false)),
+            pictures: vec![(f64::INFINITY, format!("{:016x}", 42)); 2],
+            exact_pictures: 1,
             ..Default::default()
         };
         let t = r.text("a frame");
         assert!(t.contains("a frame: 11.00 ms"), "{t}");
         assert!(t.contains("between submissions 1.50 ms"), "{t}");
         assert!(t.contains("PSNR 40.0 dB"), "{t}");
+        assert!(t.contains("exact recorded-byte pictures: 1/3 loops"), "{t}");
         let o = Options {
             skip_clamps: true,
             buffers: Buffers::Card,
             ..Default::default()
         };
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
+    }
+
+    #[test]
+    fn exact_override_hashes_and_distinct_image_paths() {
+        let lower = format!("{:016x}", 0x0123_4567_89ab_cdefu64);
+        let hashes = exact_shader_hashes(&[lower.to_ascii_uppercase(), lower.clone()]).unwrap();
+        assert_eq!(hashes.into_iter().collect::<Vec<_>>(), [lower]);
+        assert!(exact_shader_hashes(&["01234567".into()]).is_err());
+        assert!(exact_shader_hashes(&["0123456789abcdeg".into()]).is_err());
+        let folder = Path::new("capture");
+        assert_eq!(unchanged_image(folder, None), folder.join("replay-unchanged.png"));
+        let b = Path::new("out/ab.png");
+        assert_eq!(unchanged_image(folder, Some(b)), Path::new("out/ab-unchanged.png"));
+    }
+
+    #[test]
+    fn exact_picture_rows_reject_truncation_and_include_alpha() {
+        let p = wire::Present { submits: 0, res: 0, width: 1, height: 2, format: 28, pitch: 8, file: 0 };
+        let a = [1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8];
+        let mut b = a;
+        b[4] = 9; // Padding does not belong to the image.
+        assert!(rows_equal(&p, &a, &b));
+        b[11] = 9; // Alpha does belong to the image.
+        assert!(!rows_equal(&p, &a, &b));
+        assert!(!rows_equal(&p, &a[..8], &b[..8]));
+        assert!(!rows_equal(&wire::Present { pitch: 3, ..p.clone() }, &a, &a));
+        assert!(!rows_equal(&wire::Present { format: -1, ..p }, &a, &a));
     }
 }

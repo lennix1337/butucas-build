@@ -16,28 +16,53 @@
 //! Runs on a thread of its own, the first one a minute after the title's
 //! first physical pages. The tables are read under their own locks for the
 //! length of a walk over some 100,000 pages.
+//!
+//! `VICTORY_RAM_LEDGER=brief` (also off by default): every 30 seconds from
+//! the first large reservation or physical pages, print private bytes and
+//! the section ownership sample to stderr, independent of the log filter.
+//! No working-set or full address-space walk. Separate table snapshots are
+//! not atomic; a busy table or an exceeded sample budget is reported as such.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::{LAZY, PAGE, Section, page_table, physical};
+use super::{LAZY, PAGE, PAGES, PHYSICAL, Section, Slice, page_table, physical};
 
 /// Whether the ledger is on.
-pub(super) fn on() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_RAM_LEDGER").is_some_and(|v| v == "1"));
-    *ON
+fn mode() -> u8 {
+    static MODE: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        match std::env::var("VICTORY_RAM_LEDGER").as_deref() {
+            Ok("1") => 1,
+            Ok("brief") => 2,
+            _ => 0,
+        }
+    });
+    *MODE
+}
+
+pub(super) fn brief() -> bool {
+    mode() == 2
 }
 
 /// Starts the thread, once, if the ledger is on.
 pub(super) fn start() {
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if !on() || STARTED.swap(true, Ordering::AcqRel) {
+    if mode() == 0 || STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
     let _ = std::thread::Builder::new().name("victory-ram-ledger".into()).spawn(|| {
+        if brief() {
+            let started = std::time::Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                say(format_args!("ram ledger brief: at={}s", started.elapsed().as_secs()));
+                process_and_pc();
+                pages();
+                large_private();
+            }
+        }
         std::thread::sleep(Duration::from_secs(60));
         for _ in 0..10 {
             process_and_pc();
@@ -50,18 +75,31 @@ pub(super) fn start() {
 
 const MB: u64 = 1 << 20;
 
+fn say(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{args}");
+}
+
 fn process_and_pc() {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    let process_ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } != 0;
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
-    unsafe { GlobalMemoryStatusEx(&mut m) };
+    let pc_ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    if brief() {
+        if process_ok && pc_ok {
+            say(format_args!("ram ledger brief: private_bytes={} process_commit_bytes={} working_set_bytes={} pc_free_bytes={} pc_commit_left_bytes={}", c.PrivateUsage, c.PagefileUsage, c.WorkingSetSize, m.ullAvailPhys, m.ullAvailPageFile));
+        } else {
+            say(format_args!("ram ledger brief: memory query failed process_ok={process_ok} pc_ok={pc_ok}"));
+        }
+        return;
+    }
     tracing::info!(
         "ram ledger (VICTORY_RAM_LEDGER), the process: working set {} MB (a page in two views counts twice), commit {} MB; the PC: {} MB of {} MB free, {} MB of commit left of {} MB",
         c.WorkingSetSize as u64 / MB,
@@ -83,46 +121,106 @@ struct Seen {
 }
 
 fn mark(bits: &mut [u64], from: usize, n: usize, pages: usize) {
-    for p in from..(from + n).min(pages) {
-        bits[p / 64] |= 1 << (p % 64);
+    let end = from.saturating_add(n).min(pages);
+    if from >= end { return; }
+    let first = from / 64;
+    let last = (end - 1) / 64;
+    let head = u64::MAX << (from % 64);
+    let tail = u64::MAX >> (63 - (end - 1) % 64);
+    if first == last {
+        bits[first] |= head & tail;
+    } else {
+        bits[first] |= head;
+        bits[first + 1..last].fill(u64::MAX);
+        bits[last] |= tail;
     }
 }
 
-fn pages() {
-    let mut seen: HashMap<usize, Seen> = HashMap::new();
-    let mut entry = |s: &Arc<Section>| -> usize {
-        let key = Arc::as_ptr(s) as usize;
-        seen.entry(key).or_insert_with(|| {
-            let words = s.pages.div_ceil(64);
-            Seen { section: s.clone(), shown: vec![0; words], owned: vec![0; words] }
-        });
-        key
+fn snapshot() -> Option<HashMap<usize, Seen>> {
+    let mut seen = HashMap::<usize, Seen>::new();
+    let brief = brief();
+    // Bound both allocation and table work in brief mode: up to 64 GiB
+    // represented by the bitmaps (256 KiB), 4096 sections, and one million
+    // visits to pages, including aliases. No per-view/page temporary vectors.
+    let (mut words_left, mut visits_left) = (16384usize, 1usize << 20);
+    let started = std::time::Instant::now();
+    let mut records = 0usize;
+    let mut record = |slice: &Slice, n: usize, owned: bool| -> Option<()> {
+        if brief {
+            visits_left = visits_left.checked_sub(n)?;
+            records += 1;
+            if records.is_multiple_of(1024) && started.elapsed() > Duration::from_millis(10) {
+                return None;
+            }
+        }
+        let key = Arc::as_ptr(&slice.section) as usize;
+        let full = seen.len() >= 4096;
+        let e = match seen.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let words = slice.section.pages.div_ceil(64);
+                if brief {
+                    if full { return None; }
+                    words_left = words_left.checked_sub(words)?;
+                }
+                e.insert(Seen { section: slice.section.clone(), shown: vec![0; words], owned: vec![0; words] })
+            }
+        };
+        let bits = if owned { &mut e.owned } else { &mut e.shown };
+        mark(bits, slice.index, n, e.section.pages);
+        Some(())
     };
-    let mut shown: Vec<(usize, usize, usize)> = Vec::new();
+    if brief {
+        let views = PHYSICAL.try_lock().ok()?;
+        for (len, slice) in views.views.values() {
+            record(slice, len / PAGE, false)?;
+        }
+    } else {
+        for (len, slice) in physical().views.values() {
+            record(slice, len / PAGE, false)?;
+        }
+    }
     {
-        let physical = physical();
-        for (len, slice) in physical.views.values() {
-            shown.push((entry(&slice.section), slice.index, len / PAGE));
+        let lazy = if brief { LAZY.try_read().ok()? } else { LAZY.read().unwrap_or_else(|e| e.into_inner()) };
+        for (len, slice) in lazy.values() {
+            record(slice, len / PAGE, false)?;
         }
     }
-    for (len, slice) in LAZY.read().unwrap_or_else(|e| e.into_inner()).values() {
-        shown.push((entry(&slice.section), slice.index, len / PAGE));
-    }
-    let mut owned: Vec<(usize, usize)> = Vec::new();
-    for slice in page_table().pages.values() {
-        owned.push((entry(&slice.section), slice.index));
-    }
-    for (key, index, n) in shown {
-        if let Some(e) = seen.get_mut(&key) {
-            let pages = e.section.pages;
-            mark(&mut e.shown, index, n, pages);
+    {
+        let table = if brief { PAGES.try_read().ok()? } else { page_table() };
+        for slice in table.pages.values() {
+            record(slice, 1, true)?;
         }
     }
-    for (key, index) in owned {
-        if let Some(e) = seen.get_mut(&key) {
-            let pages = e.section.pages;
-            mark(&mut e.owned, index, 1, pages);
+    Some(seen)
+}
+
+fn pages() {
+    let started = std::time::Instant::now();
+    let Some(seen) = snapshot() else {
+        say(format_args!("ram ledger brief: section sample unavailable (busy table or sample limit), elapsed_us={}", started.elapsed().as_micros()));
+        return;
+    };
+    if brief() {
+        let (mut reserved, mut owned, mut shown, mut committed, mut owned_committed, mut shown_committed, mut owned_unshown) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let count = |bits: u64| u64::from(bits.count_ones());
+        for e in seen.values() {
+            reserved += e.section.pages as u64;
+            for ((&o, &v), c) in e.owned.iter().zip(&e.shown).zip(e.section.committed.iter()) {
+                let c = c.load(Ordering::Acquire);
+                owned += count(o);
+                shown += count(v);
+                committed += count(c);
+                owned_committed += count(c & o);
+                shown_committed += count(c & v);
+                owned_unshown += count(c & o & !v);
+            }
         }
+        let sections = seen.len();
+        drop(seen);
+        let bytes = |pages: u64| pages * PAGE as u64;
+        say(format_args!("ram ledger brief: sections={sections} reserved_bytes={} owned_bytes={} shown_bytes={} tracked_committed_bytes={} owned_committed_bytes={} shown_committed_bytes={} owned_unshown_bytes={} freed_held_bytes={} elapsed_us={} snapshot=non_atomic", bytes(reserved), bytes(owned), bytes(shown), bytes(committed), bytes(owned_committed), bytes(shown_committed), bytes(owned_unshown), bytes(committed - owned_committed), started.elapsed().as_micros()));
+        return;
     }
     // Pages, in the order: reserved, committed, owned and committed, shown and committed, owned and committed but
     // shown nowhere, committed and freed by the title.
@@ -190,6 +288,61 @@ fn pages() {
         mb(idle_whole[1]),
         mb(idle_whole[2]),
     );
+}
+
+/// Only the large reservation origins already noted by XMem, without
+/// holding the tag lock while querying Windows. No resident-page queries.
+/// A tag identifies the reservation's origin, not its current owner.
+fn large_private() {
+    use super::{BRIEF_RESERVATIONS_MOST, BRIEF_RESERVATIONS_OVERFLOW, LARGE_RESERVATIONS};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut tags = [(0usize, 0usize); BRIEF_RESERVATIONS_MOST];
+    let Ok(table) = LARGE_RESERVATIONS.try_lock() else {
+        say(format_args!("ram ledger brief: large private sample unavailable (busy tag table)"));
+        return;
+    };
+    let count = table.len().min(tags.len());
+    let mut complete = table.len() <= tags.len() && !BRIEF_RESERVATIONS_OVERFLOW.load(Ordering::Relaxed);
+    for (slot, (&base, &size)) in tags.iter_mut().zip(table.iter()) {
+        *slot = (base, size);
+    }
+    drop(table);
+    let tags = &mut tags[..count];
+    tags.sort_unstable_by_key(|tag| tag.0);
+    let (mut queries_left, mut total, mut last_end) = (4096usize, 0u64, 0usize);
+    for &(base, size) in tags.iter() {
+        let Some(end) = base.checked_add(size) else {
+            complete = false;
+            continue;
+        };
+        if base < last_end {
+            complete = false;
+            continue;
+        }
+        last_end = end;
+        let (mut at, mut committed) = (base, 0u64);
+        while at < end && queries_left != 0 {
+            queries_left -= 1;
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: the query reads metadata only and writes to a sized structure.
+            if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0
+                || info.AllocationBase as usize != base
+            {
+                break;
+            }
+            let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+            if next <= at { break; }
+            if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+                committed += (next - at) as u64;
+            }
+            at = next;
+        }
+        let full = at == end;
+        complete &= full;
+        total += committed;
+        say(format_args!("ram ledger brief: large_xmem_base={base:#x} requested_bytes={size} observed_private_commit_bytes={committed} complete={full}"));
+    }
+    say(format_args!("ram ledger brief: large_xmem_tags={count} observed_private_commit_bytes={total} complete={complete} origin_only=true snapshot=non_atomic"));
 }
 
 fn address_space() {
@@ -316,4 +469,22 @@ fn address_space() {
         gap / MB,
         top.join("; ")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mark;
+
+    #[test]
+    fn marks_only_pages_in_range_across_word_boundaries() {
+        let mut bits = [0u64; 3];
+        mark(&mut bits, 62, 5, 130);
+        assert_eq!(bits, [3 << 62, 7, 0]);
+        mark(&mut bits, 64, 64, 130);
+        assert_eq!(bits, [3 << 62, u64::MAX, 0]);
+        mark(&mut bits, 127, 100, 130);
+        assert_eq!(bits, [3 << 62, u64::MAX, 3]);
+        mark(&mut bits, 130, 1, 130);
+        assert_eq!(bits, [3 << 62, u64::MAX, 3]);
+    }
 }

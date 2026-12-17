@@ -149,6 +149,8 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// Actual successful GPU_UPLOAD allocation, not the requested policy.
+    card_local: bool,
     /// Made ahead by [`ahead`] (`VICTORY_FIRST_SEND_AHEAD`): [`give_back`]
     /// keeps it outside [`kept`] until the load is over or memory is pressured,
     /// so the first world send usually finds it despite later large sends.
@@ -274,6 +276,7 @@ fn in_flight(delta: i64) {
 /// New memory of exactly `size` bytes.
 fn make(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let card_local = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
@@ -283,6 +286,7 @@ fn make(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        card_local,
         ahead: false,
         idle_since: None,
     })
@@ -329,68 +333,120 @@ fn first_send_lean() -> Option<u64> {
     })
 }
 
-/// Called once a frame by the title's present: with
-/// `VICTORY_FIRST_SEND_AHEAD=1`, starts the thread that makes the memory of
-/// the first send ([`first_send_ahead`]).
-pub(crate) fn ahead() {
-    let Some(mut size) = first_send_ahead() else {
+/// One prewarm attempt, even when several heaps are loaded together. A
+/// warm-pass attempt that fails leaves the existing real-pass trigger usable.
+/// The real-pass attempt is terminal, as it was with Once.
+#[derive(Default)]
+struct AheadGate(std::sync::atomic::AtomicU8);
+
+struct AheadAttempt<'a> {
+    gate: &'a AheadGate,
+    warm: bool,
+    finished: bool,
+}
+
+impl AheadGate {
+    fn claim(&self, warm: bool) -> Option<AheadAttempt<'_>> {
+        let won = if warm {
+            if self.0.load(Ordering::Acquire) != 0 { return None; }
+            self.0.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        } else {
+            self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+                matches!(s, 0 | 2).then_some(3)
+            }).is_ok()
+        };
+        won.then(|| AheadAttempt { gate: self, warm, finished: false })
+    }
+}
+
+impl AheadAttempt<'_> {
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for AheadAttempt<'_> {
+    fn drop(&mut self) {
+        if self.warm {
+            // 2: failed before publishing an idle buffer; 3: finished.
+            self.gate.0.store(if self.finished { 3 } else { 2 }, Ordering::Release);
+        }
+    }
+}
+
+/// Keep the lean reservation at most 256 MiB when the warm pass moves the
+/// allocation earlier: the loading screen can have more available RAM than
+/// the first real pass. Never enlarge the original lean reservation.
+fn ahead_size(size: u64, lean: Option<u64>, free: Option<u64>, warm: bool) -> u64 {
+    if lean.is_some_and(|gb| warm || free.is_some_and(|free| free < gb << 30)) {
+        size.min(256 << 20)
+    } else {
+        size
+    }
+}
+
+/// The real heap pass starts the first-send reservation as before. With
+/// VICTORY_FIRST_SEND_WARM=1 the loading-screen heap pass can start it too,
+/// before the real pass and its first large send. Both share the same gate,
+/// allocation, pressure checks and fence-owned spare pool.
+pub(crate) fn ahead(warm: bool) {
+    let Some(full) = first_send_ahead() else {
         return;
     };
-    if let (Some(gb), Some(free)) = (first_send_lean(), crate::host::available_physical_ram())
-        && free < gb << 30
-        && size > 256 << 20
-    {
+    static GATE: AheadGate = AheadGate(std::sync::atomic::AtomicU8::new(0));
+    let Some(attempt) = GATE.claim(warm) else {
+        return;
+    };
+    let lean = first_send_lean();
+    let free = if !warm && lean.is_some() { crate::host::available_physical_ram() } else { None };
+    let size = ahead_size(full, lean, free, warm);
+    if size != full {
         static SAID: std::sync::Once = std::sync::Once::new();
-        let (free_gb, full_mb) = (free >> 30, size >> 20);
         SAID.call_once(|| {
-            LEAN[0].fetch_add(size - (256 << 20), Ordering::Relaxed);
-            tracing::info!(
-                "first send ahead (VICTORY_FIRST_SEND_LEAN): {free_gb} GB of RAM available, under {gb}, so 256 MB are made ahead, not {full_mb} MB"
-            );
+            LEAN[0].fetch_add(full - size, Ordering::Relaxed);
+            tracing::info!(warm, full_mb = full >> 20, mb = size >> 20, free_mb = ?free.map(|n| n >> 20),
+                "first send ahead (VICTORY_FIRST_SEND_LEAN): smaller loading reservation");
         });
-        size = 256 << 20;
     }
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let made = std::thread::Builder::new().name("victory-send-ahead".into()).spawn(move || {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-            // SAFETY: the calling thread's own priority.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-            let Some(host) = crate::host::host() else {
-                return;
-            };
-            // short of RAM or commit: the first send makes its own as before.
-            if crate::residency::critical_commit() || crate::residency::pressured() {
-                tracing::info!(id = "E-GPU-SEND-AHEAD-SKIPPED", "first send ahead (VICTORY_FIRST_SEND_AHEAD): short of RAM or commit, not made");
-                return;
-            }
-            let began = std::time::Instant::now();
-            let Some(mut memory) = make(host, size) else {
-                return;
-            };
-            memory.ahead = true;
-            // One write to each page of the mapping: the faults are ours
-            // here, not the submitting thread's. (Upload memory is write
-            // combined: it is only written, never read.)
-            // SAFETY: inside the mapping of `memory.size` bytes, which
-            // nobody else holds yet.
-            unsafe {
-                let base = memory.data as *mut u8;
-                for at in (0..memory.size as usize).step_by(4096) {
-                    base.add(at).write_volatile(0);
-                }
-            }
-            tracing::info!(
-                mb = size >> 20,
-                ms = began.elapsed().as_millis() as u64,
-                "first send ahead (VICTORY_FIRST_SEND_AHEAD): memory made and touched, kept for the first send of the world"
-            );
-            return_to_spares(memory);
-        });
-        if made.is_err() {
-            tracing::warn!(id = "E-GPU-SEND-AHEAD-THREAD", "the first send ahead thread could not be started (VICTORY_FIRST_SEND_AHEAD)");
+    let made = std::thread::Builder::new().name("victory-send-ahead".into()).spawn(move || {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        // SAFETY: the calling thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        // short of RAM or commit: the first send makes its own as before.
+        if crate::residency::critical_commit() || crate::residency::pressured() {
+            tracing::info!(id = "E-GPU-SEND-AHEAD-SKIPPED", "first send ahead (VICTORY_FIRST_SEND_AHEAD): short of RAM or commit, not made");
+            return;
         }
+        let began = std::time::Instant::now();
+        let Some(mut memory) = make(host, size) else {
+            return;
+        };
+        memory.ahead = true;
+        // One write to each page of the mapping: the faults are ours
+        // here, not the submitting thread's. (Upload memory is write
+        // combined: it is only written, never read.)
+        // SAFETY: inside the mapping of `memory.size` bytes, which
+        // nobody else holds yet.
+        unsafe {
+            let base = memory.data as *mut u8;
+            for at in (0..memory.size as usize).step_by(4096) {
+                base.add(at).write_volatile(0);
+            }
+        }
+        tracing::info!(
+            mb = size >> 20,
+            ms = began.elapsed().as_millis() as u64,
+            "first send ahead (VICTORY_FIRST_SEND_AHEAD): memory made and touched, kept for the first send of the world"
+        );
+        return_to_spares(memory);
+        attempt.finish();
     });
+    if made.is_err() {
+        tracing::warn!(id = "E-GPU-SEND-AHEAD-THREAD", "the first send ahead thread could not be started (VICTORY_FIRST_SEND_AHEAD)");
+    }
 }
 
 /// Removes the largest unprotected spares until the others fit `limit`.
@@ -509,6 +565,12 @@ struct Copy {
     dispatches: Vec<(u64, u32)>,
 }
 
+/// The copy's CPU moves in the same order as its recorded runs and table.
+/// Both addresses refer to live mappings held by the caller.
+fn copy_moves(from: usize, data: usize, copy: &Copy) -> impl Iterator<Item = (usize, usize, usize)> + Clone + '_ {
+    copy.runs.iter().chain(&copy.table).map(move |&(a, to, n)| (from + a, data + to as usize, n))
+}
+
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
     memory: Memory,
@@ -520,6 +582,39 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+type PairJob<'a> = (usize, &'a [(usize, usize)], usize);
+type SendRun = (usize, u64, usize);
+
+/// Classify once, retaining the old run order and the old pair-job cuts.
+/// Pair destinations here are relative to this copy's eventual pair base.
+fn layout_runs<'a>(
+    ranges: &'a [(usize, usize)],
+    from: usize,
+    at: &mut u64,
+    jobs: &mut Vec<PairJob<'a>>,
+) -> (Vec<SendRun>, usize, u64) {
+    let mut runs = Vec::new();
+    let mut words = 0;
+    let mut bytes = 0;
+    for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+        let first = words;
+        for &(a, b) in chunk {
+            let n = b - a;
+            if short(a, n) {
+                words += n / 4;
+            } else {
+                runs.push((a, *at, n));
+                *at += (n as u64).next_multiple_of(16);
+                bytes += n as u64;
+            }
+        }
+        if words != first {
+            jobs.push((from, chunk, first * 8));
+        }
+    }
+    (runs, words, bytes)
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -530,13 +625,29 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     let batching = batch() && super::gather::pass(host).is_some();
+    // VICTORY_SEND_BORROW_RUNS=1: classify and count ranges once and
+    // stream the owned run metadata into the CPU copy planner. Avoid the
+    // duplicate vector of (source, destination, length). All send bytes,
+    // their positions in the upload and their completion owners are unchanged.
+    let borrowed = crate::asked_for!("VICTORY_SEND_BORROW_RUNS");
+    let mut work: Vec<PairJob<'_>> = Vec::new();
+    let (mut run_bytes, mut run_count) = (0u64, 0usize);
     for (shadow, ranges) in dirty {
-        let mut runs = Vec::new();
+        let jobs_at = work.len();
+        let (mut runs, fused_words) = if borrowed {
+            let (runs, words, bytes) = layout_runs(ranges, shadow.card_data() as usize, &mut at, &mut work);
+            run_bytes += bytes;
+            run_count += runs.len();
+            (runs, Some(words))
+        } else {
+            let mut runs = Vec::new();
+            for &(a, b) in ranges.iter().filter(|r| !short(r)) {
+                runs.push((a, at, b - a));
+                at += ((b - a) as u64).next_multiple_of(16);
+            }
+            (runs, None)
+        };
         let mut table = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
-        }
         let (mut table_at, mut levels) = (0, Vec::new());
         if batching
             && runs.iter().filter(|r| r.2 <= BATCH_LEN).count() >= BATCH_MIN
@@ -560,7 +671,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 at += (table.len() as u64 * ENTRY).next_multiple_of(16);
             }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        let words = fused_words.unwrap_or_else(|| ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum());
+        // Tables may have extended the long-run layout. The pair jobs must
+        // use the final pair base, not the base before the table.
+        for (_, _, to) in &mut work[jobs_at..] {
+            *to += at as usize;
+        }
         copies.push(Copy { runs, pairs: (at, words as u32), table, table_at, levels, dispatches: Vec::new() });
         at += (words as u64 * 8).next_multiple_of(16);
     }
@@ -571,23 +687,25 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let (memory, made) = memory(host, at)?;
     let in_memory = asked.elapsed();
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().chain(&copy.table).map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
+    if !borrowed {
+        for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+            let from = shadow.card_data() as usize;
+            moves.extend(copy_moves(from, memory.data, copy));
+            // (80,000 runs of some words a frame: in pieces of work.)
+            let mut to = copy.pairs.0 as usize;
+            for ranges in ranges.chunks(RUNS_AT_A_TIME) {
+                let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+                if words > 0 {
+                    work.push((from, ranges, to));
+                    to += words * 8;
+                }
             }
         }
     }
+    let data = memory.data;
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
+        let mut to = (data + to) as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
@@ -627,15 +745,29 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     crate::land::each_under(work.len(), &one);
     let copying = std::time::Instant::now();
     let clock = super::card_part(super::CardPart::Pairs, clock);
-    let (bytes, runs, words) = (
-        moves.iter().map(|m| m.2 as u64).sum::<u64>(),
-        moves.len(),
-        copies.iter().map(|c| u64::from(c.pairs.1)).sum::<u64>(),
-    );
+    let (bytes, runs) = if borrowed {
+        (run_bytes, run_count)
+    } else {
+        (moves.iter().map(|m| m.2 as u64).sum::<u64>(), moves.len())
+    };
+    let words = copies.iter().map(|c| u64::from(c.pairs.1)).sum::<u64>();
     STATS[0].fetch_add(bytes, Ordering::Relaxed);
     STATS[1].fetch_add(runs as u64, Ordering::Relaxed);
     STATS[2].fetch_add(words, Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    if borrowed {
+        let borrowed_moves = dirty.iter().zip(&copies)
+            .flat_map(move |((shadow, _), copy)| copy_moves(shadow.card_data() as usize, data, copy));
+        crate::shadow::copy_all_borrowed(borrowed_moves, bytes as usize);
+    } else {
+        crate::shadow::copy_all(moves);
+    }
+    if crate::shadow::backing_audit::on() {
+        for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+            let n = copy.runs.iter().chain(&copy.table).map(|r| r.2).sum::<usize>()
+                + copy.pairs.1 as usize * 4;
+            crate::shadow::backing_audit::record(shadow, crate::shadow::backing_audit::Use::OwnUpload, n);
+        }
+    }
     super::card_part(super::CardPart::RunsCopied, clock);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     // Always on and cheap: a take that stood still says in which part, so
@@ -708,6 +840,14 @@ impl Own {
     /// The memory and the bytes of it used.
     pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
         (&self.memory.buffer, self.used)
+    }
+
+    /// GPU_UPLOAD already contains the immutable submission-owned bytes in
+    /// local memory. Use the existing direct consumer, not a second local
+    /// allocation and copy-queue hop. Ordinary upload fallback still needs
+    /// the bounce. Both paths retain Memory through CardPlan completion.
+    pub(super) fn needs_upload_bounce(&self) -> bool {
+        !self.memory.card_local || !crate::toggled_off!("VICTORY_SEND_BAR_DIRECT")
     }
 
     /// The memory, to be kept until the submission has run.
@@ -853,7 +993,126 @@ unsafe fn record<'a>(
 
 #[cfg(test)]
 mod spare_tests {
-    use super::{expired_spares, memory_size, trim_spare};
+    use super::{AheadGate, ahead_size, expired_spares, memory_size, trim_spare};
+
+    /// Both actual Own recording paths use one immutable GPU_UPLOAD source
+    /// for the copy and scatter dispatch. The memory owner stays alive through
+    /// the consumer's fence, including the split recording representation.
+    #[test]
+    #[ignore = "isolated GPU_UPLOAD hardware gate; SEND_BAR and SEND_BAR_DIRECT must be 1"]
+    fn gpu_upload_direct_exact_readback() {
+        use super::*;
+        const N: usize = 64 << 10;
+        let host = super::super::host().expect("D3D12 host");
+        assert!(on_card());
+        let gpu = host.uav_buffer(N as u64).expect("destination");
+        let readback = host.read_back_buffer(N as u64).expect("readback");
+        let mut bytes = vec![0u8; N];
+        let shadow = crate::shadow::by_address_direct(gpu, bytes.as_mut_ptr(), 0x10000, N as u64, N as u64);
+        let dirty = [(shadow.clone(), vec![(0, N - 256), (N - 256, N)])];
+        // SAFETY: isolated queue and live test buffers. Every reuse is behind
+        // its own completed consumer fence.
+        unsafe {
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut data = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut data)).unwrap();
+            assert!(!data.is_null());
+            for round in 1..=4u64 {
+                for (i, b) in bytes.iter_mut().enumerate() { *b = (i * 19 + i / 251 + round as usize * 37) as u8; }
+                let own = take(host, &dirty).expect("owned sends");
+                assert!(own.memory.card_local, "actual GPU_UPLOAD required");
+                assert!(!own.needs_upload_bounce(), "direct path required");
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                let owner = if round % 2 == 0 {
+                    let (sends, memory) = own.apart(None);
+                    sends.record(host, &list, std::slice::from_ref(&shadow), &mut None);
+                    memory
+                } else {
+                    own.record(host, &list, &dirty, |_| false, None, &mut None);
+                    own.memory()
+                };
+                list.ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&readback, 0, &shadow.buffer, 0, N as u64);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, round).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while fence.GetCompletedValue() < round && std::time::Instant::now() < deadline { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                // Never release in-flight test memory on a timed-out wait.
+                if fence.GetCompletedValue() < round { std::process::abort(); }
+                assert_ne!(fence.GetCompletedValue(), u64::MAX);
+                assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(), N), bytes);
+                assert!(host.device.GetDeviceRemovedReason().is_ok());
+                give_back(owner);
+            }
+        }
+        println!("GPU_UPLOAD direct: 4 exact copy/scatter readbacks of {N} bytes");
+    }
+
+    #[test]
+    fn borrowed_moves_keep_run_table_order_and_exact_offsets() {
+        use super::{Copy, copy_moves};
+        let copy = Copy {
+            runs: vec![(7, 16, 11), (80, 64, 23)],
+            pairs: (128, 3),
+            table: vec![(4, 32, 8), (120, 96, 4)],
+            table_at: 160,
+            levels: vec![],
+            dispatches: vec![],
+        };
+        let moves = copy_moves(1000, 2000, &copy);
+        let expected = [(1007, 2016, 11), (1080, 2064, 23), (1004, 2032, 8), (1120, 2096, 4)];
+        assert_eq!(moves.clone().collect::<Vec<_>>(), expected);
+        assert_eq!(moves.clone().fold((0u64, 0usize), |(b, r), (_, _, n)| (b + n as u64, r + 1)), (46, 4));
+        assert_eq!(moves.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn fused_layout_keeps_legacy_run_offsets_and_pair_chunk_cuts() {
+        use super::{layout_runs, short, RUNS_AT_A_TIME};
+        let ranges: Vec<_> = (0..RUNS_AT_A_TIME * 3 + 9).map(|i| {
+            let base = i * 1024;
+            let (a, n) = if i / RUNS_AT_A_TIME == 1 {
+                (base, 512)
+            } else {
+                match i % 6 {
+                    0 => (base, 4),
+                    1 => (base + 1, 3),
+                    2 => (base, 256),
+                    3 => (base, 0),
+                    4 => (base + 1, 0),
+                    _ => (base, 300),
+                }
+            };
+            (a, a + n)
+        }).collect();
+        let mut expected_at = 32;
+        let expected_runs: Vec<_> = ranges.iter().filter_map(|&(a, b)| {
+            if short(a, b - a) { return None; }
+            let run = (a, expected_at, b - a);
+            expected_at += ((b - a) as u64).next_multiple_of(16);
+            Some(run)
+        }).collect();
+        let mut expected_jobs = Vec::new();
+        let mut expected_words = 0;
+        for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+            let words: usize = chunk.iter().filter(|&&(a, b)| short(a, b - a)).map(|&(a, b)| (b - a) / 4).sum();
+            if words != 0 {
+                expected_jobs.push((123usize, chunk, expected_words * 8));
+                expected_words += words;
+            }
+        }
+        let mut at = 32;
+        let mut jobs = Vec::new();
+        let (runs, words, bytes) = layout_runs(&ranges, 123, &mut at, &mut jobs);
+        assert_eq!(at, expected_at);
+        assert_eq!(runs, expected_runs);
+        assert_eq!(words, expected_words);
+        assert_eq!(bytes, expected_runs.iter().map(|r| r.2 as u64).sum::<u64>());
+        assert_eq!(jobs, expected_jobs);
+    }
 
     #[test]
     fn pressure_reclaims_only_expired_returned_sends() {
@@ -872,6 +1131,43 @@ mod spare_tests {
         assert!(expired_spares(&mut spare, start + second * 8, |m| m.1).is_empty());
         assert_eq!(expired_spares(&mut spare, start + second * 9, |m| m.1), vec![(32, Some(start + second * 4))]);
         assert_eq!(spare, vec![(8, None), (16, Some(start + second * 5))]);
+    }
+
+    #[test]
+    fn warm_send_reservation_and_real_pass_share_one_attempt() {
+        let gate = AheadGate::default();
+        let first = gate.claim(true).expect("warm pass owns the attempt");
+        assert!(gate.claim(true).is_none());
+        assert!(gate.claim(false).is_none());
+        first.finish();
+        assert!(gate.claim(true).is_none());
+        assert!(gate.claim(false).is_none());
+
+        let failed = AheadGate::default();
+        let warm = failed.claim(true).unwrap();
+        assert!(failed.claim(false).is_none());
+        drop(warm);
+        assert!(failed.claim(true).is_none());
+        drop(failed.claim(false).expect("real pass still gets its old attempt"));
+        assert!(failed.claim(false).is_none());
+        assert!(failed.claim(true).is_none());
+
+        let real_first = AheadGate::default();
+        let _real = real_first.claim(false).unwrap();
+        assert!(real_first.claim(true).is_none());
+        assert!(real_first.claim(false).is_none());
+    }
+
+    #[test]
+    fn earlier_lean_reservation_cannot_grow_past_the_old_small_reservation() {
+        let gib = 1 << 30;
+        let lean = Some(24);
+        assert_eq!(ahead_size(gib, lean, Some(28 * gib), true), 256 << 20);
+        assert_eq!(ahead_size(gib, lean, None, true), 256 << 20);
+        assert_eq!(ahead_size(gib, lean, Some(8 * gib), false), 256 << 20);
+        assert_eq!(ahead_size(gib, lean, Some(28 * gib), false), gib);
+        assert_eq!(ahead_size(gib, None, None, true), gib);
+        assert_eq!(ahead_size(64 << 20, lean, None, true), 64 << 20);
     }
 
     #[test]

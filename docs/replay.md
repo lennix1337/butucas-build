@@ -106,6 +106,7 @@ with the presented one.
 | `--batch-clamps` / `--batch-clamps 2` | argument clamps in batches, as `VICTORY_INDIRECT_BATCH=2` / `=1` does |
 | `--skip-hash-passes` | no compare/rehash passes over card buffers |
 | `--hazards` | (reads the capture only) how many of the title's waits sit between commands that touch no resource in common, by a reach of `--flow-slots` slots from each place a root constant names: a bound, not a scheme (findings, "claude/barrier-proof") |
+| `--dispatch-census` | CPU-only adjacent direct dispatch census, full recorded root arguments and per-submission descriptor versions; every barrier and intervening work call blocks the pair. Whole bound heap reach and shared placed heaps overestimate hazards; indirect GPU argument values and shader independence remain unproven. No pair is admitted for fusion. |
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |
 | `--buffers vram` / `sysmem` | all buffers in the card's / the PC's memory |
@@ -116,7 +117,9 @@ with the presented one.
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil`, by the hash the runtime names the title's shader by (a pass of ours: its own DXIL hash); with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
+| `--require-shader <16hex>` | require an exact override in every pipeline that names this shader, in each supplied shader arm; refuse missing files, absent shader hashes and PSO failures rather than timing a fallback (repeatable) |
 | `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them) |
+| `--retranslate-target <16hex>` | with `--retranslate`, translate only the specified exact title shader hashes; fail if a requested container or translation is missing (repeatable) |
 | `--index-identity <slot>` | with shaders made by `--retranslate --index-tables <slot>` given as `--shaders-b`: every view heap shows at `<slot>` an index buffer whose word k is k, so those shaders read the same views through one more load: the picture must be the same, the difference is the load's card time. A slot the capture uses is refused and a free one is named |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
@@ -128,6 +131,23 @@ Use the median of several loops; the first is slower. An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose
 the device: save work in other programs first. Do not run the title at the
 same time.
+
+For a targeted shader experiment, use fresh external directories with just the
+selected override files, the same translator build and host/ABI settings, and
+`--require-shader` for each target. The replay records the admitted override's
+full BLAKE3 and number of pipelines; detailed timing labels still identify the
+recorded shader, not the replacement bytecode. Reverse the arm order in a
+second run: both PSO sets are compiled before timing, but driver caches and
+clock drift are not controlled by replay. The compare path does not start the
+`--awake` helper. Inspect the memory budget and the per-loop picture hashes.
+Each final PNG and exact recorded-byte comparison now belongs to its own arm's
+last readback, not the final execution of the shared player. The report counts
+exact recorded-byte matches per loop, including non-RGB components; missing
+or truncated rows cannot count as matches. With `--image`,
+the first arm has `-unchanged.png` appended to the stem. Shared debug/merge
+notes are labeled combined A/B, not attributed to either arm. GPU timestamps
+are not native gameplay frame times; an equal result does not prove that the
+driver generated the same ISA or performed a particular optimization.
 
 ## What draws a pixel
 

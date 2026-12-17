@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# The title itself requires AVX2 (apps/victory/src/run.rs) and scripts/pgo.sh already builds
+# with -Ctarget-cpu=x86-64-v3. Keeping local/quick Windows x64 builds on x86-64-v3 avoids SSE2
+# codegen and vzeroupper penalties outside PGO. RUSTFLAGS in pgo.sh overrides this cleanly.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

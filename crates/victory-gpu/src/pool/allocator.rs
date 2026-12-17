@@ -46,6 +46,14 @@ fn fenced_sweep() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FENCED_SWEEP").is_some_and(|v| v == "1"))
 }
 
+fn retirement_ready(at: u64, after: u64, now: u64, buried: u64, strict: bool) -> bool {
+    if after == ONLY_REST {
+        at <= now
+    } else {
+        after <= buried || (!strict && at <= now)
+    }
+}
+
 /// Submissions begun and finished, and how many blocks to make ahead
 /// (`0`: every block is ripe at once).
 #[derive(Clone, Copy)]
@@ -181,7 +189,7 @@ pub(super) struct Pool<B> {
     pub(super) avoid_below: u64,
     /// Whether the blocks kept empty ahead are made by a worker of the
     /// pool's owner and not inside [`Pool::take_ripe`]
-    /// (`VICTORY_WAIT_RESIDENT=2`).
+    /// (`VICTORY_WAIT_RESIDENT=2`), including when pressure suspends them.
     pub(super) ahead_apart: bool,
 }
 
@@ -296,7 +304,7 @@ impl<B: Clone> Pool<B> {
             if grow
                 && spare_limit != 0
                 && !self.ahead_apart
-                && empty < ripe.ahead
+                && empty < ripe.ahead.min(spare_limit).min(self.most)
                 && let Some(memory) = self.grow(now, &mut make)
             {
                 self.add(memory, ripe.started, now);
@@ -309,15 +317,44 @@ impl<B: Clone> Pool<B> {
         Some(Taken { piece: Piece { block: i, start, len }, memory: block.memory.clone(), again, unripe })
     }
 
+    /// A relocation may only fill a strictly fuller, already ripe block.
+    /// Never grows the pool or changes its retirement policy.
+    pub(super) fn take_fuller(&mut self, from: usize, len: u64, align: u64, ripe: Ripe) -> Option<Taken<B>> {
+        let held = self.blocks.get(from)?.as_ref()?.held;
+        if len == 0 || held == 0 || held > self.size / 2 || len > held {
+            return None;
+        }
+        let i = self.blocks.iter().enumerate().filter_map(|(i, b)| {
+            let b = b.as_ref()?;
+            if i == from || b.held <= held || !ripe.is(b) { return None; }
+            Some((std::cmp::Reverse(b.held), b.free.best(len, align)?.1, i))
+        }).min()?.2;
+        let block = self.blocks[i].as_mut()?;
+        let start = block.free.take(len, align)?;
+        block.held += len;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        Some(Taken { piece: Piece { block: i, start, len }, memory: block.memory.clone(), again, unripe: false })
+    }
+
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if now < self.retry_growth_at {
+        if !self.growth_allowed(now) {
             return None;
         }
         let block = make();
         if block.is_none() {
-            self.retry_growth_at = now.saturating_add(500);
+            self.growth_failed(now);
         }
         block
+    }
+
+    /// Used by the externally serialized growth path as well as inline growth.
+    pub(super) fn growth_allowed(&self, now: u64) -> bool {
+        now >= self.retry_growth_at
+    }
+
+    pub(super) fn growth_failed(&mut self, now: u64) {
+        self.retry_growth_at = now.saturating_add(500);
     }
 
     pub(super) fn add(&mut self, memory: B, made: u64, since: u64) -> usize {
@@ -366,6 +403,29 @@ impl<B: Clone> Pool<B> {
         self.blocks.iter().flatten().filter(|b| b.free.whole(self.size)).count()
     }
 
+    /// A never-cut block has never supplied a title resource or a GPU VA.
+    /// Distinguish it from an empty block that may still be read through a
+    /// stale title descriptor. The latter retains the existing keep policy.
+    pub(super) fn virgin_blocks(&self) -> usize {
+        self.blocks.iter().flatten().filter(|b| b.used_to == 0 && b.held == 0 && b.free.whole(self.size)).count()
+    }
+
+    /// Shed only never-cut, cold reserve above the current ahead target.
+    /// The caller releases the returned driver objects outside the pool lock.
+    pub(super) fn take_cold_virgin(&mut self, now: u64, age: u64, keep: usize, max: usize) -> Vec<B> {
+        let mut excess = self.empty_blocks().saturating_sub(keep).min(max);
+        let mut gone = Vec::new();
+        for slot in &mut self.blocks {
+            if excess == 0 { break; }
+            if slot.as_ref().is_some_and(|b| b.used_to == 0 && b.held == 0 && b.free.whole(self.size) && now.saturating_sub(b.since) >= age) {
+                let block = slot.take().expect("checked occupied block");
+                gone.push(block.memory);
+                excess -= 1;
+            }
+        }
+        gone
+    }
+
     /// Makes the pieces that rested long enough (or whose submissions are
     /// buried) free, and lets go of empty blocks past `limit`.
     pub(super) fn reclaim(&mut self, now: u64, buried: u64, limit: usize, sweep: bool) {
@@ -376,13 +436,17 @@ impl<B: Clone> Pool<B> {
     /// already retire by their GPU fence (or their time-only REST). This is a
     /// bound on reclaimable pieces, not necessarily on whole OS heap blocks.
     pub(super) fn fenced_behind_front(&self, now: u64, buried: u64) -> (u64, u64) {
-        let Some(&(at, after, _)) = self.resting.front() else { return (0, 0) };
-        if at <= now || after <= buried {
-            return (0, 0);
-        }
-        self.resting.iter().skip(1).filter(|&&(at, after, _)| {
-            if after == ONLY_REST { at <= now } else { after <= buried }
-        }).fold((0, 0), |(count, bytes), &(_, _, piece)| (count + 1, bytes + piece.len))
+        self.fenced_behind_front_with_mode(now, buried, fence_strict() || ready_scan())
+    }
+
+    fn fenced_behind_front_with_mode(&self, now: u64, buried: u64, strict: bool) -> (u64, u64) {
+        // The sweep first drains the ready prefix. Count fence-ready pieces
+        // behind the first actual blocker, including an expired strict fence.
+        self.resting.iter()
+            .skip_while(|&&(at, after, _)| retirement_ready(at, after, now, buried, strict))
+            .skip(1)
+            .filter(|&&(at, after, _)| retirement_ready(at, after, now, buried, true))
+            .fold((0, 0), |(count, bytes), &(_, _, piece)| (count + 1, bytes + piece.len))
     }
 
     #[cfg(test)]
@@ -400,13 +464,7 @@ impl<B: Clone> Pool<B> {
         // Out-of-order reclamation never uses the old time-only fallback for
         // placed resources. `ONLY_REST` staging pieces still use their timer.
         let strict = strict || scan;
-        let is_ready = |at: u64, after: u64| {
-            if after == ONLY_REST {
-                at <= now
-            } else {
-                after <= buried || (!strict && at <= now)
-            }
-        };
+        let is_ready = |at: u64, after: u64| retirement_ready(at, after, now, buried, strict);
         let mut any = false;
         while let Some(&(at, after, piece)) = self.resting.front()
             && is_ready(at, after)
@@ -427,13 +485,7 @@ impl<B: Clone> Pool<B> {
             self.resting.retain(|&(at, after, piece)| {
                 // A bypass may never reuse a GPU piece on the old REST-only
                 // fallback: its actual submission must have retired.
-                let eligible = if scan {
-                    is_ready(at, after)
-                } else if after == ONLY_REST {
-                    at <= now
-                } else {
-                    after <= buried
-                };
+                let eligible = retirement_ready(at, after, now, buried, true);
                 if !eligible {
                     return true;
                 }
@@ -473,6 +525,27 @@ impl<B: Clone> Pool<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_virgin_trim_preserves_used_and_recent_blocks() {
+        let mut pool = Pool::sized(64, 1024);
+        let used = pool.take(512, 1, 1, 0, 64, || Some(1)).unwrap();
+        pool.give(used.piece, 2, ONLY_REST);
+        pool.reclaim(REST + 2, 0, 64, true);
+        pool.add(2, 0, 1);
+        pool.add(3, 0, 2);
+        pool.add(4, 0, REST + 20);
+        assert_eq!(pool.empty_blocks(), 4);
+        assert_eq!(pool.virgin_blocks(), 3);
+        assert_eq!(pool.take_cold_virgin(REST + 25, 10, 2, 1), [2]);
+        assert_eq!(pool.take_cold_virgin(REST + 25, 10, 2, 8), [3]);
+        assert_eq!(pool.take_cold_virgin(REST + 25, 10, 0, 8), []);
+        assert_eq!(pool.empty_blocks(), 2);
+        assert_eq!(pool.virgin_blocks(), 1);
+        let reused = pool.take(512, 1, REST + 25, 0, 64, || None).unwrap();
+        assert_eq!(reused.memory, 1);
+        assert!(reused.again);
+    }
 
     const SPARE: usize = 2;
     const SPARE_KEPT: usize = 64;
@@ -638,6 +711,27 @@ mod tests {
     /// a failed placement's time-only piece at the front must not prevent
     /// buried resources in other blocks from releasing their complete heaps.
     #[test]
+    fn compaction_only_uses_a_fuller_ripe_existing_block() {
+        let mut pool = Pool::sized(0, 64);
+        let source = pool.add(1u32, 0, 0);
+        let target = pool.add(2u32, 0, 0);
+        let unripe = pool.add(3u32, 10, 0);
+        for (i, used) in [(source, 16), (target, 32), (unripe, 40)] {
+            let b = pool.blocks[i].as_mut().unwrap();
+            assert_eq!(b.free.take(used, 1), Some(0));
+            b.held = used;
+            b.used_to = used;
+        }
+        let ripe = Ripe { started: 10, finished: 5, ahead: 1 };
+        assert!(pool.take_fuller(source, 17, 1, ripe).is_none());
+        let moved = pool.take_fuller(source, 16, 1, ripe).unwrap();
+        assert_eq!((moved.piece.block, moved.piece.start, moved.memory), (target, 32, 2));
+        assert_eq!(pool.held(source), 16);
+        assert_eq!(pool.blocks(), 3);
+        assert!(pool.take_fuller(target, 16, 1, ripe).is_none());
+    }
+
+    #[test]
     fn ready_scan_frees_buried_blocks_behind_a_resting_failed_creation() {
         let fill = || {
             let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
@@ -701,6 +795,25 @@ mod tests {
         assert_eq!(pool.resting.len(), 1);
         pool.reclaim_with_policy(2 * REST, 10, SPARE, true, false, false, true);
         assert!(pool.resting.is_empty());
+    }
+
+    #[test]
+    fn retire_audit_skips_ready_prefix_and_respects_strict_fences() {
+        let mut pool: Pool<u32> = Pool::new(0);
+        let mut pieces = Vec::new();
+        for n in 0..4 {
+            pieces.push(pool.take(BLOCK / 2, 65536, 0, 0, 0, || Some(n)).unwrap().piece);
+        }
+        pool.give(pieces[0], 0, 1);
+        pool.give(pieces[1], 0, 10);
+        pool.give(pieces[2], 0, 1);
+        pool.give(pieces[3], REST, ONLY_REST);
+        assert_eq!(pool.fenced_behind_front_with_mode(REST + 1, 1, false), (0, 0));
+        assert_eq!(pool.fenced_behind_front_with_mode(REST + 1, 1, true), (1, BLOCK / 2));
+        pool.reclaim_with_policy(REST + 1, 1, 0, true, true, false, true);
+        assert_eq!(pool.resting.len(), 2);
+        assert_eq!(pool.fenced_behind_front_with_mode(REST + 1, 1, true), (0, 0));
+        assert_eq!(pool.fenced_behind_front_with_mode(2 * REST, 1, true), (1, BLOCK / 2));
     }
 
     #[test]
@@ -812,6 +925,42 @@ mod tests {
         // Once budget returns, the same production path replenishes spares.
         let _ = pool.take_ripe(BLOCK, 1, 1, 1, SPARE, ripe, true, make).unwrap();
         assert_eq!((calls.get(), pool.blocks()), (3, 3));
+    }
+
+    #[test]
+    fn pressure_suspends_inline_ahead_without_restricting_demand() {
+        let mut pool = Pool::new(SPARE);
+        let ripe = Ripe { started: 1, finished: 0, ahead: 2 };
+        let calls = std::cell::Cell::new(0);
+        let make = || {
+            calls.set(calls.get() + 1);
+            Some(calls.get())
+        };
+        // The host's pressure policy delegates ahead growth to the worker,
+        // whose target is zero. The existing spare limit need not be zero.
+        pool.ahead_apart = true;
+        let a = pool.take_ripe(BLOCK, 1, 0, 0, SPARE, ripe, true, make).unwrap();
+        let b = pool.take_ripe(BLOCK, 1, 0, 0, SPARE, ripe, true, make).unwrap();
+        assert_eq!((calls.get(), pool.empty_blocks()), (2, 0));
+        assert_ne!(a.piece.block, b.piece.block);
+        assert!(a.unripe && b.unripe);
+        pool.ahead_apart = false;
+        let _ = pool.take_ripe(BLOCK, 1, 1, 1, SPARE, ripe, true, make).unwrap();
+        assert_eq!((calls.get(), pool.empty_blocks()), (4, 1));
+    }
+
+    #[test]
+    fn inline_ahead_respects_a_lower_spare_limit() {
+        let mut pool = Pool::new(SPARE);
+        let ripe = Ripe { started: 0, finished: 0, ahead: 4 };
+        let calls = std::cell::Cell::new(0);
+        let make = || {
+            calls.set(calls.get() + 1);
+            Some(calls.get())
+        };
+        let _ = pool.take_ripe(BLOCK / 2, 1, 0, 0, 1, ripe, true, make).unwrap();
+        let _ = pool.take_ripe(BLOCK / 2, 1, 0, 0, 1, ripe, true, make).unwrap();
+        assert_eq!((calls.get(), pool.empty_blocks()), (2, 1));
     }
 
     #[test]

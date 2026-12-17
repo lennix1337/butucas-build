@@ -29,36 +29,43 @@ them. A byte of the title goes to the card only when the title (or we) wrote
 it since the copy last took it, and only if a submission asks for that range.
 Section 4 lists every hop.
 
+`VICTORY_ASK_AHEAD_COVER=1` is a controlled candidate for reusing an
+already successful asking: contiguous intervals from that same asking
+may cover a request together. Intervals from distinct standings or epochs
+are never combined. A hole still requires the ordinary path; this is not
+a certificate that the backing is immutable or that a GPU write completed.
+
 ## 2. Where it sits
 
 Input, from the recording stage ([02-recording.md](02-recording.md) and
 [03-descriptors-and-constants.md](03-descriptors-and-constants.md)):
 
-- `shadow.rs::find`, `find_any`, `peek`, `exact`, `by_address` find or make the
-  host copy that holds a title address (all go through `shadow.rs::lookup` and
-  `shadow.rs::loose`).
-- `shadow.rs::Shadow::refresh` (calls `host.rs::HostList::defer_refresh`) pushes
+- `shadow/lookup.rs::find`, `find_any`, `peek`, `exact`, `by_address` find or make the
+  host copy that holds a title address (all go through `shadow/lookup.rs::lookup` and
+  `shadow/loose.rs::loose`).
+- `shadow.rs::Shadow::refresh` (calls `host/deferred_work.rs::HostList::defer_refresh`) pushes
   a `Step::Refresh` on the list: bring this range up to date when the list is
   submitted. `host/sets.rs` pushes one `Step::RefreshSet` instead of one per
   copy for the by-address memory (`memory.rs::Memory::bring_up`).
-- `shadow.rs::Shadow::gpu_writes` (calls `host.rs::HostList::defer_gpu_write`)
+- `shadow/copy_back.rs::Shadow::gpu_writes` (calls `host/deferred_work.rs::HostList::defer_gpu_write`)
   pushes a `Step::GpuWrite`: shaders of this list may write this range.
 - The write watch is fed by the runtime (`victory-hle` xmem) through
-  `watch.rs::title_memory_allocated`, `title_memory_written`, `title_memory_remapped`,
-  `title_memory_unmapping`, `title_memory_freed`, `writing`, `kernel_writing`.
+  `watch/holes.rs::title_memory_allocated`, `watch/writing.rs::title_memory_written`,
+  `watch/mapping.rs::title_memory_remapped`, `title_memory_unmapping`, `title_memory_freed`,
+  `watch/writing.rs::writing`, `kernel_writing`.
 
 Output, to the submission ([05-submission.md](05-submission.md)) and landing
 ([06-landing.md](06-landing.md)):
 
 - `host/refresh.rs::Batch::refresh_front`, `Batch::flush`, `Batch::execute_refresh_batch`
-  and `Batch::update` call `shadow.rs::Shadow::update`, which fills the copy.
-- `host.rs::HostList::run_deferred` walks the steps; `Step::GpuWrite` calls
+  and `Batch::update` call `shadow/update.rs::Shadow::update`, which fills the copy.
+- `host/deferred_work.rs::HostList::run_deferred` walks the steps; `Step::GpuWrite` calls
   `Shadow::writing` (declares the range and keeps its bytes before the run).
-- `shadow.rs::card_dirty` (called by `host.rs::card_taken`) hands the changed
-  ranges of copies with a card side to `host.rs::Host::card_before`, which
+- `shadow/card_sent.rs::card_dirty` (called by `host/card_work.rs::card_taken`) hands the changed
+  ranges of copies with a card side to `host/card_before.rs::Host::card_before`, which
   records the send and the compare.
 - After the run: `Shadow::copy_back` (copies in PC memory, with
-  `copy_back_done`) and `host.rs::Host::card_back` with `Shadow::card_merge`
+  `copy_back_done`) and `host/fetch_cache.rs::Host::card_back` with `Shadow::card_merge`
   (copies with a card side); with the relay on, the landing threads call
   `Shadow::land_card`, `land_back`, `relay_merge` ([06-landing.md](06-landing.md)).
 
@@ -66,19 +73,19 @@ Output, to the submission ([05-submission.md](05-submission.md)) and landing
 
 | Thread | What it does here |
 |---|---|
-| title threads (many) | write title memory; a write to a guarded block faults into the vectored handler (`watch.rs` `on_write`), which opens the block and notes it. They call the `watch.rs::title_memory_*` notices from the runtime. They also make the copies (`lookup`) when the title records, on the recording threads of 02-recording.md. |
-| `victory-submit` (the lane, `queue/behind.rs`) | prepares every submission: `host.rs::Host::submit_cut` asks the watch, refreshes in front, runs the steps, takes snapshots, takes the card's dirty ranges. Also calls `shadow::next_frame` and `let_go_idle`. |
-| `victory-wide-N` (`shadow.rs::workers`) | the kept pool for `wide_each`, `wide_map`, `wide_run`: parallel refreshes, snapshots, compares (`find_all`), fills. The lane works too and waits at the join. |
+| title threads (many) | write title memory; a write to a guarded block faults into the vectored handler (`watch/install_hook.rs` `on_write`), which opens the block and notes it. They call the `watch/` `title_memory_*` notices (`holes.rs`, `writing.rs`, `mapping.rs`) from the runtime. They also make the copies (`lookup`) when the title records, on the recording threads of 02-recording.md. |
+| `victory-submit` (the lane, `queue/behind.rs`) | prepares every submission: `host/submit.rs::Host::submit_cut` asks the watch, refreshes in front, runs the steps, takes snapshots, takes the card's dirty ranges. Also calls `shadow::next_frame` and `let_go_idle`. |
+| `victory-wide-N` (`shadow/wide.rs::workers`) | the kept pool for `wide_each`, `wide_map`, `wide_run`: parallel refreshes, snapshots, compares (`find_all`), fills. The lane works too and waits at the join. |
 | `victory-beside-N` (`host/beside.rs`) | fills and post-write refreshes handed over by the lane (off by default). |
 | `victory-send` (`host/send_thread.rs`) | records the sends of changed ranges (`SENDS_BEHIND`, `CARD_BEHIND` are set by the launcher). See 05-submission.md. |
 | landing threads (`land.rs` pools) | merge what the card wrote into title memory and the CPU side (`land_card`). They hold `merging` shared. |
-| `victory-pretake` (`shadow.rs::pretake_per_frame`, called from `draw.rs` per frame) | first whole copy of a big copy while the title loads (launcher: `PRETAKE=1`). |
+| `victory-pretake` (`shadow/pretake.rs::pretake_per_frame`, called from `draw.rs` per frame) | first whole copy of a big copy while the title loads (launcher: `PRETAKE=1`). |
 | `victory-dirty-pump` (`dirty.rs`) | write-behind pump. Off by default and not in the launcher. |
 | front-ahead threads (`host/front_ahead.rs`) | refresh a span ahead of its submission. Off unless armed (inferred from `front_ahead::armed`). |
 
 Locks (all poison-tolerant `unwrap_or_else(into_inner)`):
 
-- `watch.rs` journal `JOURNAL` (RwLock): notes of each page's last write,
+- `watch/journal.rs` journal `JOURNAL` (RwLock): notes of each page's last write,
   numbered by asking. `ASKING` (Mutex + Condvar): the ranges being asked now;
   `Asking::hold` makes a second asker of the same range wait and then read the
   journal. `GUARDS` (RwLock): which 64 KiB blocks are read-only by our hand.
@@ -94,6 +101,13 @@ Locks (all poison-tolerant `unwrap_or_else(into_inner)`):
 - Global tables: `BUFFERS` (sharded RwLock, title buffers by (start, resource)),
   `LOOSE` (windows outside buffers), `EXACT` (views' own copies), `CARDED`,
   `CARDED_BY_ID`, `TOUCHED_IDS`, `PENDING_COPIES`, `OWED`.
+- `VICTORY_SHADOW_DROP_UNLOCKED=1` (off) releases removed map owners
+  after dropping the BUFFERS lock. Invalidation still occurs under the
+  lock; list/slot owners and retirement fences are unchanged.
+- `inplace::Views` records the title's physical-page aliases under its own
+  RwLock. A single address is stored inline; multiple addresses keep their
+  original order in a vector, which is dropped if only one remains. This
+  changes metadata storage only, not mapping or guard lifetimes.
 
 Who waits for whom:
 
@@ -205,8 +219,9 @@ capacity instead of 1 GiB; this is a capacity bound, not a measured frame-time g
 ### 4.3 The write watch: `watch.rs`
 
 - Title GPU memory is reserved by xmem with `MEM_WRITE_WATCH`
-  (`victory-hle` `xmem.rs`). `watch.rs::kernel_written` calls
-  `GetWriteWatch` with the reset flag: it returns the 4 KiB pages written since
+  (`victory-hle` `xmem.rs`). `watch/asking.rs::kernel_written` asks `heapfeed::ask` (4.4),
+  which calls `watch/asking.rs::kernel_written_raw`, `GetWriteWatch` with the reset flag, for everything but the
+  fed regions of the graphics heap: it returns the 4 KiB pages written since
   the last asking and clears them. Because copies overlap, the answer is kept in
   the journal (`notes.rs::Notes`): per 64 KiB page the asking number that last
   found it written, plus a 16-bit mask of the written 4 KiB parts. `next_asking`
@@ -219,6 +234,11 @@ capacity instead of 1 GiB; this is a capacity bound, not a measured frame-time g
   at once if the memory is known view memory (`refused_as_view`, `VIEWS`);
   (d) hold the range (`Asking`), ask the kernel; (e) if the kernel refuses
   (view memory), `guard` the blocks; (f) note the pages in the journal.
+  `VICTORY_WATCH_SCAN_REUSE=1` (player trial default on, raw run off) walks shard
+  pieces without allocating an intermediate vector, uses boolean-only
+  ahead queries and reuses bounded answer storage per refresh worker. It
+  does not extend journal coverage or suppress any handler access. A page
+  not yet taken is stale even when there is no journal note for it.
 - Physical-page views (xmem's sections) cannot be write-watched. There `guard`
   (a) asks Windows whether the range is a view, (b) makes each 64 KiB block
   read-only (`protect`, `GUARDS.protected`), (c) installs the vectored
@@ -246,9 +266,56 @@ capacity instead of 1 GiB; this is a capacity bound, not a measured frame-time g
   event for `pump_quiet` and certifies them. `DIRTY_CHECK=1` copies one in 64
   "clean" verdicts anyway and stops the pump for good if one differs.
 
+### 4.4 The graphics heap fed by the title's statements: `heapfeed.rs`, `heap_events.rs`
+
+Built 10/12, **not run in the game** (docs/tried.md, "announcement-fed graphics heap"). `VICTORY_HEAP_FEED` (on unless
+`0`) takes effect only when all seventeen hooks of `heap_events.rs` are in (`apps/victory` `heap_feed_hooks`: every place
+and structure offset is a title fact, `heapfeed.*`; missing or different bytes: "not hooked", the old path is untouched).
+
+What it replaces: only the kernel's answer for some regions of the heap. The title says, at seventeen of its own
+functions (a cache write-back of a range, the frame heaps' flip, transient pages released or kept at a kick or an
+enqueue, a material's constants, a record, a draw record, a view's instance lists), which byte ranges it has made final;
+`heapfeed::written` sets one bit per 4 KiB part of the 64 KiB page in the region the range lies in. The regions are the
+buffers of frame heaps 1, 2, 3 and 5 (`heapfeed.frame.fed`), the gpupool region and the transient pool, taken at each flip.
+Frame heap 4 is not among them (the title may place CPU-filled lists there; not shown otherwise), nor is anything else.
+
+`kernel_written(first, last)` calls `heapfeed::ask`, which answers in the kernel's own form, (page, 4 KiB parts):
+
+- region `Old`, or outside every region: the kernel, as before;
+- region `Probing` (every region starts so): the kernel answers and is used; the bits are compared with it (`Region::audit`:
+  parts the kernel found written that no statement had named, held one round so a statement that follows its write is late,
+  not missing);
+- region `Fed`: the kernel is not asked; the answer is the bits named since the last asking (swapped to 0, like the kernel's
+  reset), and on one frame in `VICTORY_HEAP_FEED_AUDIT` (16) the kernel is asked as well, the union is used and the audit runs.
+
+A region goes `Probing` to `Fed` after 240 audit rounds (frames in which it was asked) in which the windows of 16 rounds left
+at most `max(8, 2 % of the pages found)` pages unnamed; it goes `Fed` to `Old` for the run on one window above that, and
+`Probing` to `Old` after 8 windows in a row above it or when the kernel refuses its memory (view memory cannot be audited, so it
+is not fed). The numbers are guesses (`VICTORY_HEAP_FEED_MISS`, `_AUDIT`, `_PROBE=1` to stay in the audit stage and read
+the counts). `memory_changed` (map, unmap, remap, free over a region) sends the region back to `Probing`.
+
+What our own writes do: the places that tell the watch of title memory the layer or the runtime wrote call
+`heapfeed::layer_wrote` after the bytes are in (`wrote_by`, `landed_beside`, `KernelWrite` drop, `title_memory_written`,
+`put_beside`), and `landing`, which is told before the bytes go in, calls `layer_will_write`: those pages are named for the
+first asking of a later frame.
+
+Where the bytes are (the three rules). The module moves no byte: the refresh that follows copies the named pages from title
+memory into the heap's host copy and from there to the card once, as for a page the kernel names. 1. The title's list is read
+by the card only after its statement (enqueue and kick hooks name the pages before the list reaches a queue; write-backs and the
+flip name what the card reads later): an asking at the submission finds the bits, and a refresh reads the bytes as they are then.
+2. What the layer wrote and owes is told by the calls above. 3. Statements only set bits; nothing is compared or sent that
+the kernel's answer would not have sent, except pages a statement names that the title rewrote with the same value.
+
+Not covered, stays as it was: frame heap 4; every region of Probing, Old or outside; the readbacks (what shaders write into the
+heap and the title's CPU reads: the card's compare passes and the landings); the card-time saving of the sibling design (no
+compare for ranges the card alone writes) needs that classification and is not here. What the saving is: the kernel's walk and
+page-table flushes over the fed regions, a bit swap a page instead. Counters (diagnostics builds): the line "heap feed per
+frame" (statements and MB inside and outside the regions, pages answered without the kernel, audits, pages found and not
+named since the start, regions by stage).
+
 ## 5. Step by step
 
-### 5.1 One submission (the lane, `host.rs::Host::submit_cut`)
+### 5.1 One submission (the lane, `host/submit.rs::Host::submit_cut`)
 
 1. `shadow::preparing(n)`: number of this submission (what `writing` counts a
    declared range for). With `PREP_WORKERS` > 1 a `Prep` holds it per thread.
@@ -283,7 +350,7 @@ capacity instead of 1 GiB; this is a capacity bound, not a measured frame-time g
    `ask_once_end`.
 9. `shadow::take_snapshots`: with `WIDE_BACK` the snapshot copies noted by
    `writing` are done here, on the wide pool, from C to the snapshot.
-10. `host.rs::card_taken` -> `shadow::card_dirty(sent_as)` takes `Card::dirty`
+10. `host/card_work.rs::card_taken` -> `shadow::card_dirty(sent_as)` takes `Card::dirty`
     of copies touched (joined, minus what `lazy::cut` leaves on the card), notes
     them in `Card::sent` under number `sent_as`. `Host::card_before` records the
     send (`send::take` into the submission's own memory) and, per declared
@@ -311,7 +378,9 @@ capacity instead of 1 GiB; this is a capacity bound, not a measured frame-time g
    runs to the written 4 KiB parts for pages taken before (`by_parts`,
    `PAGE_PARTS`), then `take_all` (wide if over 1 MiB) -> `take` ->
    `take_now`. If it answers `None`: `watched = NOT_WATCHED` and the whole
-   range is copied.
+   range is copied. `VICTORY_REFRESH_MASK_RUNS=1` (off) emits contiguous runs
+   of set bits in those masks instead of visiting every 4 KiB part. It keeps
+   the same clipping, ownership, upload ranges and write-watch answers.
 5. `take_now(from, to, known)` (`known`: the copy held these bytes before):
    - card copy and (`changes_only` or `SEND_CHANGED`): read T once, compare with
      C by dword (`dword_runs`); only changed dwords are stored and noted for the
@@ -428,6 +497,9 @@ the card after shader writes (`WC_NO_BACK`, `lazy`).
   the pieces (all other threads suspended meanwhile). Needs `safecopy::on` and
   private read-write memory in whole 4 KiB pages. Kernel reads into such
   memory fail instead of faulting (a shortcut named in `lazy.rs`).
+  `VICTORY_LAZY_LANDING_ALIASED` (off, `lazy/aliased.rs`) does the same for
+  pieces in view memory the title shows at several addresses (the page pool,
+  the big heaps): see 06, "Lazy landing through aliased views".
 - **upcheck** (`host/upcheck.rs`, diagnostics): `UPCOPY_CHECK=1` compares, on the
   card, the card's word with what C held before a send and with the title's;
   where C and the title are equal and the card holds another value, a send
@@ -456,6 +528,8 @@ and turned on by the launcher.
 | `VICTORY_COPY_BLOCK_MB`, `VICTORY_BAR_BLOCK_MB` | not set | 64 | MiB of a block of the pools windows and copies are cut from (1 to 64, a power of two; the BAR pool of windows in card memory is cut from it too; pieces over half a block are made on their own); smaller blocks empty and go back (`pool/mod.rs::block_for`) | once |
 | `VICTORY_WINDOWS_ROOM`, `CARD_WINDOWS_MB` | not set | off / by VRAM | room for windows' card sides | once |
 | `VICTORY_WINDOWS_BAR_MB` | 4096 | 0 | windows in BAR-mapped card memory | once (inferred) |
+| `VICTORY_HEAP_FEED` | not set | on (needs all hooks) | the heap's regions answered from the title's statements instead of the kernel (4.4) | live |
+| `VICTORY_HEAP_FEED_AUDIT`, `_MISS`, `_PROBE` | not set | 16 frames, 8 pages, off | audit period; pages a window may leave unnamed; keep every region in the audit stage | once |
 | `VICTORY_HOT_ON_CARD` | not set | off | swap card sides by shader reads | live (`asked_for!`) |
 | `VICTORY_INPLACE` | 0 | 0 | windows (1) / buffers (2) in place | once |
 | `VICTORY_INPLACE_CARD` | not set | off | window that would be in place gets a card side | once |
@@ -476,6 +550,7 @@ and turned on by the launcher.
 | `VICTORY_LAND_ECHO` | not set | on | `take_landed` leaves equal landed pages | live (`toggled!`) |
 | `VICTORY_LAZY_LANDING` (`_AFTER`) | not set | on if `safecopy` | pieces stay on the card until CPU touches | live; `_AFTER` once, 8 |
 | `VICTORY_LAND_ONLY_READ` | not set | off | a touch lands only the piece touched and only it is not left again (`lazy.rs`) | live (`asked_for!`) |
+| `VICTORY_LAZY_LANDING_ALIASED` | not set | off (built, not run) | pieces in view memory the title shows at several addresses are left on the card too, every view no-access (`lazy/aliased.rs`; needs `LAZY_LANDING`) | live (`toggled_off!`) |
 | `VICTORY_LAND_CENSUS` | not set | off | per copy fetched, put, lazy reasons, touch faults (diagnostics line) | once |
 | `VICTORY_COMPARE_HOT` | 1 | off | piece history (needed by `DECLARE_LEARNED`); never narrows the compare | live (`toggled_off!`) |
 | `VICTORY_DECLARE_LEARNED` | 1 | off | "under writes" = pieces found changed lately | live (`toggled_off!`) |
@@ -529,6 +604,9 @@ Invariants (what must hold; what breaks):
    undeclared view is seen by later shaders but goes back to the title only the
    next time a declared range holds its piece (comment of `cards()`). This is
    why `KEEP_SNAPSHOTS` is off.
+2a. **A fed region is asked of the kernel never, or only in an audit frame.** What the title writes there without a
+   statement is found by the audit (`Probing`, and one frame in 16 once fed) and sends the region back to the old path; a write of
+   ours that no call of 4.4 told is the same kind of miss. A landing is named a frame late on purpose (`layer_will_write`).
 3. **Order of the declaration and the pump.** `declared` is set (SeqCst)
    before `writing` looks at `pumping`; the pump sets `pumping` before it
    looks at `written`. Either the pump sees the declaration and copies nothing,
@@ -537,9 +615,19 @@ Invariants (what must hold; what breaks):
 4. **A page is clean only while every view of its page is read-only.** The
    guards' bits, the journal and `views_mapped` keep that. `VICTORY_REFRESH_CHECK=1`
    finds blocks that differ on three refreshes in a row (a write through a view
-   nobody told: DirectStorage page destinations).
+   nobody told: DirectStorage page destinations). The enumeration of a page's
+   views is `inplace::pages_of` (also `shown_elsewhere`, behind `watch::elsewhere`
+   and `cover`); a piece left on the card through views (`lazy/aliased.rs`) is
+   no-access in all of them, or none, and that is the same enumeration. While it
+   is so the page is neither clean nor guarded again (`lazy::overlaps` keeps
+   `protect_here` and `protect_alias` off), and the piece's blocks are guarded
+   or open all alike.
 5. **Kernel writes must not hit a guarded block.** `kernel_writing` opens the
-   blocks and keeps them open; `lazy` pieces fail kernel reads (shortcut).
+   blocks and keeps them open; `lazy` pieces fail kernel reads (shortcut). For
+   pieces left through views the kernel's and the section window's writes land
+   them first (`kernel_writing`, `aliased::pages_writing`, listed in
+   `KERNEL_WRITES` so that none is made meanwhile); a kernel-mode read of such
+   memory still fails (the shortcut, open).
 6. **Relay merges leave bytes the card has not received.** `card_merge_relay`
    skips `Card::dirty` and `Card::sent` offsets newer than the fetch; else a
    title byte the card had not yet got would be taken for a shader write.
@@ -630,8 +718,8 @@ in section 7 (docs/measuring.md). Replay of a recorded frame
 (docs/replay.md) is for card-side changes, not for this part: refreshes read
 title memory that a replay does not have (inferred).
 
-Tests: `shadow.rs` (42: `Flights`, merge, runs, windows, card limits, `SentRuns`, pieces),
-`watch.rs` (62: askings, guards, views, journal), `dirty.rs` (9), `host/sets.rs` (9),
+Tests: `shadow.rs` and `shadow/` (42: `Flights`, merge, runs, windows, card limits, `SentRuns`, pieces),
+`watch.rs` and `watch/` (62: askings, guards, views, journal; the tests are in `watch/tests.rs` and the `watch/*_tests.rs` files), `dirty.rs` (9), `host/sets.rs` (9),
 `host/refresh_tests.rs` (9: refreshed ranges hold title memory, landings and light
 refreshes together, title bytes under writes, unchanged ranges known, a changed
 span never told known, fresh memory), `host/tests.rs`. `fresh.rs`, `lazy.rs`, `host/hot.rs`,

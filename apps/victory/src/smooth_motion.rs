@@ -44,7 +44,7 @@ pub enum Action {
     Status,
 }
 
-/// Driver profiles go by file name, so this covers every `victory.exe` whatever its folder.
+/// The basename used for explicit writes; a path-specific driver profile may take precedence.
 const EXE: &str = "victory.exe";
 /// The profile `on` makes when no profile holds the executable.
 const PROFILE_NAME: &str = "VIctory (victory.exe)";
@@ -259,15 +259,22 @@ impl Drop for Drs<'_> {
 impl Drs<'_> {
     /// The profile that holds `victory.exe`, if one does.
     fn profile_of_exe(&self) -> Result<Option<ProfileHandle>> {
+        Ok(self.find_application(&to_wide(EXE))?.map(|(profile, _)| profile))
+    }
+
+    /// Resolve the exact executable for status. Keep the driver's matched application name.
+    fn find_application(&self, name: &[u16]) -> Result<Option<(ProfileHandle, String)>> {
         let find = self.api.entry::<FnFindApplication>(0xEEE5_66B2, 0)?;
-        let name = to_wide(EXE);
         let mut profile: ProfileHandle = std::ptr::null_mut();
         let mut found = zeroed::<DrsApplication>();
         found.version = version_word::<DrsApplication>(4);
         // SAFETY: an open session, a NUL-terminated name, out pointers ours.
         let status = unsafe { find(self.handle, name.as_ptr(), &mut profile, &mut *found) };
         match status {
-            STATUS_OK => Ok(Some(profile)),
+            STATUS_OK => {
+                let end = found.file_name.iter().position(|&c| c == 0).unwrap_or(TEXT_UNITS);
+                Ok(Some((profile, String::from_utf16_lossy(&found.file_name[..end]))))
+            }
             STATUS_EXECUTABLE_NOT_FOUND => Ok(None),
             other => expect_ok(other, "looking up victory.exe").map(|()| None),
         }
@@ -364,11 +371,20 @@ fn describe(enable: Option<u32>, apis: Option<u32>) -> String {
 }
 
 fn status(nvapi: &Nvapi) -> Result<String> {
+    use std::os::windows::ffi::OsStrExt;
     let drs = nvapi.session()?;
-    let Some(profile) = drs.profile_of_exe()? else {
-        return Ok(describe(None, None));
+    let path = std::env::current_exe()?;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let effective = drs.find_application(&name)?;
+    let same_profile = drs.profile_of_exe().is_ok_and(|bare| bare == effective.as_ref().map(|(p, _)| *p));
+    let mut line = match effective {
+        Some((profile, matched)) => format!("{}; matched application: {matched}", describe(drs.read(profile, SETTING_ENABLE)?, drs.read(profile, SETTING_APIS)?)),
+        None => format!("{}; no application matched the running executable", describe(None, None)),
     };
-    Ok(describe(drs.read(profile, SETTING_ENABLE)?, drs.read(profile, SETTING_APIS)?))
+    if !same_profile {
+        line.push_str("; basename writes do not reliably target this effective profile");
+    }
+    Ok(line)
 }
 
 fn turn_on(nvapi: &Nvapi) -> Result<String> {

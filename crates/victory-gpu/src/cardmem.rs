@@ -74,13 +74,17 @@ impl Look {
         figures: impl FnOnce() -> Option<Figures>,
     ) -> (Option<Figures>, u64) {
         if !self.held(frame, now) {
+            // Invalidate the publication before either callback. If a query
+            // unwinds, even a recovered poisoned LOOK cannot reuse a partial
+            // or previous snapshot as a fresh one.
+            self.at = None;
             // The order matters: heaps made between these reads must be
             // charged, even if the driver has not updated its used figure.
-            self.heaps = heaps();
-            self.figures = figures();
+            let heaps = heaps();
+            let figures = figures();
             // The 50 ms hold begins after both samples complete, not before
             // a potentially slow DXGI query.
-            (self.frame, self.at) = (frame, Some(Instant::now()));
+            *self = Self { frame, at: Some(Instant::now()), figures, heaps };
         }
         (self.figures, self.heaps)
     }
@@ -316,6 +320,28 @@ mod tests {
         );
         assert_eq!(counted, 2 << 30);
         assert!(!grow_fits(figures, counted, heaps.get(), 0, BLOCK));
+    }
+
+    #[test]
+    fn failed_refresh_never_publishes_a_mixed_or_fresh_snapshot() {
+        let now = Instant::now();
+        let mut look = Look {
+            frame: 7,
+            at: Some(now),
+            figures: Some(Figures { budget: 100, used: 50 }),
+            heaps: 30,
+        };
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            look.refresh(8, now, || 40, || panic!("DXGI query failed"));
+        }));
+        assert!(failed.is_err());
+        assert_eq!(look.heaps, 30);
+        assert_eq!(look.figures.unwrap().used, 50);
+        assert!(!look.held(7, now));
+        assert!(!look.held(8, now));
+        let (figures, heaps) = look.refresh(8, now, || 45, || Some(Figures { budget: 100, used: 60 }));
+        assert_eq!((figures.unwrap().used, heaps), (60, 45));
+        assert!(look.held(8, Instant::now()));
     }
 
     #[test]

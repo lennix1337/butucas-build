@@ -153,7 +153,23 @@ impl At {
 /// source, +8 its bytes, +0x10 memory to make the buffer at.
 extern "system" fn create(buf: usize, init: usize) -> u64 {
     // SAFETY: the buffer the title passed, alive for this call, and its initial data if not null.
-    u64::from(unsafe { create_buffer(buf, init) })
+    let result = u64::from(unsafe { create_buffer(buf, init) });
+    // SAFETY: the same certified creation return boundary, with a live object.
+    unsafe { victory_loader::ownership_observer::created(buf as *mut u8, init as *const u8, result) };
+    result
+}
+
+/// Return the requested allocation extent and the title's resource extent.
+/// The allocator receives the unrounded size, even when a view is rounded.
+/// Initial bytes are copied only when we allocate memory, never for a
+/// caller-supplied address. Check before allocating or publishing a piece.
+fn buffer_extent(count: u32, stride: u16, bind: u16, initial_bytes: Option<u64>) -> Option<(u32, u32)> {
+    let size = count.checked_mul(u32::from(stride & 0xFFF))?;
+    let rounded = if bind & 7 != 0 { size.checked_add(15)? & !15 } else { size };
+    if initial_bytes.is_some_and(|n| n > u64::from(size)) {
+        return None;
+    }
+    Some((size, rounded))
 }
 
 /// The title's `gbuf_create_resource`, with the GPU address taken from
@@ -167,8 +183,16 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
     // SAFETY: by the contract, throughout.
     unsafe {
         let bind = get::<u16>(buf + 0xE);
-        let size = get::<u32>(buf + 8).wrapping_mul(u32::from(get::<u16>(buf + 0xC) & 0xFFF));
-        let rounded = if bind & 4 != 0 || bind & 3 != 0 { size.wrapping_add(15) & !15 } else { size };
+        let supplied = if init == 0 { 0 } else { get::<u64>(init + 0x10) };
+        let source = if supplied == 0 && init != 0 { get::<u64>(init) } else { 0 };
+        let initial_bytes = if source != 0 {
+            Some(get::<u64>(init + 8))
+        } else {
+            None
+        };
+        let Some((size, rounded)) = buffer_extent(get::<u32>(buf + 8), get::<u16>(buf + 0xC), bind, initial_bytes) else {
+            return false;
+        };
         // The description (64 bytes, as the title lays it out): a buffer of
         // `rounded` bytes, one high, deep and mip; the format, samples and
         // layout from the title's qword (twice); its flags from the bind
@@ -182,7 +206,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         desc[40..48].copy_from_slice(&shape.to_le_bytes());
         let flags = ((u32::from(bind) >> 5) | (u32::from(bind) << 13)) & 0x20004;
         desc[48..52].copy_from_slice(&flags.to_le_bytes());
-        let memory = if init == 0 || get::<u64>(init + 0x10) == 0 {
+        let memory = if supplied == 0 {
             let mem_flags = get::<u8>(buf + 0x10);
             // SAFETY: the title's allocator, four integer arguments.
             let alloc: extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(a.f(c.alloc_gpu_memory));
@@ -191,12 +215,12 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
                 return false;
             }
             put::<u8>(buf + 0x10, get::<u8>(buf + 0x10) | 4);
-            if init != 0 && get::<u64>(init) != 0 {
-                std::ptr::copy_nonoverlapping(get::<u64>(init) as *const u8, memory as *mut u8, get::<u64>(init + 8) as usize);
+            if let Some(n) = initial_bytes {
+                std::ptr::copy_nonoverlapping(source as *const u8, memory as *mut u8, n as usize);
             }
             memory
         } else {
-            get::<u64>(init + 0x10)
+            supplied
         };
         // Where the GPU reads the bytes, and where the CPU has them.
         let mut piece = None;
@@ -402,7 +426,10 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
 /// told to the write-combined heap.
 extern "system" fn lock(lock: usize) -> u64 {
     // SAFETY: the lock the title passed and its resource, alive for this call.
-    u64::from(unsafe { lock_resource(lock) })
+    let result = u64::from(unsafe { lock_resource(lock) });
+    // SAFETY: the same certified lock return boundary.
+    unsafe { victory_loader::ownership_observer::locked(lock as *mut u8, result) };
+    result
 }
 
 /// The title's `tex_lock`.
@@ -492,6 +519,7 @@ unsafe fn lock_resource(lock: usize) -> bool {
 
 /// In place of `gbuf_release(buffer)`: the title ends a buffer object's resource, its piece with it; then the function.
 extern "system" fn buffer_released(buffer: usize) -> u64 {
+    victory_loader::ownership_observer::released(buffer);
     // SAFETY: the buffer the title passed, alive for this call: its memory at +0x18.
     let memory = unsafe { get::<u64>(buffer + 0x18) } as usize;
     victory_gpu::pieces::ended(buffer, memory);
@@ -525,20 +553,20 @@ const LOADS: usize = 13;
 
 /// Replaces the title's functions and rewrites its loads, all or none. With `VICTORY_PIECES=1` only. `pager`: the stream
 /// pager's hooks are placed. Call before the title runs.
-pub fn install(image: &victory_loader::LoadedImage, hash: &blake3::Hash, pager: bool) -> anyhow::Result<()> {
+pub fn install(image: &victory_loader::LoadedImage, hash: &blake3::Hash, pager: bool) -> anyhow::Result<bool> {
     if !victory_gpu::pieces::wanted() {
-        return Ok(());
+        return Ok(false);
     }
     if !victory_gpu::pieces::INTEGRATED {
         println!(
             "pieces:        VICTORY_PIECES refused: not usable yet (the card's side is not wired); streamed buffers are \
              served from title memory"
         );
-        return Ok(());
+        return Ok(false);
     }
     if !pager {
         println!("pieces:        VICTORY_PIECES refused: it needs the stream pager (VICTORY_STREAM_PAGER=1), which is not in");
-        return Ok(());
+        return Ok(false);
     }
     let (base, size) = (image.base(), image.info().size_of_image as usize);
     let replacements: [(&str, usize); 6] = [
@@ -603,7 +631,7 @@ pub fn install(image: &victory_loader::LoadedImage, hash: &blake3::Hash, pager: 
         Ok(p) => p,
         Err(key) => {
             refuse(&key);
-            return Ok(());
+            return Ok(false);
         }
     };
     // SAFETY: the image stays mapped and nothing of it has run yet.
@@ -612,7 +640,7 @@ pub fn install(image: &victory_loader::LoadedImage, hash: &blake3::Hash, pager: 
         // SAFETY: as above.
         if !unsafe { present(base, size, hash, key) } {
             refuse(key);
-            return Ok(());
+            return Ok(false);
         }
     }
     let mut loads = Vec::with_capacity(LOADS);
@@ -626,7 +654,7 @@ pub fn install(image: &victory_loader::LoadedImage, hash: &blake3::Hash, pager: 
             Some(new) if there && same => loads.push((key, new)),
             _ => {
                 refuse(&key);
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -646,5 +674,27 @@ pub fn install(image: &victory_loader::LoadedImage, hash: &blake3::Hash, pager: 
         anyhow::ensure!(unsafe { entry(base, size, hash, key, hook, original) }, "pieces: {key} not hooked; the pieces would be half placed");
     }
     println!("pieces:        installed {} hooks and {} rewritten loads", replacements.len() + detours.len(), loads.len());
-    Ok(())
+    Ok(true)
+}
+
+#[cfg(test)]
+mod extent_tests {
+    use super::buffer_extent;
+
+    #[test]
+    fn extent_keeps_allocation_and_view_sizes_distinct() {
+        assert_eq!(buffer_extent(5, 0xA003, 4, Some(15)), Some((15, 16)));
+        assert_eq!(buffer_extent(5, 3, 8, Some(15)), Some((15, 15)));
+        assert_eq!(buffer_extent(5, 3, 4, None), Some((15, 16)));
+        assert_eq!(buffer_extent(0, 0, 4, Some(0)), Some((0, 0)));
+    }
+
+    #[test]
+    fn extent_rejects_overflow_and_oversized_initial_copy() {
+        assert_eq!(buffer_extent(u32::MAX, 2, 0, None), None);
+        assert_eq!(buffer_extent(u32::MAX, 1, 4, None), None);
+        assert_eq!(buffer_extent(u32::MAX, 1, 0, None), Some((u32::MAX, u32::MAX)));
+        assert_eq!(buffer_extent(5, 3, 4, Some(16)), None);
+        assert_eq!(buffer_extent(5, 3, 0, Some(u64::MAX)), None);
+    }
 }

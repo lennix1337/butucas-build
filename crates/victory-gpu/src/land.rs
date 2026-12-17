@@ -34,6 +34,15 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod census;
+#[cfg(test)]
+mod absence;
+pub(crate) mod fault_sample;
+pub(crate) mod merge_oracle;
+mod newer_patch;
+pub(crate) mod pool_commit;
+#[cfg(test)]
+mod section_authority;
+pub(crate) mod snapshot_codec;
 
 /// The unit pieces are cut in (of title memory), and the guards' blocks.
 pub(crate) const BLOCK: usize = 64 << 10;
@@ -70,6 +79,64 @@ fn beside_on() -> bool {
 pub(crate) fn skip_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_LAND_BORROWED=1` (off): borrow immutable landing metadata
+/// until the synchronous job pool joins; no change to fetch or merge policy.
+pub(crate) fn borrowed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BORROWED").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_LAND_RANGE_PLAN=1`: reuse the union of the existing dirty/sent
+/// exclusions for a same-copy run, instead of sorting a subset for every
+/// piece. Experimental until measured; no change to which bytes are merged.
+pub(crate) fn range_plan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_RANGE_PLAN").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_LAND_RANGE_STATS=1`: count the same-copy runs and exclusion
+/// cardinality on either arm. The normal path does not collect them.
+pub(crate) fn range_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_RANGE_STATS").is_some_and(|v| v == "1"))
+}
+
+static RANGE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) fn range_run(planned: bool, pieces: usize, exclusions: usize, joined: usize) {
+    for (counter, n) in RANGE_STATS.iter().zip([1, usize::from(planned), pieces, exclusions, joined, pieces.saturating_mul(exclusions)]) {
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// The same half-open subtraction as `shadow::outside`, but `skip` is
+/// already sorted and joined. Results are offsets relative to `from`, as
+/// `piece` needs them; retain the caller's allocation between pieces.
+///
+/// The union is local to a run and built from the same dirty/sent snapshot
+/// under the existing merge lock. This is not a new ownership decision.
+pub(crate) fn unskipped_parts(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    if from >= to {
+        return;
+    }
+    let first = skip.partition_point(|r| r.1 <= from);
+    let mut at = from;
+    for &(a, b) in &skip[first..] {
+        if a >= to {
+            break;
+        }
+        if a > at {
+            out.push((at - from, a - from));
+        }
+        at = at.max(b);
+        if at >= to {
+            return;
+        }
+    }
+    out.push((at - from, to - from));
 }
 
 /// Since the last frame-rate line; microseconds first.
@@ -118,7 +185,26 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Equal immutable fetch slices for which the own-view title read was unnecessary.
+    pub(crate) const EQUAL_BESIDE: usize = 26;
+    pub(crate) const EQUAL_BESIDE_BYTES: usize = 27;
+    /// Immutable card/held prefix comparisons not repeated on real retries.
+    pub(crate) const RETRY_PREFIX_BYTES: usize = 28;
+    /// Bytes of immutable readback borrowed instead of copied to patch scratch.
+    pub(crate) const BORROWED_PATCH_BYTES: usize = 29;
+    /// Equal edges of changed immutable direct pages not passed to merge.
+    pub(crate) const EDGE_PAGES: usize = 30;
+    pub(crate) const EDGE_BYTES: usize = 31;
+    /// Actual omitted nonempty temporary metadata vectors and entries.
+    pub(crate) const BORROWED_TITLES: usize = 32;
+    pub(crate) const BORROWED_CUTS: usize = 33;
+    pub(crate) const BORROWED_RUNS: usize = 34;
+    pub(crate) const BORROWED_CARD_PIECES: usize = 35;
+    pub(crate) const BORROWED_BACK_PIECES: usize = 36;
+    pub(crate) const BORROWED_SORT_GROUPS: usize = 37;
+    pub(crate) const BORROWED_SORT_INDICES: usize = 38;
+    pub(crate) const BORROWED_CARD_JOBS: usize = 39;
+    pub(crate) const COUNT: usize = 40;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -136,6 +222,15 @@ pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instan
 
 /// For the frame-rate line: where landing went, per frame.
 pub(crate) fn log(frames: f64) {
+    fault_sample::log();
+    merge_oracle::log();
+    crate::lazy::index_line(frames);
+    if range_stats() {
+        let [runs, planned, pieces, exclusions, joined, scan_bound] = RANGE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / frames);
+        if runs > 0.0 {
+            tracing::info!(runs, planned, pieces, exclusions, joined, scan_bound, "landing range plan per frame (old scan bound, not measured time)");
+        }
+    }
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
         tracing::info!(
@@ -147,11 +242,35 @@ pub(crate) fn log(frames: f64) {
         );
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if s[stat::BORROWED_TITLES] + s[stat::BORROWED_CUTS] + s[stat::BORROWED_SORT_GROUPS] != 0.0 {
+        let bytes = s[stat::BORROWED_CARD_PIECES] * std::mem::size_of::<(usize, usize)>() as f64
+            + s[stat::BORROWED_BACK_PIECES] * std::mem::size_of::<(usize, usize)>() as f64
+            + s[stat::BORROWED_CARD_PIECES] * std::mem::size_of::<(usize, usize, usize)>() as f64
+            + s[stat::BORROWED_SORT_INDICES] * std::mem::size_of::<usize>() as f64;
+        tracing::info!(title_vecs = s[stat::BORROWED_TITLES], cut_vecs = s[stat::BORROWED_CUTS],
+            addressed_vecs = s[stat::BORROWED_RUNS], sort_vecs = s[stat::BORROWED_SORT_GROUPS],
+            card_pieces = s[stat::BORROWED_CARD_PIECES], back_pieces = s[stat::BORROWED_BACK_PIECES],
+            sort_indices = s[stat::BORROWED_SORT_INDICES], written_adds_omitted = s[stat::BORROWED_RUNS] - s[stat::BORROWED_CARD_JOBS],
+            metadata_payload_bytes = bytes, "landing borrowed metadata omitted per frame (vector payload, not heap capacity or GPU bytes)");
+    }
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
     }
     let ms = |i: usize| s[i] / 1000.0;
     let mb = |v: f64| v / (1 << 20) as f64;
+    if s[stat::EQUAL_BESIDE] != 0.0 {
+        tracing::info!(slices = s[stat::EQUAL_BESIDE], bytes = s[stat::EQUAL_BESIDE_BYTES], "landing equal fetched own-view slices omitted per frame");
+    }
+    if s[stat::RETRY_PREFIX_BYTES] != 0.0 {
+        tracing::info!(bytes = s[stat::RETRY_PREFIX_BYTES], "landing immutable retry prefix comparison bytes omitted per frame");
+    }
+    if s[stat::EDGE_PAGES] != 0.0 {
+        tracing::info!(pages = s[stat::EDGE_PAGES], bytes = s[stat::EDGE_BYTES],
+            "landing immutable direct equal edges omitted per frame");
+    }
+    if s[stat::BORROWED_PATCH_BYTES] != 0.0 {
+        tracing::info!(bytes = s[stat::BORROWED_PATCH_BYTES], "landing immutable conflict scratch copy bytes omitted per frame");
+    }
     tracing::info!(
         "landing per frame (VICTORY_LAND={}, {} threads): which pieces to fetch {:.2} ms, then the fetches (the relay's line); \
          looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
@@ -203,17 +322,21 @@ struct Pool {
     state: Mutex<State>,
     more: Condvar,
     idle: Condvar,
+    /// Lock-free job cursor and batch length for the active batch.
+    next: std::sync::atomic::AtomicUsize,
+    count: std::sync::atomic::AtomicUsize,
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    span_name: &'static str,
 }
 
 struct State {
     /// What to do with each number below `count`.
     work: Option<Work>,
-    next: usize,
-    count: usize,
-    /// Helpers inside a call.
+    /// Monotonic batch identifier so helpers never re-enter a finished batch.
+    batch: u64,
+    /// Helpers inside a batch.
     running: usize,
     panicked: bool,
     /// The batch wakes helpers one after another (`VICTORY_REST_LEAN`): a
@@ -234,12 +357,23 @@ impl Pool {
     }
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
+        let span_name = match name {
+            "victory-land" => "a landing's job",
+            "victory-under" => "under-writes pool job",
+            "victory-take" => "card-take pool job",
+            "victory-records" => "records pool job",
+            "victory-views" => "views pool job",
+            other => other,
+        };
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false, chain: false }),
+            state: Mutex::new(State { work: None, batch: 0, running: 0, panicked: false, chain: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
+            next: std::sync::atomic::AtomicUsize::new(0),
+            count: std::sync::atomic::AtomicUsize::new(0),
             turn: Mutex::new(()),
             threads,
+            span_name,
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -258,29 +392,48 @@ impl Pool {
     fn help(&self) {
         // (The thread that calls `each` waits for this one's share.)
         let mut priority = crate::cores::Priority::new();
+        let mut seen_batch = 0u64;
         let mut state = self.state();
         loop {
-            let Some((work, i)) = take(&mut state) else {
+            let Some(work) = state.work.filter(|_| state.batch != seen_batch) else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
+            seen_batch = state.batch;
+            let count = self.count.load(Ordering::Relaxed);
+            let first = self.next.fetch_add(1, Ordering::Relaxed);
+            if first >= count {
+                continue;
+            }
             state.running += 1;
             // A helper that finds numbers left wakes the next one, so a
             // batch the first helper and the caller finish between them
             // wakes no more than one thread.
-            if state.chain && state.next < state.count {
+            if state.chain && first + 1 < count {
                 self.more.notify_one();
             }
             drop(state);
             priority.keep();
-            let working = crate::timeline::span("a landing's job");
-            // SAFETY: counted in `running`, so `each` has not returned.
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
-            working.end();
+            let mut panicked = false;
+            let mut i = first;
+            loop {
+                let working = crate::timeline::span(self.span_name);
+                // SAFETY: counted in `running`, so `each_with` has not returned.
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
+                working.end();
+                if ran.is_err() {
+                    panicked = true;
+                    break;
+                }
+                i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
+            }
             priority.keep();
             state = self.state();
             state.running -= 1;
-            state.panicked |= ran.is_err();
+            state.panicked |= panicked;
             if state.running == 0 {
                 self.idle.notify_all();
             }
@@ -344,7 +497,10 @@ impl Pool {
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
-        (state.work, state.next, state.count, state.panicked, state.chain) = (Some(work), 0, count, false, chain);
+        self.count.store(count, Ordering::Relaxed);
+        self.next.store(0, Ordering::Release);
+        let batch = state.batch.wrapping_add(1);
+        (state.work, state.batch, state.panicked, state.chain) = (Some(work), batch, false, chain);
         drop(state);
         if chain {
             self.more.notify_one();
@@ -355,12 +511,16 @@ impl Pool {
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
-                let Some((_, i)) = take(&mut self.state()) else { break };
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
                 f(i);
             }
         }));
-        let mut state = self.state();
         // (After a panic here: nothing more is begun.)
+        self.next.store(count, Ordering::Relaxed);
+        let mut state = self.state();
         state.work = None;
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -372,16 +532,6 @@ impl Pool {
         }
         assert!(!panicked, "a job of landing panicked");
     }
-}
-
-/// The next number of the batch, if there is one.
-fn take(state: &mut State) -> Option<(Work, usize)> {
-    let work = state.work?;
-    if state.next >= state.count {
-        return None;
-    }
-    state.next += 1;
-    Some((work, state.next - 1))
 }
 
 /// [`Pool::each`] on the threads kept for landing.
@@ -483,29 +633,59 @@ pub(crate) type Piece = (u64, usize, usize);
 /// of the same memory, and what overlapped came down and was merged twice.
 /// Each with the number of the piece given that it begins with.
 pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
+    // VICTORY_LAND_COMPACT_ORDER=1 (or VICTORY_LAND_BORROWED=1): sort same-copy
+    // pieces in the existing index buffer and aggregate overlap accounting.
+    ordered_with(pieces, borrowed() || crate::toggled_off!("VICTORY_LAND_COMPACT_ORDER"))
+}
+
+fn ordered_with(pieces: &[Piece], borrowed: bool) -> Vec<(usize, usize, usize)> {
     let mut order: Vec<usize> = (0..pieces.len()).collect();
     order.sort_by_key(|&i| pieces[i].1 / BLOCK);
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(order.len());
-    for group in order.chunk_by(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
+    let (mut groups, mut indices, mut twice) = (0, 0, 0u64);
+    for group in order.chunk_by_mut(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
         let alone = group.len() > 1 && group.iter().all(|&i| pieces[i].0 == pieces[group[0]].0);
         if !alone {
             out.extend(group.iter().map(|&i| (i, pieces[i].1, pieces[i].2)));
             continue;
         }
-        let mut sorted = group.to_vec();
+        // All entries of this block belong to the same copy. Stable-sort
+        // the indices in their existing allocation; the other blocks and
+        // the order of tied indices are unchanged.
+        let mut copied;
+        let sorted = if borrowed {
+            groups += 1;
+            indices += group.len();
+            group
+        } else {
+            copied = group.to_vec();
+            copied.as_mut_slice()
+        };
         sorted.sort_by_key(|&i| pieces[i].1);
         let begun = out.len();
-        for i in sorted {
+        for &i in sorted.iter() {
             let (_, at, len) = pieces[i];
             match out[begun..].last_mut() {
                 Some(last) if at <= last.1 + last.2 => {
                     let end = (last.1 + last.2).max(at + len);
-                    count(stat::TWICE, (last.2 + len - (end - last.1)) as u64);
+                    let overlap = (last.2 + len - (end - last.1)) as u64;
+                    if borrowed {
+                        twice += overlap;
+                    } else {
+                        count(stat::TWICE, overlap);
+                    }
                     last.2 = end - last.1;
                 }
                 _ => out.push((i, at, len)),
             }
         }
+    }
+    if groups != 0 {
+        count(stat::BORROWED_SORT_GROUPS, groups);
+        count(stat::BORROWED_SORT_INDICES, indices as u64);
+    }
+    if twice != 0 {
+        count(stat::TWICE, twice);
     }
     out
 }
@@ -513,18 +693,26 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
 /// Pieces (title address, bytes; in [`ordered`]'s order) as jobs: runs of
 /// about [`JOB`] bytes that end where a block ends.
 pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
+    jobs_from(pieces.iter().copied())
+}
+
+/// The same partition over borrowed metadata, without collecting the keys.
+pub(crate) fn jobs_from(pieces: impl ExactSizeIterator<Item = (usize, usize)>) -> Vec<std::ops::Range<usize>> {
+    let count = pieces.len();
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let (mut from, mut bytes) = (0, 0);
-    for (i, &(at, len)) in pieces.iter().enumerate() {
-        let new_block = i == 0 || pieces[i - 1].0 / BLOCK != at / BLOCK;
-        if bytes >= JOB && new_block {
+    let mut last_block = None;
+    for (i, (at, len)) in pieces.enumerate() {
+        let block = at / BLOCK;
+        if bytes >= JOB && last_block != Some(block) {
             out.push(from..i);
             (from, bytes) = (i, 0);
         }
+        last_block = Some(block);
         bytes += len;
     }
-    if from < pieces.len() {
-        out.push(from..pieces.len());
+    if from < count {
+        out.push(from..count);
     }
     out
 }
@@ -675,31 +863,66 @@ fn newer() -> bool {
 /// Dwords the title had written over ([`newer`]).
 pub(crate) static NEWER_KEPT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_EQUAL_BESIDE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn newer_patch_bench(seen: &[u8], had: &[u8], card: &[u8], patched: &mut [u8]) -> u64 {
+    // SAFETY: caller ensures equal lengths and AVX2.
+    unsafe { newer_patch::vector_sparse(seen, had, card, patched) }
+}
+
 /// What [`crate::safecopy::merge`] is to take for the card's `n` bytes at `now`
 /// for [`newer`]: the dwords of `held` where title memory is neither.
 ///
 /// # Safety
 /// As [`crate::safecopy::merge`]; `n` is at most a page.
-unsafe fn newer_kept(title: usize, now: *const u8, held: *const u8, n: usize, patched: &mut [u8; PAGE]) -> *const u8 {
-    let mut seen = [0u8; PAGE];
-    // SAFETY: the caller's.
-    if !title.is_multiple_of(4) || n > PAGE || !unsafe { crate::safecopy::copy(seen.as_mut_ptr(), title as *const u8, n) } {
-        return now;
+#[allow(clippy::too_many_arguments)]
+unsafe fn newer_kept(title: usize, now: *const u8, held: *const u8, n: usize, patched: &mut [u8; PAGE], immutable: bool, active: std::ops::Range<usize>) -> (*const u8, bool) {
+    // Still snapshot ALL original title bytes, even when the completed
+    // fetch proves some edges equal. A fault anywhere keeps the original
+    // all-or-nothing conflict decision and its handler effects.
+    let raw = now.wrapping_add(active.start);
+    let mut seen = std::mem::MaybeUninit::<[u8; PAGE]>::uninit();
+    // SAFETY: `seen` has `PAGE >= n` writable bytes; `safecopy::copy` writes all `n` on true.
+    if !title.is_multiple_of(4) || n > PAGE || !unsafe { crate::safecopy::copy(seen.as_mut_ptr().cast::<u8>(), title as *const u8, n) } {
+        return (raw, title.is_multiple_of(4));
     }
-    // SAFETY: the caller's: `n` bytes each, read once.
-    let (card, had) = unsafe { (std::slice::from_raw_parts(now, n), std::slice::from_raw_parts(held, n)) };
-    patched[..n].copy_from_slice(card);
-    let mut kept = 0;
-    for i in (0..n / 4).map(|i| i * 4..i * 4 + 4) {
-        if seen[i.clone()] != had[i.clone()] && patched[i.clone()] != had[i.clone()] && patched[i.clone()] != seen[i.clone()] {
-            patched[i.clone()].copy_from_slice(&had[i]);
-            kept += 1;
+    // SAFETY: `safecopy::copy` initialized the first `n` bytes of `seen`.
+    let seen_all = unsafe { std::slice::from_raw_parts(seen.as_ptr().cast::<u8>(), n) };
+    let n = active.len();
+    let seen = &seen_all[active.clone()];
+    // SAFETY: the caller's complete original ranges, active is a subrange.
+    let (card, had) = unsafe { (std::slice::from_raw_parts(raw, n), std::slice::from_raw_parts(held.add(active.start), n)) };
+    // VICTORY_LAND_NEWER_VECTOR=1: same three stable CPU snapshots, but
+    // vector conflict resolution. No new transfers or changed fault path.
+    let vector = crate::toggled_off!("VICTORY_LAND_NEWER_VECTOR") && std::is_x86_feature_detected!("avx2");
+    let sparse = immutable && crate::toggled_off!("VICTORY_LAND_PATCH_SPARSE") && std::is_x86_feature_detected!("avx2");
+    let kept = if sparse {
+        // SAFETY: completed immutable fetch, stable held and seen snapshots.
+        let kept = unsafe { newer_patch::vector_sparse(&seen[..n], had, card, &mut patched[..n]) };
+        if kept == 0 {
+            return (raw, false);
         }
-    }
+        kept
+    } else if vector && immutable {
+        // SAFETY: feature checked; the completed readback is immutable.
+        unsafe { newer_patch::vector_from(&seen[..n], had, card, &mut patched[..n]) }
+    } else {
+        patched[..n].copy_from_slice(card);
+        if vector {
+            // SAFETY: feature checked, slices have the same length and do not alias.
+            unsafe { newer_patch::vector(&seen[..n], had, &mut patched[..n]) }
+        } else {
+            newer_patch::scalar(&seen[..n], had, &mut patched[..n])
+        }
+    };
     if kept > 0 {
         NEWER_KEPT.fetch_add(kept, Ordering::Relaxed);
     }
-    patched.as_ptr()
+    (patched.as_ptr(), false)
 }
 
 /// Lands one piece: `parts` (offsets from and to) of the bytes at `now`,
@@ -720,7 +943,34 @@ pub(crate) unsafe fn piece(
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy, Source::Live) }
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Live,
+    Fetched { omit_equal: bool, bound_edges: bool },
+}
+
+/// Landing of a completed, immutable GPU readback. Unlike a live mapped
+/// buffer this source cannot change during the comparisons and merge.
+///
+/// # Safety
+/// As `piece`, and `now` remains unchanged through the whole call.
+pub(crate) unsafe fn piece_fetched(
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    parts: &[(usize, usize)],
+    notes: &mut Notes,
+    copy: *const crate::shadow::Shadow,
+) -> u64 {
+    let source = Source::Fetched {
+        omit_equal: crate::toggled!("VICTORY_LAND_EQUAL_BESIDE"),
+        bound_edges: crate::toggled_off!("VICTORY_LAND_IMMUTABLE_EDGES"),
+    };
+    // SAFETY: the caller owns the completed readback and held ranges.
+    unsafe { piece_at(title, now, held, parts, true, notes, beside_on(), copy, source) }
 }
 
 /// [`piece`], and whether a view of ours is looked for.
@@ -737,29 +987,68 @@ unsafe fn piece_at(
     notes: &mut Notes,
     beside: bool,
     copy: *const crate::shadow::Shadow,
+    source: Source,
 ) -> u64 {
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
+    // What another flight left on the card through views of these pages
+    // (`crate::lazy::aliased`) lands first: a merge through our own view of the
+    // section would not fault on it, and the order of the flights is kept.
+    if crate::lazy::aliased::any() {
+        crate::lazy::aliased::land_range(title, title + end);
+    }
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
     let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    let immutable = matches!(source, Source::Fetched { .. });
+    // Only completed immutable GPU readback, never live mapped card bytes.
+    // This changes no fault, retry admission, guard, or snapshot decision.
+    let retry_prefix = immutable && beside.is_none() && crate::toggled_off!("VICTORY_LAND_RETRY_PREFIX");
+    // A page of a completed fetch whose bytes equal what the CPU's side held
+    // changes nothing: `safecopy::merge` stores only where the card's bytes
+    // differ from `held`, and `newer_kept` only replaces dwords where the card
+    // differs from `held` too, so for an equal page it reads title memory
+    // (4 KiB copied, two 4 KiB arrays zeroed and a conflict pass) and finds
+    // nothing. Leaving that out is exact for any title contents, with or
+    // without the mapping lease: the only thing the old path did there was a
+    // read of our own view. A live card source may change between the
+    // compare and the merge and keeps the old reads; so does the direct path,
+    // whose `differing` pass above already skips equal pages.
+    // `VICTORY_LAND_EQUAL_BESIDE=0` puts the old reads back (it was off, and
+    // asked for a lease on top, before: tried.md, "Landing PGO qualification").
+    let omit_equal = matches!(source, Source::Fetched { omit_equal: true, .. }) && beside.is_some() && newer();
+    // Only full direct pages, disjoint sorted parts, and an immutable fetch.
+    // The lock and job ownership exclude writes to held until this landing.
+    // A partial slice (including multiple parts in one page) retains the
+    // original per-page plan and full merge.
+    let bound_edges = matches!(source, Source::Fetched { bound_edges: true, .. })
+        && beside.is_none() && parts.windows(2).all(|w| w[0].1 <= w[1].0);
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
+    let mut edges = [(0usize, PAGE); BLOCK / PAGE + 1];
     let base = title / PAGE;
     if beside.is_none() {
         drop(reading);
         differing.fill(false);
         for_pages(title, parts, |from, n| {
-            // SAFETY: the caller's.
-            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[(title + from) / PAGE - base] = true;
+            let page = (title + from) / PAGE - base;
+            // SAFETY: both inputs cover the page and are stable for this
+            // direct immutable merge. A full page cannot share a disjoint
+            // slice with any other part.
+            if bound_edges && n == PAGE {
+                if let Some(bounds) = unsafe { crate::safecopy::immutable_page_edges(now.add(from), held.add(from)) } {
+                    edges[page] = bounds;
+                    differing[page] = true;
+                }
+            } else if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+                differing[page] = true;
             }
         });
         let Some(first) = differing.iter().position(|&d| d) else {
@@ -774,31 +1063,136 @@ unsafe fn piece_at(
     }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
+    let sample_faults = beside.is_none() && fault_sample::on();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
+    let (mut omitted, mut omitted_bytes) = (0, 0);
+    let mut retry_prefix_bytes = 0u64;
+    let mut borrowed_patch_bytes = 0u64;
+    let (mut edge_pages, mut edge_bytes) = (0u64, 0u64);
     let mut span: Option<(usize, usize)> = None;
+    // `VICTORY_LAND_NEWER_FUSED=1` (off by default, live with `VICTORY_AB`):
+    // on own-view immutable fetches, fuse the `LAND_NEWER` 3-way conflict check
+    // directly into a single AVX2 `safecopy::merge_newer` pass over 32-byte
+    // blocks, skipping the 4 KiB `seen`/`patched` stack copies and `differ`
+    // pre-pass. Exact on `beside` views (no VEH guard side effects).
+    let fused_newer = immutable
+        && beside.is_some()
+        && newer()
+        && crate::toggled_off!("VICTORY_LAND_NEWER_FUSED")
+        && std::is_x86_feature_detected!("avx2");
+    let mut patched: Option<[u8; PAGE]> = None;
     for_pages(title, parts, |from, n| {
         pages += 1;
         if !differing[(title + from) / PAGE - base] {
             return;
         }
-        let mut patched = [0u8; PAGE];
+        if fused_newer && into.wrapping_add(from).is_multiple_of(32) && n.is_multiple_of(32) {
+            // SAFETY: immutable completed readback, exclusive held slice, own
+            // section view (`beside`) aligned to 32 bytes.
+            let (done, kept) = unsafe {
+                crate::safecopy::merge_newer(
+                    into.wrapping_add(from) as *mut u8,
+                    now.add(from),
+                    held.add(from),
+                    n,
+                    take,
+                )
+            };
+            if kept > 0 {
+                NEWER_KEPT.fetch_add(kept, Ordering::Relaxed);
+            }
+            blocks += done.new;
+            dwords += done.dwords;
+            missing += u64::from(!done.there);
+            if done.new > 0 {
+                new_pages += 1;
+                // SAFETY: the job holds its copies ([`Notes::landed`]).
+                if let Some(copy) = unsafe { copy.as_ref() } {
+                    crate::host::hot::wrote(copy, title + from);
+                }
+                let page = (title + from) / PAGE;
+                if notes.pages.last() != Some(&page) {
+                    notes.pages.push(page);
+                }
+                let s = span.get_or_insert((title + from, title + from + n));
+                s.1 = title + from + n;
+            }
+            return;
+        }
+        // SAFETY: both inputs are stable and in range. When equal, the
+        // conflict predicate is false for every dword regardless of the
+        // title snapshot; merge would read/write no title byte and note
+        // no change. The own-view read has no handler side effects.
+        if omit_equal && !unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+            omitted += 1;
+            omitted_bytes += n as u64;
+            return;
+        }
+        let mut sample = if sample_faults { fault_sample::Sample::start(n, take) } else { None };
         // SAFETY: the caller's.
-        let card = if newer() { unsafe { newer_kept(into.wrapping_add(from), now.add(from), held.add(from), n, &mut patched) } } else { now.wrapping_add(from) };
+        let check_newer = newer();
+        let (lo, hi) = if bound_edges && n == PAGE { edges[(title + from) / PAGE - base] } else { (0, n) };
+        let merge_from = from + lo;
+        let merge_n = hi - lo;
+        if merge_n != n {
+            edge_pages += 1;
+            edge_bytes += (n - merge_n) as u64;
+        }
+        let original = now.wrapping_add(from);
+        let raw = original.wrapping_add(lo);
+        let (card, snapshot_failed) = if check_newer {
+            // The full title snapshot stays in the old fault/guard domain.
+            let buf = patched.get_or_insert([0u8; PAGE]);
+            unsafe { newer_kept(into.wrapping_add(from), original, held.add(from), n, buf, immutable, lo..hi) }
+        } else {
+            (raw, false)
+        };
+        if check_newer && immutable && card == raw && !snapshot_failed && into.wrapping_add(from).is_multiple_of(4) {
+            borrowed_patch_bytes += merge_n as u64;
+        }
+        if let Some(s) = sample.as_mut() {
+            s.snapshot(snapshot_failed);
+        }
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own; `card` is `now` or `patched`.
-        let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, card, held.add(from), n, take) };
+        let resume = retry_prefix && into.wrapping_add(merge_from).is_multiple_of(32) && merge_n.is_multiple_of(32);
+        let mut cursor = 0;
+        let mut merge = |take| unsafe {
+            if resume {
+                // Every block before the cursor was compared equal, or was
+                // merged and copied to held by the earlier actual attempt.
+                // Immutable card and exclusive held make that prefix equal
+                // now, independently of subsequent writes/remaps to title.
+                // The legacy retry would not touch title there either.
+                retry_prefix_bytes += cursor as u64;
+                let (result, completed) = crate::safecopy::merge_aligned_progress(
+                    into.wrapping_add(merge_from + cursor) as *mut u8,
+                    card.add(cursor), held.add(merge_from + cursor), merge_n - cursor, take,
+                );
+                cursor += completed;
+                result
+            } else {
+                crate::safecopy::merge(into.wrapping_add(merge_from) as *mut u8, card, held.add(merge_from), merge_n, take)
+            }
+        };
         let mut done = merge(take && beside.is_some());
+        if let Some(s) = sample.as_mut() { s.first(!done.there); }
+        let mut final_take = false;
         if !done.there && beside.is_none() {
             // Away only while the runtime changes a mapping beside it: the
             // rest of it when that is done. What is still not there then is
             // taken as the caller says.
             let mut put = done.dwords;
+            let mut retries = 0;
             let again = crate::watch::again_after_change(since, || {
+                retries += 1;
                 done = merge(false);
                 put += done.dwords;
                 done.there
             });
+            if let Some(s) = sample.as_mut() { s.retry(retries); }
             if !again && take {
+                final_take = true;
                 done = merge(true);
                 put += done.dwords;
             }
@@ -806,6 +1200,7 @@ unsafe fn piece_at(
             // (What was new to the first try was new.)
             done.new = done.new.max(1);
         }
+        if let Some(s) = sample { s.finish(into.wrapping_add(from), !done.there, final_take); }
         blocks += done.new;
         dwords += done.dwords;
         missing += u64::from(!done.there);
@@ -839,6 +1234,25 @@ unsafe fn piece_at(
     count(stat::NEW_BLOCKS, blocks);
     count(stat::DWORDS, dwords);
     count(stat::MISSING, missing);
+    if edge_pages != 0 {
+        count(stat::EDGE_PAGES, edge_pages);
+        count(stat::EDGE_BYTES, edge_bytes);
+    }
+    if borrowed_patch_bytes != 0 {
+        count(stat::BORROWED_PATCH_BYTES, borrowed_patch_bytes);
+    }
+    if retry_prefix_bytes != 0 {
+        count(stat::RETRY_PREFIX_BYTES, retry_prefix_bytes);
+    }
+    if omitted != 0 {
+        count(stat::EQUAL_BESIDE, omitted);
+        count(stat::EQUAL_BESIDE_BYTES, omitted_bytes);
+        #[cfg(test)]
+        TEST_EQUAL_BESIDE.with(|c| {
+            let (slices, bytes) = c.get();
+            c.set((slices + omitted, bytes + omitted_bytes));
+        });
+    }
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
     dwords * 4

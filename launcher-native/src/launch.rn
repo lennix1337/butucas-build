@@ -1,0 +1,93 @@
+// Streamline is loaded exactly where the choices end with VICTORY_DLSS=1 (DLSS goes through it; "ngx" is the
+// other route and "0" is off). The panel (scripts/panel.ps1, Streamline-Loaded) states the same rule, and
+// scripts/reflex-cases.json is checked against both.
+fn streamline_loaded(e) {
+    let dlss = "";
+    for (k, v) in e {
+        if k == "VICTORY_DLSS" { dlss = v; }
+    }
+    dlss == "1"
+}
+
+// The launch policy is deliberately independent of Win32 and process creation.
+// The Rust host supplies the validated selections and installed SDK facts.
+pub fn environment(s, prebuilt) {
+    let x = s.console == "series-x";
+    let xe = s.fg == "xess" || s.fg == "xess-adaptive";
+    let xs = s.sr == "xess" && s.dlss != "off";
+    let e = [];
+    e.push(("VICTORY_CONSOLE", s.console));
+    e.push(("VICTORY_FULLSCREEN", s.screen));
+    e.push(("VICTORY_KEEP_ASPECT", s.aspect));
+    e.push(("VICTORY_FRAME_INTERVAL_MS", s.cap));
+    e.push(("VICTORY_AMBIENT", s.light));
+    e.push(("VICTORY_LOD_SCALE", s.lod));
+    e.push(("VICTORY_FPS_LINE", s.fps));
+    e.push(("VICTORY_FRAMEGEN", "0"));
+    e.push(("VICTORY_FRAME_GEN", "0"));
+    e.push(("VICTORY_LOG", "warn"));
+    if s.card != "" { e.push(("VICTORY_ADAPTER", s.card)); }
+    if s.monitor != "" { e.push(("VICTORY_MONITOR", s.monitor)); }
+    if s.vsync == "1" && s.fg == "0" { e.push(("VICTORY_VSYNC", "1")); }
+    if s.hdr != "" { e.push(("VICTORY_HDR", "1")); }
+    if s.water == "1" {
+        e.push(("VICTORY_WATER_LIGHT", "1"));
+        e.push(("VICTORY_SHADER_PATCH", "1"));
+    }
+    if s.mip != "" && !xs { e.push(("VICTORY_UPSCALE_MIP_BIAS", s.mip)); }
+    if s.aniso != "" { e.push(("VICTORY_FORCE_ANISO", s.aniso)); }
+    if s.stats != "" { e.push(("VICTORY_PANEL", "1")); }
+    if s.tudo != "" { e.push(("VICTORY_TUDO", "1")); }
+    if s.rt == "1" || s.rt == "native" { e.push(("VICTORY_BVH_BUILDER", "1")); }
+    if s.rt == "native" { e.push(("VICTORY_RT_NATIVE", "1")); }
+    if s.model != "" && !xs { e.push(("VICTORY_DLSS_PRESET", s.model)); }
+    if x {
+        if s.res != "4k" { e.push(("VICTORY_NATIVE_1440P", "1")); }
+        if s.res == "3440x1440" || s.res == "5120x1440" { e.push(("VICTORY_DISPLAY_WIDE", s.res)); }
+        if s.res == "monitor-native" { e.push(("VICTORY_DISPLAY_WIDE", "host")); }
+        if s.dlss != "off" && !xs {
+            e.push(("VICTORY_DLSS", if xe { "ngx" } else { "1" }));
+            e.push(("VICTORY_DLSS_MODE", s.dlss));
+            if !xe {
+                if s.fg != "0" {
+                    e.push(("VICTORY_FRAMEGEN", "1"));
+                    e.push(("VICTORY_FRAMEGEN_X", s.fg));
+                } else { e.push(("VICTORY_STREAMLINE_PRESENT", "1")); }
+            }
+        }
+    } else if prebuilt && s.dlss != "off" && !xs {
+        e.push(("VICTORY_DLSS", "1"));
+        e.push(("VICTORY_DLSS_MODE", s.dlss));
+        e.push(("VICTORY_STREAMLINE_PRESENT", "1"));
+    } else if s.dlss != "off" && !xs {
+        e.push(("VICTORY_DLSS", "ngx"));
+        e.push(("VICTORY_DLSS_MODE", s.dlss));
+        if !xe && s.fg != "0" {
+            e.push(("VICTORY_FRAME_GEN", "1"));
+            e.push(("VICTORY_FRAME_GEN_FRAMES", if s.fg == "2" { "1" } else if s.fg == "3" { "2" } else { "3" }));
+            e.push(("VICTORY_FRAME_GEN_UI", s.fgui));
+        }
+    }
+    if s.dlss == "off" { e.push(("VICTORY_DLSS", "0")); }
+    e.push(("VICTORY_XESS_FG", if xe { "1" } else { "0" }));
+    e.push(("VICTORY_XESS_SR", if xs { "1" } else { "0" }));
+    e.push(("VICTORY_XESS_ADAPTIVE", if s.fg == "xess-adaptive" { "1" } else { "0" }));
+    e.push(("VICTORY_XESS_UI", if xe && s.xessui == "interpolate" { "interpolate" } else { "auto" }));
+    e.push(("VICTORY_XESS_DEFER_TAG", if xe && s.xessdefer == "1" { "1" } else { "0" }));
+    if xs {
+        e.push(("VICTORY_DLSS", "0"));
+        e.push(("VICTORY_DLSS_MODE", s.dlss));
+    }
+    if xe || xs {
+        e.push(("VICTORY_FRAMEGEN", "0"));
+        e.push(("VICTORY_FRAME_GEN", "0"));
+        e.push(("VICTORY_REFLEX", "0"));
+        e.push(("VICTORY_STREAMLINE_PRESENT", "0"));
+        e.push(("VICTORY_DLSS_RR", "0"));
+        e.push(("VICTORY_LOG", "warn,victory_gpu::xess=info,victory_gpu::streamline::xess_inputs=info"));
+    }
+    // Reflex by itself runs through Streamline: this stays after every VICTORY_DLSS decision above (the table in
+    // scripts/reflex-cases.json breaks when it is moved: XeSS cases expect "0", DLSS off expects nothing). Asked only where it is loaded, anywhere else it only logs that it stays off.
+    if s.reflex != "" && streamline_loaded(e) { e.push(("VICTORY_REFLEX", s.reflex)); }
+    e
+}

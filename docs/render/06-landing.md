@@ -24,41 +24,62 @@ it fetches and merges what the shaders wrote, does the read-backs, then writes
 the values and signals the fences. Whatever could observe a flight's result
 waits for that thread at the point where it would observe it.
 
+`VICTORY_LAND_RANGE_PLAN=1` (off) reuses the union of dirty and newer-sent
+exclusions across pieces of a same-copy landing run; it preserves the old
+relative complements and falls back for invalid exclusions. No fetch, byte,
+mapping or fence policy changes. `VICTORY_LAND_RANGE_STATS=1` separately
+counts exclusions and the old scan upper bound, not elapsed time.
+
+`VICTORY_LAND_BORROWED=1` (off) takes the same job keys and same-copy
+merge runs directly from the relay's immutable metadata. The job pool joins
+before the relay reuses its fetch buffer; the merge lock and dirty/sent
+snapshot are unchanged. Same-copy block indices are stably sorted in place.
+The periodic receipt counts omitted nonempty vectors, their payload bytes
+and omitted written-byte atomic additions (the receipt itself adds one
+counter update per card job). It does not measure allocator capacity,
+GPU transfers or elapsed time. The existing landing timers measure time.
+
+`VICTORY_OWNERSHIP_OBSERVER=1` (off) is an opt-in loader diagnostic with
+build-specific private facts. It observes candidate buffer lifecycle events
+without affecting landing. A creation flag or lock mode is not evidence of
+exclusive ownership; physical aliases and complete reader/release coverage
+must be established before changing this contract.
+
 ## 2. Where it sits
 
 Input
-- Flights come from the submission side: `host.rs::Host::execute_late` and
-  `host.rs::Host::execute_parts` (called by the lane thread of
-  `queue/behind.rs`, jobs Run and Joined), through `host.rs::Host::send_late`
+- Flights come from the submission side: `host/submit.rs::Host::execute_late` and
+  `host/submit.rs::Host::execute_parts` (called by the lane thread of
+  `queue/behind.rs`, jobs Run and Joined), through `host/submit.rs::Host::send_late`
   (calls `submit_cut`, then puts the flight in the line). The present's own
-  copy comes in as a flight through `host.rs::Host::execute_own`.
+  copy comes in as a flight through `host/submit.rs::Host::execute_own`.
 - Fence signals of the title: `queue.rs::signal` and `queue/behind.rs::signal`
-  end in `host.rs::late_signal`.
+  end in `host/early_signals.rs::late_signal`.
 - Bottom-of-pipe writes: collected per list (`deferred().writes`), put in the
-  line by `host.rs::tell_writes`.
+  line by `host/early_signals.rs::tell_writes`.
 
 Output
 - Title memory (merged shader writes, read-back texels and buffers, values of
   bottom-of-pipe writes), the title's fences (`fence.rs::set`), the state of the
   host copies (`Shadow::copy_back_done`), the lists given back
-  (`host.rs::land`, `list::recycle`), `FINISHED` (`finished_flights()`), which
-  lets retired objects go (`host.rs::bury`).
+  (`host/settle.rs::land`, `list::recycle`), `FINISHED` (`finished_flights()`), which
+  lets retired objects go (`host/retire_queue.rs::bury`).
 
 Entry points of the landing
-- `host.rs::relay_worker`: the thread's loop.
-- `host.rs::Host::relay_land`: one landing of the first things in the line.
-- `host.rs::Host::relay_card_back`: fetch and merge for copies in the card's memory.
-- `host.rs::RelayBack::look` and `merge`: the same for copies in the PC's memory.
+- `host/relay.rs::relay_worker`: the thread's loop.
+- `host/relay.rs::Host::relay_land`: one landing of the first things in the line.
+- `host/relay.rs::Host::relay_card_back`: fetch and merge for copies in the card's memory.
+- `host/relay.rs::RelayBack::look` and `merge`: the same for copies in the PC's memory.
 - `land.rs::each`, `ordered`, `jobs`, `piece`: the merge on a pool of threads.
-- `shadow.rs::Shadow::land_card` and `Shadow::land_back`: the per-copy side of a job.
-- `host.rs::read_backs` and `texback.rs::land`: read-backs.
+- `shadow/land_pieces.rs::Shadow::land_card` and `Shadow::land_back`: the per-copy side of a job.
+- `host/read_backs.rs::read_backs` and `texback.rs::land`: read-backs.
 
 Entry points of the waiters
-- `host.rs::settle_now` (reasons are the `WHY_*` places), `settle_for_present`,
+- `host/settle.rs::settle_now` (reasons are the `WHY_*` places), `settle_for_present`,
   `settle_for_fence`, `Host::settle`, `Host::settle_stale`, `late_blocked`,
   `late_met`, `relay_wait`.
 
-Name clash: `VICTORY_MEMORY_LAND_SENT` (`memory.rs`, `host.rs::submit`) is not part
+Name clash: `VICTORY_MEMORY_LAND_SENT` (`memory.rs`, `host/submit.rs::submit`) is not part
 of this. It puts by-address memory stores into the CPU side before the sends.
 
 ## 3. Threads
@@ -91,7 +112,13 @@ Who waits for whom
 
 ## 4. Data
 
-### The line (`host.rs`)
+The legacy relay (`VICTORY_LAND=0`) reports failed stores after the existing
+mapping retries, retaining those ranges in its old reference so a later relay
+still sees the difference (upstream 2edf4a74, #5122). An absent title mapping
+at the initial read keeps the existing CPU-side policy. The optimized LAND
+path uses its own fault-aware merge and take-on-absence policy.
+
+### The line (`host/line.rs`)
 
 `static LINE: Mutex<Line>`. Items are `Late`:
 - `Late::Run(Box<Flight>)`: one submission on the card.
@@ -128,7 +155,7 @@ Other statics: `QUEUE_ORDER` (count of sends of changed ranges to card copies; a
 fetch sent with the count at N ran behind sends 1..N and ahead of every later one),
 `FINISHED` and `STARTED`, `RELAY_STATS`, `LATE_STATS`, `LATE_WAITED`, `LOCK_HELD`.
 
-### The compare's results (`host.rs::CardWork`, `CardPlan`, `CardRange`)
+### The compare's results (`host/card_work.rs::CardWork`, `CardPlan`, `CardRange`)
 
 - `CardWork.differs`: one dword per 64 KiB piece compared, in PC memory, mapped.
   Bit 0 says the piece differs, the upper 31 bits are its hash (`torn::flagged`,
@@ -174,7 +201,7 @@ Copy in the PC's memory (the card reads it across the bus; shaders write it in p
 2. `RelayBack::look` (`shadow::find_all`) finds the 64 KiB pieces that differ from
    the snapshot (`Shadow::before`), on several threads, without a lock.
 3. `Shadow::land_back` merges them into title memory and into the snapshot. The copy
-   itself is never written: a later flight may be writing it (`shadow.rs::merge_piece`).
+   itself is never written: a later flight may be writing it (`shadow/relay_prep.rs::merge_piece`).
 
 Read-backs:
 - Buffers: `HostList::defer_read_back` copies card memory into a read-back buffer
@@ -190,6 +217,11 @@ Telling the title:
   title memory at the address the title named; `fresh::own` notes it.
 - `fence::set` moves the fence's `real` and `value`, sets the events that waited and
   wakes threads polling with `WaitOnAddress`.
+
+Landings and the heap feed: `watch::landing` is told before the bytes go into title memory and `landed_beside` after; both
+name the pages to `heapfeed` (`layer_will_write`, a frame late; `layer_wrote`), because a fed region of the graphics heap is not
+asked of the kernel, which would have seen the store (04, 4.4). A landing path that did not tell the watch would be a missed
+page there.
 
 ### How a piece is merged (`land.rs`)
 
@@ -208,7 +240,7 @@ Telling the title:
   the card wrote was written by the title since; it stays, the older shader bytes do not land over it.
 - `LAND_TAKEN` (`Shadow::landed`): a block landed beside the guards whose bytes the
   copy already held is noted as up to date, so the next refresh does not copy it and send it again.
-- `LAND_ECHO` (`shadow.rs::land_echo`): a refresh of watched memory compares only the
+- `LAND_ECHO` (`shadow/merge_back.rs::land_echo`): a refresh of watched memory compares only the
   pages a landing was noted in and sends nothing of them up if they are the landing's alone.
 
 ## 5. Step by step
@@ -292,12 +324,15 @@ Telling the title:
    `Shadow::land_back`. With `LAND=0` both merges run piece by piece on the relay
    thread (`card_merge_relay`, `relay_merge`).
 6. Ranges done: per flight `hot::landed` and `Shadow::copy_back_done` (a range two
-   flights declared stays closed to refreshes until both are done: `shadow.rs::Flights`).
+   flights declared stays closed to refreshes until both are done: `shadow/relay_prep.rs::Flights`).
    Stat `DONE`. `COPY_BACK[0]`, the frame line's "copying back", is added here, so it
    stops at this point.
 7. With `LAND_EARLY`: `publish_land_early` rebuilds `Line::written` without these
    flights' declared ranges, keeping the read-back destinations, and notifies `LINE_LANDED`.
-8. In line order, per item. `Run`: `read_backs` per list, `fresh::own`, `card_done`
+8. (Before step 3, `VICTORY_EARLY_CLEAN_SIGNAL`: from the front of `items`, up to the
+   first flight with `Flight::owes_nothing` false, each `Write` and `Signal` is told at
+   once and skipped here; see the comment at `early_stop` in `relay_land`.)
+   In line order, per item. `Run`: `read_backs` per list, `fresh::own`, `card_done`
    (the plan's lists back to the pools, `CardWork::read`), `own.landed()`,
    `release_tables`. `Write`: `publish_relay_write` (retire the prediction from `in_hand`,
    then write). `Signal`: `fence::set`. Stats `READ_BACKS`, `TOLD`.
@@ -312,7 +347,7 @@ Telling the title:
 - Without the lane (`queue.rs::present`, not `behind::on()`): below stage 3 the present
   settles twice (`settle_for_present`); at stage 3 it only releases held queues.
 - With the lane (`behind::on()`: `THIN=1` or `ASYNC_SUBMIT=1`, and a started thread)
-  `Job::Present` calls `show_planes` (`host.rs::present_planes_with`). The copy to the
+  `Job::Present` calls `show_planes` (`host/present.rs::present_planes_with`). The copy to the
   back buffer is a list of ours, sent as a flight by `execute_own` (a slot of
   `p.ahead` whose last flight is at most `FINISHED`, else a new list). Then
   `Present` is called, by the send thread when `PRESENT_BEHIND` is on (queued behind the
@@ -372,7 +407,11 @@ set and not `0`, `asked_for!` is off unless `1`; the three are live only when
 | `VICTORY_LAND_SKIP` | no | off (counted either way); leave out pieces an earlier fetch held | once |
 | `VICTORY_LAND_SERIAL` | no | off; the caller does the first jobs, forks after 100 us | toggled_off! |
 | `VICTORY_LAND_NEWER` | 1 | off; keep dwords the title wrote since | toggled_off! |
+| `VICTORY_LAZY_MAPPED_FETCH` | no | off; own the completed demand readback until both CPU copies finish | once |
+| `VICTORY_LAZY_LANDING_ALIASED` | no | off; pieces in pages the title shows at several addresses stay on the card too (last section) | toggled_off! |
 | `VICTORY_LAND_ECHO` | no | on; refresh of a landing's pages sends nothing | toggled! |
+| `VICTORY_LAND_EQUAL_BESIDE` | no | on; a page of a completed fetch equal to the CPU's side is not read from title memory nor merged (beside path) | toggled! |
+| `VICTORY_EARLY_CLEAN_SIGNAL` | no | on; signals and bottom-of-pipe writes in front of the first flight that is owed something are told before the merges | toggled! |
 | `VICTORY_EXACT_BACK` | no | on; `0` writes first-to-last changed byte and turns `LAND` off | once |
 | `VICTORY_WIDE_BACK` | 1 | on; find changed pieces on several threads | once |
 | `VICTORY_WIDE_MERGE` | no | off; only the non-relay settle path | once |
@@ -384,7 +423,9 @@ set and not `0`, `asked_for!` is off unless `1`; the three are live only when
 | `VICTORY_SEND_THREAD` | 1 | needs `late()`; only `1` is on | once |
 | `VICTORY_PRESENT_BEHIND` | 1 | off; `Present` is called by the send thread | toggled_off! |
 | `VICTORY_BURY_LAG` | no | 16 submissions on limited RAM, else 64 | once |
+| `VICTORY_RETIRE_FENCE_KEYED` | no | 1 in launcher; explicit resource references by eligible submission stamp, generic destructor gates preserved | once |
 | `VICTORY_COMPARE_HOT` | 1 | history of changed pieces only; does not narrow the compare | toggled_off! |
+| `VICTORY_CARD_COMPARE_SHARE` / `_CENSUS` | no | same live copy, disjoint byte declarations sharing an unmarked piece in one flown direct relay plan can share its result slot; logical ranges and fences preserved; census counts recorded physical groups, not completed execution | asked_for! |
 | `VICTORY_COMPARE_RARE` | no | off; unsound, for measuring | toggled_off! |
 | `VICTORY_WAIT_SPLIT` | no | off; stats only | asked_for! |
 | `VICTORY_CARD_STALL_TIME` | no | off; probe, needs `ab` or diagnostics | asked_for! |
@@ -501,9 +542,32 @@ with an in-run A/B (docs/measuring.md).
 Tests: `land/tests.rs` (pool calls each number once, a panic reaches the caller, ordered
 pieces hold the same bytes, `Had`, a piece lands what the card wrote, waits for a change
 of mapping, landings beside the title lose nothing; `what_landing_costs` is ignored and is
-a measurement). `host.rs::relay_tests` (order of landing, settle counts, write predictions,
+a measurement). `host/relay_tests.rs` (order of landing, settle counts, write predictions,
 flagged pieces under all ranges). `host/late_tests.rs` (`continues`, `touches`, `join_ranges`).
-`shadow.rs::land_tests`. Nothing tests the relay thread end to end without a card (inferred).
+`shadow/land_pieces.rs::land_tests`. Nothing tests the relay thread end to end without a card (inferred).
+
+## 8b. Census of what is read back every frame, and who reads it (10/12, from the code and the logs of findings.md; not re-measured)
+
+Counters: `landing per frame` / `landed per frame` (this file, 8), `copy-back census per
+frame` (`VICTORY_LAND_CENSUS=1`, per copy and by reason), `left on the card per frame`
+(`lazy.rs`), `host copies in the card's memory`.
+
+| Read-back | Bytes a frame (last numbers in findings) | Decided by | Can the title's CPU read it? |
+|---|---|---|---|
+| Pieces of copies in the card's memory (the one big bus hop) | 14.8 MB fetched of 11,290 pieces compared, 3.3 MB new (findings 3/12, fl6) | declared shader writes (`flight.back`), then the card's compare per 64 KiB piece | Unknown per copy. Proof by fault where the copy is private (`lazy`: left on the card, no access until touched: 32 to 35 MB a frame not fetched, 0 faults). Not provable for the page pool (mapped, aliased, 90 % of the bytes put) and the heap copy |
+| Pieces of copies in the PC's memory | scan of every declared range against the snapshot, bytes put as above | declared writes; `find_all` | the shader wrote them in place, so title memory is the only other copy: yes |
+| Buffer read-backs (`defer_read_back`) | small (rows of tiny targets) | recorded by the list | yes, the reason they exist |
+| Texture read-backs (`texback`) | textures of the kinds the title reads | `back_wanted` kinds | yes |
+| Bottom-of-pipe writes and fences | a few words | the title | yes |
+
+What is already removed: pieces of private copies the CPU has not touched stay on the card
+(`LAZY_LANDING`, `LAND_ONLY_READ` per 64 KiB). What cannot be removed from the code alone:
+the pool and heap copies, whose pages have several title addresses, so no fault on one view
+proves a read through another (findings 3/12, "Not done, with the reason"). Part of what
+is fetched is not new: 3,748 pages of 4 KiB came down, 1,973 had a new byte, and
+`VICTORY_LAND_EQUAL_BESIDE` (now on) stops the merge from reading the title for the rest.
+A compare per 4 KiB page on the card would also save the bus; it is a change of our
+compare pass and is not built.
 
 ## 9. Costs
 
@@ -549,3 +613,173 @@ before the dependency wait, and all copies are in one list and one fence
 wait. Separate GPU submissions could observe different source bytes. Failure
 after submission remains fatal, not a reason to retry or publish stale data.
 The actual terminal request size in the old log was not recorded.
+
+`VICTORY_LAZY_MAPPED_FETCH=1` is an opt-in alternative CPU ownership model.
+The same one-submission readback and exact OOM remainder are mapped only
+after the fetch fence completes. Both mappings must succeed before any
+title page is opened or the CPU side modified. The snapshot owns the
+resources, not the reusable rig; neither can be reused during the two
+destination copies. Packed ranges crossing the remainder boundary are
+copied from both segments in order, with no allocation, cache lock, Map or
+Unmap during the sibling-thread suspension. The first copy reads every
+mapped source byte while siblings still run; this is not a residency pin.
+The rig lock is released when the completed snapshot is returned, before
+either CPU copy; cache return occurs after resumption and never waits for
+the rig. All eligibility, protection,
+fault and fence rules are unchanged. The optional completed small buffer
+returns to the idle cache only after unmapping, without waiting for a
+concurrent fetch; otherwise it is released. The old vector-payload path
+remains the default, including its original two direct copy loops and no
+extra slice-metadata allocation. For N bytes demanded this removes the separate N-byte
+private payload allocation and one full N-byte CPU copy (plus small range
+metadata); it is not a reduction of the GPU readback itself. Concurrent
+demands can hold distinct readbacks until their copies finish. The idle
+cache remains at most one MiB. This is a pressure-spike candidate, not a
+measured p99 or sustained RAM/VRAM improvement; prior captures rarely
+faulted on lazy landings. Hardware and gameplay qualification are pending.
+
+`VICTORY_FETCH_IDLE_TRIM=1` (off) additionally covers the private buffers of
+the synchronous card-back and relay paths. Their completion stamp is published
+only after the fetch fence and joined CPU merge; reuse clears the stamp. The
+sweep uses the card-work mutex without waiting, or runs on the relay owner.
+An idle buffer must be at least 64 MiB and idle 5 s (16 MiB and 2 s under
+pressure). The exact fetch fence must have completed without device removal.
+The counters report logical allocation lengths, not measured RAM returned.
+
+`VICTORY_PREP_FRONT_PLAN=1` (off, once; requires close-time list summaries)
+stores one immutable owner index per ordered front touch. The actual
+`Batch::plan_front` and `Batch::refresh_front` joins consume it when all
+lists are eligible; a missing, late or invalidated plan falls back as a
+group. Limits: 4096 touches/list, 16384/group, 8 MiB persistent index
+bytes, plus bounded thread-local scratch. The early join reads the current
+done bits at the original fold point; no bytes, freshness, texture dues,
+watch results, writes, queue ordering or retirement are pre-certified.
+The existing join remains the default. No qualified performance claim.
+
+The ownership observer's offline analyzer (`scripts/capture/ownership_diagnose.py`)
+joins candidate virtual intervals only within a single process's log. It
+does not establish exact reference identity or physical aliases, apportion
+periodic transfer counters, or classify any candidate as GPU-only. The
+card compare hash and whole-piece store marks cannot prove omitted bytes
+equal to the live CPU-held reference at landing; the full transfer remains.
+
+`VICTORY_LAND_NEWER_VECTOR=1` (off) compares the three stable CPU snapshots
+in AVX2 lanes, with the same conflict predicate and byte tail as the scalar
+path. Completed immutable fetches can fuse the card copy with the conflict
+calculation. Live GPU mappings still copy before calculating. The separate
+`VICTORY_LAND_EQUAL_BESIDE` (on since 10/12; `=0` turns it off) omits the title
+snapshot and merge of an exactly equal fetched slice through our own view
+with newer handling enabled, with or without the mapping read lease (for an
+equal slice the merge stores nothing whatever title memory holds). The direct
+and mutable-source paths remain as they were.
+This removes CPU work, not the GPU transfer or any shader dispatch.
+
+`VICTORY_POOL_COMMIT_AUDIT=1` (off) tracks precommit attempts against fresh
+physical section identities and offsets, with bounded alias publication and
+retirement. A mapping/external mutation conflict or unknown writer revokes
+the observation rather than blocking a handler. Clear bits are not a
+certificate: unobserved native writers and handler effects have not been
+ruled out. No production landing skips a fault based on this audit.
+
+Positive commit receipts are issued only after an exact successful OS
+commit, independently of the premark. They record backing materialization
+history, not virtual protection or permission to access or skip an alias.
+The audit observes the actual alias handler, section windows and temporary
+views, with retirement before unmapping; direct HLE free/protection paths
+also invalidate uncertain observations. Unknown native writers and lazy
+placeholder mappings still prevent a general materialization fast path.
+
+`VICTORY_LAND_RETRY_PREFIX=1` (off) resumes an aligned immutable fetched
+slice's merge at the exact block at which the previous real access failed.
+Earlier blocks are already equal in the immutable input and exclusively
+held reference; the legacy retry would compare those blocks but would not
+touch title memory. The failed block, actual fault and retry admission,
+newer handling, mapping changes and final take remain unchanged. The counter
+reports comparison bytes omitted, not avoided faults or transfer bytes.
+
+## Lazy landing through aliased views (10/12, built, not run: `VICTORY_LAZY_LANDING_ALIASED`, off)
+
+What it is for. `VICTORY_LAZY_LANDING` leaves a piece of a copy in the card's
+memory on the card, behind no access, when the title's memory there is private
+(one view). The pieces that remained fetched were the title's page pool and its
+big heaps: physical pages that the runtime shows at several addresses
+(`inplace::Views`, `pages_of`), where "a fault on one view proves nothing about
+reads through another". This section is the rule that makes them lazy too. Code:
+`lazy/aliased.rs`, its call sites in `lazy.rs` (`defer`, `fault`, `land_taking`,
+`forget`), `watch.rs` (hooks below) and `land.rs::piece_at`. This worktree's part
+06 has no section 8b (the census); the numbers below are the ones of the
+request, not re-measured here.
+
+How a piece is left (`lazy::defer`, only for a copy that is not one private
+region, with the switch on): the same conditions as before (changed on the card,
+the CPU's side equals title memory, nothing of it to go up, not placed over, whole
+4 KiB pages), and then `aliased::plan`: every 64 KiB block of the piece is shown
+by the runtime's books (`inplace::pages_of`, at most `MANY_VIEWS` views, the
+enumeration `watch::cover` uses to write-protect all views of a page), each view
+is one region of committed `MEM_MAPPED` memory, none is a view kept in the
+runtime's books alone, all blocks of the piece in every view are guarded
+(read-only, `watch::guard_state`) or all are open, and the views do not overlap
+the piece or each other. `aliased::register` notes the piece and its alias
+ranges (refused where another piece or alias is) before any protection changes;
+`aliased::hold` makes every view read-only, compares title memory with the CPU's
+side, checks that no kernel write is listed over them (`watch::kernel_busy`),
+makes every view no-access, and checks again; any failure puts every view back.
+The journal is told of the write at once (`watch::landing`, or
+`watch::landed_beside` for guarded pieces, which must not open the guards).
+
+Rule 1 (the title may write what the card reads until it submits). Unchanged:
+the piece is left only after the compare found the CPU's side equal to title
+memory, in a landing that already followed a submission.
+
+Rule 2 (what we owe that memory is settled before we tell). A read or write of
+the title's CPU through any view faults (no access in all of them); the handler's
+first act is `lazy::fault`, which translates an alias address to its piece
+(`aliased::translate`), fetches the card's bytes, and in one suspension of all
+other threads writes the CPU's side and title memory and gives every view its
+protection back (read-write, or read-only for guarded ones, as a landing beside
+the guards leaves them). The title's write then proceeds: it waited behind the
+landing, so the card's bytes are under it, in the order the flights were landed.
+`LAND_NEWER`'s purpose is kept by the same ordering: nothing the title wrote
+exists before the landing to be kept or lost. A later flight's results over the
+same piece stack as for private pieces: the piece stays on the card and the next
+compare finds it changed again; a piece already left "stays" (no fetch, no
+protection call); a piece partly overlapped by a changed piece is fetched as
+before and its merge lands the run (`land.rs::piece_at` lands before it merges).
+
+Rule 3 (a byte moves once, and only if it changed). Nothing is added: what is
+left does not go up (`lazy::cut`, `held_in`), and what lands is what the card
+holds now.
+
+Fault cost guard. Reused, not rewritten: a copy that was touched is not left
+again (`Held::touched`), or with `VICTORY_LAND_ONLY_READ` the 64 KiB cells that
+were read (`Held::read`); the line says how many pieces were refused for that
+(`pieces fetched as before after a touch`).
+
+The layer's own readers and writers of title memory, and how each is handled:
+- user-mode reads through a title address (refresh compares and snapshots,
+  `copy_mapped`, texture uploads and hashing, `read_into`): fault, land, go on;
+  `read_sparse` only runs after such a read failed.
+- the merge of another piece through our own view of the section (`land.rs::piece_at`
+  with `beside`): no fault, so `aliased::land_range` lands what lies there first.
+- `watch::kernel_writing` (file reads, DirectStorage raw requests): lands first.
+- DirectStorage page destinations through the section's own window
+  (`xmem::page_window`, `write_physical`, `fill_physical`): `aliased::pages_writing`
+  lists the addresses in `KERNEL_WRITES` and lands first; nothing is left over
+  them until it is dropped.
+- changes of mapping (`title_memory_unmapping`, `_remapped`, `_splitting`,
+  `_made_real`, a view mapped over the pages in `views_mapped`) and memory freed
+  (`lazy::forget`): land first, the pages are still shown.
+- `watch::unguard` (every opening of a guarded block): lands first.
+- the guards (`protect_here`, `protect_alias`): refused over a piece or its view
+  by `lazy::overlaps`.
+- views in the runtime's books alone (soft views): not eligible; one mapped
+  later is a view mapped (`views_mapped`) and lands the piece.
+
+Open. A kernel-mode read of such memory (a file write or a driver's copy from a
+title buffer) fails where a fault would land it: the shortcut of private pieces,
+not closed; no such call was found in the HLE (`WriteFile` is only the pad's report),
+the driver's user-mode copies fault into the handler. A DirectStorage write racing a
+piece found changed in the same instant is a race the title's protocol has too. How
+many pieces qualify is not known from this tree: pages in more than `MANY_VIEWS` views,
+pieces whose blocks differ in guard state, or views guarded in one place and not in
+another, stay fetched.

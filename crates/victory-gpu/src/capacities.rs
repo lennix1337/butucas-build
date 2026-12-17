@@ -32,9 +32,17 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 static ARGS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// Live allocations by address: their lengths.
-static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
-/// Bytes committed now, at most, pages committed by the handler, commits refused.
+/// A failed eager commit still leaves a live title allocation: the fault
+/// handler can commit its pages later. Keep its extent for neighbour checks,
+/// but do not charge an unsuccessful commit to the allocation counter.
+#[derive(Clone, Copy)]
+struct Allocation {
+    len: usize,
+    charged: u64,
+}
+static LIVE: Mutex<BTreeMap<usize, Allocation>> = Mutex::new(BTreeMap::new());
+/// Page-rounded successful eager commits (shared pages counted per allocation),
+/// their peak, pages committed by the handler, commits refused.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub fn alloc_hook() -> usize {
@@ -72,7 +80,12 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+/// Diagnostic classification only, never permission to bypass a fault.
+pub(crate) fn observed_heap_address(at: usize) -> bool {
+    in_range(at)
+}
+
+fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, Allocation>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -98,16 +111,36 @@ fn allocated(allocator: usize, at: usize, len: usize) {
     let len = len.max(1);
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
-    live.insert(at, len);
     // SAFETY: pages of the heap's reservation; committing a committed page leaves it as it is.
-    if unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
-        COUNTS[3].fetch_add(1, Relaxed);
-        let error = std::io::Error::last_os_error();
-        tracing::error!(at = format_args!("{at:#x}"), len, %error, id = "E-GPU-CAPACITIES-COMMIT", "write-combined heap: an allocation could not be committed");
-        return;
+    let committed = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+    let error = committed.is_null().then(std::io::Error::last_os_error);
+    track(&mut live, &COUNTS[0], &COUNTS[1], at, len, if committed.is_null() { 0 } else { (to - from) as u64 });
+    drop(live);
+    if !committed.is_null() {
+        crate::watch::title_memory_allocated(from, to - from);
     }
-    let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
-    COUNTS[1].fetch_max(now, Relaxed);
+    if let Some(error) = error {
+        COUNTS[3].fetch_add(1, Relaxed);
+        tracing::error!(at = format_args!("{at:#x}"), len, %error, id = "E-GPU-CAPACITIES-COMMIT", "write-combined heap: an allocation could not be committed");
+    }
+}
+
+fn track(live: &mut BTreeMap<usize, Allocation>, count: &AtomicU64, peak: &AtomicU64, at: usize, len: usize, charged: u64) {
+    if let Some(old) = live.insert(at, Allocation { len, charged }) {
+        count.fetch_sub(old.charged, Relaxed);
+    }
+    let now = count.fetch_add(charged, Relaxed) + charged;
+    peak.fetch_max(now, Relaxed);
+}
+
+fn untrack(live: &mut BTreeMap<usize, Allocation>, count: &AtomicU64, at: usize) -> Option<(usize, usize)> {
+    let allocation = live.remove(&at)?;
+    let below = live.range(..at).next_back().map_or(0, |(&a, n)| a + n.len);
+    let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
+    let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
+    let to = (at + allocation.len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
+    count.fetch_sub(allocation.charged, Relaxed);
+    Some((from, to))
 }
 
 fn freeing(allocator: usize, at: usize) {
@@ -115,16 +148,26 @@ fn freeing(allocator: usize, at: usize) {
         return;
     }
     let mut live = live();
-    let Some(len) = live.remove(&at) else { return };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
-    let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
-    let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
-    let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
-    COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
+    let Some((from, to)) = untrack(&mut live, &COUNTS[0], at) else { return };
     if from < to {
         // SAFETY: whole pages of the reservation that no live allocation reaches; the allocator has not freed the range yet.
         unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
     }
+}
+
+#[test]
+fn failed_eager_commit_does_not_underflow_or_expose_live_neighbor() {
+    let mut live = BTreeMap::new();
+    let count = AtomicU64::new(0);
+    let peak = AtomicU64::new(0);
+    track(&mut live, &count, &peak, PAGE, 64, PAGE as u64);
+    track(&mut live, &count, &peak, PAGE + 64, 64, 0);
+    let (from, to) = untrack(&mut live, &count, PAGE).unwrap();
+    assert!(from >= to);
+    assert_eq!(count.load(Relaxed), 0);
+    assert_eq!(untrack(&mut live, &count, PAGE + 64), Some((PAGE, 2 * PAGE)));
+    assert_eq!(count.load(Relaxed), 0);
+    assert_eq!(peak.load(Relaxed), PAGE as u64);
 }
 
 fn handler() {
@@ -146,6 +189,7 @@ fn handler() {
         if unsafe { VirtualAlloc((at & !(PAGE - 1)) as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        crate::watch::title_memory_allocated(at & !(PAGE - 1), PAGE);
         COUNTS[2].fetch_add(1, Relaxed);
         EXCEPTION_CONTINUE_EXECUTION
     }
@@ -162,7 +206,7 @@ pub(crate) fn log() {
         return;
     }
     tracing::info!(
-        "capacities (VICTORY_CAPACITIES): write-combined heap committed {} MB, most {} MB; accesses outside an allocation {}, commits refused {}",
+        "capacities (VICTORY_CAPACITIES): write-combined eager allocation charges {} MB, peak {} MB; fault commits {}, commits refused {}",
         COUNTS[0].load(Relaxed) / 1_000_000,
         COUNTS[1].load(Relaxed) / 1_000_000,
         COUNTS[2].load(Relaxed),

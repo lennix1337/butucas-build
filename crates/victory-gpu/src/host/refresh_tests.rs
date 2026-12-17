@@ -307,7 +307,7 @@ fn landings_title_writes_and_light_refreshes_at_once() {
                     crate::land::each(parts.len(), &|i| {
                         let mut notes = crate::land::Notes::default();
                         // SAFETY: the bytes of `now`; each piece once.
-                        unsafe { c.shadow.land_card(parts[i], after, &mut notes) };
+                        unsafe { c.shadow.land_card(parts[i], after, &mut notes, None) };
                         notes.flush();
                     });
                     for &(from, to) in &ranges {
@@ -761,7 +761,7 @@ fn frame_of_refreshes() {
                         pieces.iter().map(|p| (p * PAGE + 8, (p + 1) * PAGE - 8, now.as_ptr() as usize)).collect();
                     let mut notes = crate::land::Notes::default();
                     // SAFETY: the bytes of `now`; nothing else lands here.
-                    unsafe { lands.land_card(&pieces, 0, &mut notes) };
+                    unsafe { lands.land_card(&pieces, 0, &mut notes, None) };
                     notes.flush();
                 }
                 started.elapsed().as_secs_f64() * 1e3

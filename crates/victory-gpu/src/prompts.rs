@@ -388,6 +388,7 @@ pub(crate) fn redraw(
     first: u32,
     base: i32,
     first_instance: u32,
+    workload_owner: Option<[u8;32]>,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::{D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT;
@@ -455,6 +456,12 @@ pub(crate) fn redraw(
             Format: DXGI_FORMAT_R16_UINT,
         }));
         list.list.DrawIndexedInstanced(iroom as u32, 1, 0, 0, first_instance);
+    }
+    if crate::host::workload_receipt::enabled() {
+        list.workload_op(crate::host::workload_receipt::VERTEX_VIEW, None, &[0, 1, vroom as u64, VERTEX_BYTES as u64], Some(vroom as u64));
+        list.workload_op(crate::host::workload_receipt::INDEX_VIEW, None, &[iroom as u64 * 2, DXGI_FORMAT_R16_UINT.0 as u64], Some(iroom as u64 * 2));
+        list.workload_op(crate::host::workload_receipt::INDEXED, workload_owner,
+            &[iroom as u64, 1, 0, 0, first_instance as u64, 0, 1], Some(iroom as u64));
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| tracing::info!(device = ?device, "button prompts remade for the device in use"));

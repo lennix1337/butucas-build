@@ -3,6 +3,8 @@
 #   scripts/pgo.sh train   builds the instrumented exe in $PGO/train (slower in the game);
 #                          play or capture with it, its counters land in $PGO/raw every 20 s
 #   scripts/pgo.sh use     merges them and builds the optimized exe in $PGO/use
+#   scripts/pgo.sh use-fat builds a fat-LTO candidate in $PGO/use-fat, with
+#                          the same counters; compare before adopting it.
 # PGO (D:/VIctory-data/pgo) is outside the tree: counters are derived from a run of the game.
 # CPU (x86-64-v3) is the oldest processor the exe starts on; the title's own code needs AVX2 already.
 # Needs `rustup component add llvm-tools`. FEATURES: more cargo features (mimalloc by default).
@@ -23,11 +25,16 @@ train)
         cargo build --release --locked -p victory --features "$FEATURES,pgo" --target $TRIPLE
     mkdir -p "$PGO/train/release" && cp "$PGO/train/$TRIPLE/release/victory".{exe,pdb} "$PGO/train/release/"
     ;;
-use)
+use|use-fat)
+    dest=use
+    if [ "$1" = use-fat ]; then
+        dest=use-fat
+        export CARGO_PROFILE_RELEASE_LTO=fat
+    fi
     "$(rustc --print sysroot | cygpath -u -f -)/lib/rustlib/$TRIPLE/bin/llvm-profdata.exe" merge -o "$W/merged.profdata" "$W/raw"
-    RUSTFLAGS="-Ctarget-cpu=$CPU -Cprofile-use=$W/merged.profdata" CARGO_TARGET_DIR="$W/use" \
+    RUSTFLAGS="-Ctarget-cpu=$CPU -Cprofile-use=$W/merged.profdata" CARGO_TARGET_DIR="$W/$dest" \
         cargo build --release --locked -p victory --features "$FEATURES" --target $TRIPLE
-    mkdir -p "$PGO/use/release" && cp "$PGO/use/$TRIPLE/release/victory".{exe,pdb} "$PGO/use/release/"
+    mkdir -p "$PGO/$dest/release" && cp "$PGO/$dest/$TRIPLE/release/victory".{exe,pdb} "$PGO/$dest/release/"
     ;;
-*) echo "usage: scripts/pgo.sh train|use"; exit 2 ;;
+*) echo "usage: scripts/pgo.sh train|use|use-fat"; exit 2 ;;
 esac

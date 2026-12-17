@@ -83,6 +83,47 @@ pub struct FrameMeta {
     pub next: Option<usize>,
 }
 
+/// Sequential reader for XMA input. The packet prefix certifies the cached
+/// frame index even when a producer refills the same allocation between reads.
+/// As with `read_frame_into`, the input must be stable during an individual read.
+#[derive(Default)]
+pub struct PacketCursor {
+    next: Option<(usize, usize, usize, u32)>,
+    prefix: Vec<u8>,
+}
+
+impl PacketCursor {
+    pub fn reset(&mut self) {
+        self.next = None;
+        self.prefix.clear();
+    }
+
+    fn prefix(data: &[u8], at: usize) -> Option<&[u8]> {
+        let packet = at / PACKET_BITS * PACKET_BYTES;
+        data.get(packet..at.div_ceil(8))
+    }
+
+    pub fn read(&mut self, data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+        let key = (data.as_ptr() as usize, data.len(), start);
+        let known = self.next.take().filter(|&(p, n, at, _)| {
+            (p, n, at) == key && Self::prefix(data, start) == Some(self.prefix.as_slice())
+        }).map(|(_, _, _, i)| i);
+        self.prefix.clear();
+        out.clear();
+        let Some((meta, index)) = read_frame_payload(data, start, out, known) else {
+            out.clear();
+            return None;
+        };
+        if let (Some(next), Some(index)) = (meta.next, index)
+            && let Some(prefix) = Self::prefix(data, next)
+        {
+            self.prefix.extend_from_slice(prefix);
+            self.next = Some((key.0, key.1, next, index));
+        }
+        Some(meta)
+    }
+}
+
 /// Bit positions in a buffer of packets, skipping each packet's header and
 /// the packets of other streams.
 struct Cursor<'a> {
@@ -160,14 +201,14 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
 /// Reuses the caller's allocation. A failed read leaves no usable frame.
 pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
     out.clear();
-    let meta = read_frame_payload(data, start, out);
+    let meta = read_frame_payload(data, start, out, None).map(|(meta, _)| meta);
     if meta.is_none() {
         out.clear();
     }
     meta
 }
 
-fn read_frame_payload(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+fn read_frame_payload(data: &[u8], start: usize, out: &mut Vec<u8>, known: Option<u32>) -> Option<(FrameMeta, Option<u32>)> {
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
@@ -183,24 +224,29 @@ fn read_frame_payload(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<Fr
         out.push((cursor.bits(tail)? << (8 - tail)) as u8);
     }
     let end = cursor.pos;
-    let next = next_frame(data, start, end);
-    Some(FrameMeta {
+    let (next, index) = next_frame_indexed(data, start, end, known).unwrap_or_default();
+    Some((FrameMeta {
         bits,
         start,
         next,
-    })
+    }, index))
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
 /// packet is padding.
+#[cfg(test)]
 fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+    next_frame_indexed(data, start, end, None)?.0
+}
+
+fn next_frame_indexed(data: &[u8], start: usize, end: usize, known: Option<u32>) -> Option<(Option<usize>, Option<u32>)> {
     let index = start / PACKET_BITS;
     let header = packet(data, index)?;
     let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
-    let mut number = 0;
+    let mut number = known.unwrap_or(0);
     let packet_end = (index + 1) * PACKET_BITS;
-    while at < start {
+    while known.is_none() && at < start {
         // The length field may cross a packet/stream boundary. The fast
         // read is used only while all its bits belong to this packet.
         let bits = if at + LENGTH_BITS as usize <= packet_end
@@ -220,6 +266,9 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         at += bits;
         number += 1;
     }
+    // Never seed the cursor from an arbitrary offset where the old scan
+    // overshot the requested start (malformed data or a non-frame seek).
+    let exact = known.is_some() || at == start;
     let last = number + 1 >= header.frames;
     let mut end = end;
     // A frame that ends in a packet where no frame begins (the tail of a frame
@@ -228,7 +277,8 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     let end_packet = end / PACKET_BITS;
     let ends_in_packet_without_frames =
         end_packet != index && !end.is_multiple_of(PACKET_BITS) && packet(data, end_packet)?.frames == 0;
-    if end.is_multiple_of(PACKET_BITS) || (last && end_packet == index) || ends_in_packet_without_frames {
+    let jumped = end.is_multiple_of(PACKET_BITS) || (last && end_packet == index) || ends_in_packet_without_frames;
+    if jumped {
         // The next frame begins in the next packet of this stream that has one;
         // a packet with none (a frame spans all of it) holds no start.
         let last_packet = (end - 1) / PACKET_BITS;
@@ -245,7 +295,9 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         }
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     }
-    (end / 8 < data.len()).then_some(end)
+    let next = (end / 8 < data.len()).then_some(end);
+    let cursor = (exact && !jumped && end_packet == index).then_some(number + 1);
+    Some((next, cursor))
 }
 
 // Bitstream reading inside a frame.
@@ -394,6 +446,36 @@ fn large_value(bits: &mut Bits) -> u32 {
 
 fn log2(v: usize) -> u32 {
     usize::BITS - 1 - v.max(1).leading_zeros()
+}
+
+/// A subframe's base quantisation step (16-bit samples: 90 * 16 >> 4): a signed 6-bit delta,
+/// extended by 5-bit chunks while the delta stands at -32 or 31, until a chunk below 31 ends
+/// the run. A chunk that ends exactly at the end of the frame is still read; a frame that
+/// ends before the chunk that closes the run is an error, not a step built from a stale chunk.
+fn decode_quant_step(b: &mut Bits<'_>) -> Result<i32, Error> {
+    let step = b.signed(6);
+    if b.overread() {
+        return Err(Error("quant step"));
+    }
+    let mut quant_step = 90 + step;
+    if step == -32 || step == 31 {
+        let mut quant = 0i32;
+        let mut closed = false;
+        // `pos <= end` holds after the check above, so the subtraction cannot underflow.
+        while b.end - b.pos >= 5 {
+            let chunk = b.read(5) as i32;
+            quant += chunk;
+            if chunk != 31 {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return Err(Error("quant step"));
+        }
+        quant_step += if step < 0 { -quant } else { quant };
+    }
+    Ok(quant_step)
 }
 
 // The inverse transform.
@@ -1120,22 +1202,7 @@ impl Decoder {
                     self.ch[self.channel_indexes[i]].num_vec_coeffs = subframe_len;
                 }
             }
-            // Quantisation step (16-bit samples: 90 * 16 >> 4).
-            let mut quant_step = 90;
-            let mut step = b.signed(6);
-            quant_step += step;
-            if step == -32 || step == 31 {
-                let negative = step == -32;
-                let mut quant = 0;
-                while b.pos + 5 < b.end {
-                    step = b.read(5) as i32;
-                    if step != 31 {
-                        break;
-                    }
-                    quant += 31;
-                }
-                quant_step += if negative { -(quant + step) } else { quant + step };
-            }
+            let quant_step = decode_quant_step(b)?;
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
             } else {
@@ -1768,6 +1835,44 @@ mod tests {
         assert_eq!(c.bits, 60);
         // C was packet 1's only frame: the next would be in packet 2.
         assert_eq!(c.next, None);
+        let mut cursor = PacketCursor::default();
+        for at in [32, 132, c_start, 132, 32] {
+            let expected = read_frame(&data, at).unwrap();
+            let meta = cursor.read(&data, at, &mut scratch).unwrap();
+            assert_eq!((meta.bits, meta.start, meta.next), (expected.bits, expected.start, expected.next));
+            assert_eq!(scratch, expected.data);
+        }
+        cursor.reset();
+        assert!(cursor.read(&data[..PACKET_BYTES], 132, &mut scratch).is_none());
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn packet_cursor_rejects_same_address_refill() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        data[..4].copy_from_slice(&(3u32 << 26).to_be_bytes());
+        data[PACKET_BYTES..PACKET_BYTES + 4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+        let put_length = |data: &mut [u8], at: usize, length: u16| {
+            data[at / 8..at / 8 + 2].copy_from_slice(&(length << 1).to_be_bytes());
+        };
+        put_length(&mut data, 32, 64);
+        put_length(&mut data, 96, 32);
+        put_length(&mut data, 128, 32);
+        put_length(&mut data, PACKET_BITS + 32, 32);
+        let mut cursor = PacketCursor::default();
+        let mut scratch = Vec::new();
+        assert_eq!(cursor.read(&data, 32, &mut scratch).unwrap().next, Some(96));
+        let address = data.as_ptr();
+        // Same address, length, header and next offset. Two frames now precede
+        // the requested frame, so it is the last frame instead of the second.
+        put_length(&mut data, 32, 32);
+        put_length(&mut data, 64, 32);
+        assert_eq!(data.as_ptr(), address);
+        let expected = read_frame(&data, 96).unwrap();
+        assert_eq!(expected.next, Some(PACKET_BITS + 32));
+        let actual = cursor.read(&data, 96, &mut scratch).unwrap();
+        assert_eq!(actual.next, expected.next);
+        assert_eq!(scratch, expected.data);
     }
 
     /// Deterministic noise: xorshift64, as in BCPack's noise test.
@@ -2094,5 +2199,57 @@ mod tests {
             );
             assert!(errors == 0 && snr > 40.0);
         }
+    }
+
+    /// A frame body that holds a 6-bit step and then `chunks` as 5-bit chunks; `end` is the
+    /// frame's end in bits, `slack` bits past what was written.
+    fn quant_step_bits(step: i32, chunks: &[u32], slack: usize) -> (Vec<u8>, usize) {
+        let mut data = vec![0u8; 64];
+        // Ones after the frame, to show a read that goes past its end.
+        data.iter_mut().for_each(|b| *b = 0xff);
+        let mut at = 0;
+        set_bits(&mut data, at, 6, step as u32 & 0x3f);
+        at += 6;
+        for &c in chunks {
+            set_bits(&mut data, at, 5, c);
+            at += 5;
+        }
+        (data, at + slack)
+    }
+
+    fn quant_step_of(step: i32, chunks: &[u32], slack: usize) -> Result<i32, Error> {
+        let (data, end) = quant_step_bits(step, chunks, slack);
+        decode_quant_step(&mut Bits { data: &data, pos: 0, end })
+    }
+
+    #[test]
+    fn quant_step_without_extension_is_ninety_plus_delta() {
+        assert_eq!(quant_step_of(5, &[], 0), Ok(95));
+        assert_eq!(quant_step_of(-31, &[], 0), Ok(59));
+    }
+
+    #[test]
+    fn quant_step_chunk_ending_at_frame_end_is_read() {
+        // The chunk that ends the run is the last 5 bits of the frame.
+        assert_eq!(quant_step_of(31, &[5], 0), Ok(126));
+        assert_eq!(quant_step_of(-32, &[1], 0), Ok(57));
+        assert_eq!(quant_step_of(31, &[31, 31, 7], 0), Ok(121 + 69));
+        assert_eq!(quant_step_of(-32, &[31, 31, 7], 0), Ok(58 - 69));
+    }
+
+    #[test]
+    fn quant_step_frame_ending_before_the_last_chunk_is_an_error() {
+        // The run is still open when the frame ends: no step is made from the stale chunk.
+        assert_eq!(quant_step_of(31, &[31, 31], 0), Err(Error("quant step")));
+        assert_eq!(quant_step_of(-32, &[31], 0), Err(Error("quant step")));
+        assert_eq!(quant_step_of(31, &[], 0), Err(Error("quant step")));
+        // Four bits left are not a chunk.
+        assert_eq!(quant_step_of(31, &[], 4), Err(Error("quant step")));
+    }
+
+    #[test]
+    fn quant_step_delta_read_past_frame_end_is_an_error() {
+        let (data, _) = quant_step_bits(3, &[], 0);
+        assert_eq!(decode_quant_step(&mut Bits { data: &data, pos: 0, end: 4 }), Err(Error("quant step")));
     }
 }

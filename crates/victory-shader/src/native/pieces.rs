@@ -555,6 +555,7 @@ const S_BLOCK: usize = 0x4c;
 /// `VICTORY_SHADER_FETCH_FORMATS=1` also the formats [`wide_element`] lists.
 pub(crate) fn element_shape(format: u32) -> Option<(u32, u8)> {
     match format {
+        R10G10B10A2_UNORM if packed_fetch() => Some((4, 4)),
         2 => Some((16, 4)),
         6 => Some((12, 3)),
         16 => Some((8, 2)),
@@ -563,6 +564,97 @@ pub(crate) fn element_shape(format: u32) -> Option<(u32, u8)> {
         _ => wide_element(format)
             .map(|e| (u32::from(e.width) / 8 * u32::from(e.channels), e.channels)),
     }
+}
+
+/// Exact packed fetches use an integer IA element and normalize in the shader.
+pub const R10G10B10A2_UNORM: u32 = 24;
+
+/// `VICTORY_SHADER_PACKED_FETCH=1`: admit only matching 10/10/10/2 UNORM
+/// vertex loads, using the integer IA format to avoid host normalization rounding.
+pub fn packed_fetch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PACKED_FETCH").is_some_and(|v| v == "1"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PackedVertexElement<'a> {
+    pub row: usize,
+    pub name: &'a str,
+    pub index: u32,
+    pub slot: u32,
+    pub offset: u32,
+}
+
+impl PackedVertexElement<'_> {
+    /// Match the original element before the host changes UNORM to UINT.
+    pub fn matches_ia(&self, name: &[u8], words: [u32; 4], per_vertex: bool, step_rate: u32) -> bool {
+        name == self.name.as_bytes()
+            && words == [R10G10B10A2_UNORM, self.index, self.slot, self.offset]
+            && per_vertex && step_rate == 0
+    }
+}
+
+/// The packed elements of a vertex part, including rows omitted by old drafts.
+/// The original layout identity is needed both by the emitter and by the host PSO.
+pub fn packed_vertex_elements<'a>(
+    c: &crate::Container<'a>,
+) -> Result<Vec<PackedVertexElement<'a>>, ShaderError> {
+    Ok(vertex_elements(c, true)?.into_iter().map(|(e, _)| e).collect())
+}
+
+/// The original layout (including unhandled formats) for offline host PSO creation.
+pub fn piece_vertex_layout<'a>(
+    c: &crate::Container<'a>,
+) -> Result<Vec<(PackedVertexElement<'a>, u32)>, ShaderError> {
+    vertex_elements(c, false)
+}
+
+fn vertex_elements<'a>(
+    c: &crate::Container<'a>, packed_only: bool,
+) -> Result<Vec<(PackedVertexElement<'a>, u32)>, ShaderError> {
+    const BAD: ShaderError = Malformed("a vertex element whose layout is invalid");
+    let Some(p) = c.part(FourCC::PIECES) else {
+        return Ok(Vec::new());
+    };
+    let head = p.data.get(..HEAD).ok_or(BAD)?;
+    if head.get(..4) != Some(&MAGIC[..]) {
+        return Err(BAD);
+    }
+    if head[4] != VERTEX {
+        return Ok(Vec::new());
+    }
+    let size = u32_at(head, 0x20)? as usize;
+    let extra = p.data.get(HEAD..HEAD.checked_add(size).ok_or(BAD)?).ok_or(BAD)?;
+    let count = u32_at(head, 20)? as usize;
+    if count > 32 || count.checked_mul(ELEMENT) != Some(extra.len()) {
+        return Err(BAD);
+    }
+    let mut packed = Vec::new();
+    for (row, e) in extra.chunks_exact(ELEMENT).enumerate() {
+        let format = u32_at(e, NAME + 4)?;
+        if packed_only && format != R10G10B10A2_UNORM {
+            continue;
+        }
+        let end = e[..NAME].iter().position(|&b| b == 0).ok_or(BAD)?;
+        let name = &e[..end];
+        if name.is_empty()
+            || !name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            || name.last().is_some_and(u8::is_ascii_digit)
+            || name[..name.len().min(3)].eq_ignore_ascii_case(b"SV_")
+        {
+            return Err(BAD);
+        }
+        let (index, slot, offset) = (u32_at(e, NAME)?, u32_at(e, NAME + 8)?, u32_at(e, NAME + 12)?);
+        if index >= MAX_SEMANTIC_INDEX || slot >= MAX_SLOTS || offset > 0x800
+            || (format == R10G10B10A2_UNORM && !offset.is_multiple_of(4))
+        {
+            return Err(BAD);
+        }
+        packed.push((PackedVertexElement {
+            row, name: std::str::from_utf8(name).map_err(|_| BAD)?, index, slot, offset,
+        }, format));
+    }
+    Ok(packed)
 }
 
 /// How the input assembler hands an element's channels to the vertex program.
@@ -1655,6 +1747,7 @@ impl Graphics {
                 let component = match wide_element(e.format).map(|w| w.num) {
                     Some(Num::Uint) => 1,
                     Some(Num::Sint) => 2,
+                    _ if e.format == R10G10B10A2_UNORM && packed_fetch() => 1,
                     _ => 3,
                 };
                 Some(Row {
@@ -2265,6 +2358,8 @@ fn read(part: &[u8]) -> Result<(NativeProgram, &[u8]), ShaderError> {
                     .collect(),
                 input_addr: words[0],
                 db_shader_control: words[1],
+                // This metadata does not carry CB_SHADER_MASK; keep direct export rows.
+                cb_shader_mask: 0,
                 // The exports are final: nothing to patch.
                 patches: Vec::new(),
             }
@@ -2645,6 +2740,30 @@ mod tests {
         [("POSITION", 6, 0), ("COLOR", 28, 12), ("TEXCOORD", 16, 16)];
 
     #[test]
+    fn packed_vertex_layout_recovers_omitted_rows() {
+        let mut part = vec![0u8; HEAD + 2 * ELEMENT];
+        part[..4].copy_from_slice(MAGIC);
+        part[4] = VERTEX;
+        put(&mut part, 20, 2);
+        put(&mut part, 0x20, (2 * ELEMENT) as u32);
+        let at = HEAD + ELEMENT;
+        part[at..at + 6].copy_from_slice(b"PACKED");
+        put(&mut part, at + NAME, 3);
+        put(&mut part, at + NAME + 4, R10G10B10A2_UNORM);
+        put(&mut part, at + NAME + 8, 7);
+        put(&mut part, at + NAME + 12, 4);
+        let bytes = crate::dxbc::build(&[(FourCC::PIECES, &part)]);
+        let c = crate::Container::parse(&bytes).unwrap();
+        assert_eq!(packed_vertex_elements(&c).unwrap(), vec![PackedVertexElement {
+            row: 1, name: "PACKED", index: 3, slot: 7, offset: 4,
+        }]);
+        put(&mut part, at + NAME + 12, 1);
+        let bytes = crate::dxbc::build(&[(FourCC::PIECES, &part)]);
+        let c = crate::Container::parse(&bytes).unwrap();
+        assert!(packed_vertex_elements(&c).is_err());
+    }
+
+    #[test]
     fn a_graphics_pipeline_from_its_pieces() {
         let packet = graphics_packet(true, 3, &[(0, false), (2, true), (1, false)]);
         let g = Graphics::parse(&packet, &state_piece(&ELEMENTS), true).unwrap();
@@ -2723,6 +2842,7 @@ mod tests {
             inputs,
             input_addr,
             db_shader_control,
+            cb_shader_mask,
             patches,
         } = &ps.io
         else {
@@ -2732,6 +2852,7 @@ mod tests {
             (*input_addr, *db_shader_control, patches.len()),
             (2, 0x10, 0)
         );
+        assert_eq!(*cb_shader_mask, 0);
         assert_eq!(
             inputs
                 .iter()
@@ -3847,6 +3968,23 @@ mod tests {
             (three[3], three[4]),
             (heap_param(RootType::ResourceHeap, 1, 9), heap_param(RootType::SamplerHeap, 1, 10))
         );
+    }
+
+    #[test]
+    fn paired_heap_is_placed_before_sizing_trailing_constants() {
+        // Synthetic metadata: constants begin at 13; their width is not
+        // encoded. One heap declaration and twenty user SGPRs.
+        let records = [resource(2, 0, 0, 0, 0, 4, 13, 0), heap_load(0, 2)];
+        let rsrc2 = 20 << 1 | 0x180;
+        let plain = heap_layout(rsrc2, &records, true).unwrap();
+        let paired = with_heap_pair(|| heap_layout(rsrc2, &records, true)).unwrap();
+        assert_eq!(plain, [heap_param(RootType::Constants, 6, 13), heap_param(RootType::ResourceHeap, 1, 19)]);
+        assert_eq!(paired, [heap_param(RootType::Constants, 5, 13), heap_param(RootType::ResourceHeap, 1, 18)]);
+        assert_eq!(heap_layout(rsrc2, &records, true).unwrap(), plain);
+        // A declared table at s18 must not be reclassified as a heap.
+        let conflict = [records[0], resource(0, 3, 0, 1, 4, 8, 18, 1), records[1]];
+        let plain = heap_layout(rsrc2, &conflict, true).unwrap();
+        assert_eq!(with_heap_pair(|| heap_layout(rsrc2, &conflict, true)).unwrap(), plain);
     }
 
     #[test]

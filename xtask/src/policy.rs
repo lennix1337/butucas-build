@@ -32,7 +32,7 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Source kinds where a quoted hex string of 16, 32 or 64 digits is taken for a hash of the title's.
-const HEX_CHECKED: &[&str] = &["rs", "ps1", "cmd", "toml"];
+const HEX_CHECKED: &[&str] = &["rs", "ps1", "cmd", "toml", "rn"];
 /// Quoted hex strings that are fine: placeholders and public test vectors, by exact value.
 const HEX_ALLOWED: &[&str] = &["0123456789abcdef", "fedcba9876543210", "0011223344556677",
     // Digests of the two approved compatibility inputs, not executable identities.
@@ -166,7 +166,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let allowed = ALLOWED_NAMES.contains(&name)
+    // Only the authored launcher policy script is admitted as Rune source.
+    // All ordinary size, binary and embedded-data checks still apply.
+    let allowed = path == "launcher-native/src/launch.rn"
+        || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
@@ -276,6 +279,16 @@ mod tests {
         assert!(check("scripts/capture/report.py", b"print('ok')\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+    }
+
+    #[test]
+    fn rune_launcher_source_has_no_data_exemption() {
+        let path = "launcher-native/src/launch.rn";
+        assert!(check(path, b"pub fn main() {}").is_empty());
+        assert!(!check("other/launch.rn", b"pub fn main() {}").is_empty());
+        assert!(!check(path, b"MZ\0").is_empty());
+        let hash = "ab12".repeat(8);
+        assert!(!check(path, format!("let h = \"{hash}\";").as_bytes()).is_empty());
     }
 
     #[test]

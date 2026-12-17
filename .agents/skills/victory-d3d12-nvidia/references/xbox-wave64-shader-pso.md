@@ -7,7 +7,7 @@ Use this reference when editing `crates/victory-shader/` (`emit/lower.rs`, `emit
 1. `ir::build` — native GCN/RDNA2 (GFX10) instructions → SSA IR (1:1).
 2. `structure` — eliminates `EXEC`: lane masks become per-lane booleans, wave-wide mask tests become per-lane branches, vector ops keep guards only where lanes can enter with `EXEC == 0`.
 3. `resource` — traces descriptors and scalar memory addresses to root parameters (table, heap, root descriptor, constant); resolves waterfall loops (`v_readfirstlane_b32` / `v_cndmask_b32` / divergent if-else) into single-pass non-uniform heap indexing.
-4. `emit/{wave.rs,lower.rs,mod.rs,bitcode/}` — lowers symbolic whole-wave sections and instructions into SM 6.6+ DXIL bitcode validated by `emit/validator.rs`.
+4. `emit/{wave.rs,lower.rs,lower/,mod.rs,bitcode/}` — lowers symbolic whole-wave sections and instructions into SM 6.6+ DXIL bitcode validated by `emit/validator.rs`.
 
 ## 2. RDNA2 Wave64 → NVIDIA Wave32 Pitfalls
 

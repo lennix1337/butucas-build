@@ -18,6 +18,12 @@ class PresetAuditTests(unittest.TestCase):
         self.assertEqual(status, "MISMATCH")
         self.assertIn("VICTORY_FRAMEGEN", issues[0])
 
+    def test_lod_decimal_spelling_is_not_a_preset_change(self):
+        for lod in ("1", "1.0", "1.00"):
+            self.assertEqual(native60_core_status(dict(NATIVE60_CORE, VICTORY_LOD_SCALE=lod)), ("MATCH", []))
+        for lod in ("0.9999", "1.01", "nan", "inf", "1.0bad"):
+            self.assertEqual(native60_core_status(dict(NATIVE60_CORE, VICTORY_LOD_SCALE=lod))[0], "MISMATCH")
+
     def test_missing_or_empty_log_cannot_certify_settings(self):
         self.assertEqual(native60_core_status({})[0], "UNVERIFIED")
         applied = dict(NATIVE60_CORE)

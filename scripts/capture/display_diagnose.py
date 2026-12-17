@@ -26,6 +26,19 @@ REQUIRED = {
     "Application", "ProcessID", "SwapChainAddress", "PresentMode",
     "TimeInDateTime", "MsBetweenPresents", "MsBetweenDisplayChange",
 }
+# PresentMon 2.x with --v2_metrics renames the same measurements: the wall
+# stamp is CPUStartDateTime, the present-to-present interval is FrameTime and
+# the time a frame stayed on screen (to the next display change) is
+# DisplayedTime. The v1 names above are used when they are present.
+REQUIRED_V2 = {
+    "Application", "ProcessID", "SwapChainAddress", "PresentMode",
+    "CPUStartDateTime", "FrameTime", "DisplayedTime",
+}
+V2_COLUMNS = {
+    "TimeInDateTime": "CPUStartDateTime",
+    "MsBetweenPresents": "FrameTime",
+    "MsBetweenDisplayChange": "DisplayedTime",
+}
 STAMP = re.compile(
     r"^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$"
 )
@@ -67,11 +80,14 @@ def percent(values: list[float], q: float) -> float | None:
 
 
 def statistics(values: list[float]) -> dict:
+    order = sorted(values)
+    def rank(q: float) -> float | None:
+        return order[max(0, math.ceil(len(order) * q) - 1)] if order else None
     return {
         "count": len(values),
-        "p50_ms": percent(values, 0.50),
-        "p95_ms": percent(values, 0.95),
-        "p99_ms": percent(values, 0.99),
+        "p50_ms": rank(0.50),
+        "p95_ms": rank(0.95),
+        "p99_ms": rank(0.99),
         "max_ms": max(values) if values else None,
         "above_16_667_ms": sum(v > 1000 / 60 for v in values),
         "above_33_333_ms": sum(v > 1000 / 30 for v in values),
@@ -108,6 +124,8 @@ def diagnose(
     duration_seconds: float | None = None,
     foreground_confirmed: bool = False,
     window_file: Path | None = None,
+    collector_start_unix_ms: int | None = None,
+    collector_stop_unix_ms: int | None = None,
 ) -> dict:
     """Analyze one contiguous PresentMon stream, never infer generated-frame timing."""
     if skip_seconds < 0 or not math.isfinite(skip_seconds):
@@ -117,10 +135,18 @@ def diagnose(
     if window_file is not None and (skip_seconds != 0 or duration_seconds is not None):
         raise EvidenceError("--window-file cannot be combined with relative skip/duration")
 
+    if (collector_start_unix_ms is None) != (collector_stop_unix_ms is None):
+        raise EvidenceError("both collector UTC start/stop anchors are required for clock calibration")
     rows = []
     with csv_path.open(newline="", encoding="utf-8-sig") as stream:
         reader = csv.DictReader(stream)
-        missing = REQUIRED - set(reader.fieldnames or ())
+        names = set(reader.fieldnames or ())
+        column = {k: k for k in V2_COLUMNS}
+        required = REQUIRED
+        if not REQUIRED <= names and REQUIRED_V2 <= names:
+            column = dict(V2_COLUMNS)
+            required = REQUIRED_V2
+        missing = required - names
         if missing:
             raise EvidenceError("PresentMon CSV missing columns: " + ", ".join(sorted(missing)))
         for n, row in enumerate(reader, start=2):
@@ -135,12 +161,12 @@ def diagnose(
             if swapchain is not None and row["SwapChainAddress"].casefold() != swapchain.casefold():
                 continue
             rows.append({
-                "time": timestamp(row["TimeInDateTime"]),
+                "time": timestamp(row[column["TimeInDateTime"]]),
                 "pid": process,
                 "chain": row["SwapChainAddress"],
                 "mode": row["PresentMode"],
-                "host_ms": interval(row["MsBetweenPresents"]),
-                "display_ms": interval(row["MsBetweenDisplayChange"]),
+                "host_ms": interval(row[column["MsBetweenPresents"]]),
+                "display_ms": interval(row[column["MsBetweenDisplayChange"]]),
             })
 
     if not rows:
@@ -155,6 +181,33 @@ def diagnose(
     # scanned out. Relative selection avoids UTC/local time conversion guesses.
     if any(b["time"] < a["time"] for a, b in zip(rows, rows[1:])):
         raise EvidenceError("PresentMon records are out of chronological order")
+    # PresentMon 2.6 can print the CPU start stamp with the local UTC offset
+    # applied twice. As in presentmon_api_diagnose.py, find it only from BOTH
+    # capture-owned anchors (one unique 15-minute offset must fit the first
+    # and last stamps); this shifts stamp alignment, never an interval.
+    clock_shift_seconds = 0
+    if collector_start_unix_ms is not None:
+        try:
+            started = datetime.fromtimestamp(collector_start_unix_ms / 1000)
+            stopped = datetime.fromtimestamp(collector_stop_unix_ms / 1000)
+        except (ValueError, OverflowError, OSError) as exc:
+            raise EvidenceError("invalid collector UTC anchors") from exc
+        if stopped <= started or (stopped - started).total_seconds() > 3600:
+            raise EvidenceError("invalid collector UTC anchor duration")
+        offsets = []
+        for minutes in range(-14 * 60, 14 * 60 + 1, 15):
+            shift = timedelta(minutes=minutes)
+            begin_lag = (rows[0]["time"] + shift - started).total_seconds()
+            end_lag = (stopped - rows[-1]["time"] - shift).total_seconds()
+            if -1 <= begin_lag <= 6 and -1 <= end_lag <= 6:
+                offsets.append(minutes * 60)
+        if len(offsets) != 1:
+            raise EvidenceError(f"UNVERIFIED_CPU_PRESENT_CLOCK: {len(offsets)} matching offsets")
+        clock_shift_seconds = offsets[0]
+        if clock_shift_seconds:
+            shift = timedelta(seconds=clock_shift_seconds)
+            for r in rows:
+                r["time"] += shift
     window_epoch = None
     if window_file is not None:
         start, end, window_epoch = capture_window(window_file)
@@ -198,6 +251,7 @@ def diagnose(
         reasons.append(f"recorder spans only {window_coverage:.1%} of the requested capture window (<90%)")
 
     eligible = not reasons
+    display_stats = statistics(display)
     return {
         "schema_version": 1,
         "source": "PresentMon CSV (not SDK counts; not raw hardware scanout timestamps)",
@@ -209,16 +263,17 @@ def diagnose(
             "skip_seconds": skip_seconds,
             "duration_seconds": duration_seconds,
             "capture_window_epoch": window_epoch,
+            "collector_clock_shift_seconds": clock_shift_seconds,
             "capture_window_coverage": window_coverage,
             "rows": len(selected),
             "boundary_row_discarded": 1,
             "focus_attested_by_operator": foreground_confirmed,
         },
         "host_dxgi_present_intervals": statistics(host),
-        "display_change_intervals": statistics(display),
+        "display_change_intervals": display_stats,
         "display_change_coverage": coverage,
         "missing_display_change_intervals": len(body) - len(display),
-        "qualified_display_p99_ms": percent(display, 0.99) if eligible else None,
+        "qualified_display_p99_ms": display_stats["p99_ms"] if eligible else None,
         "qualification_reasons": reasons,
         "limitations": (
             "PresentMon display-change intervals do not identify generated frames. "
@@ -253,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--duration-seconds", type=float)
     parser.add_argument("--window-file", type=Path,
                         help="capture.sh window file (start/end Unix seconds); exact world measurement interval")
+    parser.add_argument("--collector-start-unix-ms", type=int)
+    parser.add_argument("--collector-stop-unix-ms", type=int)
     parser.add_argument("--foreground-confirmed", action="store_true",
                         help="operator attestation for the whole window; not measured by CSV")
     parser.add_argument("--json", type=Path, help="write report outside the repository")
@@ -271,6 +328,8 @@ def main(argv: list[str] | None = None) -> int:
             skip_seconds=args.skip_seconds, duration_seconds=args.duration_seconds,
             foreground_confirmed=args.foreground_confirmed,
             window_file=args.window_file,
+            collector_start_unix_ms=args.collector_start_unix_ms,
+            collector_stop_unix_ms=args.collector_stop_unix_ms,
         )
     except (EvidenceError, OSError, csv.Error) as exc:
         parser.error(str(exc))

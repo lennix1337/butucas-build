@@ -31,6 +31,11 @@
 //! shortcut: the kernel's own accesses (a file read into such memory) fail
 //! instead of faulting, and a title's own change of protection there is not
 //! seen.
+//!
+//! Pieces in view memory that the title shows at several addresses are the
+//! business of [`aliased`] (`VICTORY_LAZY_LANDING_ALIASED`): the same rule
+//! over every view of their pages, with the writes the handler cannot see
+//! landed first.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -39,6 +44,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
 
 use crate::shadow::Shadow;
+
+pub(crate) mod aliased;
 
 /// The kernel's page: the unit of protection.
 const KERNEL_PAGE: usize = 4096;
@@ -126,6 +133,9 @@ pub(crate) struct Held {
     private: AtomicU8,
     /// Landings of the copy's changed pieces seen ([`learn`]).
     seen: std::sync::atomic::AtomicU32,
+    /// The copy has had a piece left through aliased views
+    /// ([`aliased`]): what it is refused after is counted as demoted.
+    aliased: AtomicBool,
     /// One landing of the copy at a time. Held across the fetch, which
     /// takes the card's time: `runs` is not, so that what goes up and what
     /// refreshes look at it meanwhile (the pieces stay in it, and so cut
@@ -139,10 +149,123 @@ static LEFT: RwLock<BTreeMap<usize, (usize, Arc<Shadow>)>> = RwLock::new(BTreeMa
 /// Whether [`LEFT`] may hold any.
 static ANY: AtomicBool = AtomicBool::new(false);
 
+/// A conservative index of the authoritative LEFT registry, not of the
+/// operating system's pages. Updated under its write lock, before inserting
+/// a range (and before protection changes), after removing one. Collisions
+/// only make a fault take the existing map lookup. In particular, zero
+/// does NOT certify that title memory is absent, committed or accessible.
+/// One MiB per cell, folded into a fixed 32 KiB table; unusually large
+/// ranges keep the fallback on globally instead of walking an unbounded
+/// number of cells. No allocation or mutex on the negative fault path.
+struct LeftIndex {
+    cells: [AtomicU64; 4096],
+    large: AtomicU64,
+}
+
+impl LeftIndex {
+    const SHIFT: usize = 20;
+    const CELLS: usize = 4096;
+
+    const fn new() -> Self {
+        Self { cells: [const { AtomicU64::new(0) }; Self::CELLS], large: AtomicU64::new(0) }
+    }
+
+    fn cell(block: usize) -> usize {
+        (block ^ (block >> 12)) & (Self::CELLS - 1)
+    }
+
+    /// Called only with exclusive registry custody. The ranges of LEFT
+    /// are disjoint and page aligned, so even all possible disjoint pages
+    /// in a usize address space cannot overflow a u64 counter.
+    fn change(&self, from: usize, to: usize, add: bool) {
+        debug_assert!(from < to);
+        let first = from >> Self::SHIFT;
+        let last = (to - 1) >> Self::SHIFT;
+        let update = |count: &AtomicU64| {
+            if add {
+                count.fetch_add(1, Ordering::SeqCst);
+            } else {
+                let previous = count.fetch_sub(1, Ordering::SeqCst);
+                assert!(previous != 0, "unbalanced LEFT registry index");
+            }
+        };
+        if last - first >= Self::CELLS {
+            update(&self.large);
+        } else {
+            for block in first..=last {
+                update(&self.cells[Self::cell(block)]);
+            }
+        }
+    }
+
+    fn possible(&self, at: usize) -> bool {
+        self.large.load(Ordering::SeqCst) != 0
+            || self.cells[Self::cell(at >> Self::SHIFT)].load(Ordering::SeqCst) != 0
+    }
+}
+
+static LEFT_INDEX: LeftIndex = LeftIndex::new();
+
+/// `VICTORY_LAZY_FAULT_INDEX=1` (off, fixed for the run): the handler may
+/// avoid the lazy debt registry lock on an exact negative index lookup.
+/// The other handlers, including soft views, guards and alias faults,
+/// still execute in their existing order. No physical-page shortcut.
+fn left_index_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_FAULT_INDEX").is_some_and(|v| v == "1"))
+}
+
+// Amortize the counter across faults on the same thread, rather than
+// replacing the registry lock with one shared cache-line bounce per fault.
+// Report a lower bound (unflushed per-thread counts are not included).
+static INDEX_OMITTED: AtomicU64 = AtomicU64::new(0);
+fn index_omitted() {
+    thread_local! { static LOCAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    let _ = LOCAL.try_with(|local| {
+        let n = local.get() + 1;
+        if n == 256 {
+            INDEX_OMITTED.fetch_add(u64::from(n), Ordering::Relaxed);
+            local.set(0);
+        } else {
+            local.set(n);
+        }
+    });
+}
+
+pub(crate) fn index_line(frames: f64) {
+    if frames > 0. && left_index_on() {
+        let n = INDEX_OMITTED.swap(0, Ordering::Relaxed);
+        if n != 0 {
+            tracing::info!(registry_lookups_omitted = n as f64 / frames,
+                "lazy debt registry negative lookups per frame (batched counter, not physical faults skipped)");
+        }
+    }
+}
+
+/// All LEFT mutations go through these two functions while the write lock
+/// is held. A negative index read can be linearized before an insertion
+/// starts or after removal; no protection is installed before publication.
+fn insert_left(all: &mut BTreeMap<usize, (usize, Arc<Shadow>)>, from: usize, to: usize, shadow: &Arc<Shadow>) {
+    debug_assert!(!all.contains_key(&from));
+    if left_index_on() {
+        LEFT_INDEX.change(from, to, true);
+    }
+    all.insert(from, (to, shadow.clone()));
+}
+
+fn remove_left(all: &mut BTreeMap<usize, (usize, Arc<Shadow>)>, from: usize) {
+    if let Some((to, shadow)) = all.remove(&from) {
+        if left_index_on() {
+            LEFT_INDEX.change(from, to, false);
+        }
+        drop(shadow);
+    }
+}
+
 /// Since the last line: bytes of changed pieces not fetched, bytes landed
 /// on demand, landings, bytes left out of what went up; and bytes left on
 /// the card now.
-static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const DEFERRED: usize = 0;
 const LANDED: usize = 1;
 const FAULTS: usize = 2;
@@ -153,6 +276,15 @@ const HELD: usize = 4;
 const PLACED: usize = 5;
 /// Microseconds the landings took (the fetch, the copies, the suspension).
 const LANDING_US: usize = 6;
+/// With [`aliased`]: pieces, of the pieces left, that lie in pages the title
+/// shows at more than one address; their bytes; landings of such a piece (a
+/// fault at any of its views, or a change that touches one); pieces of copies
+/// that had such pieces and were refused as touched or read, so fetched as
+/// before.
+const ALIASED_PIECES: usize = 7;
+const ALIASED_BYTES: usize = 8;
+const ALIASED_FAULTS: usize = 9;
+const DEMOTED: usize = 10;
 
 /// Of `pieces` (a copy, and offsets `[lo, hi)` in it, of each), what a
 /// compare found changed on the card, those left there are taken out: what
@@ -210,13 +342,20 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
     let every: Vec<usize> = (0..pieces.len()).collect();
     if held.touched.load(Ordering::Acquire) {
         said(Why::Touched, &every);
+        if held.aliased.load(Ordering::Relaxed) {
+            STATS[DEMOTED].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+        }
         return left;
     }
     if !warm(held, learn()) {
         said(Why::Cold, &every);
         return left;
     }
-    if !private(shadow) {
+    // A copy of one private region keeps the private path; any other copy may
+    // be left piece by piece through its views (`aliased`).
+    let copy_private = private(shadow);
+    let through_views = !copy_private && aliased::on();
+    if !copy_private && !through_views {
         said(Why::NotPrivate, &every);
         return left;
     }
@@ -235,6 +374,8 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
         }
     };
     let mut newly = Vec::new();
+    // The views of the pieces to leave through them, by piece.
+    let mut plans: std::collections::HashMap<usize, aliased::Plan> = std::collections::HashMap::new();
     // Held, in this order: the CPU's side, what is to go up, the runs.
     shadow.card_side_held(|dirty| {
         let mut runs = held.runs.lock().unwrap_or_else(|e| e.into_inner());
@@ -243,6 +384,9 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
             let bytes = (hi - lo) as u64;
             if only && read_before(held, lo, hi) {
                 tally[Why::Read as usize] += bytes;
+                if held.aliased.load(Ordering::Relaxed) {
+                    STATS[DEMOTED].fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
             if runs.iter().any(|&(a, b)| a <= lo && hi <= b) {
@@ -268,7 +412,15 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
             // memory now (the first page's protection alone is what a
             // protection call tells): guarded blocks, other copies' held
             // pages and decommitted ones are not.
-            if lo < hi && whole && !dirty.iter().any(|&(a, b)| a < hi && b > lo) && crate::inplace::private_whole(start + lo, hi - lo) {
+            let fit = lo < hi && whole && !dirty.iter().any(|&(a, b)| a < hi && b > lo);
+            if fit && copy_private && crate::inplace::private_whole(start + lo, hi - lo) {
+                fresh.push(i);
+            } else if fit && through_views
+                && let Some(plan) = aliased::plan(start + lo, hi - lo)
+            {
+                // Every view of its pages is read-write view memory, unguarded, and none is
+                // in the runtime's books alone: the same bytes the card holds are in each.
+                plans.insert(i, plan);
                 fresh.push(i);
             } else {
                 tally[Why::Unfit as usize] += bytes;
@@ -287,7 +439,13 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
                     if all.range(..b).next_back().is_some_and(|(_, (end, _))| *end > a) {
                         return false;
                     }
-                    all.insert(a, (b, shadow.clone()));
+                    // Its views too, before any protection changes: a fault at any of them finds the piece.
+                    if let Some(plan) = plans.get(&i)
+                        && !aliased::register(&all, a, b, plan)
+                    {
+                        return false;
+                    }
+                    insert_left(&mut all, a, b, shadow);
                     true
                 });
             }
@@ -296,6 +454,19 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
             for &i in &fresh {
                 let (lo, hi) = pieces[i];
                 let (at, n) = (start + lo, hi - lo);
+                if let Some(plan) = plans.get(&i) {
+                    crate::shadow::backing_audit::record(shadow, crate::shadow::backing_audit::Use::LazyReference, n);
+                    // Through its views: no write watch on view memory to tell (`landing` below notes them).
+                    // SAFETY: `n` bytes of the CPU side's mapping, held by `card_side_held`.
+                    if aliased::hold(at, n, unsafe { side.add(lo) }, plan) {
+                        left[i] = true;
+                        newly.push((at, n, plan.guarded()));
+                        runs.push((lo, hi));
+                        held.aliased.store(true, Ordering::Relaxed);
+                        STATS[HELD].fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    continue;
+                }
                 // Its pages count as written, as a copy-back's write makes
                 // them count: the other copies and textures over them take
                 // them at their next refresh, and that read lands them.
@@ -313,12 +484,13 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
                 // and of the CPU side's mapping, which nothing writes while
                 // its lock is held.
                 let same = !unsafe { crate::safecopy::differ(at as *const u8, side.add(lo), n) };
+                crate::shadow::backing_audit::record(shadow, crate::shadow::backing_audit::Use::LazyReference, n);
                 if !same || protect(at, n, PAGE_NOACCESS).is_none() {
                     protect(at, n, PAGE_READWRITE);
                     continue;
                 }
                 left[i] = true;
-                newly.push((at, n));
+                newly.push((at, n, false));
                 runs.push((lo, hi));
                 STATS[HELD].fetch_add(n as u64, Ordering::Relaxed);
             }
@@ -327,7 +499,10 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
             }
             let mut all = LEFT.write().unwrap_or_else(|e| e.into_inner());
             for &i in fresh.iter().filter(|&&i| !left[i]) {
-                all.remove(&(start + pieces[i].0));
+                remove_left(&mut all, start + pieces[i].0);
+                if plans.contains_key(&i) {
+                    aliased::forget_primaries(start + pieces[i].0, start + pieces[i].1);
+                }
             }
             runs.sort_unstable();
             let joined = runs.iter().fold(Vec::<(usize, usize)>::with_capacity(runs.len()), |mut out, &(a, b)| {
@@ -343,11 +518,25 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
     });
     // What a copy-back tells besides (`Shadow::card_merge`'s write): placed
     // textures there, guards, the pages shaders wrote lately.
-    for (at, n) in newly {
-        crate::watch::landing(at, n);
+    for (at, n, guarded) in newly {
+        if guarded {
+            // Its blocks are guarded and stay so (read-only, clean): the write that will come is
+            // noted as a landing beside the guards notes its own, in the journal alone, and now:
+            // a read of it lands it first, so no copy can read the older bytes with a later number.
+            let pages: Vec<usize> = (at / KERNEL_PAGE..(at + n).div_ceil(KERNEL_PAGE)).collect();
+            crate::watch::landed_beside(&pages, &[(at, n)]);
+        } else {
+            crate::watch::landing(at, n);
+        }
     }
     let bytes: usize = pieces.iter().zip(&left).filter(|(_, l)| **l).map(|(p, _)| p.1 - p.0).sum();
     STATS[DEFERRED].fetch_add(bytes as u64, Ordering::Relaxed);
+    if held.aliased.load(Ordering::Relaxed) {
+        // Left through views, now or in an earlier frame (the pieces that stay are not asked again).
+        let (n, b) = pieces.iter().zip(&left).filter(|(p, l)| **l && aliased::is_primary(start + p.0)).fold((0u64, 0u64), |(n, b), (p, _)| (n + 1, b + (p.1 - p.0) as u64));
+        STATS[ALIASED_PIECES].fetch_add(n, Ordering::Relaxed);
+        STATS[ALIASED_BYTES].fetch_add(b, Ordering::Relaxed);
+    }
     if census::on() {
         // Pieces dropped from the list of those to leave because another copy holds that memory.
         let seen: u64 = tally.iter().sum();
@@ -376,7 +565,13 @@ fn touch(at: usize, n: usize) {
     for page in (at..at + n).step_by(KERNEL_PAGE) {
         // SAFETY: committed read-write title memory (`private`), the
         // address aligned for a byte.
-        unsafe { (*(page as *const std::sync::atomic::AtomicU8)).fetch_or(0, Ordering::Relaxed) };
+        let byte = unsafe { &*(page as *const std::sync::atomic::AtomicU8) };
+        // A locked compare-exchange writes the page whether it succeeds or not.
+        // An `or` of zero does not: the optimiser knows it changes nothing and
+        // makes it a fence and a load, so the watch saw no write in optimised
+        // builds (the test of this passed in `dev` and failed in `quick`).
+        let was = byte.load(Ordering::Relaxed);
+        let _ = byte.compare_exchange(was, was, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
 
@@ -423,14 +618,47 @@ pub(crate) fn fault(at: usize, write: bool) -> bool {
     if !ANY.load(Ordering::Acquire) {
         return false;
     }
-    let found = {
-        let all = LEFT.read().unwrap_or_else(|e| e.into_inner());
-        all.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(&from, (end, shadow))| (from, *end, shadow.clone()))
-    };
-    let Some((from, end, shadow)) = found else {
+    if left_index_on() && !LEFT_INDEX.possible(at) {
+        index_omitted();
+        return false;
+    }
+    // Uncommitted `SEC_RESERVE` alias-pool pieces are committed first by
+    // `xmem::touched` (with `PAGE_NOACCESS`), which then calls
+    // `lazy_pool_committed` to land the GPU bytes before resuming the thread.
+    if aliased::is_reserved_at(at) {
+        return false;
+    }
+    // A fault at another view of a piece's pages is a fault at the piece (`aliased`).
+    let Some(found) = found_at(at).or_else(|| aliased::translate(at).and_then(found_at)) else {
         return false;
     };
+    land_found(found, write);
+    true
+}
+
+/// The piece left on the card that title address `at` lies in: its first
+/// address, its end and the copy.
+fn found_at(at: usize) -> Option<(usize, usize, Arc<Shadow>)> {
+    let all = LEFT.read().unwrap_or_else(|e| e.into_inner());
+    all.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(&from, (end, shadow))| (from, *end, shadow.clone()))
+}
+
+/// Lands the piece left through views whose first address is `primary`, as a
+/// fault at it does (`aliased::land_range`); `touch` is what the title
+/// does that the handler does not see (a change of mapping, a write by the
+/// kernel), counted with the faults.
+fn land_primary(primary: usize, write: bool) {
+    if let Some(found) = found_at(primary) {
+        land_found(found, write);
+    }
+}
+
+fn land_found(found: (usize, usize, Arc<Shadow>), write: bool) {
+    let (from, end, shadow) = found;
     let start = shadow.span().0 as usize;
+    if aliased::is_primary(from) {
+        STATS[ALIASED_FAULTS].fetch_add(1, Ordering::Relaxed);
+    }
     if only_read() {
         // Noted before the landing: a deferral meanwhile finds the piece read.
         let (lo, hi) = (from - start, end - start);
@@ -442,7 +670,6 @@ pub(crate) fn fault(at: usize, write: bool) -> bool {
         crate::land::census::fault(&shadow, write, 0);
         land(&shadow);
     }
-    true
 }
 
 /// Whether anything may be left on the card.
@@ -458,7 +685,7 @@ pub(crate) fn overlaps(from: usize, to: usize) -> bool {
         return false;
     }
     let all = LEFT.read().unwrap_or_else(|e| e.into_inner());
-    all.range(..to).next_back().is_some_and(|(_, (end, _))| *end > from)
+    all.range(..to).next_back().is_some_and(|(_, (end, _))| *end > from) || aliased::overlaps(from, to)
 }
 
 /// Title memory `[at, end)` is let go: what was left on the card there is
@@ -468,6 +695,8 @@ pub(crate) fn forget(at: usize, end: usize) {
     if !ANY.load(Ordering::Acquire) {
         return;
     }
+    // A piece left through views is not let go with one of them: the pages stay shown elsewhere.
+    aliased::land_range(at, end);
     let mut copies: Vec<Arc<Shadow>> = Vec::new();
     {
         let all = LEFT.read().unwrap_or_else(|e| e.into_inner());
@@ -537,28 +766,143 @@ fn land_taking(shadow: &Arc<Shadow>, scope: Scope) {
             // Landed by another thread meanwhile.
             break;
         }
-        let bytes = fetch_all(shadow, &wanted);
-        let side = shadow.card_data().cast_mut();
-        for (&(lo, hi), bytes) in wanted.iter().zip(&bytes) {
-            // SAFETY: inside the CPU side's mapping, where nothing else
-            // writes what is left on the card (no refresh, no merge, no
-            // other landing: `landing` is held).
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), side.add(lo), hi - lo) };
-        }
-        // Nothing allocates or locks while the others are held.
-        let opened = others_held(|| {
-            let mut opened = true;
-            for (&(lo, hi), bytes) in wanted.iter().zip(&bytes) {
-                let at = start + lo;
-                if protect(at, hi - lo, PAGE_READWRITE).is_none() {
-                    opened = false;
-                    continue;
+        // Cut where a piece left through views ends (each is a region of view memory of its own,
+        // which one protection call cannot span); what is not such a piece is as it was.
+        let wanted: Vec<(usize, usize)> = if aliased::any() {
+            let title: Vec<(usize, usize)> = wanted.iter().map(|&(lo, hi)| (start + lo, start + hi)).collect();
+            aliased::split(&title).into_iter().map(|(a, b, _)| (a - start, b - start)).collect()
+        } else {
+            wanted
+        };
+        // What each lands as: pieces that were guarded go back to read-only after the bytes are in;
+        // `PAGE_NOACCESS` marks uncommitted `SEC_RESERVE` alias-pool pieces (never `VirtualProtect`'d).
+        let states: Vec<u32> = if aliased::any() {
+            let title: Vec<(usize, usize)> = wanted.iter().map(|&(lo, hi)| (start + lo, start + hi)).collect();
+            aliased::split(&title).into_iter().map(|(_, _, state)| state).collect()
+        } else {
+            Vec::new()
+        };
+        // Pre-compute committed sub-ranges for any `SEC_RESERVE` pool pieces
+        // before `others_held` (which must not allocate or lock).
+        let reserved_committed: Vec<Vec<(usize, usize)>> = wanted
+            .iter()
+            .enumerate()
+            .map(|(i, &(lo, hi))| {
+                if states.get(i) == Some(&PAGE_NOACCESS) {
+                    committed_subranges(start + lo, hi - lo)
+                } else {
+                    Vec::new()
                 }
-                // SAFETY: title memory, read-write now; no other thread runs.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, hi - lo) };
-            }
-            opened
-        });
+            })
+            .collect();
+        let all_uncommitted_reserved = !wanted.is_empty()
+            && states.len() == wanted.len()
+            && states.iter().all(|&s| s == PAGE_NOACCESS)
+            && reserved_committed.iter().all(Vec::is_empty);
+        let (opened, bytes) = if all_uncommitted_reserved {
+            (true, None)
+        } else {
+            let bytes = fetch_all(shadow, &wanted);
+            let side = shadow.card_data().cast_mut();
+            // The other views of what lands (none unless pieces are left through views), given back
+            // their protection in the same suspension of the other threads.
+            let view_ranges = aliased::views_in(&wanted.iter().map(|&(lo, hi)| (start + lo, start + hi)).collect::<Vec<_>>());
+            let ok = match &bytes {
+                Fetch::Owned(bytes) => {
+                    // Preserve the original allocation and copy path when the
+                    // switch is off (also used by the synthetic fault tests).
+                    for (&(lo, hi), bytes) in wanted.iter().zip(bytes) {
+                        // SAFETY: inside the CPU side's mapping, where nothing else
+                        // writes what is left on the card (no refresh, no merge, no
+                        // other landing: `landing` is held).
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), side.add(lo), hi - lo) };
+                        crate::shadow::backing_audit::record(shadow, crate::shadow::backing_audit::Use::LazyWrite, hi - lo);
+                    }
+                    // Nothing allocates or locks while the others are held.
+                    others_held(|| {
+                        let mut opened = true;
+                        for (i, (&(lo, hi), bytes)) in wanted.iter().zip(bytes).enumerate() {
+                            let at = start + lo;
+                            if states.get(i) == Some(&PAGE_NOACCESS) {
+                                for &(c_at, c_len) in &reserved_committed[i] {
+                                    if protect(c_at, c_len, PAGE_READWRITE).is_none() {
+                                        opened = false;
+                                        continue;
+                                    }
+                                    let off = c_at - at;
+                                    // SAFETY: committed sub-range of title memory, read-write now; no other thread runs.
+                                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), c_at as *mut u8, c_len) };
+                                }
+                                continue;
+                            }
+                            if protect(at, hi - lo, PAGE_READWRITE).is_none() {
+                                opened = false;
+                                continue;
+                            }
+                            // SAFETY: title memory, read-write now; no other thread runs.
+                            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, hi - lo) };
+                            if let Some(&state) = states.get(i).filter(|&&state| state != PAGE_READWRITE) {
+                                protect(at, hi - lo, state);
+                            }
+                        }
+                        aliased::reopen(&view_ranges);
+                        opened
+                    })
+                }
+                Fetch::Mapped(bytes) => {
+                    // Resolve all slices before either destination becomes visible.
+                    // A range can cross the two buffers of the exact OOM remainder.
+                    let mut offset = 0;
+                    let parts: Vec<_> = wanted
+                        .iter()
+                        .map(|&(lo, hi)| {
+                            let n = hi - lo;
+                            let slices = bytes.slices(offset, n);
+                            offset += n;
+                            slices
+                        })
+                        .collect();
+                    // The first copy touches every source byte with siblings
+                    // running, before the same mapped bytes are used below.
+                    // This is not a promise of permanent physical residency.
+                    for (&(lo, hi), slices) in wanted.iter().zip(&parts) {
+                        // SAFETY: same exclusive CPU-side range as above.
+                        unsafe { copy_slices(side.add(lo), *slices) };
+                        crate::shadow::backing_audit::record(shadow, crate::shadow::backing_audit::Use::LazyWrite, hi - lo);
+                    }
+                    others_held(|| {
+                        let mut opened = true;
+                        for (i, (&(lo, hi), slices)) in wanted.iter().zip(&parts).enumerate() {
+                            let at = start + lo;
+                            if states.get(i) == Some(&PAGE_NOACCESS) {
+                                for &(c_at, c_len) in &reserved_committed[i] {
+                                    if protect(c_at, c_len, PAGE_READWRITE).is_none() {
+                                        opened = false;
+                                        continue;
+                                    }
+                                    let off = c_at - at;
+                                    // SAFETY: committed sub-range of title memory, read-write now; `side` holds the exact fetched bytes.
+                                    unsafe { std::ptr::copy_nonoverlapping(side.add(lo + off), c_at as *mut u8, c_len) };
+                                }
+                                continue;
+                            }
+                            if protect(at, hi - lo, PAGE_READWRITE).is_none() {
+                                opened = false;
+                                continue;
+                            }
+                            // SAFETY: title memory, read-write now; no other thread runs.
+                            unsafe { copy_slices(at as *mut u8, *slices) };
+                            if let Some(&state) = states.get(i).filter(|&&state| state != PAGE_READWRITE) {
+                                protect(at, hi - lo, state);
+                            }
+                        }
+                        aliased::reopen(&view_ranges);
+                        opened
+                    })
+                }
+            };
+            (ok, Some(bytes))
+        };
         if !opened {
             crate::host::fail(format_args!(
                 "title memory {start:#x}+{:#x} left on the card (VICTORY_LAZY_LANDING) could not be made accessible again",
@@ -570,8 +914,10 @@ fn land_taking(shadow: &Arc<Shadow>, scope: Scope) {
             for &(lo, hi) in &done {
                 let keys: Vec<usize> = left.range(start + lo..start + hi).map(|(k, _)| *k).collect();
                 for k in keys {
-                    left.remove(&k);
+                    remove_left(&mut left, k);
                 }
+                // (After the views were made readable above, before another fault can look for them.)
+                aliased::forget_primaries(start + lo, start + hi);
             }
         }
         {
@@ -579,6 +925,14 @@ fn land_taking(shadow: &Arc<Shadow>, scope: Scope) {
             let rest = runs.iter().flat_map(|&(a, b)| crate::shadow::outside(a, b, done.clone())).collect::<Vec<_>>();
             *runs = rest;
             held.any.store(!runs.is_empty(), Ordering::Release);
+        }
+        // Both destinations now hold the snapshot and the lazy debt has
+        // been cleared. No driver call or cache lock is made while siblings
+        // are suspended. Cache return must not wait on another GPU fetch.
+        if let Some(bytes) = bytes
+            && matches!(&bytes, Fetch::Mapped(_))
+        {
+            bytes.recycle();
         }
         // What went up for the compare is not touched: the next compare of
         // a landed piece finds it changed once more and fetches it, one
@@ -601,26 +955,74 @@ thread_local! {
     static CARD: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// `VICTORY_LAZY_MAPPED_FETCH=1` (off, read once): keep the completed GPU
+/// readback mapped until both destination copies are done, eliminating the
+/// full-size private payload. The deferral and fence rules are unchanged.
+fn mapped_fetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_MAPPED_FETCH").is_some_and(|v| v == "1"))
+}
+
+enum Fetch {
+    Owned(Vec<Vec<u8>>),
+    Mapped(crate::inplace::MappedFetch),
+}
+
+impl Fetch {
+    fn recycle(self) {
+        if let Self::Mapped(bytes) = self
+            && let Some(cached) = bytes.recycle()
+        {
+            // Another fault may be fetching from the GPU now. Never wait
+            // for its fence merely to return an optional idle buffer.
+            let mut rig = match RIG.try_lock() {
+                Ok(rig) => rig,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            if let Some(Own(rig)) = rig.as_mut() {
+                rig.recycle_fetch(cached);
+            }
+        }
+    }
+}
+
+/// Copy already validated slices with no locks or allocations.
+/// # Safety
+/// `into` is writable for the sum of both lengths and does not overlap them.
+unsafe fn copy_slices(into: *mut u8, slices: [&[u8]; 2]) {
+    let mut at = 0;
+    for bytes in slices {
+        if !bytes.is_empty() {
+            // SAFETY: the caller's; each part is inside the destination.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), into.add(at), bytes.len()) };
+            at += bytes.len();
+        }
+    }
+}
+
+/// The queue's objects, used by one fetch at a time. A mapped snapshot owns
+/// its completed buffers independently; no rig lock spans the suspension.
+struct Own(crate::inplace::Rig);
+// SAFETY: the rig's event handle and interfaces are used under the lock
+// alone, by whichever thread holds it.
+unsafe impl Send for Own {}
+static RIG: Mutex<Option<Own>> = Mutex::new(None);
+
 /// What the card's side of `shadow` holds at each of `ranges` (offsets
 /// `[lo, hi)`), in one list and one wait, with a queue of our own (the host's
 /// may be waiting for the title). The queue waits on the GPU for the host
 /// queue's last signal, so what the flights submitted so far wrote is in it;
 /// what the title recorded and not yet submitted is not. No barrier of ours:
 /// the buffer is read in the state the host queue left it in.
-fn fetch_all(shadow: &Shadow, ranges: &[(usize, usize)]) -> Vec<Vec<u8>> {
+fn fetch_all(shadow: &Shadow, ranges: &[(usize, usize)]) -> Fetch {
     if ranges.is_empty() {
-        return Vec::new();
+        return Fetch::Owned(Vec::new());
     }
     #[cfg(test)]
     if CARD.with_borrow(|c| c.is_some()) {
-        return ranges.iter().map(|&(lo, hi)| CARD.with_borrow(|c| c.as_ref().map(|c| c[lo..hi].to_vec()).unwrap_or_default())).collect();
+        return Fetch::Owned(ranges.iter().map(|&(lo, hi)| CARD.with_borrow(|c| c.as_ref().map(|c| c[lo..hi].to_vec()).unwrap_or_default())).collect());
     }
-    /// The queue's objects, used by one landing at a time.
-    struct Own(crate::inplace::Rig);
-    // SAFETY: the rig's event handle and interfaces are used under the lock
-    // alone, by whichever thread holds it.
-    unsafe impl Send for Own {}
-    static RIG: Mutex<Option<Own>> = Mutex::new(None);
     let mut rig = RIG.lock().unwrap_or_else(|e| e.into_inner());
     if rig.is_none() {
         let Some(host) = crate::host::host() else {
@@ -636,7 +1038,13 @@ fn fetch_all(shadow: &Shadow, ranges: &[(usize, usize)]) -> Vec<Vec<u8>> {
     };
     let after = crate::host::signalled();
     let asked: Vec<(u64, usize)> = ranges.iter().map(|&(lo, hi)| (lo as u64, hi - lo)).collect();
-    match rig.fetch_many(&shadow.buffer, &asked, after.as_ref().map(|(f, v)| (f, *v))) {
+    let after = after.as_ref().map(|(f, v)| (f, *v));
+    let fetched = if mapped_fetch() {
+        rig.fetch_many_mapped(&shadow.buffer, &asked, after).map(Fetch::Mapped)
+    } else {
+        rig.fetch_many(&shadow.buffer, &asked, after).map(Fetch::Owned)
+    };
+    match fetched {
         Ok(bytes) => bytes,
         Err(e) => crate::host::fail(format_args!(
             "what was left on the card at {:#x} could not be fetched ({e}, VICTORY_LAZY_LANDING); {} ranges, {} bytes requested",
@@ -662,6 +1070,31 @@ fn private(shadow: &Shadow) -> bool {
             yes
         }
     }
+}
+
+/// Committed sub-ranges `(addr, len)` inside `[at, at + len)` via `VirtualQuery`.
+fn committed_subranges(at: usize, len: usize) -> Vec<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let end = at.saturating_add(len);
+    let mut out = Vec::new();
+    let mut cur = at;
+    while cur < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries the process's own address space.
+        if unsafe { VirtualQuery(cur as *const _, &mut info, size_of_val(&info)) } == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let reg_end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if reg_end <= cur {
+            break;
+        }
+        if info.State == MEM_COMMIT {
+            out.push((cur, reg_end - cur));
+        }
+        cur = reg_end;
+    }
+    out
 }
 
 /// Sets the protection of the pages of `[at, at + n)`; what the first had
@@ -782,6 +1215,7 @@ pub(crate) fn line(frames: f64) {
     }
     let per = |i: usize| STATS[i].swap(0, Ordering::Relaxed) as f64 / frames;
     let (deferred, landed, faults, cut, placed, landing) = (per(DEFERRED), per(LANDED), per(FAULTS), per(CUT), per(PLACED), per(LANDING_US));
+    let (a_pieces, a_bytes, a_faults, demoted) = (per(ALIASED_PIECES), per(ALIASED_BYTES), per(ALIASED_FAULTS), per(DEMOTED));
     tracing::info!(
         "left on the card per frame (VICTORY_LAZY_LANDING): {:.2} MB not fetched, {:.2} MB landed on demand in {faults:.2} faults, {:.3} MB kept from going up, {:.2} MB fetched for copies placed over them; {:.3} ms landing; {:.1} MB left there now",
         deferred / 1e6,
@@ -791,6 +1225,12 @@ pub(crate) fn line(frames: f64) {
         landing / 1e3,
         STATS[HELD].load(Ordering::Relaxed) as f64 / 1e6
     );
+    if a_pieces + a_bytes + a_faults + demoted > 0.0 || aliased::any() {
+        tracing::info!(
+            "left on the card through aliased views per frame (VICTORY_LAZY_LANDING_ALIASED): {a_pieces:.1} pieces, {:.2} MB, {a_faults:.3} landings by a fault or a change of mapping, {demoted:.2} pieces fetched as before after a touch",
+            a_bytes / 1e6
+        );
+    }
 }
 
 #[cfg(test)]

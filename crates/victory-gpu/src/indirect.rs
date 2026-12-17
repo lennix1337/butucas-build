@@ -457,6 +457,7 @@ pub(crate) unsafe fn take_census(words: *mut u32) {
 pub(crate) fn census_line(frames: f64, refused: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     straight::line(frames);
+    batch::line();
     if !census() {
         return;
     }
@@ -640,7 +641,7 @@ fn first_wait(list: &HostList) -> bool {
         crate::copystat::add(crate::copystat::C::ClampWaitsSkipped, 1);
         return false;
     }
-    if crate::list::enhanced::precise() && list.list.after_clamp() {
+    if (crate::list::enhanced::precise() || crate::toggled_off!("VICTORY_REC_STATE_QUIET")) && list.list.after_clamp() {
         crate::host::rec::PRECISE[crate::host::rec::CLAMP_WAITS_SAVED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     }
@@ -777,7 +778,8 @@ fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+            let source = batch::source(batch::skip_empty_groups());
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, source.as_ref()));
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -801,23 +803,26 @@ pub(crate) fn open_batch(
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
-    let budget = list.budget()?;
-    let (jobs, at) = list.scratch(batch::TABLE)?;
-    let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
     };
+    // Validate before allocating a budget or advancing the scratch cursor.
+    // Once batch_place succeeds, this recording must transition that slot.
+    let source_gpu = gpu(source.1)?;
+    let (jobs, at) = list.scratch(batch::TABLE)?;
+    let budget = list.budget()?;
+    let (dst, base, before) = list.batch_place()?;
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
-    let mut sources = [gpu(source.1)?; batch::SOURCES];
+    let mut sources = [source_gpu; batch::SOURCES];
     ids[0] = source.0;
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
-            list.keep(buffer);
+            list.keep_resource(buffer);
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
@@ -828,7 +833,7 @@ pub(crate) fn open_batch(
     list.list.clamped();
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
-    Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+    Some((unsafe { batch::Table::new(at, base, ids) }.tracked(), dst))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
@@ -2711,7 +2716,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         };
         // What earlier tests left in the debug layer's queue, if it is on.
         let _ = host.log_messages();
-        let Ok(list) = host.new_list() else {
+        let Ok(mut list) = host.new_list() else {
             return;
         };
         let Some((src_buf, src_ptr)) = host.shared_buffer(256 << 10) else {
@@ -2791,6 +2796,21 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(list.indirect_state(&b4), args);
         list.close();
         assert_eq!(host.log_messages(), None, "the debug layer found an error");
+        host.execute(&[&list]);
+        list.reset();
+        // Exercise the cold idle-list path after actual clamping and GPU
+        // completion. Keep the old handles here so address reuse cannot
+        // obscure whether a fresh resource was allocated.
+        let mut gone = Vec::new();
+        assert!(list.take_idle_indirect_scratch(&mut gone) >= 5000 * 20);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].as_raw(), b4.as_raw());
+        drop(gone);
+        let b5 = bound(&list, (&src_buf, 0), Some((&count_buf, 0)), (0, 16, 64)).unwrap();
+        assert_ne!(b5.as_raw(), b4.as_raw());
+        assert_eq!(list.indirect_state(&b5), args);
+        list.close();
+        assert_eq!(host.log_messages(), None, "the debug layer found an error after scratch recreation");
         host.execute(&[&list]);
         list.reset();
     }
@@ -3458,7 +3478,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         // Not a copy of the pass, not on 4 bytes, past 32 bits, not a kind.
         for (id, offset, kind) in [(8, 64, 10), (7, 66, 10), (7, 1 << 32, 10), (7, u64::from(u32::MAX) & !3, 10), (7, 64, 3)] {
             assert_eq!(t.place(id, offset, kind), None);
+            if id == 7 { assert_eq!(batch::record_offset(offset, kind), None); }
         }
+        assert_eq!(batch::record_offset(64, 10), Some(64));
         // Read more often than one job may be charged for: another job.
         for _ in 1..TIMES {
             assert_eq!(t.place(7, 64, 10), Some(4096));
@@ -3552,6 +3574,61 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             // (A mesh record that asks for nothing notes nothing.)
             assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
+        }
+    }
+
+    #[test]
+    fn warp_batch_empty_groups_preserve_records_and_budget() {
+        let Some(mut warp) = WarpHarness::new() else { return };
+        let passes = [false, true].map(|skip| {
+            make_configured(&warp.device, batch::source(skip).as_ref(), 0, true, false)
+                .expect("the batch shader must compile")
+        });
+        let (_src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(64 << 10);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let dst = warp.default_uav(64 << 10);
+        // SAFETY: 256 records of 32 bytes inside the source mapping.
+        unsafe {
+            for i in 0..batch::JOBS {
+                let p = src_ptr.cast::<u32>().add(i as usize * 8);
+                p.write_volatile(i + 1);
+                p.add(1).write_volatile(1);
+                p.add(2).write_volatile(1);
+            }
+        }
+        for count in [0u32, 1, 63, 64, 65, 127, 128, 129, 255, 256] {
+            let mut results = Vec::new();
+            for pass in &passes {
+                // SAFETY: previous submission completed; mapped table and budget live.
+                let mut table = unsafe {
+                    std::ptr::write_bytes(budget_ptr, 0, 256);
+                    batch::Table::new(table_ptr, 0, [1, 0, 0, 0])
+                };
+                for i in 0..count {
+                    assert_eq!(table.place(1, u64::from(i) * 32, 2), Some(u64::from(i * batch::SLOT)));
+                }
+                if count != 0 { assert_eq!(table.place(1, 0, 2), Some(0)); }
+                batch::record(pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                // SAFETY: open list, live buffers; the pass leaves destination in INDIRECT_ARGUMENT.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    if count != 0 { warp.list.CopyBufferRegion(&back, 0, &dst, 0, u64::from(count * batch::SLOT)); }
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                warp.submit_and_wait();
+                // SAFETY: completed fence; ranges inside mapped readback buffers.
+                let (records, budget): (Vec<[u32; 3]>, Vec<u32>) = unsafe {
+                    ((0..count).map(|i| std::array::from_fn(|w| back_ptr.cast::<u32>().add(i as usize * 8 + w).read_volatile())).collect(),
+                     (0..16).map(|i| budget_ptr.cast::<u32>().add(i).read_volatile()).collect())
+                };
+                assert_eq!(records, (0..count).map(|i| [i + 1, 1, 1]).collect::<Vec<_>>());
+                assert_eq!(budget[0], (count * (count + 1) / 2 + u32::from(count != 0)) * 64);
+                assert_eq!(budget[8], count);
+                results.push((records, budget));
+            }
+            assert_eq!(results[0], results[1], "count {count}");
         }
     }
 
@@ -3649,10 +3726,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             // SAFETY: the mapping holds 256 bytes; nothing runs.
             unsafe { std::ptr::write_bytes(hits_ptr, 0, 256) };
             let mut expected = 0;
+            let mut backing = std::collections::HashSet::new();
             // More batches than one scratch buffer holds.
             for k in 0..12u32 {
                 let (mut table, scratch) =
                     open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())]).unwrap();
+                backing.insert(scratch.as_raw() as usize);
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
@@ -3667,6 +3746,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     expected += record + if id == 1 { 1 } else { 100 };
                 }
             }
+            assert_eq!(backing.len(), if batch::reuse_scratch() { 1 } else { 2 });
             list.close();
             assert_eq!(host.log_messages(), None, "the debug layer found an error");
             host.execute(&[&list]);
@@ -3743,7 +3823,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     *run = Some((
                         merge::Run::of(&call(calls, at), 0),
                         Some(merge::Held {
-                            signature: one.clone(), buffer: scratch.clone(),
+                            signature: one.clone(), buffer: scratch.clone(), straight_backing: false, workload_owner: None, workload_stride: 0,
                             #[cfg(feature = "diagnostics")]
                             stats: None,
                         }),

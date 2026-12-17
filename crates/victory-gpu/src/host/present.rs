@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// VICTORY_VSYNC=1: wait for the display refresh on native swap chains.
+/// SDK frame generation owns the cadence on its proxies; leave them unchanged.
+/// Adapted from clancy-larp 4daf60b7. Unlike that fork, our chains do not request tearing.
+pub(super) fn present_interval() -> u32 {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| crate::switch::on("VICTORY_VSYNC"));
+    u32::from(asked && !crate::fg::wanted() && !crate::streamline::framegen_live() && !crate::xess::asked())
+}
+
 /// Both Streamline callers must accept OFF before old swap-chain buffers go.
 fn resize_allowed(fg_off: bool, streamline_off: bool) -> bool {
     fg_off && streamline_off
@@ -149,7 +158,7 @@ impl Host {
         let picture = (desc.Width as u32, desc.Height);
         let (width, height) = screen.unwrap_or(picture);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = presenter.as_ref()
+        if let Some(p) = presenter.as_mut()
             && !window_alive(p.hwnd)
         {
             // The title may destroy its first window and create another.
@@ -161,6 +170,12 @@ impl Host {
             let streamline_off = crate::streamline::resizing();
             if !resize_allowed(fg_off, streamline_off) {
                 return None;
+            }
+            // The queues are drained. A failed XeSS OFF operation latches
+            // native fallback; it must not prevent replacing a dead window.
+            if let Some(session) = p.xess.as_mut() {
+                crate::frame::xess_adaptive_reset();
+                let _ = session.resizing();
             }
             tracing::warn!(
                 frame,
@@ -202,6 +217,18 @@ impl Host {
             let streamline_off = crate::streamline::resizing();
             if !resize_allowed(fg_off, streamline_off) {
                 return None;
+            }
+            // XeSS history and its internal allocations are tied to the
+            // output size/format. Recreate the whole proxy after releasing
+            // all references, rather than carrying tags into a new size.
+            if p.xess.is_some() {
+                crate::frame::xess_adaptive_reset();
+                if let Some(session) = p.xess.as_mut() {
+                    let _ = session.resizing();
+                }
+                *presenter = None;
+                drop(presenter);
+                return self.present_planes_with(texture, state_u32, overlay, spaces, frame);
             }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -245,6 +272,7 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        let mut xess_timing = crate::xess::PresentTiming::new(p.xess.is_some());
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             // VICTORY_PRESENT_BEHIND: the index is the one after the last Present.
@@ -253,6 +281,7 @@ impl Host {
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            xess_timing.mark(0);
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -279,6 +308,7 @@ impl Host {
             copy.keep(texture);
             let list = &copy.list;
             let mut marks = stamps::probe(list);
+            let mut streamline_ui = None;
             let composed = if let Some((over_in, base_fmt, over_fmt)) = compose_in {
                 if let Some((over, _)) = over_in {
                     copy.keep(over);
@@ -332,10 +362,14 @@ impl Host {
                         // output) is scaled on the card into a back-buffer-sized copy, and that is
                         // tagged. One draw a frame, no CPU copy; SDR only (the HDR composite's colour
                         // space is not the interface plane's).
-                        let scaled = (!hdr && crate::fg::wants_ui_copy(frame, [width, height], over))
+                        let scaled = (!hdr && crate::fg::wants_ui_copy(frame, [width, height], texture, over))
                             .then(|| composer.record_ui(self, compose_slot, list, (over, over_fmt), (width, height)))
                             .flatten();
                         crate::fg::tag_planes(frame, list, [width, height], texture, scaled.as_ref().unwrap_or(over));
+                        if let Some(scaled) = &scaled {
+                            copy.keep(scaled);
+                        }
+                        streamline_ui = scaled;
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -449,6 +483,31 @@ impl Host {
                 list.ResourceBarrier(&post);
             }
             stamps::mark(&mut marks, list, crate::flight::P_PRESENT_REST);
+            // The SDK copies the exact submitted depth/motion and optional
+            // UI planes here, on the ordered direct queue. The source states
+            // have been restored and their owners stay in this host list.
+            let xess_frame = p.xess.as_mut().map(|session| {
+                let (id, latency) = crate::frame::xess_present_id(frame);
+                session.retain_previous_snapshot(copy);
+                let sources = crate::streamline::xess_inputs(frame, copy);
+                let hdr_blend = composed && hdr && (overlay.is_some() || !crate::hdr::passthrough(base_space, desc.Format));
+                let planes = crate::streamline::Planes {
+                    base: (texture, state_u32),
+                    overlay: overlay.filter(|_| composed && !hdr_blend),
+                    size: [width, height],
+                    hdr_blend,
+                };
+                let eligible = latency && crate::frame::xess_adaptive_allow()
+                    && !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+                if crate::xess::cadence_trace() {
+                    tracing::info!(target: "victory_gpu::xess::correlation", frame, id, latency, sources = sources.is_some(), eligible, "present eligibility");
+                }
+                let inputs = sources.as_ref().filter(|_| eligible).map(|s| s.inputs());
+                let hudless = crate::streamline::xess_hudless(copy, &planes, inputs.is_some());
+                let tagged = session.tag_frame(frame, id, list, inputs, planes, hudless.as_ref().map(|r| (r, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32)), format);
+                (id, tagged)
+            });
+            xess_timing.mark(1);
             stamps::finish(marks, list);
             copy.close();
             let flown = match slot {
@@ -459,9 +518,13 @@ impl Host {
                 }
                 None => {
                     self.execute(&[copy]);
+                    if p.xess.is_some() {
+                        copy.release_xess_snapshots();
+                    }
                     0
                 }
             };
+            xess_timing.mark(2);
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -489,15 +552,21 @@ impl Host {
                     );
                 }
             }
-            let presenting = crate::streamline::present_begins(
+            let prepared = crate::streamline::present_begins(
                 frame,
                 crate::streamline::Planes {
                     base: (texture, state_u32),
-                    overlay: overlay.filter(|_| composed && !hdr_blend),
+                    overlay: streamline_overlay(
+                        composed && !hdr_blend,
+                        overlay,
+                        streamline_ui.as_ref().map(|ui| (ui, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32)),
+                    ),
                     size: [width, height],
                     hdr_blend,
                 },
             );
+            let streamline_ready = prepared.is_ok();
+            let presenting = prepared.ok().flatten();
             // The copy into the back buffer went to the send thread
             // (`VICTORY_SEND_THREAD=1`): Present puts work on the same queue,
             // so it waits until that copy is on the queue. Otherwise the
@@ -509,34 +578,82 @@ impl Host {
             // thread (send_thread.rs); not with frame generation, Reflex marks, or a
             // frame read back at once (no slot).
             let behind = slot.is_some()
+                && streamline_ready
                 && presenting.is_none()
                 && !crate::fg::wanted()
+                && p.xess.is_none()
                 && send_thread::present_behind()
                 && send_thread::queue_present(p.swap_chain.clone(), frame);
             // An async Present has no result here; only a failed direct call
             // can make this frame's return value None.
             let (direct_present_ok, presented) = if !behind {
+                xess_timing.mark(3);
                 send_thread::wait_idle();
+                xess_timing.mark(4);
                 let called = crate::streamline::present_called(&presenting);
+                let xess_submitted = xess_frame.is_some_and(|(id, _)| crate::frame::xess_submit_end(id));
                 let (ok, presented) = {
-                    let _call = crate::freeze::call("Present", 0);
                     crate::frame::hold_present(crate::frame::present_deadline(), None);
-                    let result = p.swap_chain.Present(0, DXGI_PRESENT(0));
-                    // A status such as DXGI_STATUS_OCCLUDED may not present a new frame.
-                    (note_present_result(frame, "direct", result), result.0 == 0)
+                    // Timed after the hold (ours, up to a tick on purpose): see the
+                    // same order in `send_thread::queue_present`.
+                    let _call = crate::freeze::call("Present", 0);
+                    xess_timing.mark(5);
+                    let ready = streamline_ready && if let (Some(session), Some((id, tagged))) = (p.xess.as_mut(), xess_frame) {
+                        session.present_begins(id, tagged && xess_submitted && crate::frame::xess_adaptive_allow())
+                            && (crate::frame::xess_present_start(id) || !tagged || !xess_submitted || session.disable_for_present(id))
+                    } else { true };
+                    xess_timing.mark(6);
+                    if !ready {
+                        // A failed SDK state/ID transition must not present
+                        // using stale inputs on the proxy.
+                        if let Some((id, _)) = xess_frame {
+                            crate::frame::xess_present_abort(id);
+                            crate::frame::xess_adaptive_reset();
+                        }
+                        (false, false)
+                    } else {
+                        let result = p.swap_chain.Present(present_interval(), DXGI_PRESENT(0));
+                        xess_timing.mark(7);
+                        if let Some((id, _)) = xess_frame {
+                            let returned = std::time::Instant::now();
+                            crate::frame::xess_present_end(id);
+                            crate::frame::xess_adaptive_present(result.0 == 0, returned);
+                        }
+                        // A status such as DXGI_STATUS_OCCLUDED may not present a new frame.
+                        (note_present_result(frame, "direct", result), result.0 == 0)
+                    }
                 };
                 crate::streamline::present_returned(called);
+                xess_timing.mark(8);
                 (ok, presented)
             } else {
                 (true, false)
             };
             crate::streamline::present_ends(presenting, presented);
             crate::fg::present_end(frame);
+            if let (Some(session), Some((id, _))) = (p.xess.as_mut(), xess_frame) {
+                session.present_ends(id, presented);
+                xess_timing.mark(9);
+                session.record_present_timing(xess_timing, frame);
+            }
+            if presented && (crate::streamline::shown_per_frame() > 1 || crate::fg::shown_rate().is_some() || crate::xess::shown_per_frame() > 1) {
+                super::screen::fg_oversize(p.hwnd, [width, height], frame);
+            }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
             p.meter.frame(p.hwnd);
             showing.end();
+            if p.xess.as_ref().is_some_and(|s| s.failed()) {
+                // No work may reference the proxy or its buffers at destroy.
+                // A fatal SDK error also disables future proxy creation for
+                // this run, so the next frame uses a native swap chain.
+                drop(back);
+                settle_now(WHY_SYNC);
+                send_thread::wait_presented();
+                crate::frame::xess_adaptive_reset();
+                *presenter = None;
+            }
             #[cfg(feature = "diagnostics")]
             return direct_present_ok.then(|| probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -550,7 +667,12 @@ impl Host {
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
         send_thread::wait_presented();
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = presenter.as_mut().and_then(|p| p.xess.as_mut()) {
+            crate::frame::xess_adaptive_reset();
+            let _ = session.resizing();
+        }
+        *presenter = None;
     }
 
     fn presenter(
@@ -564,11 +686,13 @@ impl Host {
             None => window(width, height)?,
         };
         self.log_video_memory("right before the swap chain is made");
+        let copy = self.new_list()?;
+        copy.close();
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // With frame generation on, the factory is Streamline's proxy of it.
-            let factory = crate::fg::factory(&self.device, factory);
+            let factory = if crate::xess::asked() { factory } else { crate::fg::factory(&self.device, factory) };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -584,6 +708,15 @@ impl Host {
             };
             // With frame generation, through Streamline's factory proxy and
             // on its queue proxy: the swap chain is its proxy.
+            let xess_proxy = crate::xess::asked().then(|| crate::xess::create_swapchain(&self.device, &self.queue, &factory, hwnd, &desc)).flatten();
+            let (swap_chain, xess) = if let Some((proxy, session)) = xess_proxy {
+                let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+                (proxy, Some(session))
+            } else if crate::xess::asked() {
+                // SDK unavailable or unsupported adapter: a normal native
+                // swap chain, with NGX SR still enabled.
+                (factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?, None)
+            } else {
             let proxied = crate::streamline::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
@@ -610,12 +743,12 @@ impl Host {
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),
             };
+                (swap_chain, None)
+            };
             // HDR10 output (`VICTORY_HDR`): colour space and metadata for the chain just made
             if crate::hdr::active() {
                 crate::hdr::set_swap_chain(&swap_chain);
             }
-            let copy = self.new_list()?;
-            copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
@@ -630,6 +763,7 @@ impl Host {
                 composer: None,
                 panel: panel::Panel::new(),
                 menu: menu::Menu::new(),
+                xess,
             })
         }
     }
@@ -675,4 +809,18 @@ mod resize_gate_tests {
         assert!(!resize_allowed(true, false));
         assert!(!resize_allowed(false, false));
     }
+}
+
+/// Only a composed plane in the back buffer's colour space can be tagged.
+fn streamline_overlay<T>(separate: bool, original: Option<T>, scaled: Option<T>) -> Option<T> {
+    scaled.or(original).filter(|_| separate)
+}
+
+#[test]
+fn streamline_present_uses_the_output_sized_interface() {
+    let original = Some(([3840, 2160], D3D12_RESOURCE_STATE_COMMON.0));
+    let scaled = Some(([2560, 1440], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0));
+    assert_eq!(streamline_overlay(true, original, scaled), scaled);
+    assert_eq!(streamline_overlay(true, original, None), original);
+    assert_eq!(streamline_overlay(false, original, scaled), None);
 }

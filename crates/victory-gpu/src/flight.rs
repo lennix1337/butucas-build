@@ -410,7 +410,7 @@ pub(crate) fn gather_clock_anchor(enabled: bool) {
     clock_anchor("gather: QPC/TSC anchor");
 }
 
-fn clock_anchor(name: &'static str) {
+fn clock_anchor(name: &'static str) -> u64 {
     let before = now();
     let q = qpc();
     let after = now();
@@ -418,6 +418,16 @@ fn clock_anchor(name: &'static str) {
         let bracket = after.wrapping_sub(before);
         put(name, before.wrapping_add(bracket / 2), bracket, q, MARK);
     }
+    q
+}
+
+/// Use the very same QPC boundary for the frame series and the flight ring
+/// in the explicit hitch diagnostic. No independent interpolated endpoint.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn hitch_boundary_qpc() -> Option<u64> {
+    (on() && crate::asked_for!("VICTORY_HITCH_FLIGHT_50") && present_qpc_anchor_on())
+        .then(|| clock_anchor("present: QPC/TSC anchor"))
+        .filter(|&q| q != 0)
 }
 
 /// `VICTORY_FLIGHT_QPC_ANCHOR=1`: make a sparse QPC/TSC pair on the
@@ -576,7 +586,8 @@ pub(crate) const P_SEND_PASSES: u8 = 2;
 pub(crate) const P_SEND_HASHES: u8 = 3;
 pub(crate) const P_PRESENT_COMPOSE: u8 = 4;
 pub(crate) const P_PRESENT_REST: u8 = 5;
-const PARTS: usize = 6;
+pub(crate) const P_XESS_SR: u8 = 6;
+const PARTS: usize = 7;
 static PART_NS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
 static PART_N: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
 
@@ -791,6 +802,7 @@ struct Sec {
     /// The card's ms a frame by kind ([`K_TITLE`] on), and DLSS's of the title lists'.
     kinds_ms: [f64; KINDS],
     dlss_ms: f64,
+    xess_sr_ms: f64,
     idle_ms: f64,
     /// [`idle_ms`] cut by [`WHY_LABEL`].
     idle_why_ms: [f64; WHY],
@@ -968,8 +980,10 @@ pub(crate) fn presented() {
     let busy = [kinds.iter().enumerate().filter(|&(k, _)| k != usize::from(K_COMPUTE)).map(|(_, v)| v).sum::<f64>(), kinds[usize::from(K_COMPUTE)]];
     let parts = std::array::from_fn::<f64, PARTS, _>(|k| PART_NS[k].swap(0, Relaxed) as f64 / 1e6 / sampled);
     let dlss_n = PART_N[usize::from(P_DLSS)].swap(0, Relaxed);
+    let xess_sr_n = PART_N[usize::from(P_XESS_SR)].swap(0, Relaxed);
     PART_N.iter().for_each(|n| n.store(0, Relaxed));
     let dlss_ms = parts[usize::from(P_DLSS)];
+    let xess_sr_ms = parts[usize::from(P_XESS_SR)];
     let idle = ms(CARD_IDLE.swap(0, Relaxed)) / sampled;
     let why = std::array::from_fn::<f64, WHY, _>(|k| ms(CARD_IDLE_WHY[k].swap(0, Relaxed)) / sampled);
     let subs = CARD_SUBS.swap(0, Relaxed) as f64 / sampled;
@@ -1016,7 +1030,7 @@ pub(crate) fn presented() {
     }
     let card = if subs > 0.0 {
         format!(
-            "card {:.2} ms/frame ({:.1} submissions: {}), of which DLSS {dlss_ms:.2} ms ({dlss_n} timed) inside the title lists; in the list of our sends {:.2} ms (copies {:.2}, gather and pairs {:.2}, hashes {:.2}; the rest of its kind is waits before it and drains), in the present's list {:.2} ms (composite {:.2}, rest {:.2}); {idle:.2} ms/frame idle between sends ({}), longest {longest:.2} ms, {lost} stamps lost",
+            "card {:.2} ms/frame ({:.1} submissions: {}), of which DLSS {dlss_ms:.2} ms ({dlss_n} timed) and XeSS SR {xess_sr_ms:.2} ms ({xess_sr_n} timed) inside the title lists; in the list of our sends {:.2} ms (copies {:.2}, gather and pairs {:.2}, hashes {:.2}; the rest of its kind is waits before it and drains), in the present's list {:.2} ms (composite {:.2}, rest {:.2}); {idle:.2} ms/frame idle between sends ({}), longest {longest:.2} ms, {lost} stamps lost",
             busy[0] + busy[1],
             subs,
             kinds
@@ -1071,6 +1085,7 @@ pub(crate) fn presented() {
         busy_ms: busy,
         kinds_ms: kinds,
         dlss_ms,
+        xess_sr_ms,
         idle_ms: idle,
         idle_why_ms: why,
         subs,
@@ -1174,7 +1189,7 @@ fn json(s: &str, w: &mut impl std::io::Write) -> std::io::Result<()> {
 fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
     static BUSY: AtomicBool = AtomicBool::new(false);
     if BUSY.swap(true, Acquire) {
-        return Ok(0);
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "another flight dump is in progress"));
     }
     struct Free;
     impl Drop for Free {
@@ -1282,7 +1297,7 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
         }
         write!(
             w,
-            "{{\"at_us\":{:.0},\"secs\":{:.2},\"frames\":{},\"card_ours_ms\":{:.3},\"card_compute_ms\":{:.3},\"idle_ms\":{:.3},\"idle_why_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],\"card_kinds_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3}],\"dlss_ms\":{:.3},\"subs\":{:.2},\"longest_ms\":{:.2},\"lost\":{},\"events\":{:.1},\"counters\":{{",
+            "{{\"at_us\":{:.0},\"secs\":{:.2},\"frames\":{},\"card_ours_ms\":{:.3},\"card_compute_ms\":{:.3},\"idle_ms\":{:.3},\"idle_why_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],\"card_kinds_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3}],\"dlss_ms\":{:.3},\"xess_sr_ms\":{:.3},\"subs\":{:.2},\"longest_ms\":{:.2},\"lost\":{},\"events\":{:.1},\"counters\":{{",
             sec.at_us,
             sec.secs,
             sec.frames,
@@ -1301,6 +1316,7 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
             sec.kinds_ms[3],
             sec.kinds_ms[4],
             sec.dlss_ms,
+            sec.xess_sr_ms,
             sec.subs,
             sec.longest_ms,
             sec.lost,
@@ -1345,7 +1361,18 @@ fn pole_worker() -> &'static std::sync::mpsc::Sender<(u64, u64)> {
                         (from, to) = (f, t);
                     }
                     if let Some(line) = pole(from, to) {
-                        tracing::info!(target: "victory_gpu::flight", "flight pole: {line}");
+                        // The driver calls of 5 ms or more that ended in the
+                        // second (`freeze::call`: a heap's creation, `MakeResident`,
+                        // a queue's submission, `Present`): the spans of the rings
+                        // name what the layer's threads did, and a thread that stood
+                        // in the driver shows there as one long call with no name of
+                        // what it waited for. Without this a slow second whose pole
+                        // says "did not wait in a named span" could not be told from
+                        // a stall of the driver (floor-ctl2: a 64 MB heap made on the
+                        // send thread for 16 ms, seen only in a perf-drop line). Log
+                        // text only.
+                        let slow = crate::freeze::slow_in_window(1_050_000, 3).map_or_else(String::new, |s| format!("; driver calls of 5 ms or more in that second: {s}"));
+                        tracing::info!(target: "victory_gpu::flight", "flight pole: {line}{slow}");
                     }
                 }
             });

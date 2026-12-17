@@ -265,7 +265,7 @@ const SPARE_LARGE: usize = 32;
 /// comes before the last of its readers, and none is made inside the list at all.
 #[derive(Default)]
 pub(super) struct CardFill {
-    chunks: Vec<(ID3D12Resource, u64, D3D12_RESOURCE_STATES, u64)>,
+    chunks: Vec<(ID3D12Resource, u64, D3D12_RESOURCE_STATES, u64, u64)>,
     /// The list of the copies, open while the list records; taken from the preludes' pool.
     copies: Option<StatePrelude>,
     /// The list of copies is closed (the list closed): no fill is made from then on.
@@ -273,7 +273,7 @@ pub(super) struct CardFill {
     /// `VICTORY_CARD_FILL_ONCE`: what this list filled already, by (address, length), and the list's epoch it
     /// stands at. The copies run in front of the list, after the title submitted, so every ask of the same bytes
     /// in one epoch reads the same bytes: one copy answers them all.
-    seen: std::collections::HashMap<(u64, u64), (ID3D12Resource, u64)>,
+    seen: std::collections::HashMap<(u64, u64), (ID3D12Resource, u64, u64), std::hash::BuildHasherDefault<AddressHash>>,
     seen_epoch: u64,
 }
 
@@ -290,7 +290,28 @@ fn card_fill_once() -> bool {
 unsafe impl Send for CardFill {}
 
 /// Chunks no list holds, in the common state.
-static CARD_SPARE: Mutex<[Vec<ID3D12Resource>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static CARD_SPARE: Mutex<[idle_scratch::ColdSpare<ID3D12Resource>; 2]> = Mutex::new([idle_scratch::ColdSpare::new(), idle_scratch::ColdSpare::new()]);
+
+/// Only returned common-state buffers, no list custody or fence changes.
+/// Keep a warm reserve, and never release COM references under the lock.
+pub(super) fn trim_card_spare(pressure: bool) {
+    if !idle_scratch::card_fill_on() { return; }
+    let Ok(mut spare) = CARD_SPARE.try_lock() else { return };
+    let now = coarse_ms();
+    let small = spare[0].cold(now, pressure, 96);
+    let large = spare[1].cold(now, pressure, 8);
+    drop(spare);
+    let bytes = small.len() as u64 * CARD_CHUNK_FIRST + large.len() as u64 * CARD_CHUNK;
+    drop((small, large));
+    if bytes != 0 {
+        tracing::debug!(bytes, "cold card-fill scratch released (resource capacity, not DXGI residency)");
+    }
+}
+
+pub(super) fn card_spare_bytes() -> Option<u64> {
+    let spare = CARD_SPARE.try_lock().ok()?;
+    Some(spare[0].len() as u64 * CARD_CHUNK_FIRST + spare[1].len() as u64 * CARD_CHUNK)
+}
 
 impl CardFill {
     /// At the list's reset: chunks that the recording left common go back for the next list; others (a list never
@@ -307,10 +328,10 @@ impl CardFill {
         self.shut = false;
         self.seen.clear();
         let mut spare = CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (buffer, _, state, cap) in self.chunks.drain(..) {
+        for (buffer, _, state, cap, _) in self.chunks.drain(..) {
             let (pool, most) = if cap == CARD_CHUNK_FIRST { (0, SPARE_FIRST) } else { (1, SPARE_LARGE) };
             if state == D3D12_RESOURCE_STATE_COMMON && spare[pool].len() < most {
-                spare[pool].push(buffer);
+                spare[pool].give(buffer, coarse_ms());
             }
         }
     }
@@ -349,7 +370,7 @@ impl HostList {
     /// list, and back to common at the end of this list ([`HostList::card_fill_common`]). The bytes are read from the
     /// heap when the copies run, after the title submitted (it writes them until then and not after). Recorded on the
     /// thread that records the list.
-    pub(crate) fn card_fill(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    fn card_fill_based(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64, u64)> {
         if !from.arena_backed() {
             return None;
         }
@@ -361,10 +382,10 @@ impl HostList {
     /// copy on the GPU instead of stalling `victory-submit` on a CPU readback.
     pub(crate) fn card_fill_any(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         self.keep(&from.buffer);
-        self.card_fill_from(from, address, len)
+        self.card_fill_from(from, address, len).map(|(b, gpu, _)| (b, gpu))
     }
 
-    fn card_fill_from(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    fn card_fill_from(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let host = host()?;
         let len = len.max(1);
         let size = len.next_multiple_of(256);
@@ -384,7 +405,7 @@ impl HostList {
         if chunks.last().is_none_or(|c| c.1 + size > c.3) {
             // The first chunk of a list is small unless what it asks for does not fit.
             let cap = if chunks.is_empty() && size <= CARD_CHUNK_FIRST { CARD_CHUNK_FIRST } else { CARD_CHUNK };
-            let spare = CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner())[usize::from(cap == CARD_CHUNK)].pop();
+            let spare = CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner())[usize::from(cap == CARD_CHUNK)].take();
             let buffer = match spare {
                 Some(b) => b,
                 None => {
@@ -398,9 +419,11 @@ impl HostList {
                 }
             };
             self.keep(&buffer);
-            chunks.push((buffer, 0, D3D12_RESOURCE_STATE_COMMON, cap));
+            // SAFETY: live D3D12 buffer kept by the list until reset.
+            let base_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            chunks.push((buffer, 0, D3D12_RESOURCE_STATE_COMMON, cap, base_gpu));
         }
-        let (buffer, used, state, _) = chunks.last_mut()?;
+        let (buffer, used, state, _, base_gpu) = chunks.last_mut()?;
         let at = *used;
         // The read states of a compute list are fewer than a direct list's (no pixel shader read): GENERIC_READ is
         // not a state its queue may record, so the chunk is left in the compute bits of it.
@@ -408,14 +431,15 @@ impl HostList {
         // SAFETY: the copies' list is open (it closes with this list, and a fill after that is refused above); live
         // buffers (the list keeps the chunk, the title's memory keeps the heap's), ranges inside them. The chunk is
         // common until the copies' list ends, and a copy into a common buffer promotes it to copy destination.
-        let gpu = unsafe {
+        unsafe {
             copies.begin().CopyBufferRegion(&*buffer, at, &from.buffer, from.offset(address), len);
-            buffer.GetGPUVirtualAddress() + at
-        };
+        }
+        let base = *base_gpu;
+        let gpu = base + at;
         *state = read;
         *used += size;
         crate::native_r2::card_filled(len);
-        Some((buffer.clone(), gpu))
+        Some((buffer.clone(), gpu, base))
     }
 
     /// Before the list closes: the chunks of [`HostList::card_fill`] go back to the common state, where the next
@@ -468,6 +492,12 @@ impl HostList {
     /// [`HostList::card_fill`] for the card's own memory at `address` (the title's constants or vertices): finds the
     /// buffer placed over it.
     pub(crate) fn card_fill_at(&self, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        self.card_fill_at_based(address, len).map(|(b, gpu, _)| (b, gpu))
+    }
+
+    /// Like [`Self::card_fill_at`], also returning the chunk's cached base GPU
+    /// address so view creation avoids calling `GetGPUVirtualAddress()` again.
+    pub(crate) fn card_fill_at_based(&self, address: u64, len: u64) -> Option<(ID3D12Resource, u64, u64)> {
         if !crate::native_r2::owns(address, len) {
             return None;
         }
@@ -478,13 +508,13 @@ impl HostList {
             if card.seen_epoch != epoch {
                 card.seen_epoch = epoch;
                 card.seen.clear();
-            } else if let Some((buffer, gpu)) = card.seen.get(&(address, len)) {
+            } else if let Some((buffer, gpu, base)) = card.seen.get(&(address, len)) {
                 crate::native_r2::card_fill_same();
-                return Some((buffer.clone(), *gpu));
+                return Some((buffer.clone(), *gpu, *base));
             }
         }
         let shadow = crate::shadow::find(address, len)?;
-        let made = self.card_fill(&shadow, address, len)?;
+        let made = self.card_fill_based(&shadow, address, len)?;
         if once {
             let mut card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
             // (The epoch may have moved under a title call on another thread: then the answer is not kept.)
@@ -530,13 +560,16 @@ impl HostList {
                     return true;
                 };
                 self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                self.workload_buffer(0, offset, len as u64);
                 self.list.ResourceBarrier(&[
                     transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                     transition(&to.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
                 ]);
                 self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                self.workload_buffer(at, 0, len as u64);
             } else {
                 self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64);
+                self.workload_buffer(at, offset, len as u64);
             }
             self.list.ResourceBarrier(&[transition(&to.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
             wait_for_all(host, &self.list);
@@ -590,6 +623,7 @@ impl HostList {
                     };
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                self.workload_buffer(0, offset, len as u64);
                         // The same title buffer changes from the first
                         // copy's source to the second copy's destination.
                         self.list.ResourceBarrier(&[
@@ -597,14 +631,17 @@ impl HostList {
                             transition(&to.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
                         ]);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                self.workload_buffer(at, 0, len as u64);
                     }
                 } else {
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    self.workload_buffer(at, offset, len as u64);
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
             (None, Some((from, offset, _, _))) => unsafe {
                 self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                self.workload_buffer(at, *offset, len as u64);
             },
             (None, None) => return false,
         }
@@ -662,6 +699,7 @@ impl HostList {
         unsafe {
             wait_for_all(host, &self.list);
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+            if workload_receipt::enabled() { self.workload_buffer(0, from.offset(src as u64), len as u64); }
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             wait_for_all(host, &self.list);
         }

@@ -162,6 +162,219 @@ struct ReplaceStrides
 };
 """
 
+RT_MARKS = """
+RWByteAddressBuffer replace_marks : register(u251, space1);
+bool replace_finite(float v) { return (asuint(v) & 0x7fffffffu) < 0x7f800000u; }
+RayDesc replace_sanitize_ray(RayDesc r)
+{
+    bool ok = replace_finite(r.Origin.x) && replace_finite(r.Origin.y) && replace_finite(r.Origin.z)
+        && replace_finite(r.Direction.x) && replace_finite(r.Direction.y) && replace_finite(r.Direction.z)
+        && replace_finite(r.TMin) && !(r.TMax != r.TMax);
+    float tmin = max(r.TMin, 0.0f);
+    if (!ok || tmin > r.TMax)
+    {
+        r.Origin = float3(0.0f, 0.0f, 0.0f);
+        r.Direction = float3(0.0f, 0.0f, 1.0f);
+        r.TMin = 1.0f;
+        r.TMax = 0.0f;
+    }
+    else
+    {
+        r.TMin = tmin;
+    }
+    return r;
+}
+void replace_mark_bytes(uint slot, uint at, uint size)
+{
+    uint s = min(slot, 2097151u);
+    uint2 m = replace_strides.Load2(8388608u + (s << 3u));
+    if (m.x != 0u && m.x <= 262144u)
+    {
+        uint base = m.x - 1u;
+        uint first = base + ((m.y + at) >> 16u);
+        if (first < 262144u) { replace_marks.Store(first << 2u, 1u); }
+        uint last = base + ((m.y + at + (size > 0u ? size - 1u : 0u)) >> 16u);
+        if (last != first && last < 262144u) { replace_marks.Store(last << 2u, 1u); }
+    }
+}
+void replace_mark_elem(uint slot, uint idx)
+{
+    uint s = min(slot, 2097151u);
+    uint elem = replace_strides.Load(s << 2u) & 0x3fffffffu;
+    if (elem != 0u) { replace_mark_bytes(s, idx * elem, elem); }
+}
+struct ReplaceRwRaw
+{
+    uint s;
+    uint Load(uint at) { RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; return b.Load(at); }
+    uint2 Load2(uint at) { RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; return b.Load2(at); }
+    uint3 Load3(uint at) { RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; return b.Load3(at); }
+    uint4 Load4(uint at) { RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; return b.Load4(at); }
+    template<typename T> T Load(uint at) { RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; return b.Load<T>(at); }
+    void Store(uint at, uint v) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.Store(at, v); }
+    void Store2(uint at, uint2 v) { replace_mark_bytes(s, at, 8u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.Store2(at, v); }
+    void Store3(uint at, uint3 v) { replace_mark_bytes(s, at, 12u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.Store3(at, v); }
+    void Store4(uint at, uint4 v) { replace_mark_bytes(s, at, 16u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.Store4(at, v); }
+    template<typename T> void Store(uint at, T v) { replace_mark_bytes(s, at, sizeof(T)); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.Store<T>(at, v); }
+    void InterlockedAdd(uint at, uint v) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedAdd(at, v); }
+    void InterlockedAdd(uint at, uint v, out uint o) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedAdd(at, v, o); }
+    void InterlockedAnd(uint at, uint v) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedAnd(at, v); }
+    void InterlockedAnd(uint at, uint v, out uint o) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedAnd(at, v, o); }
+    void InterlockedOr(uint at, uint v) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedOr(at, v); }
+    void InterlockedOr(uint at, uint v, out uint o) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedOr(at, v, o); }
+    void InterlockedXor(uint at, uint v) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedXor(at, v); }
+    void InterlockedXor(uint at, uint v, out uint o) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedXor(at, v, o); }
+    void InterlockedMin(uint at, uint v) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedMin(at, v); }
+    void InterlockedMin(uint at, uint v, out uint o) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedMin(at, v, o); }
+    void InterlockedMax(uint at, uint v) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedMax(at, v); }
+    void InterlockedMax(uint at, uint v, out uint o) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedMax(at, v, o); }
+    void InterlockedExchange(uint at, uint v, out uint o) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedExchange(at, v, o); }
+    void InterlockedCompareStore(uint at, uint cmp, uint v) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedCompareStore(at, cmp, v); }
+    void InterlockedCompareExchange(uint at, uint cmp, uint v, out uint o) { replace_mark_bytes(s, at, 4u); RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)]; b.InterlockedCompareExchange(at, cmp, v, o); }
+};
+ReplaceRwRaw replace_rw_raw(uint slot) { ReplaceRwRaw r; r.s = slot; return r; }
+"""
+
+
+def wrap_rw_raw(text):
+    """Wrap heap RWByteAddressBuffer helpers and locals in ReplaceRwRaw for RT store marks."""
+    # Helper functions: RWByteAddressBuffer fn(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[(NonUniformResourceIndex()i)]; return r; }
+    text = re.sub(
+        r"\bRWByteAddressBuffer(\s+\w+\s*\(\s*uint\s+(\w+)\s*\)\s*\{)\s*RWByteAddressBuffer\s+\w+\s*=\s*ResourceDescriptorHeap\[(?:NonUniformResourceIndex\()?\2\)?\]\s*;\s*return\s+\w+\s*;\s*\}",
+        r"ReplaceRwRaw\1 return replace_rw_raw(\2); }",
+        text,
+    )
+    # Single-statement helper returning ResourceDescriptorHeap[...]
+    pattern = re.compile(r"\bRWByteAddressBuffer(\s+\w+\s*\([^)]*\)\s*\{\s*)return\s+ResourceDescriptorHeap\[")
+    while True:
+        m = pattern.search(text)
+        if not m:
+            break
+        close = balanced(text, m.end() - 1, "[", "]")
+        index = text[m.end() : close]
+        text = text[: m.start()] + "ReplaceRwRaw" + m.group(1) + "return replace_rw_raw(" + index + ")" + text[close + 1 :]
+    # Direct locals from ResourceDescriptorHeap[...]
+    pattern = re.compile(r"\bRWByteAddressBuffer(\s+\w+\s*=\s*)ResourceDescriptorHeap\[")
+    while True:
+        m = pattern.search(text)
+        if not m:
+            break
+        close = balanced(text, m.end() - 1, "[", "]")
+        index = text[m.end() : close]
+        text = text[: m.start()] + "ReplaceRwRaw" + m.group(1) + "replace_rw_raw(" + index + ")" + text[close + 1 :]
+    # Locals assigned from wrapped helpers (exclude register-bound declarations with `:`)
+    text = re.sub(r"(?<![\w])RWByteAddressBuffer(\s+\w+\s*=)", r"ReplaceRwRaw\1", text)
+    return text
+
+
+def mark_rw_buffers(text):
+    """Instrument RWBuffer<float4> element stores in RT shaders with replace_mark_elem."""
+    # 1. Track locals: `RWBuffer<float4> var = fn(slot_expr);` -> save slot in `uint _rm_var = slot_expr;`
+    local_vars = set()
+    lines = text.split("\n")
+    out = []
+    local_decl = re.compile(r"^(\s*)RWBuffer<[^>]+>\s+(\w+)\s*=\s*(\w+)\(")
+    for line in lines:
+        m = local_decl.match(line)
+        if m:
+            indent, var, fn = m.group(1), m.group(2), m.group(3)
+            open_p = m.end() - 1
+            try:
+                close_p = balanced(line, open_p, "(", ")")
+                slot_expr = line[open_p + 1 : close_p]
+                local_vars.add(var)
+                out.append(f"{indent}uint _rm_{var} = ({slot_expr});")
+                out.append(line)
+                continue
+            except ValueError:
+                pass
+        out.append(line)
+    text = "\n".join(out)
+    # 2. Instrument statements: `fn(slot)[idx] = rhs;` or `var[idx] = rhs;`
+    lines = text.split("\n")
+    out = []
+    direct_call = re.compile(r"^(\s*)(heap_(?:rwbuf|RWBuffer\w*))\(")
+    var_store = re.compile(r"^(\s*)(\w+)\[")
+    for line in lines:
+        m = direct_call.match(line)
+        if m and "=" in line:
+            indent, fn = m.group(1), m.group(2)
+            open_p = m.end() - 1
+            try:
+                close_p = balanced(line, open_p, "(", ")")
+                if close_p + 1 < len(line) and line[close_p + 1] == "[":
+                    close_b = balanced(line, close_p + 1, "[", "]")
+                    rest = line[close_b + 1 :]
+                    if re.match(r"^\s*=(?!=)", rest):
+                        slot_expr = line[open_p + 1 : close_p]
+                        idx_expr = line[close_p + 2 : close_b]
+                        rhs = rest.split("=", 1)[1].strip()
+                        out.append(f"{indent}{{ uint _rm_s = ({slot_expr}); uint _rm_i = ({idx_expr}); replace_mark_elem(_rm_s, _rm_i); {fn}(_rm_s)[_rm_i] = {rhs} }}")
+                        continue
+            except ValueError:
+                pass
+        if local_vars:
+            m2 = var_store.match(line)
+            if m2 and m2.group(2) in local_vars and "=" in line:
+                indent, var = m2.group(1), m2.group(2)
+                open_b = m2.end() - 1
+                try:
+                    close_b = balanced(line, open_b, "[", "]")
+                    rest = line[close_b + 1 :]
+                    if re.match(r"^\s*=(?!=)", rest):
+                        idx_expr = line[open_b + 1 : close_b]
+                        rhs = rest.split("=", 1)[1].strip()
+                        out.append(f"{indent}{{ uint _rm_i = ({idx_expr}); replace_mark_elem(_rm_{var}, _rm_i); {var}[_rm_i] = {rhs} }}")
+                        continue
+                except ValueError:
+                    pass
+        out.append(line)
+    return "\n".join(out)
+
+
+def sanitize_rt_traces(text):
+    """Add RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES (#3765) and reject non-finite rays / clamp tmin (#1482)."""
+    pattern = re.compile(r"\.TraceRayInline\(")
+    out = []
+    pos = 0
+    while True:
+        m = pattern.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        open_p = m.end() - 1
+        close_p = balanced(text, open_p, "(", ")")
+        args_str = text[open_p + 1 : close_p]
+        # Split top-level comma-separated arguments (4 args: as, flags, mask, ray)
+        args, depth, start = [], 0, 0
+        for i, ch in enumerate(args_str):
+            if ch in "([<":
+                depth += 1
+            elif ch in ")]>":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                args.append(args_str[start:i].strip())
+                start = i + 1
+        args.append(args_str[start:].strip())
+        if len(args) == 4:
+            as_arg, flags_arg, mask_arg, ray_arg = args
+            new_flags = f"(((({flags_arg}) & 256u) == 0u) ? (({flags_arg}) | 512u) : ({flags_arg}))"
+            new_call = f".TraceRayInline({as_arg}, {new_flags}, {mask_arg}, replace_sanitize_ray({ray_arg}))"
+            out.append(text[pos : m.start()] + new_call)
+        else:
+            out.append(text[pos : close_p + 1])
+        pos = close_p + 1
+    return "".join(out)
+
+
+def keep_rt_marks_binding(text):
+    """Keep u251/t255 alive in PSV0 even for RT shaders with zero buffer UAV stores."""
+    m = re.search(r"(void\s+main\s*\([^)]*\)\s*\{)", text)
+    if not m:
+        return text
+    guard = "\n    if (replace_strides.Load(0u) == 0xffffffffu) { replace_marks.Store(0u, 0u); }\n"
+    return text[: m.end()] + guard + text[m.end() :]
+
 
 def rt_registers(text):
     """The ray-tracing programs' own bindings: the structures and positions moved to ours, the strides masked."""
@@ -185,14 +398,18 @@ def adapt(text, stage, rt=False):
     if other:
         raise ValueError("a binding this adapter does not know: " + other.group(0))
     text = wrap_raw(mark_constants(text))
+    if rt:
+        text = keep_rt_marks_binding(sanitize_rt_traces(mark_rw_buffers(wrap_rw_raw(text))))
     # (a ray-tracing program's user data is the fork's, laid out by its .userdata file, which has no group base)
     if stage == "compute" and not rt:
         text = no_group_base(text)
     head = PRELUDE
     head += "".join(f"static ReplaceTableLists {n};\n" for n in lists)
     head += "".join(f"static ReplaceViewShifts {n};\n" for n in shifts)
-    if strides:
+    if strides or rt:
         head += STRIDES + "".join(f"static ReplaceStrides {n};\n" for n in strides)
+    if rt:
+        head += RT_MARKS
     # after the leading comment, before the first declaration
     at = re.search(r"^(?!\s*//|\s*$)", text, re.M).start()
     return text[:at] + head + text[at:]

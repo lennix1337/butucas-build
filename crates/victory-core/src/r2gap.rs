@@ -17,7 +17,7 @@
 //!
 //! Until `trimmed` has run (and without the gap) [`tables`] makes the call the title made, so nothing changes.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use crate::title;
 
@@ -34,6 +34,12 @@ static HI: AtomicUsize = AtomicUsize::new(0);
 /// The ring is `SLABS` slabs. The cursor bumps inside the current slab; when it is full the next slab is taken if the lists
 /// that read its tables have run (see [`ready`]), else the call goes to the title's allocator.
 const SLABS: usize = 16;
+/// Slabs in the ring, for callers that keep a count a slab.
+pub const RING_SLABS: usize = SLABS;
+/// Times each slab was entered for writing (before its first table is handed out). A table's bytes cannot change before
+/// its slab is entered again, so a reader that saw a table with this count and sees it unchanged later knows the table was
+/// not rewritten (the title writes a table once, in the filler, before any word names it).
+static LAPS: [AtomicU32; SLABS] = [const { AtomicU32::new(0) }; SLABS];
 /// The longest a call waits for a slab before the title's allocator answers it.
 const WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(16);
 static SLAB: AtomicUsize = AtomicUsize::new(0);
@@ -108,6 +114,26 @@ pub fn status() -> u8 {
 /// The tables come from the gap now.
 pub fn active() -> bool {
     ON.load(Relaxed)
+}
+
+/// The ring as `(first byte, bytes a slab)` while the tables come from it, else none.
+pub fn ring() -> Option<(usize, usize)> {
+    let slab = SLAB.load(Relaxed);
+    (ON.load(Acquire) && slab != 0).then(|| (LO.load(Relaxed), slab))
+}
+
+/// The slab `at` lies in, if it lies in a slab of the ring that the title's tables are handed out of. The chunks of the gap are
+/// marked taken, so nothing but the ring's tables is written there.
+pub fn slab_of(at: usize) -> Option<usize> {
+    let (lo, slab) = ring()?;
+    let s = at.checked_sub(lo)? / slab;
+    (s < SLABS).then_some(s)
+}
+
+/// How many times slab `s` was entered for writing. Acquire: what the title wrote into the slab afterwards is not seen
+/// by a reader that took this count first and found it unchanged later.
+pub fn lap(s: usize) -> u32 {
+    LAPS[s].load(Acquire)
 }
 
 /// Since the start: table allocations in the ring, their bytes, wraps of the ring, calls passed to the title's allocator,
@@ -201,6 +227,8 @@ fn take(size: usize, lo: usize, slab: usize) -> Take {
                 if next == 0 {
                     WRAPS.fetch_add(1, Relaxed);
                 }
+                // (Counted before a byte of the slab is handed out: a reader that sees the old count read the old tables.)
+                LAPS[next].fetch_add(1, Release);
                 cur = next;
                 pos = lo + cur * slab;
                 CUR.store(cur, Relaxed);
@@ -379,6 +407,14 @@ mod tests {
         }
         assert!(WRAPS.load(Relaxed) > 0);
         assert_eq!(busy(), (0, 0));
+        // Every slab was entered at least once, a table is in the slab its address says, and an address outside the gap is in none.
+        assert!((0..RING_SLABS).all(|s| lap(s) > 0));
+        assert_eq!(slab_of(0x10_0000), Some(0));
+        assert_eq!(slab_of(0x10_0000 - 1), None);
+        assert_eq!(slab_of(0x10_0000 + 1000 * 32), None);
+        let before = lap(3);
+        assert_eq!(slab_of(0x10_0000 + 3 * SLAB.load(Relaxed)), Some(3));
+        assert_eq!(lap(3), before);
         // The lists have not run: no slab is written again, the title's allocator answers.
         DONE.store(0, Relaxed);
         let mut at = 0u64;

@@ -328,10 +328,13 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 const INPUT_INVALID: u32 = 4;
 
 struct Voice {
-    decoder: Option<xma::Decoder>,
+    // The decoder contains large inline sample/history arrays. Inactive
+    // contexts and enabled voices without a frame need only a pointer slot.
+    decoder: Option<Box<xma::Decoder>>,
     pcm: VecDeque<i16>,
     scratch: Vec<i16>,
     frame_buf: Vec<u8>,
+    packet_cursor: xma::PacketCursor,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -506,6 +509,7 @@ impl Xma {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            packet_cursor: xma::PacketCursor::default(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -692,6 +696,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     context.refresh();
     let valid = context.field(0, 20, 2);
     if voice.ended {
+        voice.packet_cursor.reset();
         // The title can refill either input while the context stays enabled.
         // Flush the previous tail once and leave the ring idle until a valid
         // buffer is published. The decoder resets its overlap when flushed.
@@ -706,6 +711,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
+        voice.packet_cursor.reset();
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
@@ -728,21 +734,27 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         _ => (context.get(6), context.field(1, 0, 12)),
     };
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+        voice.packet_cursor.reset();
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
+        voice.packet_cursor.reset();
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
+    let Some(frame) = (if xma_packet_cursor() {
+        voice.packet_cursor.read(data, at, &mut voice.frame_buf)
+    } else {
+        xma::read_frame_into(data, at, &mut voice.frame_buf)
+    }) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
+        Box::new(xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize]))
     });
     let pcm = &mut voice.scratch;
     pcm.clear();
@@ -767,6 +779,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
     let looping = loops > 0 && ends_loop;
     if looping {
+        voice.packet_cursor.reset();
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
         pcm.truncate(keep);
         next = context.field(3, 0, 26) as usize;
@@ -785,10 +798,18 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
     }
     if next == 0 {
+        voice.packet_cursor.reset();
         context.set_field(0, 20 + current, 1, 0);
     }
     context.set_field(2, 0, 26, next as u32);
     true
+}
+
+/// The valid-input ownership contract must hold in the title before this
+/// sequential packet optimization is promoted to the player defaults.
+fn xma_packet_cursor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_PACKET_CURSOR").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_XMA_DUMP=<dir>`: saves the context words (`<n>-<index>.ctx`)
@@ -838,8 +859,8 @@ fn idle_wait_ms() -> u64 {
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
+    static START: Mutex<()> = Mutex::new(());
+    if let Some(decoder) = get_or_start_decoder(&DECODER, &START, || {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
@@ -852,9 +873,33 @@ fn wake_decoder() {
                         std::thread::park_timeout(std::time::Duration::from_millis(ms));
                     }
                 })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+                .map(|h| h.thread().clone())
         })
-        .unpark();
+    {
+        decoder.unpark();
+    }
+}
+
+// A failed spawn must not publish the caller as the decoder. Retry on a
+// later wake, and keep the steady-state wake free of the start lock.
+fn get_or_start_decoder<'a>(
+    decoder: &'a OnceLock<std::thread::Thread>,
+    start: &Mutex<()>,
+    spawn: impl FnOnce() -> std::io::Result<std::thread::Thread>,
+) -> Option<&'a std::thread::Thread> {
+    if let Some(thread) = decoder.get() {
+        return Some(thread);
+    }
+    let _start = lock(start);
+    if decoder.get().is_none() {
+        match spawn() {
+            Ok(thread) => {
+                let _ = decoder.set(thread);
+            }
+            Err(error) => tracing::warn!(%error, "XMA decoder thread failed to start"),
+        }
+    }
+    decoder.get()
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1135,6 +1180,29 @@ mod tests {
     /// allocate from them run one at a time (a concurrent allocation could
     /// take a freed range a test expects back).
     static CONTEXT_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn xma_decoder_spawn_failure_is_not_cached() {
+        let decoder = OnceLock::new();
+        let start = Mutex::new(());
+        assert!(get_or_start_decoder(&decoder, &start, || {
+            Err(std::io::Error::other("synthetic spawn failure"))
+        }).is_none());
+        assert!(decoder.get().is_none());
+        let handle = std::thread::spawn(|| {});
+        let id = handle.thread().id();
+        assert_eq!(get_or_start_decoder(&decoder, &start, || Ok(handle.thread().clone())).unwrap().id(), id);
+        assert_eq!(get_or_start_decoder(&decoder, &start, || panic!("already started")).unwrap().id(), id);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn inactive_xma_slots_do_not_embed_decoder_history() {
+        assert!(std::mem::size_of::<xma::Decoder>() >= 2 * (512 + 768) * std::mem::size_of::<f32>());
+        assert!(std::mem::size_of::<Slot>() < 512);
+        let slot = Slot::default();
+        assert!(lock(&slot.voice).is_none());
+    }
 
     #[test]
     fn heap_reuses_freed_addresses() {
@@ -1575,6 +1643,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            packet_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             trace: Trace {

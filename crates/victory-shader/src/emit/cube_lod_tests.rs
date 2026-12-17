@@ -223,6 +223,7 @@ fn validate_array_lod_query(image_op: u32) {
             inputs: vec![],
             input_addr: 0,
             db_shader_control: 0,
+            cb_shader_mask: 0,
             patches: vec![],
         },
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),

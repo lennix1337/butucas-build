@@ -8,7 +8,8 @@ impl Deferred {
     /// invalidations or their order. The second range must invalidate
     /// refreshes and in-place readers just as if it were a separate copy.
     pub(super) fn record_copy(&mut self, dst: usize, src: usize, len: usize, join: bool) -> bool {
-        if let Some(Step::Copy(d, s, n)) = self.copies.last_mut()
+        if self.copies.len() > self.copies.merge_floor
+            && let Some(Step::Copy(d, s, n)) = self.copies.last_mut()
             && continues((*d, *s, *n), (dst, src, len))
         {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);

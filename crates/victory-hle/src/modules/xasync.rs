@@ -64,25 +64,37 @@ impl Mode {
     }
 }
 
-/// A title callback and its context (addresses, so tasks can cross threads).
+/// A task-queue callback or an async completion routine, with its original ABI.
+#[derive(Clone, Copy)]
+enum TaskCallback {
+    Queue(Callback),
+    Completion(CompletionRoutine),
+}
+
+/// A title callback and its context (address, so tasks can cross threads).
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
-    callback: usize,
+    callback: TaskCallback,
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: callback as usize,
+            callback: TaskCallback::Queue(callback),
         }
     }
 
+    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+        Task { context: block as usize, callback: TaskCallback::Completion(routine) }
+    }
+
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        match self.callback {
+            TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
+            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
+        }
     }
 }
 
@@ -679,13 +691,6 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
 /// provider already completed it, the title may have begun another call on
 /// the block, which a second complete by block would end.
 fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     if result == E_PENDING {
         return;
     }
@@ -696,10 +701,13 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
         }
         state.completing = Some(std::thread::current().id());
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
-    // SAFETY: a block in flight is valid.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    // Capture the routine and retain its queue before cleanup or publication can
+    // let the caller reuse the block or close its queue (Clancy 38c9a8d5).
+    // SAFETY: the block and queue handle belong to the call still in flight.
+    let (completion_queue, routine) = unsafe {
+        let routine = (*block).callback;
+        (routine.and_then(|_| queue((*block).queue)), routine)
+    };
     let (status, size) = words(block);
     let release_now = result < 0 || required_size == 0;
     if release_now {
@@ -720,9 +728,9 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
         state.done = true;
         call.finished.notify_all();
     }
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
+    if let Some(routine) = routine {
+        let task = Task::completion(block, routine);
+        match completion_queue {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }
@@ -1223,6 +1231,52 @@ mod tests {
     static COMPLETED: AtomicU32 = AtomicU32::new(0);
     extern "system" fn completed(_: *mut AsyncBlock) {
         COMPLETED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn completion_uses_the_captured_routine_after_status_publication() {
+        extern "system" fn idle(_: u32, _: *const ProviderData) -> HRESULT { S_OK }
+        extern "system" fn done(block: *mut AsyncBlock) {
+            // SAFETY: the test's block and counter live through dispatch.
+            unsafe { &*(*block).context.cast::<AtomicU32>() }.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let hits = AtomicU32::new(0);
+        let mut block = AsyncBlock { queue: q, context: std::ptr::from_ref(&hits).cast_mut().cast(), callback: Some(done), internal: [0; 4] };
+        assert_eq!(begin(&mut block, std::ptr::null_mut(), idle), S_OK);
+        XAsyncComplete(&mut block, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(&mut block, true), S_OK);
+        block.callback = None;
+        assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+        assert!(block.callback.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn completion_retains_queue_during_provider_cleanup() {
+        extern "system" fn close(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                // SAFETY: the provider's live block owns the only caller handle.
+                let block = unsafe { &mut *(*data).block };
+                XTaskQueueCloseHandle(block.queue);
+                block.callback = None;
+            }
+            S_OK
+        }
+        extern "system" fn done(block: *mut AsyncBlock) {
+            // SAFETY: the test's block and counter live through completion.
+            unsafe { &*(*block).context.cast::<AtomicU32>() }.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+        let hits = AtomicU32::new(0);
+        let mut block = AsyncBlock { queue: q, context: std::ptr::from_ref(&hits).cast_mut().cast(), callback: Some(done), internal: [0; 4] };
+        assert_eq!(begin(&mut block, std::ptr::null_mut(), close), S_OK);
+        XAsyncComplete(&mut block, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(&mut block, true), S_OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     /// A title that never takes a call's result and frees its block: the
@@ -1777,6 +1831,49 @@ mod tests {
             E_ABORT
         );
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn nested_task_can_terminate_its_own_queue_and_wait() {
+        struct State {
+            queue: *const Queue,
+            events: Mutex<Vec<&'static str>>,
+        }
+        extern "system" fn terminated(context: *mut c_void) {
+            // SAFETY: the dispatcher owns the state until both callbacks return.
+            let state = unsafe { &*context.cast::<State>() };
+            lock(&state.events).push("terminated");
+        }
+        extern "system" fn inner(context: *mut c_void, canceled: bool) {
+            // SAFETY: as in `terminated`.
+            let state = unsafe { &*context.cast::<State>() };
+            lock(&state.events).push(if canceled { "canceled" } else { "inner" });
+            let hr = XTaskQueueTerminate(state.queue, true, context, Some(terminated));
+            lock(&state.events).push(if hr == S_OK { "inner returned" } else { "failed" });
+        }
+        extern "system" fn outer(context: *mut c_void, canceled: bool) {
+            // SAFETY: as in `terminated`.
+            let state = unsafe { &*context.cast::<State>() };
+            lock(&state.events).push(if canceled { "canceled" } else { "outer" });
+            let dispatched = XTaskQueueDispatch(state.queue, WORK, 0);
+            lock(&state.events).push(if dispatched { "outer returned" } else { "failed" });
+        }
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut q = std::ptr::null();
+            assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+            let state = State { queue: q, events: Mutex::default() };
+            let context = (&state as *const State).cast_mut().cast();
+            assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, context, Some(outer)), S_OK);
+            assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, context, Some(inner)), S_OK);
+            assert!(XTaskQueueDispatch(q, WORK, 0));
+            XTaskQueueCloseHandle(q);
+            let _ = done.send(lock(&state.events).clone());
+        });
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(5)).expect("a nested task waited for itself"),
+            ["outer", "inner", "terminated", "inner returned", "outer returned"]
+        );
     }
 
     #[test]

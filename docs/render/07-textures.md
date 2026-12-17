@@ -46,17 +46,17 @@ Input, from the recording (list) threads (see 02-recording.md,
 
 Output, to the submission (05-submission.md):
 
-- `host.rs::HostList::defer_texture` / `defer_prelude_upload` queue a
+- `host/deferred_work.rs::HostList::defer_texture` / `defer_prelude_upload` queue a
   `Step::Texture` for the list. At submission `Staging::refresh` runs
   (`host/refresh.rs` batches, `wide_refreshes`), then
-  `host.rs::HostList::prelude_uploads` -> `PreludeUpload::finish_refresh` ->
+  `host/deferred_work.rs::HostList::prelude_uploads` -> `PreludeUpload::finish_refresh` ->
   `PreludeUpload::record` puts the staging -> card copy in the list's prelude.
 - A first upload may instead go on a copy queue of its own:
   `texture/ahead.rs::take` -> `send` -> worker `copy`.
-- Card -> title for texback: `host.rs::HostList::textures_back` ->
-  `texback.rs::record`; after the list ran `host.rs::read_backs` ->
+- Card -> title for texback: `host/texture_states.rs::HostList::textures_back` ->
+  `texback.rs::record`; after the list ran `host/read_backs.rs::read_backs` ->
   `texback.rs::land` (06-landing.md).
-- Sweep: `host.rs::sweep` (once a second, submitting thread) calls
+- Sweep: `host/retire_queue.rs::sweep` (once a second, submitting thread) calls
   `residency.rs::refresh`, `pool/mod.rs::room`, `texture.rs::let_go_idle`,
   `resource.rs::let_go_idle`.
 
@@ -65,13 +65,14 @@ Output, to the submission (05-submission.md):
 | Thread | What it runs here | Locks / waits |
 |---|---|---|
 | title list threads (recording) | `readable_now`, `upload_from`, `alias`, `heap_textures` (the pass runs on a thread that records the frame) | `STAGING` is a sharded RwLock: read by every texture view of every draw, written when a buffer is made or let go. `HostList::first_use` once-per-list keys. Making a staging buffer takes the `STAGING` write lock, then the pool lock (`pool/mod.rs::staging`) |
-| submitting thread (victory-submit) | the `Step::Texture` refresh (alone, or fanned out as wide jobs), `finish_refresh`, `PreludeUpload::record`, the once-a-second sweep, `texback::land_pending` | each `Staging.last` mutex (one refresh per buffer); the title-memory mapping lock (`watch.rs::title_memory_reading`, `..._now`). A refresh may stand there while the runtime remaps title memory (`REFRESH_WAITS`) |
+| submitting thread (victory-submit) | the `Step::Texture` refresh (alone, or fanned out as wide jobs), `finish_refresh`, `PreludeUpload::record`, the once-a-second sweep, `texback::land_pending` | each `Staging.last` mutex (one refresh per buffer); the title-memory mapping lock (`watch/mapping.rs::title_memory_reading`, `..._now`). A refresh may stand there while the runtime remaps title memory (`REFRESH_WAITS`) |
 | wide refresh jobs | `Staging::refresh` through `host/refresh.rs::execute_refresh_batch` | same as above; the caller waits for them |
-| "textures read ahead 0/1" | `ahead.rs::read_worker` -> `Staging::refresh_soon` (`VICTORY_TEXTURE_READ_AHEAD`) | `last` of one buffer; leaves a buffer a submission already tried |
+| "textures read ahead 0/1" (up to 4 with `VICTORY_TEXTURE_READ_PARALLEL`) | `ahead.rs::read_worker` -> `Staging::refresh_soon` (`VICTORY_TEXTURE_READ_AHEAD`) | `last` of one buffer; leaves a buffer a submission already tried or, in parallel mode, is busy |
 | "uploads ahead 0/1" | `ahead.rs::Worker::work`: refresh, record, execute on a copy queue, wait the fence, then `finish` | queue and `ON_THEIR_WAY` mutexes, `LANDED` condvar. `PENDING` and a reserved entry are published under the same mutex; `claim` waits for job publication/cancel, and `listed` / `drain` wait until the copy fence and callbacks complete. A 1/2 s delay warns but must not allow a competing upload or bake to proceed |
 | "victory-blocks-ahead" | makes empty pool blocks ahead (`pool/mod.rs::nudge_blocks`) | pool mutex per kind, short |
+| "victory-mip-maker" | optional `VICTORY_MIPS_MAKE_AHEAD=1`: create mip textures in existing pool holes before demand | bounded weak-reference queue; per-texture creation lock, 256 textures / 64 MiB early budget; demand fallback unchanged |
 | landing / relay thread | `texback::land` and `land_pending` after a list ran | `watch::title_memory_reading` (waits for a remap unless `VICTORY_REMAP_LAND_LATER`), `TICKETS` |
-| "victory-bury" | drops what `host.rs::bury` hands over | nothing waits for it |
+| "victory-bury" | drops what `host/retire_queue.rs::bury` hands over | nothing waits for it |
 | DirectStorage workers (victory-hle) | read, inflate, BCPack-decode, write the destination in title memory | none of ours, but they tell the write watch |
 
 Who waits for whom, in short: a list waits for its own staging buffer only
@@ -175,8 +176,10 @@ may retain extra memory if submissions stop and has no in-game verification.
 Best fit: the ripe block whose smallest fitting range is smallest, then the
 fullest. `again` says the byte range was used before.
 `pool/reclaim.rs`: a fake COM object attached as private data to a placed
-texture; its last Release gives the piece back (`pool/mod.rs::release_piece`). If
-the driver refuses the private data the piece is leaked on purpose.
+texture; its last Release gives the piece back (`pool/mod.rs::release_piece`).
+The hook is armed only after registration succeeds. On failure, the unpublished
+resource is dropped before its piece is returned through the normal retirement
+path; no piece remains pinned solely because registration failed.
 
 `texback.rs`: `Target` (host copy, layout, ticket) -> `Back` (read-back buffer,
 footprints, ticket); `Ticket` (title allocation range + valid flag) is
@@ -209,12 +212,12 @@ E_OUTOFMEMORY), `AVAILABLE_COMMIT` (sampled at most every 32 ms).
   256 (> 12 GiB), 384 (>= 20 GiB); at most 128 MiB on limited RAM; x3 bytes and
   time when 1,024 or more slots are due (`VICTORY_TEXTURE_CATCHUP`); the pass
   stops at 250 ms (`VICTORY_TEXTURE_STAGE_MS`).
-- Idle times. Host copies: `host.rs::vram_keep_for`: none go below 82 % of the
+- Idle times. Host copies: `host/keep_policy.rs::vram_keep_for`: none go below 82 % of the
   budget (88 % on a card over 12 GiB and not pressured), then those idle 5 s go
   down to 78 % (85 %), over 90 % (95 %) those idle 1.5 s. Staging buffers:
-  `host.rs::ram_idle_ms`: 300 s with >= 12 GiB free and not limited RAM, else
+  `host/keep_policy.rs::ram_idle_ms`: 300 s with >= 12 GiB free and not limited RAM, else
   10 s / 5 s (< 4 GiB) / 2 s (< 2 GiB). Both also need 4 frames idle.
-- Retirement lag: `host.rs::bury_lag`, 64 submissions (16 on limited RAM).
+- Retirement lag: `host/retire_queue.rs::bury_lag`, 64 submissions (16 on limited RAM).
 
 ### 4.3b Card-only mip levels (`mips.rs`, `texevents.rs`), explicitly gated
 
@@ -393,6 +396,9 @@ With it off the code in `upload_from` (`on_demand`, `waiting`), `card_writes` an
    (`VICTORY_POOL_SMALL`); `GetResourceAllocationInfo`; `Pool::take_ripe` (best fit
    in a ripe block, else the oldest unripe one, else a new block if `grow`);
    `CreatePlacedResource`; `reclaim::attach`; `made_now` (RECENT, UNSEEN).
+   By default, `VICTORY_TEXTURE_RECENT_SHARDS` shards the one-second recent-pointer
+   queue into 32 locks; every pointer's maker and readers use the same shard.
+   The separate UNSEEN submission fence check is unchanged.
    With `only_holes` (no room for a block) a texture with no fitting free range
    is not made (`no_hole`), the slot is held back.
 3. Release by the title: `resource.rs` `Drop for Resource` -> `texback::released`,
@@ -404,12 +410,22 @@ With it off the code in `upload_from` (`on_demand`, `waiting`), `card_writes` an
    frames, never one the host copied into. With a byte limit, emptiest block
    first (`pool::blocks_held`) so blocks empty. `texture::unstage` first.
    With ample room only 8,192 textures are looked at per second.
+   By default, `VICTORY_TEXTURE_RETIRE_UNLOCKED` retains the detached owners until the
+   texture registry lock is released, then retires the copies in sweep order.
+   The staging sweep likewise detaches its idle entries and clean upload
+   buffers under lock, then drops them in traversal order outside the lock.
+   Eligibility and host fence retirement are unchanged. Both switches are
+   on by default at the owner's request; set either to 0 to restore its
+   previous path. Neither has a gameplay measurement yet.
 5. The piece goes back via `reclaim`: rests 2.5 s or until buried. Empty blocks
    beyond `SPARES` (2, or 64 while the card is under its eviction line,
    `pool::room`) are let go. At a known local or shared video-memory budget
    limit, or critical host commit pressure, all empty blocks are released
    and speculative ahead allocations stop. A demand allocation can still
-   reuse a retired piece before trimming. No retirement condition changes.
+   reuse a retired piece before trimming. Under ordinary host pressure, the
+   two existing texture spares may stay, but neither inline nor background
+   ahead growth creates additional speculative blocks; demand growth retains
+   its normal size and age rules. No retirement condition changes.
    `VICTORY_POOL_MAPPED_PRESSURE_ZERO=1` additionally keeps no wholly empty
    PC-mapped copy blocks during mild host pressure, both on allocation and
    sweep. It does not change the staging pool's warm spare or GPU/BAR pools.
@@ -445,6 +461,7 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
 | VICTORY_TEXTURE_LOOK_ONCE | 1 | a second blind look in a frame returns 0 | once, off unless 1 |
 | VICTORY_TEXTURE_COPY | not set (off) | read through the kernel's copy, not in place | once, off unless 1 |
 | VICTORY_TEXTURE_READ_AHEAD | 1 | two threads read pass-staged buffers before submission | once, off unless 1 |
+| VICTORY_TEXTURE_READ_PARALLEL | 1 (player trial) | 1–4 read-ahead workers; 64 MiB bound on queued and active jobs, skipping busy staging locks without changing submission refresh | once, off unless 1 |
 | VICTORY_TEXTURE_READ_CAP | 1 (code default off) | retain up to 2 MiB of small read scratch per thread; larger reads use a transient full-size buffer without displacing the small cache | toggled_off! |
 | VICTORY_TEXTURE_ONCE | not set (on) | a pass-staged buffer is filled without asking watch and guards | once, on unless 0 |
 | VICTORY_TEXTURE_SAME | not set (on) | `unchanged` look before uploading | once, on unless 0 |
@@ -464,10 +481,21 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
 | VICTORY_STAGING_APART | not set (on) | staging that stays with its texture in blocks of its own | toggled! |
 | VICTORY_STAGING_BLOCK_MB | not set (8) | staging block size, power of two 1..64 | once |
 | VICTORY_TEXTURE_POOL | not set (on) | pooled textures and staging; 0 = committed resources | toggled! |
+| VICTORY_TEXTURE_RECENT_SHARDS | not set (on) | 32 recent-texture queues, exact pointer and expiry checks | once, off at 0 |
+| VICTORY_TEXTURE_RETIRE_UNLOCKED | not set (on) | release detached idle texture/staging owners outside registry locks | once, off at 0 |
 | VICTORY_MIPS_KEPT_CAP / VICTORY_KEPT_MIPS_MB | 1 / not set (code default off) | cap only idle mip entries at every keep; explicit MiB override or target/24 clamped to 128–512 MiB; zero override drains idle entries | once |
+| VICTORY_MIPS_GOING_FIFO | 1 (code default off) | prune logical retirement bytes in FIFO order after the same submission and frame gates; no change to physical retirement | fixed for process; not a live AB switch |
+| VICTORY_MIPS_TRIM_ONCE | 1 (code default off) | skip redundant submission-side store trims in a title frame; keep still trims; disabled for the rolling unsent reaper | asked_for! (live under AB) |
+| VICTORY_MIPS_BC_BASE | 1 (code default off) | on hosts needing block-aligned BC bases, use the smallest exact compatible 2D/array shape without changing the held title level | fixed for process; not a live AB switch |
+| VICTORY_MIPS_OVERBUDGET_DRAIN | 1 (code default off) | bounded extra idle eviction on known over-budget usage after ordinary reserve policy; count already retiring bytes; no live texture changes | asked_for! (live under AB; cache residency carries over) |
+| VICTORY_UPLOAD_SINGLEFLIGHT | 1 (code default off) | serialize 32 MiB upload arena misses, recheck before creation, avoid redundant concurrent arenas; diagnostics count wait and avoided creations | asked_for! (live under AB; in-flight misses can cross phase boundaries) |
+| VICTORY_MIPS_STAGING_POOL | not set (off) | experimental: mip upload cuts up to 8 MiB use existing transient staging pool if available; old arena fallback, independent CPU and GPU range ownership, fence-qualified unsent reaper | fixed for process; no measured gameplay benefit yet |
+| VICTORY_MIPS_SINGLE_DETILE | not set (off) | exact CPU-readable unshifted 2D mip zero: one tight detile supplies the CPU image and a linear active-row copy into the pitched upload; padding, remaining levels, refusal fallback and publication order preserved | toggled_off! |
+| VICTORY_SPARSE_SPARE_TRIM | 1 (code default off) | drop the entirely free 128 MiB sparse tile heap under local VRAM pressure on the existing pool sweep | asked_for! (live under AB; residency carries over) |
 | VICTORY_RESIDENCY_PRIORITY | not set (off) | WDDM eviction hints on committed textures and physical buffer heaps; sampled textures keep normal priority | once |
 | VICTORY_POOL_SMALL | not set (on) | 4 KiB placement of small textures | once; `ab::pick` |
 | VICTORY_RIPE_BLOCKS | not set (12) | blocks made ahead, capped by SPARES | once |
+| VICTORY_TEXTURE_VIRGIN_LEAN | off | on hosts with at most 32 GiB, cap the ahead target at four; sweep only never-cut cold blocks above that target, leaving used blocks on the normal policy | once |
 | VICTORY_BLOCKS_AHEAD | 2 | worker keeps empty blocks (buffer pools; the texture pool only with WAIT_RESIDENT=2) | once |
 | VICTORY_BUFFER_POOL | 1 | pooled title-memory copies (04-memory-copies.md) | toggled_off! |
 | VICTORY_BAR_POOL | 1 | BAR pool | asked_for! |
@@ -537,7 +565,7 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
    submissions running or queued have finished, plus `bury_lag` (about two
    frames). Pool pieces rest 2.5 s or until `buried`. The device losses of
    2026-11-25 were reads in memory given back seconds before
-   (`host.rs::keep_freed`).
+   (`host/keep_policy.rs::keep_freed`).
 8. **Staging and host copies belong to one serial.** A new host copy (grown, or
    made again after a sweep) has a new `serial`; a `Staging` of another serial
    is not reused (`staging` checks).
@@ -608,6 +636,8 @@ Log lines (grep the exact words; the log is in %LOCALAPPDATA%\victory\logs):
   `skipping texture readbacks whose title allocation changed`.
 - Warnings: `E-GPU-TEXTURE-TEXTURE-DETILED`, `E-GPU-POOL-BLOCK-TEXTURE-MEMORY`
   (and `-RESIDENT`), `E-GPU-RESOURCE-HOST-TEXTURE`,
+  `E-GPU-RESOURCE-TEXTURE-BOUNDS` (invalid dimensions, mip count or host
+  sample geometry; the description is refused before allocation),
   `E-GPU-TEXTURE-AHEAD-UPLOADS-AHEAD-DID-RUN`, `E-GPU-DRAW-TEX-NO-CARD-ROOM`,
   `E-GPU-POOL-PLACEMENT-INVALID` (diagnostics), `E-TEXBACK-NOT-TILED`. See
   docs/errors.md.
@@ -664,7 +694,7 @@ Measured (run names from the code comments; not re-measured today):
   (docs/tried.md: "texture block holes (13 %)" refuted as a lever).
 - Idle texture let-go: 61,000 of them in the first 300 s of play-1125-0203 at
   78-80 % of the budget, 13,000 made and uploaded again; the reason for
-  `VICTORY_TEXTURE_KEEP` (`host.rs::vram_keep` comment). 88,000 (31 GB) let go after
+  `VICTORY_TEXTURE_KEEP` (`host/keep_policy.rs::vram_keep` comment). 88,000 (31 GB) let go after
   5 s with 7 GB free in play-1125-0127, 24,700 made again.
 - Not measured (no number found): the cost of `Staging::detile` per MB on the
   current build, of `pool::texture` per call, of the copy queue's latency beyond
@@ -738,3 +768,14 @@ creation reads the common fields without importing padding into descriptor
 keys. Console color format numbers remain distinct from host sampler-feedback
 semantics. The optional texture scratch cap limits retained vector capacity,
 not total process commit or GPU memory; repeated large reads may allocate again.
+
+### Experimental streamed texture compaction (2026-12-08)
+
+`VICTORY_MIPS_COMPACT=1` (off in the player) lets the pool sweep move a
+complete, uniquely named BC 2D texture to a strictly fuller ripe existing
+heap. The source and destination descriptions must agree; the move stays in
+the normal mip copy/show path and its publication follows the existing fence.
+No new heap, CPU reupload, partial mip set, separate compute tracking or
+replay recording is allowed. One move of at most 8 MiB can be outstanding.
+Reclaiming a whole heap still requires all its pieces to retire. See
+`docs/larp-pr-ports-2026-12-08.md` for the limits and qualification status.

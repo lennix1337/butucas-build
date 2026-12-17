@@ -87,6 +87,62 @@ def fixture(directory: Path, *, aggregate_warning: bool = False) -> tuple[float,
 
 
 class FrameDiagnoseTests(unittest.TestCase):
+    def test_gameplay_qpc_keeps_pre_window_hitch_and_requires_final_coverage(self):
+        # 10ms frames, except for a 200ms hitch during the rotating settle.
+        hz = 1000
+        ticks = [990]
+        durations = [10.0]
+        for i in range(1, 400):
+            delta = 200 if i == 30 else 10
+            ticks.append(ticks[-1] + delta)
+            durations.append(float(delta))
+        block = {"frames": durations, "qpc_ticks": ticks, "qpc_hz": hz,
+                 "qpc_utc_anchor": {"unix_ns": 100 * 10**9,
+                                    "qpc_lo": 1000, "qpc_hi": 1000, "hz": hz}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            for name, value in (("gameplay-start-ns", 100 * 10**9),
+                                ("gameplay-required-end-ns", 103 * 10**9),
+                                ("gameplay-before-inspection-ns", 104 * 10**9)):
+                (path / name).write_text(str(value))
+            rows = []
+            full = diagnose.gameplay_qpc(path, [block], [102, 103], rows)
+            self.assertTrue(full["complete"], full)
+            self.assertEqual(full["over_50_ms"], 1)
+            self.assertEqual(full["max_ms"], 200.0)
+            self.assertEqual(len(rows), full["count"])
+            self.assertTrue(all(r["coverage_complete"] for r in rows))
+            hitch = next(r for r in rows if r["frame_ms"] > 50)
+            self.assertEqual(hitch["qpc_end_tick"] - hitch["qpc_start_tick"], 200)
+            self.assertEqual(rows[0]["qpc_start_tick"], 990)
+            short = dict(block, frames=durations[:150], qpc_ticks=ticks[:150])
+            partial = []
+            self.assertFalse(diagnose.gameplay_qpc(path, [short], [102, 103], partial)["complete"])
+            self.assertTrue(partial and all(not r["coverage_complete"] for r in partial))
+            # A missing batch inside the window must not be silently skipped.
+            first = dict(block, frames=durations[:150], qpc_ticks=ticks[:150])
+            last = dict(block, frames=durations[160:], qpc_ticks=ticks[160:])
+            missing = {"frames": durations[150:160]}
+            self.assertFalse(diagnose.gameplay_qpc(path, [first, missing, last], [102, 103])["complete"])
+            before_cutoff = dict(block, frames=durations[:350], qpc_ticks=ticks[:350])
+            self.assertTrue(diagnose.gameplay_qpc(path, [before_cutoff], [102, 103])["complete"])
+            trailing = {"frames": [100.0], "log_at": 103.9}
+            self.assertFalse(diagnose.gameplay_qpc(path, [before_cutoff, trailing], [102, 103])["complete"])
+
+    def test_stats_preserves_existing_rank_convention(self):
+        for values in ([], [12.0], [32.0, 1.0, 16.0, 16.0], list(range(101, 0, -1))):
+            original = values.copy()
+            report = diagnose.stats(values)
+            for key, q in (("p50_ms", .5), ("p95_ms", .95), ("p99_ms", .99), ("p99_9_ms", .999)):
+                self.assertEqual(report[key], diagnose.ranked(original, q))
+            self.assertEqual(values, original)
+
+    def test_exact_qpc_interval_resolves_rounded_thresholds(self):
+        self.assertEqual(diagnose.exact_qpc_interval(16667, 0, 1000000, 16.7), 16.667)
+        self.assertEqual(diagnose.exact_qpc_interval(50001, 0, 1000000, 50.0), 50.001)
+        self.assertIsNone(diagnose.exact_qpc_interval(100000, 0, 1000000, 16.7))
+        self.assertIsNone(diagnose.exact_qpc_interval(100000, None, 1000000, 16.7))
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -155,6 +211,66 @@ class FrameDiagnoseTests(unittest.TestCase):
         self.assertEqual(result["summary"]["inputs"]["post_window_memory_snapshot_gib"]["private"], 1.0)
         self.assertEqual(result["summary"]["frame_selection"]["batch_emission_fallback"], 8)
         self.assertEqual(result["summary"]["frame_selection"]["qpc_utc_estimate"], 0)
+
+    def test_host_memory_sample_scope_and_counter_semantics(self) -> None:
+        path = self.folder / "game.log"
+        def sample(at, commit, ws, free, headroom, suffix=""):
+            return log(at, f"memory: {commit} MB private ({ws} MB of it in memory; the PC has {free} MB free and {headroom} MB left to commit){suffix}")
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(sample(self.start - 1, 99999, 99999, 1, 1))
+            stream.write(sample(self.start + 1, 10000, 12000, 3000, 4000,
+                                "; host copies of title memory: 4 alive 100 MB; made so far: 5 upload buffers 200 MB, 4 shared buffers 150 MB, 2 card buffers 300 MB"))
+            stream.write(sample(self.start + 2, 11000, 10000, 2000, 5000,
+                                "; snapshot buffers kept: 2 reserving 64 MB; made so far: 8 upload buffers 250 MB"))
+            stream.write(sample(self.start + 3, 0, 0, 0, 0))
+            stream.write(sample(self.end, 99999, 99999, 1, 1))
+        result = diagnose.analyze(self.folder)
+        memory = result["summary"]["host_memory_samples"]
+        self.assertEqual(memory["sample_count"], 3)
+        self.assertEqual(memory["process_commit_peak_sampled_mib"], 11000)
+        self.assertEqual(memory["process_working_set_peak_sampled_mib"], 12000)
+        self.assertEqual(memory["physical_available_min_sampled_mib"], 2000)
+        self.assertEqual(memory["commit_headroom_min_sampled_mib"], 4000)
+        self.assertEqual(memory["coverage"]["process_commit_mib"], 2)
+        self.assertEqual(memory["snapshot_reserved_peak_sampled_mib"], 64)
+        self.assertEqual(memory["upload_created_total_mib"], 250)
+        self.assertEqual(memory["coverage"]["upload_created_total_mib"], 2)
+        self.assertIsNone(memory["host_texture_live_peak_sampled_mib"])
+        self.assertIn("process commit peak", diagnose.report(result))
+        self.assertIsNone(diagnose.sampled_host_memory(["unrelated log line"]))
+
+    def test_host_memory_os_success_flags_distinguish_zero_from_failure(self) -> None:
+        def sample(commit, ws, free, headroom, suffix=""):
+            return f"memory: {commit} MB private ({ws} MB of it in memory; the PC has {free} MB free and {headroom} MB left to commit){suffix}"
+
+        valid_zero = diagnose.sampled_host_memory([
+            sample(0, 0, 0, 0, "; process_memory_ok=1 system_memory_ok=1"),
+        ])
+        for key in ("process_commit_peak_sampled_mib", "process_working_set_peak_sampled_mib",
+                    "physical_available_min_sampled_mib", "commit_headroom_min_sampled_mib"):
+            self.assertEqual(valid_zero[key], 0)
+        self.assertEqual(set(valid_zero["coverage"][key] for key in (
+            "process_commit_mib", "process_working_set_mib", "physical_available_mib", "commit_headroom_mib"
+        )), {1})
+
+        mixed = diagnose.sampled_host_memory([
+            sample(0, 0, 0, 0, "; process_memory_ok=0 system_memory_ok=1"),
+            sample(10, 20, 999, 999, "; process_memory_ok=1 system_memory_ok=0"),
+            sample(0, 0, 0, 0),
+            sample(11, 21, 1, 0),
+        ])
+        self.assertEqual(mixed["process_commit_peak_sampled_mib"], 11)
+        self.assertEqual(mixed["process_working_set_peak_sampled_mib"], 21)
+        self.assertEqual(mixed["physical_available_min_sampled_mib"], 0)
+        self.assertEqual(mixed["commit_headroom_min_sampled_mib"], 0)
+        for key in ("process_commit_mib", "process_working_set_mib",
+                    "physical_available_mib", "commit_headroom_mib"):
+            self.assertEqual(mixed["coverage"][key], 2)
+        failed = diagnose.sampled_host_memory([
+            sample(10, 20, 30, 40, "; process_memory_ok=0 system_memory_ok=0"),
+        ])
+        self.assertIsNone(failed["process_commit_peak_sampled_mib"])
+        self.assertIsNone(failed["commit_headroom_min_sampled_mib"])
 
     def test_qpc_window_filters_each_frame_including_batch_emitted_after_end(self) -> None:
         start, end = self.start, self.end

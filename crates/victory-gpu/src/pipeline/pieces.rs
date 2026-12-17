@@ -277,13 +277,103 @@ fn untranslated() -> &'static std::sync::RwLock<std::collections::HashMap<[u8; 3
 /// Worker side of a failed translation: keeps `container`'s key, hash and
 /// the reason for the next run when it is one from pieces and refusing is on.
 pub(crate) fn note_untranslated(container: &[u8], hash: &str, error: &str) {
-    if !refusing() || !is_pieces(container) {
+    static DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dump = *DUMP.get_or_init(|| crate::asked_for!("VICTORY_PIECES_REJECT_DUMP"));
+    if !(dump || refusing()) || !is_pieces(container) {
         return;
     }
     if let Some(dir) = super::library::folder() {
-        let _ = std::fs::create_dir_all(&dir);
-        let key = crate::shader_cache::untranslated_key(container);
-        append_untranslated(&dir.join(UNTRANSLATED), &key, hash, &super::failures::reason_of(error));
+        if dump {
+            dump_rejected(&dir, container);
+        }
+        if refusing() {
+            let _ = std::fs::create_dir_all(&dir);
+            let key = crate::shader_cache::untranslated_key(container);
+            append_untranslated(&dir.join(UNTRANSLATED), &key, hash, &super::failures::reason_of(error));
+        }
+    }
+}
+
+/// Diagnostic-only corpus of rejected piece containers. A refusal may happen
+/// before the known-pipeline book records the stage. Keep actual input bytes
+/// for offline translation, not just the failure's hash. Never write title
+/// data into the checkout; no new allocation or file work on the normal path.
+fn dump_rejected(cache: &std::path::Path, container: &[u8]) {
+    static CORPUS: std::sync::OnceLock<std::sync::Mutex<Option<RejectedCorpus>>> = std::sync::OnceLock::new();
+    let mut corpus = CORPUS.get_or_init(|| {
+        std::sync::Mutex::new(RejectedCorpus::open(&cache.join("rejected-pieces")).ok())
+    }).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(corpus) = corpus.as_mut() {
+        let _ = corpus.record(container);
+    }
+}
+
+struct RejectedCorpus {
+    dir: std::path::PathBuf,
+    remaining: usize,
+    records: usize,
+}
+
+impl RejectedCorpus {
+    const MAX_BYTES: usize = 128 << 20;
+    const MAX_RECORDS: usize = 512;
+
+    fn open(dir: &std::path::Path) -> std::io::Result<Self> {
+        victory_core::policy::ensure_outside_repo(dir).map_err(std::io::Error::other)?;
+        std::fs::create_dir_all(dir)?;
+        // Check the existing directory again, including any junction target.
+        let dir = dir.canonicalize()?;
+        victory_core::policy::ensure_outside_repo(&dir).map_err(std::io::Error::other)?;
+        Ok(Self { dir, remaining: Self::MAX_BYTES, records: 0 })
+    }
+
+    fn record(&mut self, container: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        if container.is_empty() || container.len() > self.remaining || self.records >= Self::MAX_RECORDS {
+            return Ok(());
+        }
+        let path = self.dir.join(format!("{}.dxbc", blake3::hash(container).to_hex()));
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // Charge even a failed write so repeated failures cannot exceed the
+        // per-process I/O budget. A partial file is never a reusable input.
+        self.records += 1;
+        self.remaining -= container.len();
+        let result = file.write_all(container).and_then(|()| file.flush());
+        drop(file);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod rejected_corpus_tests {
+    use super::RejectedCorpus;
+
+    #[test]
+    fn rejected_corpus_is_content_addressed_and_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut corpus = RejectedCorpus::open(&temp.path().join("rejected")).unwrap();
+        corpus.remaining = 4;
+        corpus.record(b"abc").unwrap();
+        corpus.record(b"abc").unwrap();
+        corpus.record(b"too long").unwrap();
+        corpus.record(b"d").unwrap();
+        corpus.record(b"e").unwrap();
+        assert_eq!(corpus.records, 2);
+        assert_eq!(corpus.remaining, 0);
+        assert_eq!(std::fs::read_dir(&corpus.dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read(corpus.dir.join(format!("{}.dxbc", blake3::hash(b"abc").to_hex()))).unwrap(), b"abc");
+        assert_eq!(std::fs::read(corpus.dir.join(format!("{}.dxbc", blake3::hash(b"d").to_hex()))).unwrap(), b"d");
+        corpus.remaining = 1;
+        corpus.records = RejectedCorpus::MAX_RECORDS;
+        corpus.record(b"e").unwrap();
+        assert_eq!(std::fs::read_dir(&corpus.dir).unwrap().count(), 2);
     }
 }
 
@@ -294,7 +384,7 @@ pub(crate) const UNTRANSLATED_BEFORE: Refusal = "a stage that did not translate 
 /// Refuses a description with a stage that did not translate in an earlier
 /// run. Title thread: an empty list costs nothing, otherwise one BLAKE3 per
 /// stage and a lookup.
-fn refuse_untranslated<'a>(stages: impl Iterator<Item = &'a [u8]>) -> Result<(), Refusal> {
+fn refuse_untranslated<'a>(stages: impl Iterator<Item = &'a [u8]>, request: u64) -> Result<(), Refusal> {
     let known = untranslated().read().unwrap_or_else(|e| e.into_inner());
     if known.is_empty() {
         return Ok(());
@@ -302,6 +392,7 @@ fn refuse_untranslated<'a>(stages: impl Iterator<Item = &'a [u8]>) -> Result<(),
     for stage in stages {
         if let Some(reason) = known.get(&crate::shader_cache::untranslated_key(stage)) {
             super::failures::refused(reason);
+            super::packed_provenance::refused(request, stage, "cached-refusal", reason);
             return Err(UNTRANSLATED_BEFORE);
         }
     }
@@ -315,11 +406,12 @@ fn refuse_untranslated<'a>(stages: impl Iterator<Item = &'a [u8]>) -> Result<(),
 /// refused here it answers as with the switch off, from the first run on.
 /// The shader cache makes a stage seen before cost a lookup; a new one is
 /// translated here instead of on a worker, once.
-fn refuse_failed(shaders: &[Arc<Shader>]) -> Result<(), Refusal> {
+fn refuse_failed(shaders: &[Arc<Shader>], request: u64) -> Result<(), Refusal> {
     if !refusing() {
         return Ok(());
     }
-    if shaders.iter().any(|s| s.translated().is_none()) {
+    if let Some(stage) = shaders.iter().find(|s| s.translated().is_none()) {
+        super::packed_provenance::refused(request, &stage.container, "translation-refusal", stage.stage);
         return Err("a stage that does not translate");
     }
     Ok(())
@@ -462,10 +554,10 @@ fn compute_made(
         .ok_or("a description that is not there to read")?;
     rooted(d.root)?;
     let container = compute_container(&d)?;
-    refuse_untranslated(std::iter::once(container.as_slice()))?;
+    refuse_untranslated(std::iter::once(container.as_slice()), 0)?;
     let shader = shader_of("compute", Cow::Owned(container));
     compute_listed_out(&shader)?;
-    refuse_failed(std::slice::from_ref(&shader))?;
+    refuse_failed(std::slice::from_ref(&shader), 0)?;
     // VICTORY_PIECES_IDENTITY=1 (off unless exactly 1, per pipeline so that it
     // joins VICTORY_AB in a diagnostics build): the program takes the part in
     // the indirect light's stand-in that its stock containers have by name.
@@ -819,22 +911,297 @@ fn piece_program(metadata: Pair) -> Option<pieces::ProgramHash> {
         .then(|| tail[4..20].try_into().ok())?
 }
 
+type StockKey = (u8, pieces::ProgramHash);
+
+/// The stock cache may keep the same immutable backing as the shader
+/// interner instead of an independent private allocation. Heap fallback
+/// keeps the original exact owner and negative/failure policy.
+#[derive(Clone)]
+enum StockBytes {
+    Heap(Arc<Vec<u8>>),
+    Mapped(Arc<super::ContainerBytes>),
+}
+
+impl StockBytes {
+    fn from_read(bytes: super::known::StockRead) -> Self {
+        match bytes {
+            super::known::StockRead::Heap(bytes) => Self::verified(bytes),
+            super::known::StockRead::Backed(bytes) => Self::Mapped(Arc::new(bytes)),
+        }
+    }
+
+    /// Called only after stock_container_result has performed the original
+    /// live book read, length and full digest checks. No stale snapshot may
+    /// convert a read error or a different live record into a success.
+    fn verified(bytes: Vec<u8>) -> Self {
+        let backing = if crate::asked_for!("VICTORY_MESH_STOCK_BACKED") {
+            super::known::backed_container(blake3::hash(&bytes).as_bytes(), &bytes)
+        } else {
+            None
+        };
+        Self::choose(bytes, backing)
+    }
+
+    fn choose(bytes: Vec<u8>, backing: Option<super::ContainerBytes>) -> Self {
+        if let Some(mapped @ super::ContainerBytes::Mapped { .. }) = backing
+            && mapped.as_ref() == bytes.as_slice()
+        {
+            // This is private payload capacity not retained by this cache,
+            // not a working-set or allocator-release measurement.
+            crate::tally!("mesh_stock_backed.private_capacity_avoided", bytes.capacity());
+            return Self::Mapped(Arc::new(mapped));
+        }
+        Self::Heap(Arc::new(bytes))
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(bytes) => bytes.as_slice(),
+            Self::Mapped(bytes) => bytes.as_ref().as_ref(),
+        }
+    }
+}
+
+type StockResult = Result<Option<StockBytes>, &'static str>;
+type StockFlight = Arc<std::sync::OnceLock<StockResult>>;
+type StockKept = std::collections::HashMap<StockKey, Option<StockBytes>>;
+static STOCK_KEPT: std::sync::Mutex<Option<StockKept>> = std::sync::Mutex::new(None);
+static STOCK_FLIGHTS: std::sync::LazyLock<StockFlights> = std::sync::LazyLock::new(StockFlights::default);
+
+/// Exact retained cache payloads, not OS resident pages. Heap capacities may
+/// also be held by the shader interner; mapped ranges may share file pages.
+fn stock_payloads<'a>(values: impl Iterator<Item = &'a StockBytes>) -> [u64; 4] {
+    let mut counts = [0; 4];
+    for value in values {
+        match value {
+            StockBytes::Heap(bytes) => {
+                counts[0] += 1;
+                counts[1] += bytes.capacity() as u64;
+            }
+            StockBytes::Mapped(bytes) => {
+                counts[2] += 1;
+                counts[3] += bytes.as_ref().as_ref().len() as u64;
+            }
+        }
+    }
+    counts
+}
+
+/// [heap entries, heap capacity bytes, mapped entries, mapped logical bytes]
+/// for each cache. Do not wait for a loading generation or its map lock.
+pub(crate) fn stock_cache_audit() -> [Option<[u64; 4]>; 2] {
+    let legacy = STOCK_KEPT.try_lock().ok().map(|entries| {
+        stock_payloads(entries.iter().flat_map(|m| m.values()).filter_map(Option::as_ref))
+    });
+    let flights = STOCK_FLIGHTS.entries.try_lock().ok().map(|entries| {
+        stock_payloads(entries.values().filter_map(|f| f.get()?.as_ref().ok()?.as_ref()))
+    });
+    [legacy, flights]
+}
+
+/// A single loading generation for each exact stage/program key. The map
+/// lock never covers waiting on a flight or opening/reading/hashing a file.
+/// A failed generation is shared by its current callers but not cached.
+#[derive(Default)]
+struct StockFlights {
+    entries: std::sync::Mutex<std::collections::HashMap<StockKey, StockFlight>>,
+}
+
+// Actual initializer calls, requests encountering an existing incomplete
+// flight (not necessarily a blocking wait), and retryable initializer failures.
+static STOCK_FLIGHT_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+impl StockFlights {
+    fn acquire(&self, key: StockKey) -> StockFlight {
+        use std::collections::hash_map::Entry;
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match entries.entry(key) {
+            Entry::Occupied(e) => {
+                if e.get().get().is_none() {
+                    STOCK_FLIGHT_STATS[1].fetch_add(1, Relaxed);
+                }
+                e.get().clone()
+            }
+            Entry::Vacant(e) => e.insert(Arc::new(std::sync::OnceLock::new())).clone(),
+        }
+    }
+
+    fn evict_failed(&self, key: StockKey, flight: &StockFlight) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // A late waiter on a failed flight must not evict a later success
+        // or a newer in-progress flight. The old Arc also prevents address reuse.
+        if entries.get(&key).is_some_and(|now| Arc::ptr_eq(now, flight)) {
+            entries.remove(&key);
+        }
+    }
+
+    fn resolve_stock(
+        &self, key: StockKey, flight: &StockFlight,
+        load: impl FnOnce() -> StockResult,
+    ) -> Option<StockBytes> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // OnceLock does not poison after initializer panic: a later caller
+        // can initialize the same generation. No map lock is held here.
+        let result = flight.get_or_init(|| {
+            STOCK_FLIGHT_STATS[0].fetch_add(1, Relaxed);
+            let result = load();
+            if result.is_err() {
+                STOCK_FLIGHT_STATS[2].fetch_add(1, Relaxed);
+            }
+            result
+        });
+        match result {
+            Ok(bytes) => bytes.clone(),
+            Err(_) => {
+                self.evict_failed(key, flight);
+                None
+            }
+        }
+    }
+
+    fn get_stock(&self, key: StockKey, load: impl FnOnce() -> StockResult) -> Option<StockBytes> {
+        let flight = self.acquire(key);
+        self.resolve_stock(key, &flight, load)
+    }
+
+    #[cfg(test)]
+    fn resolve(
+        &self, key: StockKey, flight: &StockFlight,
+        load: impl FnOnce() -> Result<Option<Vec<u8>>, &'static str>,
+    ) -> Option<StockBytes> {
+        self.resolve_stock(key, flight, || load().map(|bytes| bytes.map(StockBytes::verified)))
+    }
+
+    #[cfg(test)]
+    fn get(
+        &self, key: StockKey, load: impl FnOnce() -> Result<Option<Vec<u8>>, &'static str>,
+    ) -> Option<StockBytes> {
+        let flight = self.acquire(key);
+        self.resolve(key, &flight, load)
+    }
+}
+
+pub(crate) fn stock_flight_line() {
+    super::known::stock_scratch_line();
+    use std::sync::atomic::Ordering::Relaxed;
+    let [attempts, encountered_incomplete, retryable_failures] = STOCK_FLIGHT_STATS.each_ref().map(|n| n.swap(0, Relaxed));
+    if attempts != 0 || encountered_incomplete != 0 || retryable_failures != 0 {
+        tracing::info!(attempts, encountered_incomplete, retryable_failures,
+            "stock shader single-flight since last line (not exact wait count)");
+    }
+}
+
 /// The title's own container of a program, from the pipeline book, kept per
 /// program (the book is read once for each, not on every call).
-fn stock_of(program: pieces::ProgramHash, stage: u8) -> Option<Arc<Vec<u8>>> {
-    use std::collections::HashMap;
-    type Kept = HashMap<(u8, pieces::ProgramHash), Option<Arc<Vec<u8>>>>;
-    static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
-    if let Some(k) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(stage, program))) {
+fn stock_of(program: pieces::ProgramHash, stage: u8) -> Option<StockBytes> {
+    static SINGLE_FLIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SINGLE_FLIGHT.get_or_init(|| std::env::var_os("VICTORY_MESH_STOCK_SINGLE_FLIGHT").is_some_and(|v| v == "1")) {
+        return STOCK_FLIGHTS.get_stock((stage, program), || {
+            super::known::stock_container_result(&program, stage).map(|bytes| bytes.map(StockBytes::from_read))
+        });
+    }
+    if let Some(k) = STOCK_KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(stage, program))) {
         return k.clone();
     }
     // (not under the lock: the book may be waited for and read)
-    let found = super::known::stock_container(&program, stage).map(Arc::new);
-    KEPT.lock()
+    let found = super::known::stock_container_result(&program, stage).ok().flatten().map(StockBytes::from_read);
+    STOCK_KEPT.lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
         .insert((stage, program), found.clone());
     found
+}
+
+#[test]
+fn stock_single_flight_shares_one_initializer_and_allocation() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let cache = StockFlights::default();
+    let key = (7, [1; 16]);
+    let attempts = AtomicUsize::new(0);
+    let begin = std::sync::Barrier::new(8);
+    let results = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..8).map(|_| {
+            let (cache, begin, attempts) = (&cache, &begin, &attempts);
+            scope.spawn(move || {
+                let flight = cache.acquire(key);
+                // Every caller has acquired its flight before any loader
+                // starts. No timing assumptions about scheduling.
+                begin.wait();
+                cache.resolve(key, &flight, || {
+                    attempts.fetch_add(1, Relaxed);
+                    Ok(Some(vec![1, 2, 3]))
+                }).unwrap()
+            })
+        }).collect();
+        jobs.into_iter().map(|job| job.join().unwrap()).collect::<Vec<_>>()
+    });
+    assert_eq!(attempts.load(Relaxed), 1);
+    assert!(results.iter().all(|bytes| bytes.as_slice().as_ptr() == results[0].as_slice().as_ptr()));
+    assert_eq!(results[0].as_slice(), &[1, 2, 3]);
+    assert_eq!(cache.get(key, || panic!("ready cache reread")).unwrap().as_slice().as_ptr(), results[0].as_slice().as_ptr());
+}
+
+#[test]
+fn stock_single_flight_retries_failure_without_evicting_new_generation() {
+    let cache = StockFlights::default();
+    let key = (1, [2; 16]);
+    let failed = cache.acquire(key);
+    let waiter = cache.acquire(key);
+    assert!(Arc::ptr_eq(&failed, &waiter));
+    assert!(cache.resolve(key, &failed, || Err("short read")).is_none());
+    let replacement = cache.acquire(key);
+    assert!(!Arc::ptr_eq(&failed, &replacement));
+    let bytes = cache.resolve(key, &replacement, || Ok(Some(vec![4]))).unwrap();
+    // A waiter from the original generation sees its original failure.
+    assert!(cache.resolve(key, &waiter, || panic!("old generation reread")).is_none());
+    assert!(Arc::ptr_eq(&cache.acquire(key), &replacement));
+    assert_eq!(cache.get(key, || panic!("replacement lost")).unwrap().as_slice().as_ptr(), bytes.as_slice().as_ptr());
+    // Missing immutable index entry, unlike a read error, stays cached.
+    let absent = (7, [2; 16]);
+    assert!(cache.get(absent, || Ok(None)).is_none());
+    assert!(cache.get(absent, || panic!("negative lookup reread")).is_none());
+}
+
+#[test]
+fn stock_single_flight_does_not_hold_map_lock_during_load() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let cache = StockFlights::default();
+    let (entered, loading) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let cache = &cache;
+        let first = scope.spawn(move || cache.get((7, [3; 16]), || {
+            entered.send(()).unwrap();
+            released.recv().unwrap();
+            Ok(Some(vec![7]))
+        }));
+        loading.recv().unwrap();
+        let second = scope.spawn(move || {
+            let bytes = cache.get((1, [3; 16]), || Ok(Some(vec![1])));
+            finished.send(bytes).unwrap();
+        });
+        let independent = done.recv_timeout(Duration::from_secs(5));
+        // Always release and join before asserting, even on timeout.
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap().as_slice(), &[7]);
+        second.join().unwrap();
+        assert_eq!(independent.unwrap().unwrap().as_slice(), &[1]);
+    });
+}
+
+#[test]
+fn stock_single_flight_initializer_panic_can_retry() {
+    let cache = StockFlights::default();
+    let key = (7, [4; 16]);
+    let flight = cache.acquire(key);
+    let panicked = std::panic::catch_unwind(|| cache.resolve(key, &flight, || panic!("loader panic")));
+    assert!(panicked.is_err());
+    assert!(flight.get().is_none());
+    assert_eq!(cache.get(key, || Ok(Some(vec![8]))).unwrap().as_slice(), &[8]);
 }
 
 /// The mesh-by-elimination description made through the title's own
@@ -861,7 +1228,7 @@ fn stock_of(program: pieces::ProgramHash, stage: u8) -> Option<Arc<Vec<u8>>> {
 /// with several distinct containers are refused), and that the title's
 /// pixel container of this program links to the mesh one (they come from the
 /// same stock pipelines).
-fn mesh_parts(d: &GraphicsDesc) -> Result<(Vec<(&'static str, Vec<u8>)>, GraphicsState), Refusal> {
+fn mesh_parts(d: &GraphicsDesc) -> Result<(Vec<(&'static str, StageBytes)>, GraphicsState), Refusal> {
     const INSERT: std::ops::Range<usize> = 0x58..0xac;
     let ms_program = piece_program(Pair { address: d.rest[2], len: d.rest[3] })
         .ok_or("a mesh description whose metadata has no program hash")?;
@@ -887,16 +1254,114 @@ fn mesh_parts(d: &GraphicsDesc) -> Result<(Vec<(&'static str, Vec<u8>)>, Graphic
     normal[0x28..0x2a].copy_from_slice(&0x11c_u16.to_le_bytes());
     let g = Graphics::parse(&normal, state, has_pixel).inspect_err(|why| unparsed(why, &normal, state))?;
     let host = state_phso(&g, second_colour(&normal, has_pixel), dual_source(), pieces::phso())?;
-    let mut stages = vec![("mesh", ms.to_vec())];
-    stages.extend(ps.map(|p| ("pixel", p.to_vec())));
+    let shared = crate::asked_for!("VICTORY_MESH_STOCK_SHARED");
+    let mut stages = vec![("mesh", StageBytes::stock(ms, shared))];
+    stages.extend(ps.map(|p| ("pixel", StageBytes::stock(p, shared))));
     Ok((stages, host))
+}
+
+/// Generated containers retain their original owned Vec. Stock mesh and
+/// pixel containers can keep the exact immutable allocation of stock_of.
+enum StageBytes {
+    Owned(Vec<u8>),
+    Stock(StockBytes),
+}
+
+static STOCK_CLONES_AVOIDED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Count actual clone operations/bytes eliminated, including requests later
+/// refused. These cumulative logical bytes are not a live memory estimate.
+pub(crate) fn stock_shared_census() -> [u64; 2] {
+    STOCK_CLONES_AVOIDED.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+impl StageBytes {
+    fn stock(bytes: StockBytes, shared: bool) -> Self {
+        if shared || matches!(&bytes, StockBytes::Mapped(_)) {
+            use std::sync::atomic::Ordering::Relaxed;
+            STOCK_CLONES_AVOIDED[0].fetch_add(1, Relaxed);
+            STOCK_CLONES_AVOIDED[1].fetch_add(bytes.as_slice().len() as u64, Relaxed);
+            Self::Stock(bytes)
+        } else {
+            Self::Owned(bytes.as_slice().to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Stock(bytes) => bytes.as_slice(),
+        }
+    }
+
+    fn into_shader(self, stage: &'static str) -> Arc<Shader> {
+        match self {
+            Self::Owned(bytes) => shader_of(stage, Cow::Owned(bytes)),
+            Self::Stock(StockBytes::Heap(bytes)) => super::shader_stock(stage, bytes),
+            // The mapping is owned until interning completes. The existing
+            // interner uses its own exact backing comparison and shares the
+            // same immutable mapping (or finds an already interned shader).
+            Self::Stock(StockBytes::Mapped(bytes)) => shader_of(stage, Cow::Borrowed(bytes.as_ref().as_ref())),
+        }
+    }
+}
+
+#[test]
+fn stock_backing_keeps_exact_immutable_bytes_and_refuses_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stock.bin");
+    let payload = b"actual verified stock payload";
+    std::fs::write(&path, payload).unwrap();
+    let file = Arc::new(super::library::Mapped::open_immutable(&path).unwrap());
+    let mapped = || super::ContainerBytes::Mapped { file: file.clone(), range: 0..payload.len() };
+    let found = StockBytes::choose(payload.to_vec(), Some(mapped()));
+    assert!(matches!(&found, StockBytes::Mapped(_)));
+    assert_eq!(found.as_slice().as_ptr(), file.bytes().as_ptr());
+    let repeated = found.clone();
+    let stage = StageBytes::stock(found, false);
+    assert_eq!(stage.as_slice().as_ptr(), file.bytes().as_ptr());
+    assert_eq!(repeated.as_slice(), payload);
+    let other = b"other verified stock payload!";
+    let not = StockBytes::choose(other.to_vec(), Some(mapped()));
+    assert!(matches!(&not, StockBytes::Heap(_)));
+    assert_eq!(not.as_slice(), other);
+    let absent = StockBytes::choose(payload.to_vec(), None);
+    assert!(matches!(&absent, StockBytes::Heap(_)));
+    assert_eq!(absent.as_slice(), payload);
+    assert_eq!(stock_payloads([&not, &absent, &repeated].into_iter()),
+        [2, (other.len() + payload.len()) as u64, 1, payload.len() as u64]);
+    // Drop the temporary owner; cached stage and repeat keep the view alive.
+    drop(file);
+    assert_eq!(stage.as_slice(), payload);
+    assert_eq!(repeated.as_slice(), payload);
+}
+
+#[test]
+fn stock_stage_shares_exact_bytes_until_interned() {
+    // A unique synthetic container which is not in the stock book. The
+    // test exercises the interner only, not translation or GPU creation.
+    let bytes = Arc::new(b"worker12 synthetic exact stock container sharing regression".to_vec());
+    let legacy = StageBytes::stock(StockBytes::Heap(bytes.clone()), false);
+    let shared = StageBytes::stock(StockBytes::Heap(bytes.clone()), true);
+    assert_eq!(legacy.as_slice(), shared.as_slice());
+    assert_eq!(shared.as_slice().as_ptr(), bytes.as_ptr());
+    assert_ne!(legacy.as_slice().as_ptr(), bytes.as_ptr());
+    let shader = shared.into_shader("mesh");
+    assert_eq!(shader.container.as_ref(), bytes.as_slice());
+    assert!(matches!(&shader.container, super::ContainerBytes::Shared(owner) if Arc::ptr_eq(owner, &bytes)));
+    let repeat = StageBytes::stock(StockBytes::Heap(bytes.clone()), true).into_shader("mesh");
+    assert!(Arc::ptr_eq(&shader, &repeat));
+    // The old path finds the same interned shader and still has identical
+    // full digest, but its transient allocation is no longer needed.
+    assert!(Arc::ptr_eq(&shader, &legacy.into_shader("mesh")));
 }
 
 /// The containers of the stages `d` describes, vertex first, and the
 /// pipeline's state.
 fn graphics_parts(
     d: &GraphicsDesc,
-) -> Result<(Vec<(&'static str, Vec<u8>)>, GraphicsState), Refusal> {
+) -> Result<(Vec<(&'static str, StageBytes)>, GraphicsState), Refusal> {
     if d.rest.iter().any(|&v| v != 0) {
         probe_extra_stage(d);
         // SAFETY: `GraphicsDesc` is integers without padding; the slice is exactly `d`.
@@ -946,12 +1411,12 @@ fn graphics_parts(
     };
     let mut stages = vec![(
         "vertex",
-        stage(d.vertex_code, d.vertex_metadata, Graphics::vertex_with)?,
+        StageBytes::Owned(stage(d.vertex_code, d.vertex_metadata, Graphics::vertex_with)?),
     )];
     if has_pixel {
         stages.push((
             "pixel",
-            stage(d.pixel_code, d.pixel_metadata, Graphics::pixel_with)?,
+            StageBytes::Owned(stage(d.pixel_code, d.pixel_metadata, Graphics::pixel_with)?),
         ));
     }
     Ok((stages, host))
@@ -975,15 +1440,24 @@ fn graphics_made(
     // (what is not there of the words after the stages reads as zero)
     kind_refused("graphics")?;
     let d: GraphicsDesc = described(desc, 0x68).ok_or("a description that is not there to read")?;
-    rooted(d.root)?;
-    let (stages, state) = graphics_parts(&d)?;
-    refuse_untranslated(stages.iter().map(|(_, bytes)| bytes.as_slice()))?;
+    let family_refusal = |phase: &'static str, why: &str| {
+        if super::packed_provenance::family_enabled()
+            && let Some(program) = piece_program(d.vertex_metadata) {
+            super::packed_provenance::family_raw_refusal(program, phase, why);
+        }
+    };
+    rooted(d.root).inspect_err(|why| family_refusal("root", why))?;
+    let (stages, state) = graphics_parts(&d).inspect_err(|why| family_refusal("graphics-parts", why))?;
+    // Actual title request, before either stage refusal and before the book.
+    let request = super::packed_provenance::request(stages.iter().map(|(stage, bytes)| (*stage, bytes.as_slice())),
+        Some(&state), "live-graphics-pieces");
+    refuse_untranslated(stages.iter().map(|(_, bytes)| bytes.as_slice()), request)?;
     let shaders: Vec<Arc<Shader>> = stages
         .into_iter()
-        .map(|(stage, bytes)| shader_of(stage, Cow::Owned(bytes)))
+        .map(|(stage, bytes)| bytes.into_shader(stage))
         .collect();
-    refuse_failed(&shaders)?;
-    Ok(hand_out(shaders, Some(Box::new(state)), iid, out))
+    refuse_failed(&shaders, request)?;
+    Ok(super::hand_out_with_request(shaders, Some(Box::new(state)), Some(request), iid, out))
 }
 
 /// Says once per reason what the registers of a packet that does not parse

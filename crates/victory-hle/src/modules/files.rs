@@ -125,7 +125,17 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
-    let dot = u16::from(b'.');
+    out.extend(clean_tail(tail));
+    out
+}
+
+/// The title's `tail` (what follows `X:` on a virtual drive) as
+/// `\part\part`, `/` turned to `\`, with `.` and `..` resolved here and `..`
+/// stopping at the root: left to the host, `X:\..\..` would climb out of the
+/// folder the drive stands for. A trailing separator stays (a directory
+/// asked for as one); nothing left is the root, `\`.
+fn clean_tail(tail: &[u16]) -> Vec<u16> {
+    let (backslash, dot) = (u16::from(b'\\'), u16::from(b'.'));
     let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
         match part {
@@ -135,10 +145,36 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
             _ => parts.push(part),
         }
     }
-    for part in parts {
+    let mut out = Vec::with_capacity(tail.len() + 1);
+    for part in &parts {
         out.push(backslash);
         out.extend_from_slice(part);
     }
+    if out.is_empty() || tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        out.push(backslash);
+    }
+    out
+}
+
+/// The host path, NUL-terminated, of the title's `tail` under the host
+/// `root`; `prefix` is the `\\?\` the title wrote, if any. The tail is
+/// cleaned either way ([`clean_tail`], [`verbatim`]), so `X:\..\..` stays
+/// inside the folder the drive stands for.
+fn rewrite_with_root(root: &[u16], prefix: &[u16], tail: &[u16]) -> Vec<u16> {
+    let mut base = root;
+    while let [rest @ .., last] = base
+        && SEPARATORS.contains(last)
+    {
+        base = rest;
+    }
+    let clean = clean_tail(tail);
+    let mut out = if prefix.is_empty() && base.len() + clean.len() >= LONG {
+        verbatim(root, tail)
+    } else {
+        // `X:` and `X:name` are relative to the root, as `X:\name` is.
+        [prefix, base, &clean].concat()
+    };
+    out.push(0);
     out
 }
 
@@ -159,28 +195,7 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let letter = u16::from(letter.to_ascii_uppercase());
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
-        let mut out = verbatim(root, tail);
-        out.push(0);
-        return Some(out);
-    }
-    let mut out = prefix.to_vec();
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
-        }
-    }));
-    out.push(0);
-    Some(out)
+    Some(rewrite_with_root(root, prefix, &rest[2..]))
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
@@ -1151,7 +1166,7 @@ mod tests {
         let tr = |s: String| translate(&w(&s)[..s.encode_utf16().count()]).map(|v| text(&v));
         assert_eq!(
             tr(format!("{letter}:/a/b.txt")),
-            Some(format!("{root}/a/b.txt"))
+            Some(format!(r"{root}\a\b.txt"))
         );
         let lower = letter.to_ascii_lowercase();
         assert_eq!(tr(format!("{lower}:\\a")), Some(format!("{root}\\a")));
@@ -1185,6 +1200,47 @@ mod tests {
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()
         );
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn dot_dot_stops_at_the_root() {
+        assert_eq!(clean_tail(&wide(r"\..\..\Windows\win.ini")), wide(r"\Windows\win.ini"));
+        assert_eq!(clean_tail(&wide("..")), wide(r"\"));
+        assert_eq!(clean_tail(&wide(r"\a\..\..\b")), wide(r"\b"));
+    }
+
+    #[test]
+    fn separators_and_dots_are_cleaned() {
+        assert_eq!(clean_tail(&wide("a/./b/../c")), wide(r"\a\c"));
+        assert_eq!(clean_tail(&wide(r"\\a\\\b")), wide(r"\a\b"));
+    }
+
+    #[test]
+    fn the_root_and_trailing_separators() {
+        assert_eq!(clean_tail(&wide("")), wide(r"\"));
+        assert_eq!(clean_tail(&wide(r"\")), wide(r"\"));
+        assert_eq!(clean_tail(&wide(r"\dir\")), wide(r"\dir\"));
+        assert_eq!(clean_tail(&wide("name")), wide(r"\name"));
+    }
+
+    /// A short path's `..` stops at the drive's root, as a verbatim one's
+    /// does: it does not reach the host folders above the root.
+    #[test]
+    fn a_short_path_cannot_climb_out_of_its_root() {
+        let root = wide(r"C:\games\title");
+        let nul = |s: &str| [wide(s), vec![0]].concat();
+        assert_eq!(
+            rewrite_with_root(&root, &[], &wide(r"\..\..\Windows\win.ini")),
+            nul(r"C:\games\title\Windows\win.ini")
+        );
+        assert_eq!(rewrite_with_root(&root, &[], &wide(r"a\..\..\x")), nul(r"C:\games\title\x"));
+        // The root of a drive keeps its one separator.
+        assert_eq!(rewrite_with_root(&wide(r"C:\"), &[], &wide(r"\x")), nul(r"C:\x"));
+        assert_eq!(rewrite_with_root(&root, &VERBATIM, &wide(r"\..\x")), nul(r"\\?\C:\games\title\x"));
     }
 
     /// A title run by its file name alone has an empty folder: the drive

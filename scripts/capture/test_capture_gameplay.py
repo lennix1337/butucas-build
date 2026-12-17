@@ -1,5 +1,6 @@
 """Offline gameplay-gate regressions; never launches the title or capture.sh."""
 
+import hashlib
 import os
 from pathlib import Path
 import shlex
@@ -9,6 +10,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).with_name("capture.sh").read_text(encoding="utf-8")
+TEST_BASH = os.environ.get("VICTORY_TEST_GIT_BASH")
 
 
 def section(start: str, end: str) -> str:
@@ -25,7 +27,7 @@ def bash(code: str, *, env: dict[str, str] | None = None) -> str:
         script = Path(directory) / "test.sh"
         script.write_bytes(("set -eu\n" + assignments + code + "\n").encode("utf-8"))
         result = subprocess.run(
-            ["bash", linux_path(script)],
+            [TEST_BASH or "bash", linux_path(script)],
             capture_output=True,
             text=True,
             env={**os.environ, **(env or {})},
@@ -46,6 +48,10 @@ WORLD = (
     + "\ngameplay_status() {"
     + section("gameplay_status() {", 'note=""').rstrip()
 )
+LADDER_FOCUS = (
+    'ladder_focus_since=""'
+    + section('ladder_focus_since=""', 'note=""')
+)
 
 
 def fps_line(fps: float, draws: int | None) -> str:
@@ -56,16 +62,79 @@ def fps_line(fps: float, draws: int | None) -> str:
 def linux_path(path: Path) -> str:
     native = str(path)
     if len(native) > 2 and native[1:3] == ":\\":
+        if TEST_BASH:
+            return "/" + native[0].lower() + native[2:].replace("\\", "/")
         return "/mnt/" + native[0].lower() + native[2:].replace("\\", "/")
     return native
 
 
 class CaptureGameplayTests(unittest.TestCase):
+    def test_strict_preload_rejects_legacy_exit_zero_and_bad_receipts(self):
+        gate = 'require_preload_receipt() {' + section('require_preload_receipt() {', 'case "${STRICT_PRELOAD:-0}"')
+        self.assertEqual(SCRIPT.count('&& require_preload_receipt; then'), 2)
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / 'preload-ready.txt'
+            env = {'D': linux_path(Path(directory)), 'STRICT_PRELOAD': '1'}
+            check = gate + '\nif require_preload_receipt; then echo ready; else echo rejected; fi'
+            self.assertEqual(bash(check, env=env), 'rejected')
+            receipt.write_bytes(b'VICTORY_PRELOAD_READY_V1\nextra\n')
+            self.assertEqual(bash(check, env=env), 'rejected')
+            receipt.write_bytes(b'VICTORY_PRELOAD_READY_V1\n')
+            self.assertEqual(bash(check, env=env), 'ready')
+            receipt.unlink()
+            self.assertEqual(bash(check, env={**env, 'STRICT_PRELOAD': '0'}), 'ready')
+
+    def test_archived_reference_requires_exact_hash_and_explicit_live_release(self):
+        gate = 'if [ -n "${REFERENCE_SHA256:-}" ]; then' + section(
+            'if [ -n "${REFERENCE_SHA256:-}" ]; then', 'printf \'profile=%s')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "release").mkdir()
+            (root / "out").mkdir()
+            payload = b"synthetic executable, never launched"
+            (root / "release" / "victory.exe").write_bytes(payload)
+            (root / "release" / "victory.pdb").write_bytes(b"")
+            digest = hashlib.sha256(payload).hexdigest()
+            common = dict(T=linux_path(root), D=linux_path(root / "out"),
+                          BUILD="release", LIVE_LADDER="1", name="test", newer="new.rs")
+            with self.assertRaisesRegex(AssertionError, "older than"):
+                bash(gate, env={**common, "REFERENCE_SHA256": ""})
+            with self.assertRaisesRegex(AssertionError, "requires a live release"):
+                bash(gate, env={**common, "REFERENCE_SHA256": digest, "LIVE_LADDER": "0"})
+            with self.assertRaisesRegex(AssertionError, "SHA-256 mismatch"):
+                bash(gate, env={**common, "REFERENCE_SHA256": "0" * 64})
+            self.assertFalse((root / "out" / "archived-reference.txt").exists())
+            bash(gate, env={**common, "REFERENCE_SHA256": digest.upper()})
+            self.assertIn("current_checkout_build=false", (root / "out" / "archived-reference.txt").read_text())
+
+    def test_capture_owns_prelaunch_memory_cleaning(self):
+        cleaning = section('extra+=(VICTORY_PRELOAD_AUTO=0)', 't0=$(date +%s)')
+        self.assertIn('extra+=(VICTORY_CLEAN_MEMORY=0)', cleaning)
+        self.assertIn('if [ "${CLEAN:-1}" != 0 ]; then', cleaning)
+
+    def test_early_telemetry_is_opt_in_bounded_and_owned(self):
+        launch = 'if [ "${EARLY_TELEMETRY:-0}" = 1 ]' + section(
+            'if [ "${EARLY_TELEMETRY:-0}" = 1 ]', ': > "$L.start"')
+        stop = 'stop_early_telemetry() {' + section('stop_early_telemetry() {', 'cleanup() {')
+        self.assertIn('"$GAME_MAX_S"', launch)
+        self.assertIn('dmon -s putcm -o DT -c "$GAME_MAX_S"', launch)
+        self.assertIn('-si 1 -sc "$GAME_MAX_S"', launch)
+        self.assertEqual(launch.count('early_telemetry_pids+=("$!")'), 2)
+        self.assertIn('if declare -F stop_early_telemetry >/dev/null; then stop_early_telemetry; fi', SCRIPT)
+        self.assertIn('stop_watchdog\nstop_early_telemetry\nwait', SCRIPT)
+        mock = ('early_telemetry_pids=(123 456)\n'
+                'jobs() { printf "456\\n789\\n"; }\n'
+                'kill() { printf "kill %s\\n" "$1"; }\n'
+                'wait() { printf "wait %s\\n" "$1"; }\n')
+        # Repeated cleanup is a no-op, and unrelated/finished PIDs are not signaled.
+        self.assertEqual(bash(mock + stop + '\nstop_early_telemetry\nstop_early_telemetry'),
+                         'wait 123\nkill 456\nwait 456')
+
     def test_python_helpers_never_generate_bytecode_in_the_source_tree(self):
         # -I isolates imports; only -B also stops report.py's
         # preset_audit import from writing __pycache__ into Git.
         self.assertNotIn("python -I ", SCRIPT)
-        self.assertEqual(SCRIPT.count("python -B -I "), 4)
+        self.assertEqual(SCRIPT.count("python -B -I "), 5)
         self.assertIn('python -B -I "$HERE/report.py" "$D"', SCRIPT)
 
     def test_cleanup_only_stops_original_owned_child_on_abrupt_exit(self):
@@ -175,7 +244,7 @@ class CaptureGameplayTests(unittest.TestCase):
         output = bash(helper + '\nsleep 30 &\nwatchdog_pid=$!\nstop_watchdog\nwait\nprintf "finished"')
         self.assertEqual(output, 'finished')
         self.assertIn('kill_mine\n# The ordinary wait also includes', SCRIPT)
-        self.assertIn('stop_watchdog\nwait\ncopy_flights', SCRIPT)
+        self.assertIn('stop_watchdog\nstop_early_telemetry\nwait\ncopy_flights', SCRIPT)
 
     def test_custom_census_filter_cannot_suppress_gameplay_frame_lines(self):
         code = section('    log_filter=${CAPTURE_LOG:-warn}', '    extra+=(VICTORY_FRAME_TIMES=1')
@@ -206,6 +275,86 @@ class CaptureGameplayTests(unittest.TestCase):
         self.assertIn('focused_after=$(focus_pid)', capture_focus)
         self.assertIn('[ "$focused_after" = "$game_pid" ] || stop', capture_focus)
 
+    def test_ladder_focus_gates_are_before_camera_and_fps_and_never_reactivate(self):
+        self.assertIn('GAME_MAX_S=${GAME_MAX_S:-200}', SCRIPT)
+        loop = section('note=""', '# The game process itself acknowledges input activation.')
+        self.assertLess(loop.index('$(samples | head -1)'), loop.index('ladder_focus_acquire'))
+        self.assertLess(loop.index('ladder_focus_acquire'), loop.index('gameplay_entered'))
+        self.assertIn('tail -n +$((ladder_worlds_before + 1))', loop)
+        self.assertLess(SCRIPT.index('ladder_focus_verify camera_start'), SCRIPT.index('> "$D/camera.trigger"'))
+        self.assertLess(SCRIPT.index('ladder_focus_verify before_fps_gate 1'), SCRIPT.index('median ${fps:-0} fps'))
+        self.assertLess(SCRIPT.index('ladder_focus_verify window 1'), SCRIPT.index('echo "$from $((from + MEASURE))"'))
+        self.assertEqual(SCRIPT.count('\n            ladder_focus_acquire\n'), 1)
+        self.assertIn('timeout 10s powershell', LADDER_FOCUS)
+        self.assertIn('ladder_focus_history 1', section('built=""', 'if [ "$ETW_STARTED" = 1 ]'))
+
+    def focus_mock(self, directory):
+        return (
+            LADDER_FOCUS
+            + '\nD=' + shlex.quote(linux_path(Path(directory)))
+            + '\nHERE=mock\nW=mock\ngame_pid=1234\ngame_started_ticks=638000000001234567\n'
+            + 'within_game_deadline() { :; }\nalive() { :; }\n'
+            + 'worlds() { printf "5 1000\\n5 1000\\n"; }\n'
+            + 'cygpath() { printf "%s" "$2"; }\n'
+            + 'focus_pid() { printf "%s" "$FRONT"; }\n'
+            + 'timeout() { printf "called\\n" >> "$D/attempts"; }\n'
+            + 'stop() { printf "stopped: %s" "$1"; exit 0; }\n'
+        )
+
+    def test_mock_ladder_acquires_once_and_rejects_later_focus_loss(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code = self.focus_mock(directory) + (
+                'FRONT=1234\nladder_focus_acquire\n'
+                'printf "%s " "$ladder_worlds_before"\n'
+                'ladder_focus_verify camera_start\nFRONT=5678\n'
+                'ladder_focus_verify camera_ack\nprintf incorrectly-admitted'
+            )
+            self.assertEqual(bash(code), '2 stopped: game window not foreground at camera_ack')
+            self.assertEqual((Path(directory) / 'attempts').read_text().splitlines(), ['called'])
+            self.assertIn('foreground_pid_at_camera_start=1234',
+                          (Path(directory) / 'focus-status.txt').read_text())
+
+    def test_mock_ladder_rejects_failed_helper_or_independent_pid(self):
+        for override, expected in [
+            ('FRONT=1234\ntimeout() { return 1; }', 'could not acquire owned game window'),
+            ('FRONT=5678', 'game window not foreground after acquisition'),
+        ]:
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as directory:
+                actual = bash(self.focus_mock(directory) + override + '\nladder_focus_acquire\nprintf bad')
+                self.assertTrue(actual.startswith('stopped: ' + expected), actual)
+
+    def test_mock_focus_history_ignores_old_rows_but_rejects_loss_and_pid_reuse(self):
+        header = 'unix_ns,pid,creation_ticks,' + ','.join('x' for _ in range(10)) + ',foreground_pid\n'
+        for pid, ticks, foreground, expected in [
+            (1234, 638000000001234567, 1234, 'accepted'),
+            (1234, 638000000001234568, 1234, 'stopped: observed foreground or process identity loss after acquisition'),
+            (1234, 638000000001234567, 5678, 'stopped: observed foreground or process identity loss after acquisition'),
+        ]:
+            with self.subTest(ticks=ticks, foreground=foreground), tempfile.TemporaryDirectory() as directory:
+                def row(stamp, pid, ticks, foreground):
+                    return f'{stamp},{pid},{ticks},' + ','.join('0' for _ in range(10)) + f',{foreground}\n'
+                data = header + row(1796790000000000000, 1234, 638000000001234567, 5678)
+                data += row(1796790002000000000, pid, ticks, foreground)
+                (Path(directory) / 'memory-series.csv').write_text(data, encoding='utf-8')
+                (Path(directory) / 'window').write_text('1 2', encoding='utf-8')
+                output = bash(self.focus_mock(directory) + (
+                    'ladder_focus_since=1796790001000000000\n'
+                    'date() { printf 1796790003; }\n'
+                    'ladder_focus_history 1\nprintf accepted'
+                ))
+                self.assertEqual(output, expected)
+                if expected != 'accepted':
+                    self.assertFalse((Path(directory) / 'window').exists())
+                    self.assertTrue((Path(directory) / 'window-rejected-focus').exists())
+
+    def test_mock_missing_focus_samples_fail_closed_before_measurement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = bash(self.focus_mock(directory) + (
+                'ladder_focus_since=1796790001000000000\n'
+                'ladder_focus_history 1\nprintf bad'
+            ))
+            self.assertEqual(output, 'stopped: no recent owned foreground sample')
+
     @unittest.skipUnless(os.name == "nt", "PowerShell Windows foreground test")
     def test_focus_helper_refuses_unowned_process_without_markers(self):
         helper = Path(__file__).with_name("focus-window.ps1")
@@ -217,6 +366,26 @@ class CaptureGameplayTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("NO_CAPTURE_MARKERS", result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell Windows identity test")
+    def test_focus_helper_rejects_same_pid_path_with_different_ticks(self):
+        helper = Path(__file__).with_name("focus-window.ps1")
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            (d / "game.pid").write_text("1234", encoding="ascii")
+            (d / "t0").write_text("1796790000", encoding="ascii")
+            (d / "game.started-ticks").write_text("638000000001234567", encoding="ascii")
+            actual = str(d / "victory.exe").replace("'", "''")
+            program = (
+                "function Get-Process { param($Id) "
+                f"[pscustomobject]@{{ Id=1234; Path='{actual}'; "
+                "StartTime=[DateTime]::new(638000000001234568, [DateTimeKind]::Utc) } }; "
+                f"& '{helper}' -GamePid 1234 -CaptureDir '{d}'"
+            )
+            result = subprocess.run(["powershell.exe", "-NoProfile", "-Command", program],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("WRONG_PROCESS_CREATION_TICKS", result.stderr)
 
     def test_camera_only_prepends_navigation_without_changing_camera(self):
         out = bash(
@@ -282,6 +451,25 @@ class CaptureGameplayTests(unittest.TestCase):
         self.assertEqual(
             self.status([8000] * 6 + [13], recent=True), "wait",
         )
+
+    def test_ladder_camera_starts_only_after_two_world_samples(self):
+        for rows, expected in [
+            ("60 13\n60 13\n", "wait"),
+            ("60 13\n25 8000\n", "wait"),
+            ("25 8000\n35 8100\n", "world"),
+            ("25 8000\n35 8100\n60 13\n", "wait"),
+        ]:
+            self.assertEqual(bash(WORLD + '\nprintf %s ' + shlex.quote(rows) + ' | gameplay_entered'), expected)
+        self.assertIn('camera_at + 30', SCRIPT)
+        self.assertIn('capture camera trigger activated', SCRIPT)
+
+    def test_ladder_retention_tolerates_one_low_draw_sample(self):
+        for rows, expected in [
+            ("60 13\n60 13\n", "wait"),
+            ("25 8000\n35 8100\n4 780\n", "world"),
+            ("25 8000\n35 8100\n60 13\n60 13\n", "wait"),
+        ]:
+            self.assertEqual(bash(WORLD + '\nprintf %s ' + shlex.quote(rows) + ' | gameplay_retained'), expected)
 
 
 if __name__ == "__main__":

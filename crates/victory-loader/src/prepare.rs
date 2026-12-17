@@ -109,7 +109,8 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         // the loader maps the copy away from its preferred base (Wine always
         // does for DYNAMIC_BASE images), and the loader then reads callbacks
         // from there. Make that entry a no-op.
-        let field_rva = tls.directory_rva + layout::TLS64_ADDRESS_OF_CALLBACKS as u32;
+        let field_rva = tls_callbacks_rva(tls.directory_rva)
+            .ok_or(PrepareError::Patch("TLS callback RVA overflow"))?;
         for (entry, target) in dir64_relocations(&bytes, &info) {
             if target == field_rva {
                 write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
@@ -126,6 +127,12 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
 
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
+
+/// The RVA of the TLS directory's callback pointer; `None` if a directory at
+/// the end of the RVA space has no room for it.
+fn tls_callbacks_rva(directory_rva: u32) -> Option<u32> {
+    directory_rva.checked_add(layout::TLS64_ADDRESS_OF_CALLBACKS as u32)
+}
 
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
@@ -226,6 +233,12 @@ mod tests {
         bytes[0x200..0x200 + table.len()].copy_from_slice(table);
         let info = ImageInfo::parse(&bytes).unwrap();
         (bytes, info)
+    }
+
+    #[test]
+    fn the_tls_callbacks_rva_refuses_an_overflowing_directory() {
+        assert_eq!(tls_callbacks_rva(u32::MAX - 23), None);
+        assert_eq!(tls_callbacks_rva(0x2000), Some(0x2018));
     }
 
     #[test]

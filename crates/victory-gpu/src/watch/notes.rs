@@ -138,15 +138,34 @@ impl Shard {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     pub(super) fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.get(&page).copied().unwrap_or(0);
-        self.written.insert(page, before.max(now));
+        let before = match self.written.entry(page) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let prev = *e.get();
+                if now > prev {
+                    e.insert(now);
+                }
+                prev
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(now);
+                0
+            }
+        };
         self.max_written = self.max_written.max(now);
         // Before the part's lock is let go: who reads the part after this
-        // finds the number here too ([`noted_since`]).
-        RECENT[page % RECENT.len()].fetch_max(now, Ordering::SeqCst);
+        // finds the number here too ([`noted_since`]). Guard with an Acquire
+        // load so sorted runs in the same 4 MiB group do not hammer the same
+        // cache line with redundant locked RMWs.
+        let recent = &RECENT[page % RECENT.len()];
+        if recent.load(Ordering::Acquire) < now {
+            recent.fetch_max(now, Ordering::SeqCst);
+        }
         // (The group's too, whether the switch for it is on or not: it may
         // be turned on while the title runs.)
-        RECENT_GROUPS[(page >> GROUP_SHIFT) % RECENT_GROUPS.len()].fetch_max(now, Ordering::SeqCst);
+        let group = &RECENT_GROUPS[(page >> GROUP_SHIFT) % RECENT_GROUPS.len()];
+        if group.load(Ordering::Acquire) < now {
+            group.fetch_max(now, Ordering::SeqCst);
+        }
         if parts == WHOLE || !parts_on() {
             if now >= before {
                 self.parts.remove(&page);
@@ -183,6 +202,33 @@ impl Shard {
             }
             at = end;
         }
+    }
+
+    /// Exact boolean query: skip groups whose published maximum is at or
+    /// below the common floor, and join adjacent dirty groups into one tree
+    /// walk. The shard is held throughout; group aliases may raise the
+    /// maximum but cannot hide one of this shard's notes.
+    fn all_below_grouped(&self, from: usize, to: usize, floor: u64, mut maximum: impl FnMut(usize) -> u64, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        if self.max_written <= floor {
+            return true;
+        }
+        let end_of = |at: usize| to.min(((at >> GROUP_SHIFT) + 1) << GROUP_SHIFT);
+        let mut at = from;
+        while at < to {
+            let mut end = end_of(at);
+            if maximum(at >> GROUP_SHIFT) <= floor {
+                at = end;
+                continue;
+            }
+            while end < to && maximum(end >> GROUP_SHIFT) > floor {
+                end = end_of(end);
+            }
+            if !self.written.range(at..end).all(|(&p, &w)| w <= floor || pred(p, w)) {
+                return false;
+            }
+            at = end;
+        }
+        true
     }
 
     /// The parts of `page` written by an asking after `taken`.
@@ -231,7 +277,7 @@ impl Notes {
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     pub(super) fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
-        match pieces(first, last) {
+        match scan_pieces(first, last) {
             Some(pieces) => pieces.into_iter().all(|(from, to)| {
                 let s = self.read(shard_of(from));
                 s.written.range(from..to).all(|(&p, &w)| each(p, w))
@@ -255,7 +301,7 @@ impl Notes {
         if first >= last {
             return true;
         }
-        match pieces(first, last) {
+        match scan_pieces(first, last) {
             Some(pieces) => pieces.into_iter().all(|(from, to)| {
                 let s = self.read(shard_of(from));
                 s.max_written <= floor || s.written.range(from..to).all(|(&p, &w)| w <= floor || pred(p, w))
@@ -267,31 +313,66 @@ impl Notes {
         }
     }
 
+    /// Same predicate as all_below, using the already published group
+    /// maxima for bounded ranges. Large ranges retain the old shard walk.
+    pub(super) fn all_below_grouped(&self, first: usize, last: usize, floor: u64, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        let Some(pieces) = piece_iter(first, last) else {
+            return self.all_below(first, last, floor, pred);
+        };
+        let mut pieces = pieces;
+        pieces.all(|(from, to)| {
+            self.read(shard_of(from)).all_below_grouped(
+                from, to, floor,
+                |group| RECENT_GROUPS[group % RECENT_GROUPS.len()].load(Ordering::SeqCst),
+                &mut pred,
+            )
+        })
+    }
+
     /// The notes of pages `[first, last)` in page order. A part at a time.
     pub(super) fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         let mut out = Vec::new();
-        self.each(first, last, |p, w| {
-            out.push((p, w));
-            true
-        });
+        self.range_above_into(first, last, 0, &mut out);
         out
     }
 
     /// [`Notes::range`] with only the notes above `floor` (all of them for 0).
+    #[cfg(test)]
     pub(super) fn range_above(&self, first: usize, last: usize, floor: u64) -> Vec<(usize, u64)> {
-        if floor == 0 {
-            return self.range(first, last);
-        }
-        let Some(pieces) = pieces(first, last) else {
-            let mut all = self.range(first, last);
-            all.retain(|n| n.1 > floor);
-            return all;
-        };
         let mut out = Vec::new();
-        for (from, to) in pieces {
-            self.read(shard_of(from)).push_above(from, to, floor, &mut out);
-        }
+        self.range_above_into(first, last, floor, &mut out);
         out
+    }
+
+    /// Exact range answer into caller-owned storage. Keep the same shard
+    /// acquisition order and large-range sorted fallback as `range`.
+    pub(super) fn range_above_into(&self, first: usize, last: usize, floor: u64, out: &mut Vec<(usize, u64)>) {
+        out.clear();
+        if let Some(pieces) = scan_pieces(first, last) {
+            for (from, to) in pieces {
+                let s = self.read(shard_of(from));
+                if floor == 0 {
+                    out.extend(s.written.range(from..to).map(|(&p, &w)| (p, w)));
+                } else {
+                    s.push_above(from, to, floor, out);
+                }
+            }
+        } else {
+            for shard in 0..SHARDS {
+                out.extend(self.read(shard).written.range(first..last).filter(|&(_, &w)| floor == 0 || w > floor).map(|(&p, &w)| (p, w)));
+            }
+            out.sort_unstable();
+        }
+    }
+
+    /// Boolean-only observation: no temporary vector and no order-dependent
+    /// predicate. The caller must not acquire any locks from the predicate.
+    pub(super) fn any(&self, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        if let Some(pieces) = piece_iter(first, last) {
+            pieces.into_iter().any(|(from, to)| self.read(shard_of(from)).written.range(from..to).any(|(&p, &w)| pred(p, w)))
+        } else {
+            (0..SHARDS).any(|s| self.read(s).written.range(first..last).any(|(&p, &w)| pred(p, w)))
+        }
     }
 
     /// The parts `shards` (a bit each), held until dropped: for writing
@@ -324,15 +405,35 @@ impl Notes {
 
 /// The pieces of pages `[first, last)` in page order, each in one part;
 /// `None` for a range of more pieces than is worth walking.
+fn piece_iter(first: usize, last: usize) -> Option<impl Iterator<Item = (usize, usize)>> {
+    let pieces = if first >= last {
+        0..0
+    } else {
+        let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+        if b - a >= 4 * SHARDS {
+            return None;
+        }
+        a..b + 1
+    };
+    Some(pieces.map(move |piece| (first.max(piece << SHARD_SHIFT), last.min((piece + 1) << SHARD_SHIFT))))
+}
+
 pub(super) fn pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
-    if first >= last {
-        return Some(Vec::new());
-    }
-    let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
-    if b - a >= 4 * SHARDS {
-        return None;
-    }
-    Some((a..=b).map(|piece| (first.max(piece << SHARD_SHIFT), last.min((piece + 1) << SHARD_SHIFT))).collect())
+    piece_iter(first, last).map(Iterator::collect)
+}
+
+/// Keep the old allocation on the control arm. Both paths walk the same
+/// monotonically ordered intervals and acquire exactly the same shards.
+fn scan_pieces(first: usize, last: usize) -> Option<impl Iterator<Item = (usize, usize)>> {
+    let (mut old, mut new) = if super::scan_reuse() {
+        (None, Some(piece_iter(first, last)?))
+    } else {
+        (Some(pieces(first, last)?.into_iter()), None)
+    };
+    Some(std::iter::from_fn(move || match &mut old {
+        Some(old) => old.next(),
+        None => new.as_mut().and_then(Iterator::next),
+    }))
 }
 
 /// Parts of [`Notes`] held ([`Notes::hold`]).
@@ -361,45 +462,50 @@ impl Held<'_> {
     }
 
     /// [`Notes::range_above`] of parts held.
+    #[cfg(test)]
     pub(super) fn range_above(&self, first: usize, last: usize, floor: u64) -> Vec<(usize, u64)> {
-        if floor == 0 {
-            return self.range(first, last);
-        }
-        let Some(pieces) = pieces(first, last) else {
-            let mut all = self.range(first, last);
-            all.retain(|n| n.1 > floor);
-            return all;
-        };
         let mut out = Vec::new();
-        for (from, to) in pieces {
-            self.shard(from).push_above(from, to, floor, &mut out);
-        }
+        self.range_above_into(first, last, floor, &mut out);
         out
     }
 
     /// The notes of pages `[first, last)` in page order; their parts held.
+    #[cfg(test)]
     pub(super) fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
-        match pieces(first, last) {
-            Some(pieces) => pieces
-                .into_iter()
-                .flat_map(|(from, to)| self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)))
-                .collect(),
-            None => {
-                let mut all: Vec<(usize, u64)> = if self.write.is_empty() {
-                    self.read.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect()
+        let mut out = Vec::new();
+        self.range_above_into(first, last, 0, &mut out);
+        out
+    }
+
+    /// Same snapshot while all required parts remain held.
+    pub(super) fn range_above_into(&self, first: usize, last: usize, floor: u64, out: &mut Vec<(usize, u64)>) {
+        out.clear();
+        if let Some(pieces) = scan_pieces(first, last) {
+            for (from, to) in pieces {
+                let s = self.shard(from);
+                if floor == 0 {
+                    out.extend(s.written.range(from..to).map(|(&p, &w)| (p, w)));
                 } else {
-                    self.write.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect()
-                };
-                all.sort_unstable();
-                all
+                    s.push_above(from, to, floor, out);
+                }
             }
+        } else {
+            let mut append = |s: &Shard| {
+                out.extend(s.written.range(first..last).filter(|&(_, &w)| floor == 0 || w > floor).map(|(&p, &w)| (p, w)));
+            };
+            if self.write.is_empty() {
+                self.read.iter().for_each(|s| append(s));
+            } else {
+                self.write.iter().for_each(|s| append(s));
+            }
+            out.sort_unstable();
         }
     }
 }
 
 /// The page ranges of `Journal::ahead`, by their starts, and for each the
-/// furthest end of it and those before it: whether one holds a range is
-/// found in O(log n).
+/// furthest end of it and those before it. The ordinary single-range lookup
+/// is O(log n). The optional continuous-cover lookup stays within this asking.
 pub(super) struct Ahead {
     ranges: Vec<(usize, usize)>,
     most: Vec<usize>,
@@ -440,12 +546,48 @@ impl Ahead {
         &self.ranges
     }
 
-    /// Whether one of the ranges holds pages `[first, last)`.
+    /// Whether this asking holds pages `[first, last)`. `VICTORY_ASK_AHEAD_COVER=1`
+    /// (off, read once, A/B-able) also accepts continuous coverage by several
+    /// successful intervals of this one asking. They have the same journal
+    /// number; no intervals from another standing asking are combined.
     pub(super) fn holds(&self, first: usize, last: usize) -> bool {
+        self.holds_with_cover(first, last, || crate::asked_for!("VICTORY_ASK_AHEAD_COVER"))
+    }
+
+    pub(super) fn holds_with_cover(&self, first: usize, last: usize, cover: impl FnOnce() -> bool) -> bool {
         let n = self.ranges.partition_point(|r| r.0 <= first);
-        n > 0 && self.most[n - 1] >= last
+        if n == 0 {
+            return false;
+        }
+        let mut end = self.most[n - 1];
+        if end >= last {
+            return true;
+        }
+        if end < first || !cover() {
+            return false;
+        }
+        // Only successful asks are in ranges; crossing an uncovered page
+        // would invent an answer. Stop at the first gap. No query, journal
+        // stamp, mapping invalidation or fence policy is changed here.
+        for &(a, b) in &self.ranges[n..] {
+            if a > end {
+                break;
+            }
+            end = end.max(b);
+            if end >= last {
+                #[cfg(feature = "diagnostics")]
+                AHEAD_COVER_HITS.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
     }
 }
+
+/// Continuous-cover lookups that would have missed the single-interval
+/// predicate. This counts lookups, not proven avoided kernel calls.
+#[cfg(feature = "diagnostics")]
+pub(super) static AHEAD_COVER_HITS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// Whether this thread is the submitting lane ("victory-submit").
@@ -577,6 +719,39 @@ impl Port7Counts {
 #[cfg(test)]
 mod group_tests {
     use super::*;
+
+    #[test]
+    fn group_query_matches_tree_with_ragged_ranges_and_alias_overestimates() {
+        // Local state: no interference with the global RECENT tables.
+        let mut shard = Shard::new();
+        for p in 0..(8 << GROUP_SHIFT) {
+            let w = if p / 64 == 2 || p / 64 == 3 || p / 64 == 6 { 20 + p as u64 % 5 } else { 4 };
+            shard.written.insert(p, w);
+            shard.max_written = shard.max_written.max(w);
+        }
+        for (from, to) in [(0, 512), (7, 509), (127, 130), (128, 256), (0, 64), (380, 450), (66, 66)] {
+            for floor in [0, 4, 12, 20, 24, 30] {
+                for alias in [false, true] {
+                    let maximum = |g: usize| {
+                        let high = shard.written.range(g * 64..(g + 1) * 64).map(|(_, &w)| w).max().unwrap_or(0);
+                        if alias && g % 2 == 1 { high.max(100) } else { high }
+                    };
+                    let mut visits = Vec::new();
+                    let actual = shard.all_below_grouped(from, to, floor, maximum, |p, w| {
+                        visits.push((p, w));
+                        true
+                    });
+                    assert!(actual);
+                    let expected: Vec<_> = shard.written.range(from..to).filter(|&(_, &w)| w > floor).map(|(&p, &w)| (p, w)).collect();
+                    assert_eq!(visits, expected);
+                    for fail in [from, from + (to - from) / 2, to] {
+                        let expected = shard.written.range(from..to).all(|(&p, &w)| w <= floor || p != fail);
+                        assert_eq!(shard.all_below_grouped(from, to, floor, maximum, |p, _| p != fail), expected);
+                    }
+                }
+            }
+        }
+    }
 
     /// Puts back the slots of both tables a test raised.
     fn put_back(raised: &mut Vec<(usize, usize)>) {

@@ -7,10 +7,217 @@ use crate::{io, ir, resource, structure};
 const S_ENDPGM: u32 = 0xBF81_0000;
 
 #[test]
+fn interp_p2_f16_destination_and_modifiers_change_the_emitted_program() {
+    use super::super::container::SigElement;
+    let emit = |high: bool, clamp: bool, omod: u32| {
+        // Independent synthetic pixel shader: preserve one half of v3,
+        // interpolate attr0.x at perspective center, export the result.
+        let words = [
+            0x7e06_0200 | 257, // v_mov_b32 v3, v1
+            0xd742_0002, 256 << 9, // v_interp_p1ll_f16 v2, v0, attr0.x
+            0xd75a_0003 | (u32::from(high) << 14) | (u32::from(clamp) << 15),
+            (257 << 9) | (258 << 18) | (omod << 27),
+            0xf800_180f, 0x0303_0303, S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps, wave64: false, vgprs: 8, layout: vec![], used: vec![],
+            io: StageIo::Ps { inputs: vec![crate::native::PsInput {
+                usage: crate::native::Usage::Generic, row: 0, mask: 1,
+                attr: 0, flat: false, fp16: true, pack2: false, row2: 0,
+            }], input_addr: 1 << 1, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let element = |name: &str, kind, interp, usage| SigElement {
+            name: name.into(), index: 0, kind, comp: 9, interp, row: Some(0),
+            col: 0, cols: 4, usage, half: false, norm: 0,
+        };
+        let result = lower(&Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![element("TEXCOORD", 0, 2, 1)],
+            outputs: vec![element("SV_Target", 16, 0, 15)], prims: vec![], mesh_stride: 0 }).unwrap();
+        #[cfg(windows)]
+        if let Ok(mut validator) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            validator.validate(&mut result.dxil.clone()).expect("valid interpolation DXIL");
+        }
+        result.dxil
+    };
+    let plain = emit(false, false, 0);
+    for variant in [(true,false,0), (false,true,0), (false,false,1), (true,true,2)] {
+        assert_ne!(plain, emit(variant.0, variant.1, variant.2), "ignored f16 result modifier {variant:?}");
+    }
+}
+
+#[test]
+fn missing_preserved_half_requires_an_exclusive_complementary_write() {
+    use super::super::container::SigElement;
+    // The only incoming VGPR is LineStipple, deliberately unsupported.
+    // Both arithmetic sources are constants; the old v0 is not a source.
+    let lo = 0xCC21_4000;
+    let hi = 0xCC22_4000;
+    let src = 0x8201_E4F2;
+    let emit = |first: u32, second: u32, second_src: u32, between: &[u32], out: u32| {
+        let mut words = vec![first, src];
+        words.extend_from_slice(between);
+        words.extend([second, second_src, 0xF800_180F, out, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps, wave64: true, vgprs: 4,
+            layout: vec![], used: vec![],
+            io: StageIo::Ps { inputs: vec![], input_addr: 1 << 7,
+                db_shader_control: 0, cb_shader_mask: 0, patches: vec![] },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, true, 4).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![SigElement {
+                name: "SV_Target".into(), index: 0, kind: 16, comp: 9,
+                interp: 0, row: Some(0), col: 0, cols: 4, usage: 0,
+                half: false, norm: 0,
+            }], prims: vec![], mesh_stride: 0 })
+    };
+    for (first, second) in [(lo, hi), (hi, lo)] {
+        let result = emit(first, second, src, &[], 0).expect("both halves overwritten");
+        #[cfg(windows)]
+        if let Ok(mut validator) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            validator.validate(&mut result.dxil.clone()).expect("valid complementary half DXIL");
+        }
+    }
+    assert!(emit(lo, lo, src, &[], 0).is_err(), "same half is not complementary");
+    assert!(emit(lo, hi, (src & !0x1ff) | 256, &[], 0).is_err(),
+        "second arithmetic operand reads the partial result");
+    assert!(emit(lo, hi, src, &[0x7E02_0300], 0x0101_0101).is_err(),
+        "intervening consumer sees the original high half");
+    // Compare changes EXEC between writes; the skipped lanes retain old bits.
+    assert!(emit(lo, hi, src, &[0x7D24_0080], 0).is_err(),
+        "changed EXEC cannot certify a complementary overwrite");
+}
+
+#[test]
+fn pc_relative_buffer_dword_requires_a_proven_aligned_in_range_access() {
+    use super::super::container::SigElement;
+    // Synthetic code table: same exact BFE/shift shape as a compiler's
+    // per-vertex constant-table access. 8 records, last has 3 dwords.
+    let emit = |width: u32, shift: u32, size: u32, offset: u32, flags: u32, table_words: usize| {
+        let mut words: Vec<u32> = vec![
+            0xBE98_1F00, // getpc s24:s25 -> 4
+            0xB01A_0000 | size, // descriptor byte count
+            0xBE9B_03FF, flags, // descriptor flags
+            0xD548_0003, 0x0001_1900 | ((128 + width) << 18), // bfe v3, v0, 12, width
+            0x8018_FF18, 60, // PC + 60 -> byte 64
+            0x3406_0600 | (128 + shift), // lshlrev v3, shift, v3
+            0xE030_1000 | offset, 0x8006_0003, // buffer_load_dword v0, v3, s24:27, 0 offen
+            0xF800_08CF, 0, S_ENDPGM,
+        ];
+        words.resize(16, 0xBF9F_0000);
+        words.extend((0..table_words).map(|i| (i as f32).to_bits()));
+        let native = NativeProgram {
+            stage: HwStage::Vs, wave64: true, vgprs: 8,
+            layout: vec![], used: vec![],
+            io: StageIo::Vs { inputs: vec![], outputs: vec![], fetch: vec![] },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, true, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![SigElement {
+                name: "SV_Position".into(), index: 0, kind: 3, comp: 9,
+                interp: 0, row: Some(0), col: 0, cols: 4, usage: 0,
+                half: false, norm: 0,
+            }], prims: vec![], mesh_stride: 0 })
+    };
+    let flags = 0x3101_6fac;
+    for offset in [0, 4, 8] {
+        let result = emit(3, 4, 124, offset, flags, 31).expect("proved raw code-table dword");
+        #[cfg(windows)]
+        if let Ok(mut validator) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            validator.validate(&mut result.dxil.clone()).expect("valid code-table DXIL");
+        }
+    }
+    assert!(emit(4, 4, 124, 8, flags, 31).is_err(), "wider extract exceeds the range");
+    assert!(emit(3, 4, 120, 8, flags, 31).is_err(), "last dword exceeds the descriptor");
+    assert!(emit(3, 4, 124, 8, flags, 30).is_err(), "last dword exceeds the code");
+    assert!(emit(3, 1, 124, 0, flags, 31).is_err(), "unaligned computed byte");
+    assert!(emit(3, 4, 124, 2, flags, 31).is_err(), "unaligned immediate byte");
+    assert!(emit(3, 4, 124, 8, flags ^ 0x4000_0000, 31).is_err(), "different descriptor flags");
+}
+
+#[test]
 fn counted_literal_loops_are_enabled_by_default_with_an_escape_hatch() {
     assert!(super::counted_loops_enabled(None));
     assert!(super::counted_loops_enabled(Some("1")));
     assert!(!super::counted_loops_enabled(Some("0")));
+}
+
+#[test]
+fn graphics_user_data_rows_add_zero_only_without_root_growth() {
+    use super::super::container::SigElement;
+    let lower_pixel = |on, nvidia, gap| {
+        let mut words: Vec<u32> = (0..4).map(|i| 0x7E00_0200 | (4 + i) << 17 | if gap && i == 1 { 0 } else { i }).collect();
+        words.extend([0xF800_180F, 0x0706_0504, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps, wave64: false, vgprs: 8,
+            layout: if gap {
+                vec![root(RootType::Constants, 0, 0), RootParam { sgprs: 2, ..root(RootType::Constants, 2, 1) }]
+            } else {
+                vec![RootParam { sgprs: 4, ..root(RootType::Constants, 0, 0) }]
+            },
+            used: vec![],
+            io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let target = SigElement {
+            name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0,
+            row: Some(0), col: 0, cols: 4, usage: 15, half: false, norm: 0,
+        };
+        let old = super::TEST_USER_ZERO.replace(Some((on, nvidia)));
+        let result = lower(&Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![target], prims: vec![], mesh_stride: 0 });
+        super::TEST_USER_ZERO.set(old);
+        result.unwrap()
+    };
+    let on = lower_pixel(true, true, true);
+    let off = lower_pixel(false, true, true);
+    let other = lower_pixel(true, false, true);
+    let full_on = lower_pixel(true, true, false);
+    let full_off = lower_pixel(false, true, false);
+    let zero = RootType::Other(crate::emit::USER_ZERO);
+    assert_eq!(on.user_data.iter().filter(|u| u.root == zero).count(), 1);
+    assert_eq!(off.user_data.iter().filter(|u| u.root == zero).count(), 0);
+    assert_eq!(off.user_rows, [(0, None); 3]);
+    assert_eq!(other.user_rows, off.user_rows);
+    assert_eq!(other.dxil, off.dxil);
+    assert!(!super::user_zero_for(true, true, HwStage::Cs));
+    assert_eq!(on.user_rows.iter().filter(|(_, z)| z.is_none()).count(), 1);
+    let added: Vec<_> = on.user_rows.iter().filter_map(|&(row, z)| z.map(|v| (row, v))).collect();
+    assert_eq!(added.len(), 3);
+    assert!(added.iter().all(|&(row, v)| row == 0 && v == added[0].1));
+    assert_eq!(on.user_data.iter().find(|u| u.root == zero).unwrap().index, 1);
+    let dwords = |l: &Lowered| l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
+    assert_eq!((dwords(&on), dwords(&off)), (4, 4));
+    assert_eq!(full_on.user_data, full_off.user_data);
+    assert_eq!(full_on.dxil, full_off.dxil);
+}
+
+#[test]
+fn user_zero_never_overlaps_spilled_native_or_synthetic_words() {
+    use std::collections::BTreeMap;
+    let layout = [root(RootType::Constants, 16, 0), RootParam { sgprs: 2, ..root(RootType::Constants, 18, 1) }];
+    let mut occupied = BTreeMap::new();
+    assert_eq!(super::user_zero_slot(&layout, 16, 0, &occupied), Some(1));
+    assert_eq!(super::user_zero_slot(&layout, 16, 4, &occupied), None);
+    occupied.insert(1, crate::emit::UserData { index: 1, slot: 0, root: RootType::Other(crate::emit::USER_ZERO), dword: 0 });
+    assert_eq!(super::user_zero_slot(&layout, 16, 0, &occupied), None);
 }
 
 #[test]
@@ -47,6 +254,7 @@ fn packed_pixel_inputs_find_their_second_row() {
         inputs: vec![entry(0, 0, true), entry(3, 3, true), entry(5, 6, true)],
         input_addr: 0,
         db_shader_control: 0,
+        cb_shader_mask: 0,
         patches: vec![],
     };
     let sig: Vec<_> = [0, 1, 3, 4, 5, 6, 7].map(element).into();
@@ -271,6 +479,34 @@ fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
 }
 
 #[test]
+fn bfm64_retry_is_scoped_and_both_real_constant_halves_are_available() {
+    // The real VS builds 1.0f / 0.0f and 0.0f / 1.0f in two SGPRs.
+    // Consume each dword through a real store, not an unused SSA value.
+    for (bfm, read) in [
+        (0x928C_9787, 0x7E00_020C), // 7,23 -> low 0x3f800000
+        (0x928C_9787, 0x7E00_020D), // 7,23 -> high zero
+        (0x928C_B787, 0x7E00_020C), // 7,55 -> low zero
+        (0x928C_B787, 0x7E00_020D), // 7,55 -> high 0x3f800000
+    ] {
+        let body = [bfm, read];
+        let refused = || matches!(lowers_valu(&body),
+            Err(crate::ShaderError::Unsupported { what: "s_bfm_b64", .. }));
+        assert!(refused());
+        super::with_bfm64(|| {
+            assert!(super::bfm64_on());
+            lowers_valu(&body).expect("BFM64 result reaches a store");
+            super::with_bfm64(|| assert!(super::bfm64_on()));
+            assert!(super::bfm64_on());
+        });
+        assert!(!super::bfm64_on());
+        assert!(refused(), "retry must not leak to the next shader");
+    }
+    let panicked = std::panic::catch_unwind(|| super::with_bfm64(|| panic!("test unwind")));
+    assert!(panicked.is_err());
+    assert!(!super::bfm64_on());
+}
+
+#[test]
 fn the_24_bit_multiplies_lower_both_halves() {
     // VOP2 `op v0, v1, v2`: v_mul_i32_i24 and v_mul_u32_u24 (the low
     // dword) and v_mul_hi_i32_i24 and v_mul_hi_u32_u24 (the high one).
@@ -446,7 +682,28 @@ fn a_descriptor_selected_by_scc_picks_its_heap_index() {
             slot: 0,
         }]
     };
-    lower_with(&words, layout(), used()).unwrap();
+    let table = lower_with(&words, layout(), used()).unwrap();
+    assert!(!table.root_srvs.contains(&super::super::SLOT_STRIDES));
+
+    // Use two distinct bindless slots and an explicitly nonzero element.
+    // Unlike table entries, their stride is known only at dispatch time.
+    let mut heap_words = words.to_vec();
+    heap_words[5] = 0xFA00_0020;
+    heap_words.insert(9, 0x7E04_0281); // v_mov_b32 v2, 1
+    heap_words[11] = 0x8004_0102; // buffer_load_dword v1, v2, ... idxen
+    let heap = lower_with(
+        &heap_words,
+        vec![root(RootType::ResourceHeap, 0, 0), root(RootType::Constants, 1, 1)],
+        vec![],
+    ).expect("selected bindless buffer");
+    assert!(heap.root_srvs.contains(&super::super::SLOT_STRIDES),
+        "the selected descriptor's stride must be read from its heap slot");
+    #[cfg(windows)]
+    if let Ok(mut v) = super::super::validator::Validator::load(
+        super::super::validator::Validator::default_path().as_deref(),
+    ) {
+        v.validate(&mut heap.dxil.clone()).expect("valid selected-buffer DXIL");
+    }
 }
 
 /// Tables of 2D textures at s0 and samplers at s1.
@@ -688,6 +945,7 @@ fn compressed_export(layout: Vec<RootParam>, comp: u8) -> Option<&'static str> {
             inputs: Vec::<PsInput>::new(),
             input_addr: 0,
             db_shader_control: 0,
+            cb_shader_mask: 0,
             patches: vec![],
         },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -781,6 +1039,7 @@ fn pixel_system_input_in(addr_bit: u32, position: bool) -> Option<&'static str> 
             inputs: Vec::<PsInput>::new(),
             input_addr: 1 << addr_bit,
             db_shader_control: 0,
+            cb_shader_mask: 0,
             patches: vec![],
         },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -888,6 +1147,7 @@ fn fixed_position_row_precedes_fp16_second_row_and_front_face() {
             inputs: Vec::<PsInput>::new(),
             input_addr: 1 << 15,
             db_shader_control: 0,
+            cb_shader_mask: 0,
             patches: vec![],
         },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),

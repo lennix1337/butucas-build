@@ -6,6 +6,7 @@
 //! rename is atomic within the directory, and the staging file is removed
 //! if publication fails.
 
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,7 +15,7 @@ static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 /// Writes `bytes` to `path` unless it is already there, using a staging file
 /// unique to this process and call.
 pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if matches_file(path, bytes).unwrap_or(false) {
         return Ok(());
     }
     let name = path
@@ -34,9 +35,43 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The prepared image is already in memory; compare the cached file a piece
+/// at a time rather than allocate another image-sized buffer at startup.
+fn matches_file(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut buf = [0u8; 64 * 1024];
+    for chunk in bytes.chunks(buf.len()) {
+        let part = &mut buf[..chunk.len()];
+        file.read_exact(part)?;
+        if part != chunk {
+            return Ok(false);
+        }
+    }
+    // Also check EOF in case the file grew since the metadata query.
+    Ok(file.read(&mut buf[..1])? == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_checks_every_chunk_and_exact_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.bin");
+        let mut bytes = vec![7; 2 * 64 * 1024 + 1];
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches_file(&path, &bytes).unwrap());
+        bytes[64 * 1024] = 8;
+        assert!(!matches_file(&path, &bytes).unwrap());
+        bytes[64 * 1024] = 7;
+        assert!(!matches_file(&path, &bytes[..bytes.len() - 1]).unwrap());
+        bytes.push(0);
+        assert!(!matches_file(&path, &bytes).unwrap());
+    }
 
     /// Two publishers staging the same destination at once both succeed,
     /// and neither leaves a staging file behind.

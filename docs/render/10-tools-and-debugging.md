@@ -35,7 +35,7 @@ The tools hang on the frame; they are not stages of it.
 | freeze watchdog | `freeze.rs::presented` starts it, `freeze.rs::enter` marks phases | the present, and every named span |
 | timeline | `timeline/record.rs`, `timeline/report.rs` | spans, waits, wakes, card stamps |
 | card time per list | `host/card_time.rs`, `host/card_split.rs` | `HostList` stamps, the heaps' wait |
-| up-copy check | `host/upcheck.rs` (`on`, `record`, `at_rest`) | `host.rs::submit_cut` and the refreshes |
+| up-copy check | `host/upcheck.rs` (`on`, `record`, `at_rest`) | `host/submit.rs::submit_cut` and the refreshes |
 | pop watch | `popwatch.rs` | every presented frame in the asked seconds |
 | recorder, replay | `replay/record.rs`, `replay/play.rs`, `apps/victory/src/replay.rs` | the host's D3D12 objects (hooked) |
 | burn probes | `burn.rs::spin`, `host/burn.rs`, `cores.rs::burn_frame` | stage entry points (below) |
@@ -254,6 +254,7 @@ ours). `target/` is git-ignored, so `cargo clean` or a fresh clone loses them.
   `warn` level hides. A diagnostics build also logs
   `where threads stand in a freeze:` (id E-GPU-FREEZE-STANDING).
   Wrap new long waits in `freeze::enter("name")`.
+- `VICTORY_FREEZE_FENCE_WAIT=1` with `VICTORY_LOG=warn,victory_gpu::freeze=info` adds the active fence identity, value and elapsed time at instrumented host waits to the watchdog snapshot (up to 16). It does not change queue signals, waits or lifetimes. A completed-value removal sentinel is reported as such.
 - **The flight recorder** (`flight.rs`, always on in every build; `VICTORY_FLIGHT=0` off,
   `VICTORY_FLIGHT_CARD=0` leaves out the card's timestamp lists). One run tells what each
   part did, with no A/B and no diagnostics build:
@@ -289,7 +290,10 @@ ours). `target/` is git-ignored, so `cargo clean` or a fresh clone loses them.
     present, the card's submissions as two threads of their own) as a Chrome/Perfetto trace
     `flight-<run>-<reason>-<n>.json` beside the run log (`VICTORY_LOG_FILE`) or in the folder of
     victory.exe: on the first three freezes (`freeze`), a crash (`crash-<run>.flight.json` with
-    the other crash files), the F10 key (`key`) and at exit (`exit`). `otherData` holds the
+    the other crash files), the F10 key (`key`) and at exit (`exit`). With
+    `VICTORY_FLIGHT_ON_SEVERE_DROP=1` a separate one-shot dump (`severe-drop`) is taken
+    after the first world window with p95 at least 100 ms, outside the startup freeze quota.
+    `otherData` holds the
     switches, the variables and the second-by-second history.
   - `python -I scripts/flight/summary.py <trace>` prints the history and the busy time of each thread;
     `--window T0 T1` narrows it, `--diff A0 A1 B0 B1` compares two windows per frame (card, threads,
@@ -339,6 +343,8 @@ ours). `target/` is git-ignored, so `cargo clean` or a fresh clone loses them.
   is for one diagnostic run, not the normal player build. If a device is lost,
   the resulting report may identify the interrupted list/operation; it does
   not necessarily identify the source of the failure.
+  Full diagnostics preserve the complete marker text; UTF-16 marker strings
+  of up to 120 code units use stack storage instead of a separate allocation.
 
 ### 5.6 Probes kept as a patch (flicker-probes-1201.patch)
 
@@ -385,6 +391,7 @@ the switch can be named in `VICTORY_AB` in an `ab` build.
 | `VICTORY_FRAME_TIMES` | not set | the frame-times line in a build without diagnostics | live (`toggled_off!`) |
 | `VICTORY_FRAME_INTERVAL_MS` | 16.667 | the title's rate patched to 60 | once, loader |
 | `VICTORY_FREEZE_MS` | not set (250) | watchdog threshold, 0 off | once |
+| `VICTORY_FREEZE_FENCE_WAIT` | unset (off) | exact active host fence waits in INFO freeze snapshots; no synchronization change | once |
 | `VICTORY_FLIGHT`, `VICTORY_FLIGHT_CARD` | on | flight recorder; its card timestamp lists | live with `VICTORY_AB` |
 | `VICTORY_TIMELINE`, `_AT`, `_FRAMES` | not set | timeline | once |
 | `VICTORY_GPU_TIMING`, `_AT`, `_SYNC` | not set | per-list timing (diag) | once |
@@ -398,7 +405,7 @@ the switch can be named in `VICTORY_AB` in an `ab` build.
 | `VICTORY_RECORD`, `_AT`, `_FRAMES`, `_ALWAYS` | not set | frame recorder (diag) | once |
 | `VICTORY_D3D12_DEBUG`, `_DRED` | not set | debug layer; DRED page faults by default, exactly `light` opts into release breadcrumbs | once |
 | `VICTORY_PRELOAD_ONLY`, `_PRELOAD_AUTO` | not set / not set | launcher: preload and stop; auto-preload (0 never) | launcher |
-| `VICTORY_CLEAN_MEMORY` | not set | 0 skips clean-memory.ps1 | launcher |
+| `VICTORY_CLEAN_MEMORY` | auto | 0 skips clean-memory.ps1; 1 retains unconditional cleanup; auto skips if at least 20 GiB physical and 24 GiB commit headroom are available | launcher |
 | `VICTORY_RUNNER` | not set | the exe the launcher runs | launcher |
 
 Switches that the flicker probes move (all in docs/tried.md): see section 8.4. The probes themselves are a patch (5.6).

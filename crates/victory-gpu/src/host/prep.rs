@@ -39,7 +39,7 @@
 //! flights of the group before. Both are described in the design; until they
 //! are written a group must not begin before the one before it was sent.
 
-use super::{HostList, Step, blocked_by, join_ranges, touches};
+use super::{HostList, Step, blocked_by, join_ranges, summary, touches};
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -331,6 +331,17 @@ struct Before {
     queue: usize,
     /// Why the join of the group stopped ([`queue::behind`]'s `STOPPED`).
     stop: usize,
+    manifest: Manifest,
+}
+
+/// The closed lists' address facts for the preparation model. These are the
+/// same per-copy refresh envelopes and write ranges used by the serial
+/// planner, not a new ownership registry. No title bytes or COM owners move.
+/// They do not certify independent preparation: pending refreshes, dynamic
+/// views/placed copies, alias generations, the RESET journal and send/flight
+/// publication still need their existing ordered checks.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Manifest {
     written: Vec<(usize, usize)>,
     steps: bool,
     /// What the group's steps write of title memory that is known: the destinations of
@@ -341,12 +352,71 @@ struct Before {
     spans: Vec<(usize, usize)>,
 }
 
+impl Manifest {
+    fn copy(&mut self, dst: usize, len: usize) {
+        self.steps = true;
+        self.copy_dst.push((dst, dst.saturating_add(len)));
+    }
+
+    fn run(&mut self) {
+        self.steps = true;
+        self.run = true;
+    }
+
+    fn summarized(&mut self, sum: &summary::Summary) {
+        self.written.extend_from_slice(&sum.written);
+        // Copy and Run are always present in reads, even when reads_exact
+        // is false. That flag still matters to blocked_by, which we keep.
+        for read in &sum.reads {
+            match *read {
+                summary::Read::Copy(dst, _, len) => self.copy(dst, len),
+                summary::Read::Run => self.run(),
+                _ => {}
+            }
+        }
+        // Keep the per-list envelope, including gaps between ranges of one
+        // copy. Visiting individual set members would narrow the old test.
+        sum.spans.visit_list(&sum.front, |_, from, to| self.spans.push((from, to)));
+    }
+
+    fn walked(&mut self, steps: &[Step]) {
+        for step in steps {
+            match *step {
+                Step::Copy(dst, _, len) => self.copy(dst, len),
+                Step::Run(_) => self.run(),
+                _ => {}
+            }
+        }
+        self.spans.extend(summary::refresh_spans(steps, None).into_iter().map(|(_, from, to)| (from, to)));
+    }
+
+    fn finish(&mut self) {
+        join_ranges(&mut self.written, []);
+        join_ranges(&mut self.copy_dst, []);
+        join_ranges(&mut self.spans, []);
+    }
+
+    fn of(runs: &[&HostList]) -> Self {
+        let mut manifest = Self::default();
+        for list in runs {
+            if let Some(sum) = list.summary() {
+                manifest.summarized(&sum);
+            } else {
+                manifest.written.extend(list.written_ranges());
+                manifest.walked(&list.deferred().copies);
+            }
+        }
+        manifest.finish();
+        manifest
+    }
+}
+
 /// Whether the asking and the refreshes of a group could be prepared beside the steps of
 /// the group before by what each names of title memory: the steps of one write no range
 /// the other asks or refreshes, and neither has a step that may write anywhere. A model
 /// test only (what is known at judge time: the copies' destinations and the refresh
 /// spans of the closed lists); nothing prepares beside anything on it.
-fn ranges_apart(a: &Before, b: &Before) -> bool {
+fn ranges_apart(a: &Manifest, b: &Manifest) -> bool {
     let clear = |dst: &[(usize, usize)], spans: &[(usize, usize)]| dst.iter().all(|&(f, t)| !touches(spans, f, t));
     !a.run && !b.run && clear(&b.copy_dst, &a.spans) && clear(&a.copy_dst, &b.spans)
 }
@@ -380,24 +450,7 @@ pub(crate) const STOP_FENCE: usize = 3;
 pub(crate) const STOP_OTHER: usize = 8;
 
 fn judge(before: Option<&Before>, queue: usize, stop: usize, runs: &[&HostList]) -> ([Why; 4], Before) {
-    let steps = runs.iter().any(|l| l.copy_or_run());
-    let mut written = Vec::new();
-    join_ranges(&mut written, runs.iter().flat_map(|l| l.written_ranges()));
-    let (mut copy_dst, mut spans, mut run) = (Vec::new(), Vec::new(), false);
-    for l in runs {
-        let d = l.deferred();
-        for step in d.copies.iter() {
-            match step {
-                &Step::Copy(dst, _, len) => copy_dst.push((dst, dst.saturating_add(len))),
-                Step::Run(_) => run = true,
-                _ => {}
-            }
-        }
-        spans.extend(super::summary::refresh_spans(&d.copies).into_iter().map(|(_, from, to)| (from, to)));
-    }
-    join_ranges(&mut copy_dst, []);
-    join_ranges(&mut spans, []);
-    let now = Before { queue, stop, written, steps, copy_dst, run, spans };
+    let now = Before { queue, stop, manifest: Manifest::of(runs) };
     let Some(before) = before else {
         return ([Why::None; 4], now);
     };
@@ -411,10 +464,10 @@ fn judge(before: Option<&Before>, queue: usize, stop: usize, runs: &[&HostList])
     } else {
         Why::None
     };
-    let reads = |why: Why| if why == Why::None && blocked_by(&before.written, runs, false).is_some() { Why::Reads } else { why };
-    let by_steps = if steps {
+    let reads = |why: Why| if why == Why::None && blocked_by(&before.manifest.written, runs, false).is_some() { Why::Reads } else { why };
+    let by_steps = if now.manifest.steps {
         Why::Steps
-    } else if before.steps {
+    } else if before.manifest.steps {
         Why::PrevSteps
     } else {
         Why::None
@@ -430,11 +483,11 @@ fn judge(before: Option<&Before>, queue: usize, stop: usize, runs: &[&HostList])
     // copies title memory over host copies that the group before's shaders are about to
     // write, which a lane would answer with virtual declares; the model refuses it instead
     // (counted with the reads), so what it admits needs nothing not written yet.
-    let refresh_over = now.spans.iter().any(|&(from, to)| touches(&before.written, from, to));
+    let refresh_over = super::blocked::ranges_meet(&now.manifest.spans, &before.manifest.written);
     let reads2 = |why: Why| if why == Why::None && refresh_over { Why::Reads } else { reads(why) };
     let ranged = if gate != Why::None {
         gate
-    } else if by_steps != Why::None && !ranges_apart(before, &now) {
+    } else if by_steps != Why::None && !ranges_apart(&before.manifest, &now.manifest) {
         by_steps
     } else {
         reads2(Why::None)
@@ -675,6 +728,75 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn manifest_reuses_summary_without_narrowing_refresh_envelopes() {
+        use super::super::{Deferred, sets};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+        // SAFETY: private test storage, kept with the unbacked test shadow.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast() };
+        let shadow = crate::shadow::Shadow::unbacked(0x1000, data, 4096, false);
+        let set = Arc::new(sets::CopySet::new(1, vec![sets::Member { shadow: shadow.clone(), at: 0x1100, len: 16 }]));
+        let mut d = Deferred::default();
+        d.copies.push(Step::RefreshSet(set.clone()));
+        d.copies.push(Step::Refresh(shadow.clone(), 0x1300, 16));
+        d.copies.push(Step::RefreshSet(set.clone()));
+        d.copies.push(Step::Copy(0x1500, 0x1800, 32));
+        d.copies.push(Step::Fill(0x1900, 0x1700, 8, None));
+        d.writes.push((0x1a00, crate::queue::Written::Value(1), 8));
+
+        let mut sum = summary::Summary::of(&d);
+        let mut old = Manifest::default();
+        old.walked(&d.copies);
+        old.written.push((0x1a00, 0x1a08));
+        old.finish();
+        assert_eq!(old.spans, [(0x1100, 0x1310)]);
+        assert_eq!(old.copy_dst, [(0x1500, 0x1520)]);
+
+        // Test both storage forms regardless of the process's switches.
+        for shared in [false, true] {
+            sum.spans = if shared {
+                summary::SpanPlan::Shared(vec![
+                    summary::SpanItem::Set(set.clone()),
+                    summary::SpanItem::Range((summary::Owner::Own(shadow.clone()), 0x1300, 0x1310)),
+                ])
+            } else {
+                summary::SpanPlan::Flat(summary::refresh_spans(&d.copies, Some(&sum.front)))
+            };
+            let mut got = Manifest::default();
+            got.summarized(&sum);
+            got.finish();
+            assert_eq!(got, old);
+            // An apparent gap is still part of the old per-copy envelope.
+            let gap = Manifest { copy_dst: vec![(0x1200, 0x1210)], ..Manifest::default() };
+            assert!(!ranges_apart(&got, &gap));
+        }
+    }
+
+    #[test]
+    fn manifest_keeps_unknown_runs_and_half_open_copy_destinations() {
+        let mut d = super::super::Deferred::default();
+        d.copies.push(Step::Copy(100, 200, 20));
+        d.copies.push(Step::Copy(120, 300, 10));
+        let sum = summary::Summary::of(&d);
+        let mut got = Manifest::default();
+        got.summarized(&sum);
+        got.finish();
+        assert_eq!(got.copy_dst, [(100, 130)]);
+        assert!(got.steps);
+        assert!(ranges_apart(&got, &Manifest { spans: vec![(130, 140)], ..Manifest::default() }));
+        assert!(!ranges_apart(&got, &Manifest { spans: vec![(129, 140)], ..Manifest::default() }));
+        d.copies.push(Step::Run(Box::new(|| {})));
+        let mut unknown = Manifest::default();
+        unknown.summarized(&summary::Summary::of(&d));
+        unknown.finish();
+        let mut old = Manifest::default();
+        old.walked(&d.copies);
+        old.finish();
+        assert_eq!(unknown, old);
+        assert!(!ranges_apart(&unknown, &Manifest::default()));
+    }
 
     fn group(why: Why, head: u64, ask: u64, refresh: u64, send: u64) -> Group {
         let mut g = Group { why: why as u8, other: why as u8, ranged: why as u8, ceiling: why as u8, sec: [0; SECS] };

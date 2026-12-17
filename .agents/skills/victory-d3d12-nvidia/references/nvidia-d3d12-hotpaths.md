@@ -1,6 +1,6 @@
 # NVIDIA D3D12 Hotpaths — VIctory Runtime Attack Playbook
 
-Use this reference when editing `victory-gpu` (`host.rs`, `shadow.rs`, `watch.rs`, `lazy.rs`, `port.rs`, `inplace.rs`, `list.rs`, `list/enhanced.rs`, `descriptor/host.rs`, `draw.rs`, `residency.rs`, `pool.rs`, `texture/`, `indirect.rs`, `dlss.rs`) or `victory-hle` (`xmem.rs`, `fidelityfx.rs`).
+Use this reference when editing `victory-gpu` (`host.rs`/`host/`, `shadow.rs`/`shadow/`, `watch.rs`/`watch/`, `lazy.rs`, `port.rs`, `inplace.rs`, `list.rs`, `list/enhanced.rs`, `descriptor/host.rs`, `draw.rs`, `residency.rs`, `pool.rs`, `texture/`, `indirect.rs`, `dlss.rs`) or `victory-hle` (`xmem.rs`, `fidelityfx.rs`).
 
 ## 1. Submitting Thread & CPU–GPU Coherency Wall
 
@@ -16,7 +16,7 @@ On console, CPU and GPU share unified memory; on PC discrete GPUs, every cross-s
   - Shaders write ~66 MB/frame back to VRAM buffers (e.g., a 21 MB buffer touched by 10 fullscreen passes) that the CPU rarely reads.
   - Leaving changed pages in VRAM and protecting title memory `PAGE_NOACCESS` (landing on first CPU fault via `watch.rs` + `safecopy.rs`) removes both the GPU→CPU copyback and the next frame's redundant CPU→GPU upload.
   - **Strict preconditions:** only defer private `PAGE_READWRITE` whole 4 KiB pages with no pending upload and no aliased section view, and only when `VICTORY_SAFE_COPY` is active (kernel `ReadFile` into `PAGE_NOACCESS` fails instead of faulting).
-- **Submitting thread pipelining (`host.rs`, `host/card_steps.rs`, `host/send.rs`):**
+- **Submitting thread pipelining (`host/submit.rs`, `host/card_steps.rs`, `host/send.rs`):**
   - Keep `ExecuteCommandLists` batched (`VICTORY_JOIN_PARTS=8`, `VICTORY_JOIN_COPIES=1`); each submission carries fixed WDDM/driver overhead.
   - Overlap preparing submission `N+1` while submission `N` is being sent; keep retirement drops (`RETIRED`) and list resets off the submitting thread (`host/aside.rs`, `relay`).
   - Keep `card_dirty` scoped strictly to card copies actually touched since last submission, and skip `stale_under_flights` refreshes for ranges no shader can write.
@@ -31,7 +31,7 @@ On console, CPU and GPU share unified memory; on PC discrete GPUs, every cross-s
   - Bound `IDLE` list count and kept scratch bytes via `list::idle_list_budget`; recycle allocators only after their submission fence completes.
   - Do not chase per-allocator shrink hacks without first checking `vmscan.py` and the `host lists given back` diagnostic log line.
 
-### Barriers (`list/enhanced.rs`, `host.rs`)
+### Barriers (`list/enhanced.rs`, `host/texture_states.rs`)
 - Every unrecognized enhanced barrier group in `list/enhanced.rs` currently falls back to a **global UAV barrier (`ResourceBarrier` with `pResource = nullptr`)**, which flushes all NVIDIA L1/L2 UAV caches and stalls concurrent SM work across the GPU.
 - **Optimization path:**
   1. Inspect logged barrier group shapes (diagnostics in `list/enhanced.rs`) to verify the console's texture barrier stride (currently only `n == 1` is parsed at 64 bytes; `n > 1` falls back to wait).

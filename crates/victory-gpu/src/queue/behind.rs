@@ -349,6 +349,23 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// Request a look, but return at the requested marker rather than
+    /// waiting for the entire scan or synchronously settling folded jobs.
+    /// Both step() and serve() notify moved with the state lock protocol.
+    fn scan_until(&self, ready: impl Fn() -> bool) -> bool {
+        let mut state = self.lock();
+        if ready() {
+            return true;
+        }
+        state.asked += 1;
+        let scan = state.asked;
+        self.work.notify_one();
+        while !ready() && state.served < scan {
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        ready()
+    }
+
     /// Waits until at most `most` presents are in the line.
     pub(super) fn wait_presents(&self, most: usize) {
         let mut state = self.lock();
@@ -734,7 +751,7 @@ pub(crate) fn with_line_lists<R>(most: usize, f: impl FnOnce(&[&crate::host::Hos
     'items: for entry in &state.items {
         let lists: &[crate::list::Detached] = match &entry.what {
             Job::Run(_, lists, _) | Job::Joined(_, lists, ..) => lists,
-            Job::Present(..) | Job::Lists(..) => break,
+            Job::Present(..) | Job::Lists(..) | Job::SizeBarrier(..) => break,
             _ => continue,
         };
         for list in lists {
@@ -748,6 +765,22 @@ pub(crate) fn with_line_lists<R>(most: usize, f: impl FnOnce(&[&crate::host::Hos
 }
 
 impl Lane<Job> {
+    /// Wait only for folded predecessors on the marker's own title queue.
+    /// A job removed by the lane has already been translated; all others
+    /// retain their recording generation through this Arc snapshot.
+    fn translate_size_predecessors(&self, queue: usize, ticket: u64) {
+        let folded: Vec<Recordings> = self.lock().items.iter()
+            .filter(|e| e.queue == queue && e.number <= ticket)
+            .filter_map(|e| match &e.what {
+                Job::Lists(_, recordings) => Some(recordings.clone()),
+                _ => None,
+            })
+            .collect();
+        for recordings in folded {
+            recordings.iter().for_each(|r| r.wait());
+        }
+    }
+
     /// For a thread of `crate::host::front_ahead`: the first list in the line
     /// that nobody began and whose title memory is as its shaders are to see
     /// it (that module's text), with everything before it whose writes it must
@@ -776,7 +809,8 @@ impl Lane<Job> {
                 continue;
             }
             match &state.items[at].what {
-                &Job::Wait(fence, value) => {
+                Job::Wait(fence, value) => {
+                    let (fence, value) = (fence.addr(), *value);
                     if !stands.contains(&queue)
                         && crate::fence::completed(fence as This) < value
                         && !signals.iter().any(|&(f, v)| f == fence && v >= value)
@@ -785,7 +819,8 @@ impl Lane<Job> {
                         stands.push(queue);
                     }
                 }
-                &Job::Signal(fence, value) => {
+                Job::Signal(fence, value) => {
+                    let (fence, value) = (fence.addr(), *value);
                     if !stands.contains(&queue) {
                         signals.push((fence, value));
                     }
@@ -820,7 +855,7 @@ impl Lane<Job> {
                     }
                 }
                 Job::Present(..) => {}
-                Job::Lists(..) | Job::Joined(..) => return None,
+                Job::Lists(..) | Job::Joined(..) | Job::SizeBarrier(..) => return None,
             }
             at += 1;
         }
@@ -841,7 +876,7 @@ impl Lane<Job> {
             return Vec::new();
         }
         let mut signals: Vec<(usize, u64)> = match own {
-            Job::Joined(.., signals) => signals.clone(),
+            Job::Joined(.., signals) => signals.iter().map(|(f, v)| (f.addr(), *v)).collect(),
             _ => Vec::new(),
         };
         let stop = mine.iter().any(Facts::writes_title);
@@ -869,7 +904,8 @@ impl Lane<Job> {
                 continue;
             }
             match &state.items[at].what {
-                &Job::Wait(fence, value) => {
+                Job::Wait(fence, value) => {
+                    let (fence, value) = (fence.addr(), *value);
                     if !stands.contains(&queue)
                         && crate::fence::completed(fence as This) < value
                         && !signals.iter().any(|&(f, v)| f == fence && v >= value)
@@ -878,7 +914,8 @@ impl Lane<Job> {
                         stands.push(queue);
                     }
                 }
-                &Job::Signal(fence, value) => {
+                Job::Signal(fence, value) => {
+                    let (fence, value) = (fence.addr(), *value);
                     if !stands.contains(&queue) {
                         signals.push((fence, value));
                     }
@@ -902,7 +939,7 @@ impl Lane<Job> {
                     }
                 }
                 Job::Present(..) => {}
-                Job::Lists(..) | Job::Joined(..) => break,
+                Job::Lists(..) | Job::Joined(..) | Job::SizeBarrier(..) => break,
             }
             at += 1;
         }
@@ -920,7 +957,7 @@ type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>
 /// What the title's queues put in the line.
 enum Job {
     /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    Wait(crate::fence::OwnedFence, u64),
     /// A part of a submission to the queue (its address) waits for a memory
     /// value.
     Value(usize, crate::list::ValueWait),
@@ -932,9 +969,12 @@ enum Job {
     Lists(usize, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
+    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(crate::fence::OwnedFence, u64)>),
+    /// Ordered marker after all parts of a size-producing submission.
+    /// Never joined and never waits on the submitting worker.
+    SizeBarrier(std::sync::Arc<SizeBarrier>),
     /// A signal of the queue's.
-    Signal(usize, u64),
+    Signal(crate::fence::OwnedFence, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -949,7 +989,7 @@ enum Job {
 unsafe impl Send for Job {}
 
 enum Ask {
-    Wait(usize, u64),
+    Wait(crate::fence::OwnedFence, u64),
     Value(crate::list::ValueWait),
     Lists(Recordings),
 }
@@ -959,7 +999,7 @@ impl Work for Job {
 
     fn ask(&self) -> Option<Ask> {
         match self {
-            &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
+            Job::Wait(fence, value) => Some(Ask::Wait(fence.clone(), *value)),
             Job::Value(_, wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
@@ -986,13 +1026,14 @@ impl Work for Job {
 
     fn describe(&self) -> String {
         match self {
-            &Job::Wait(fence, value) => {
-                format!("a fence {fence:#x} at {} for {value}", crate::fence::completed(fence as This))
+            Job::Wait(fence, value) => {
+                format!("a fence {:#x} at {} for {value}", fence.addr(), crate::fence::completed(fence.as_this()))
             }
             Job::Value(_, wait) => wait.describe(),
             Job::Run(_, lists, _) | Job::Joined(_, lists, ..) => format!("a submission of {} lists", lists.len()),
             Job::Lists(..) => "a submission being translated".into(),
-            &Job::Signal(fence, value) => format!("a signal of fence {fence:#x} to {value}"),
+            Job::SizeBarrier(..) => "a BVH size publication boundary".into(),
+            Job::Signal(fence, value) => format!("a signal of fence {:#x} to {value}", fence.addr()),
             Job::Present(..) => "a present".into(),
         }
     }
@@ -1047,14 +1088,15 @@ impl Work for Job {
             Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => {
                 order.iter().all(|&i| Facts::of(lists[i].host()).map(|f| out.push(f)).is_some())
             }
-            Job::Lists(..) => false,
+            Job::Lists(..) | Job::SizeBarrier(..) => false,
             _ => true,
         }
     }
 
     fn ready(ask: &Ask) -> (bool, Accepted) {
         match ask {
-            &Ask::Wait(fence, value) => {
+            Ask::Wait(fence, value) => {
+                let (fence, value) = (fence.addr(), *value);
                 // A past queue signal cannot rule out a later CPU signal or
                 // another fence at the same address.
                 let met = crate::fence::completed(fence as This) >= value;
@@ -1140,10 +1182,11 @@ impl Work for Job {
                 }
                 accepted = Accepted::value(met);
             }
-            &Job::Wait(fence, value) => {
-                let met = crate::fence::completed(fence as This) >= value;
-                if !met && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
-                    if late_fence_ahead(fence, value) {
+            Job::Wait(fence, value) => {
+                let value = *value;
+                let met = crate::fence::completed(fence.as_this()) >= value;
+                if !met && !signals.iter().any(|(f, v)| f.addr() == fence.addr() && *v >= value) {
+                    if late_fence_ahead(fence.addr(), value) {
                         accepted = Accepted::fence(false);
                     } else {
                         refused(NJ_FENCE);
@@ -1169,12 +1212,12 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => {
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::SizeBarrier(..) => {
                 refused(NJ_OTHER);
                 return Err(next);
             }
         }
-        let taken = std::mem::replace(self, Job::Wait(0, 0));
+        let taken = std::mem::replace(self, Job::Run(0, Vec::new(), Vec::new()));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
@@ -1209,10 +1252,12 @@ impl Work for Job {
             Job::Joined(..) => "the line: submissions joined",
             Job::Present(..) => "the line: a present",
             Job::Signal(..) => "the line: a signal",
+            Job::SizeBarrier(..) => "the line: BVH size boundary",
             _ => "the line: a wait that is met",
         });
         if forced {
             STATS[FORCED].fetch_add(1, Relaxed);
+            SIZE_FORCED_EPOCH.fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Forced, 1);
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1220,8 +1265,8 @@ impl Work for Job {
             // one it had reached (a fence that never reaches it is a signal
             // that was lost; one a few values behind is a signal in flight).
             let what = match &self {
-                &Job::Wait(fence, value) => {
-                    format!("fence {fence:#x} waited for {value}, reached {}", crate::fence::completed(fence as This))
+                Job::Wait(fence, value) => {
+                    format!("fence {:#x} waited for {value}, reached {}", fence.addr(), crate::fence::completed(fence.as_this()))
                 }
                 Job::Value(queue, _) => format!("a memory value of queue {queue:#x}"),
                 _ => "an entry that is no wait".to_string(),
@@ -1268,14 +1313,20 @@ impl Work for Job {
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
-                    if !crate::host::late_signal(fence, value) {
-                        crate::fence::set(fence as This, value);
+                    if !crate::host::late_signal(fence.addr(), value) {
+                        crate::fence::set(fence.as_this(), value);
                     }
                 }
             }
+            Job::SizeBarrier(barrier) => {
+                // The previous jobs on this title queue have finished
+                // sending; all their Run/Write items are now in LINE.
+                let prefix = crate::host::size_prefix_snapshot().map(|(_, end)| end);
+                barrier.publish(prefix, SIZE_FORCED_EPOCH.load(Relaxed));
+            }
             Job::Signal(fence, value) => {
-                if !crate::host::late_signal(fence, value) {
-                    crate::fence::set(fence as This, value);
+                if !crate::host::late_signal(fence.addr(), value) {
+                    crate::fence::set(fence.as_this(), value);
                 }
             }
             Job::Present(texture, overlay, shown) => {
@@ -1340,6 +1391,73 @@ pub(super) fn release_present() {
 /// queue's fence when `submit` returned; drained and settled at `present`
 /// after that queue's `Signal` has been enqueued.
 static DEFERRED_SIZE_SYNC: Mutex<Vec<(usize, u64, Vec<(u64, u64)>)>> = Mutex::new(Vec::new());
+
+// Unlike the interval statistics, this epoch is never reset. A forced
+// wait anywhere after admission conservatively disqualifies the receipt.
+static SIZE_FORCED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+struct SizeBarrier {
+    admitted_epoch: u64,
+    published: OnceLock<Option<(u64, bool)>>,
+}
+
+impl SizeBarrier {
+    fn new(epoch: u64) -> Self {
+        Self { admitted_epoch: epoch, published: OnceLock::new() }
+    }
+
+    fn publish(&self, prefix: Option<u64>, epoch: u64) {
+        let _ = self.published.set(prefix.map(|p| (p, self.admitted_epoch == epoch)));
+    }
+
+    fn result(&self) -> Option<Option<(u64, bool)>> {
+        self.published.get().copied()
+    }
+}
+
+type DeferredPrefix = (std::sync::Arc<SizeBarrier>, Vec<(u64, u64)>);
+static DEFERRED_SIZE_PREFIX: Mutex<Vec<DeferredPrefix>> = Mutex::new(Vec::new());
+
+enum SizeSync {
+    Pending,
+    Settled { ordered: bool },
+    Unavailable,
+}
+
+/// Wait only for this marker. If the lane cannot reach it, the only
+/// retryable progress we can force here is landing already-sent flights.
+/// A title queue signal that has not yet been submitted must not block
+/// the lane worker or the submitting title thread indefinitely.
+fn sync_size_prefix(barrier: &SizeBarrier) -> SizeSync {
+    for _ in 0..8 {
+        if LANE.scan_until(|| barrier.result().is_some()) {
+            return match barrier.result() {
+                Some(Some((prefix, ordered))) => {
+                    crate::host::wait_size_prefix(prefix);
+                    SizeSync::Settled { ordered }
+                }
+                _ => SizeSync::Unavailable,
+            };
+        }
+        let Some((landed, sent)) = crate::host::size_prefix_snapshot() else {
+            return SizeSync::Unavailable;
+        };
+        if landed >= sent {
+            break;
+        }
+        // Earlier flights may meet a wait in front of the marker.
+        crate::host::wait_size_prefix(sent);
+    }
+    // The final retry may have completed while the caller was landing.
+    match barrier.result() {
+        Some(Some((prefix, ordered))) => {
+            crate::host::wait_size_prefix(prefix);
+            SizeSync::Settled { ordered }
+        }
+        Some(None) => SizeSync::Unavailable,
+        None => SizeSync::Pending,
+    }
+}
 
 /// Submissions and presents in the line that have not been given to the host
 /// yet.
@@ -1628,19 +1746,39 @@ fn sync_queue_ticket(queue: usize, ticket: u64) -> bool {
 }
 
 /// A submission of `lists` to queue `this`.
-pub(super) fn submit(this: This, lists: &[This]) {
+pub(super) fn submit(this: This, lists: &[This], origin: u64) {
     let queue = this as usize;
     front_ahead::start();
     if crate::list::thin::on() {
-        let (recordings, size_queries) = crate::list::thin::submitted(lists);
+        let (recordings, size_queries) = crate::list::thin::submitted(lists, origin);
         if recordings.is_empty() {
             return;
         }
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
+        let prefix_enabled = crate::host::size_prefix_enabled();
+        if !size_queries.is_empty() && prefix_enabled
+            && crate::memory::needs_size_sync(&size_queries)
+        {
+            let barrier = std::sync::Arc::new(SizeBarrier::new(SIZE_FORCED_EPOCH.load(Relaxed)));
+            let ticket = LANE.push_ticket(queue, [Job::Lists(queue, recordings), Job::SizeBarrier(barrier.clone())]);
+            let _waiting = crate::timeline::span("a submission waits for BVH compacted sizes to land");
+            // The exact same-queue recording prefix, not every folded job in LANE.
+            LANE.translate_size_predecessors(queue, ticket);
+            match sync_size_prefix(&barrier) {
+                SizeSync::Settled { ordered: true } => crate::memory::record_synced_sizes(&size_queries),
+                SizeSync::Pending => DEFERRED_SIZE_PREFIX.lock().unwrap_or_else(|e| e.into_inner()).push((barrier, size_queries)),
+                SizeSync::Settled { ordered: false } | SizeSync::Unavailable => {
+                    tracing::warn!("BVH size prefix was not qualified; no size-sync receipt");
+                }
+            }
+            return;
+        }
         let ticket = LANE.push_ticket(queue, [Job::Lists(queue, recordings)]);
-        if !size_queries.is_empty() && crate::memory::needs_size_sync(&size_queries) {
+        if !size_queries.is_empty() && !prefix_enabled
+            && crate::memory::needs_size_sync(&size_queries)
+        {
             let _waiting = crate::timeline::span("a submission waits for BVH compacted sizes to land");
             if sync_queue_ticket(queue, ticket) {
                 crate::memory::record_synced_sizes(&size_queries);
@@ -1717,10 +1855,9 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 pub(super) fn signal(this: This, fence: This, value: u64) {
     #[cfg(feature = "ab")]
     crate::fence::promise(fence, value);
-    let fence = fence as usize;
-    LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
-        if !crate::host::late_signal(fence, value) {
-            crate::fence::set(fence as This, value);
+    LANE.push_behind(this as usize, false, Job::Signal(crate::fence::OwnedFence::retain(fence), value), || {
+        if !crate::host::late_signal(fence as usize, value) {
+            crate::fence::set(fence, value);
         }
     });
 }
@@ -1729,7 +1866,7 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
     let always = crate::fence::completed(fence) < value;
-    LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
+    LANE.push_behind(this as usize, always, Job::Wait(crate::fence::OwnedFence::retain(fence), value), || {});
 }
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so
@@ -1759,14 +1896,30 @@ pub(super) fn present(
             std::mem::take(&mut *guard)
         }
     };
+    let prefix_deferred = std::mem::take(&mut *DEFERRED_SIZE_PREFIX.lock().unwrap_or_else(|e| e.into_inner()));
     let began = Instant::now();
     {
         let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-        if !deferred.is_empty() {
+        if !deferred.is_empty() || !prefix_deferred.is_empty() {
             LANE.wait_presents(0);
-            crate::host::settle_for_present();
-            for (_, _, queries) in deferred {
-                crate::memory::record_synced_sizes(&queries);
+            if !deferred.is_empty() {
+                // Legacy path: do not certify a ticket that is still in the lane.
+                let (ready, pending): (Vec<_>, Vec<_>) = deferred.into_iter()
+                    .partition(|(q, ticket, _)| LANE.count_up_to(*q, *ticket) == 0);
+                crate::host::settle_for_present();
+                for (_, _, queries) in ready {
+                    crate::memory::record_synced_sizes(&queries);
+                }
+                DEFERRED_SIZE_SYNC.lock().unwrap_or_else(|e| e.into_inner()).extend(pending);
+            }
+            for (barrier, queries) in prefix_deferred {
+                match sync_size_prefix(&barrier) {
+                    SizeSync::Settled { ordered: true } => crate::memory::record_synced_sizes(&queries),
+                    SizeSync::Pending => DEFERRED_SIZE_PREFIX.lock().unwrap_or_else(|e| e.into_inner()).push((barrier, queries)),
+                    SizeSync::Settled { ordered: false } | SizeSync::Unavailable => {
+                        tracing::warn!("deferred BVH size prefix was not qualified; no size-sync receipt");
+                    }
+                }
             }
         } else {
             LANE.wait_presents(frames_most());
@@ -1933,6 +2086,7 @@ mod tests {
         /// Stands until the fence has the value.
         Wait(usize, u64),
         Probe(Arc<Probe>),
+        Marker(Arc<OnceLock<u64>>),
         Run(&'static str, Log),
         /// Runs once the gate is open: a submission that takes long.
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
@@ -2008,6 +2162,7 @@ mod tests {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
                     }
                 }
+                T::Marker(marker) => { let _ = marker.set(7); }
                 T::Run(name, log) | T::Present(name, log) => log.lock().unwrap().push(name.into()),
                 T::Slow(name, log, gate) => {
                     let mut open = gate.0.lock().unwrap();
@@ -2274,10 +2429,10 @@ mod tests {
     fn marks_waits_for_a_republished_fence_value() {
         let lane = Lane::<Job>::new();
         let f = fence();
-        Job::Signal(f, 1).go(false);
+        Job::Signal(crate::fence::OwnedFence::retain(f as This), 1).go(false);
         crate::fence::set(f as This, 0);
         assert_eq!(crate::fence::completed(f as This), 0, "the reset fence must still hold its queue");
-        lane.push(1, [Job::Wait(f, 1)]);
+        lane.push(1, [Job::Wait(crate::fence::OwnedFence::retain(f as This), 1)]);
         let cached_pass = crate::fresh::stamp();
         assert_eq!(crate::fence::signal(f as This, 1), super::super::S_OK);
         let limit = lane.lock().next;
@@ -2291,6 +2446,23 @@ mod tests {
         let mut f = std::ptr::null();
         assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), super::super::S_OK);
         f as usize
+    }
+
+    #[test]
+    fn deferred_wait_probe_retains_fence_after_job_is_gone() {
+        let f = fence() as This;
+        let release = crate::object::slot::<extern "system" fn(This) -> u32>(f, 0x10);
+        let job = Job::Wait(crate::fence::OwnedFence::retain(f), 1);
+        let ask = job.ask().expect("a fence wait");
+        assert_eq!(release(f), 2, "the title may release before the wait is processed");
+        drop(job);
+        assert!(!Job::ready(&ask).0);
+        crate::fence::set(f, 1);
+        assert!(Job::ready(&ask).0);
+        // The probe owns the last reference even after the job is removed.
+        assert_eq!(crate::object::add_ref(f), 2);
+        assert_eq!(release(f), 1);
+        drop(ask);
     }
 
     fn value(f: usize) -> u64 {
@@ -2417,6 +2589,54 @@ mod tests {
         assert_eq!(FORCED_HERE.get(), 1);
         let state = lane.lock();
         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn size_prefix_marker_is_single_and_forced_waits_disqualify() {
+        let good = SizeBarrier::new(9);
+        assert_eq!(good.result(), None);
+        good.publish(Some(0), 9);
+        good.publish(Some(100), 9);
+        assert_eq!(good.result(), Some(Some((0, true))));
+        let forced = SizeBarrier::new(9);
+        forced.publish(Some(23), 10);
+        assert_eq!(forced.result(), Some(Some((23, false))));
+        let missing = SizeBarrier::new(9);
+        missing.publish(None, 9);
+        assert_eq!(missing.result(), Some(None));
+    }
+
+    #[test]
+    fn size_prefix_scan_returns_before_later_job() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        let marker = Arc::new(OnceLock::new());
+        let log: Log = Default::default();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        lane.push(1, [T::Marker(marker.clone()), T::Slow("later", log.clone(), gate.clone())]);
+        std::thread::spawn(|| lane.serve());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || tx.send(lane.scan_until(|| marker.get().is_some())).unwrap());
+        let got = rx.recv_timeout(Duration::from_secs(2));
+        let before_later = log.lock().unwrap().is_empty();
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        waiter.join().unwrap();
+        assert!(got.unwrap());
+        assert!(before_later);
+    }
+
+    #[test]
+    fn size_prefix_scan_defers_unmet_predecessor_then_reaches_marker() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        let marker = Arc::new(OnceLock::new());
+        let f = fence();
+        lane.push(1, [T::Wait(f, 1), T::Marker(marker.clone())]);
+        std::thread::spawn(|| lane.serve());
+        assert!(!lane.scan_until(|| marker.get().is_some()));
+        assert_eq!(marker.get(), None);
+        crate::fence::set(f as This, 1);
+        assert!(lane.scan_until(|| marker.get().is_some()));
+        assert_eq!(marker.get(), Some(&7));
     }
 
     /// With the thread: a fence behind a submission is not reached before the

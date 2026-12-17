@@ -121,6 +121,32 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
 }
 
 #[test]
+fn permlane_alone_declares_the_required_host_wave_size() {
+    use crate::dxbc::{Container, FourCC};
+    for cross in [false, true] {
+        let mut program = native(cross, false, false, false, true);
+        let mut words: Vec<u32> = program
+            .code
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        // Remove the EXEC save/restore from the fixture. The permutation
+        // is then the only operation that requires console lane ordering.
+        assert_eq!(words.remove(10), 0xBEFE_04C1);
+        assert_eq!(words.remove(7), 0xBEFE_0402);
+        program.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for wave in [32u32, 64] {
+            let shader = lowered(&program, wave).expect("permlane-only wave64 shader");
+            let container = Container::parse(&shader.dxil).expect("DXBC");
+            let psv = container.part(FourCC::PSV0).expect("PSV0").data;
+            let min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
+            let max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
+            assert_eq!((min, max), (wave, wave), "cross={cross}, wave={wave}");
+        }
+    }
+}
+
+#[test]
 fn permlane_fetch_inactive_outside_the_host_branch_is_rejected() {
     let mut native = native(true, true, false, false, false);
     let mut words: Vec<u32> = native

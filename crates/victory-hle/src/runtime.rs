@@ -111,13 +111,20 @@ impl Title {
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
-        let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
+        // The manifest may spell the id with a `0x` prefix or with spaces
+        // inside it (`0x0000 1234`); both used to fail the parse and the
+        // title silently became id 0.
+        let id = get("Game/TitleId").and_then(|v| {
+            let digits: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            let digits = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).unwrap_or(&digits);
+            u32::from_str_radix(digits, 16).ok()
+        });
+        let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse::<u64>().ok());
         Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            storage_bytes: storage_mb.unwrap_or(0).saturating_mul(1 << 20),
         }
     }
 
@@ -296,6 +303,19 @@ fn ahead_of_other_programs() {
 mod tests {
     use super::*;
 
+    /// A `TitleId` spelled with a `0x` prefix (or with spaces inside it) is
+    /// still the id it names, not 0.
+    #[test]
+    fn a_prefixed_or_spaced_title_id_is_the_id_it_names() {
+        let id = |text: &str| Title::from_manifest(&format!("<Game><TitleId>{text}</TitleId></Game>")).id;
+        assert_eq!(id("0x00001234"), 0x1234);
+        assert_eq!(id("0x0000 1234"), 0x1234);
+        assert_eq!(id("0X00001234"), 0x1234);
+        // A well-formed manifest is unchanged; a body that is not hex leaves 0.
+        assert_eq!(id("00001234"), 0x1234);
+        assert_eq!(id("not hex"), 0);
+    }
+
     #[test]
     fn a_quoted_angle_bracket_does_not_end_its_tag() {
         let text = "<Game><ShellVisuals DefaultDisplayName=\"A > B\" Description='x>y'/>\
@@ -317,6 +337,16 @@ mod tests {
         assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 1024 << 20));
         assert_eq!(t.store_id, "9&C");
         assert_eq!(Title::from_manifest("").storage_bytes, 0);
+    }
+
+    #[test]
+    fn storage_quota_does_not_wrap_at_the_byte_limit() {
+        let quota = |mb: u64| Title::from_manifest(&format!(
+            "<Game><PersistentLocalStorage><SizeMB>{mb}</SizeMB></PersistentLocalStorage></Game>"
+        )).storage_bytes;
+        assert_eq!(quota(u64::MAX >> 20), (u64::MAX >> 20) << 20);
+        assert_eq!(quota((u64::MAX >> 20) + 1), u64::MAX);
+        assert_eq!(quota(u64::MAX), u64::MAX);
     }
 
     #[test]

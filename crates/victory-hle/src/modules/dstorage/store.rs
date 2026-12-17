@@ -17,7 +17,7 @@
 //! written after the data record. Both start with the store's identity: a
 //! magic and the BLAKE3 of the store's format and the BCPack decoder's source
 //! and tables; another identity empties both.
-//! At the start the index is read whole: a record whose CRC fails or that
+//! At the start the index is read in bounded chunks: a record whose CRC fails or that
 //! points past the data is ignored, a torn record at the end and data no
 //! record names (a run killed while writing) are cut off. A hit reads the
 //! record and checks its magic, key, path and CRC before it is served; one
@@ -26,7 +26,8 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `VICTORY_DSTORAGE_CACHE_GB` of data
-//! (32 by default).
+//! (32 by default), or sooner when storing more would leave its drive
+//! with less than [`KEEP_FREE`] free ([`Room`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
@@ -57,6 +58,14 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 32;
+/// What the store leaves free on its drive: the rest of the cache, the
+/// logs and a page file on the same drive need room too, and a full drive
+/// fails far from the store.
+const KEEP_FREE: u64 = 10 << 30;
+/// Bytes stored between two looks at the drive's free space.
+const LOOK_EVERY: u64 = 256 << 20;
+/// At most 64 KiB of index records are read at a time.
+const INDEX_CHUNK_RECORDS: usize = (64 << 10) / INDEX_RECORD;
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
@@ -68,8 +77,6 @@ const LOADING: u8 = 1;
 const READY: u8 = 2;
 const FAILED: u8 = 3;
 static STATE: AtomicU8 = AtomicU8::new(OFF);
-/// Cleared when a write fails or the cap is reached: nothing more is stored.
-static WRITING: AtomicBool = AtomicBool::new(true);
 static FULL: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
@@ -97,7 +104,30 @@ struct Store {
     /// By the hash of the key: where the entry's data record is.
     index: RwLock<HashMap<u64, Loc>>,
     queue: Mutex<VecDeque<Entry>>,
+    writing: AtomicBool,
     wake: Condvar,
+}
+
+impl Store {
+    /// Stop admission under the same lock used by put, then return all queued
+    /// decoded buffers, even when opening the store failed.
+    fn stop_writing(&self) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.writing.store(false, Relaxed);
+        let pending = std::mem::take(&mut *queue);
+        drop(queue);
+        drop(pending);
+    }
+
+    fn enqueue(&self, entry: Entry) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.writing.load(Relaxed) {
+            return;
+        }
+        queue.push_back(entry);
+        drop(queue);
+        self.wake.notify_one();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +168,7 @@ pub(crate) fn open(dir: PathBuf) {
         cap,
         index: RwLock::new(HashMap::new()),
         queue: Mutex::new(VecDeque::new()),
+        writing: AtomicBool::new(true),
         wake: Condvar::new(),
     };
     if STORE.set(store).is_err() {
@@ -156,12 +187,16 @@ pub(crate) fn open(dir: PathBuf) {
                     write(store, files);
                 }
                 Err(error) => {
+                    store.stop_writing();
                     STATE.store(FAILED, Relaxed);
                     println!("dstorage store: {} cannot be opened ({error}); nothing is stored or served", dir.display());
                 }
             }
         });
     if started.is_err() {
+        if let Some(store) = STORE.get() {
+            store.stop_writing();
+        }
         STATE.store(FAILED, Relaxed);
     }
 }
@@ -187,6 +222,35 @@ struct Files {
     index: std::fs::File,
     data_end: u64,
     index_end: u64,
+}
+
+/// How far the data may grow and still leave [`KEEP_FREE`] on the drive,
+/// as of the last look at its free space; looked at again once
+/// [`LOOK_EVERY`] more is stored.
+struct Room {
+    /// Where the data may end.
+    limit: u64,
+    /// Where the data ends when the free space is looked at again.
+    look_at: u64,
+}
+
+impl Room {
+    /// Nothing looked at yet: the first entry looks.
+    fn new() -> Self {
+        Self { limit: 0, look_at: 0 }
+    }
+
+    /// Whether `len` more bytes after `end` leave the drive [`KEEP_FREE`],
+    /// with `free` asked when it is time to look (zero when the drive
+    /// cannot say, so no new data is admitted).
+    fn allows(&mut self, end: u64, len: u64, free: impl FnOnce() -> u64) -> bool {
+        let after = end.saturating_add(len);
+        if after > self.look_at {
+            self.limit = end.saturating_add(free().saturating_sub(KEEP_FREE));
+            self.look_at = end.saturating_add(LOOK_EVERY);
+        }
+        after <= self.limit
+    }
 }
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
@@ -257,31 +321,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut records = vec![0u8; whole * INDEX_RECORD];
-    read_all_at(&index, &mut records, HEADER)?;
-    let mut map = HashMap::with_capacity(whole);
-    let (mut data_end, mut bad) = (HEADER, 0u64);
-    for record in records.chunks_exact(INDEX_RECORD) {
-        let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
-        let own = word(INDEX_RECORD - 4);
-        let loc = Loc {
-            offset: u64::from_le_bytes(record[KEY..KEY + 8].try_into().unwrap_or_default()),
-            path_len: word(KEY + 8),
-            len: word(KEY + 12),
-            crc: word(KEY + 16),
-        };
-        if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
-            || loc.offset < HEADER
-            || loc.offset.saturating_add(loc.record_len()) > data_len
-        {
-            bad += 1;
-            continue;
-        }
-        let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
-        // A later record of a key (one stored again after a bad read) wins.
-        map.insert(key.hash(), loc);
-        data_end = data_end.max(loc.offset + loc.record_len());
-    }
+    let (map, data_end, bad) = read_index(&index, whole, data_len)?;
     let index_end = HEADER + (whole * INDEX_RECORD) as u64;
     if index_len > index_end {
         index.set_len(index_end)?;
@@ -310,9 +350,60 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     })
 }
 
+/// Read the index in order, retaining only the final map and a bounded buffer.
+/// The store is already opt-in via VICTORY_DSTORAGE_CACHE.
+fn read_index(index: &std::fs::File, whole: usize, data_len: u64) -> std::io::Result<(HashMap<u64, Loc>, u64, u64)> {
+    let mut map = HashMap::new();
+    let mut records = Vec::new();
+    let buffer_len = whole.min(INDEX_CHUNK_RECORDS) * INDEX_RECORD;
+    records.try_reserve_exact(buffer_len).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    records.resize(buffer_len, 0u8);
+    let (mut data_end, mut bad) = (HEADER, 0u64);
+    let mut at = HEADER;
+    let mut left = whole;
+    while left != 0 {
+        let n = left.min(INDEX_CHUNK_RECORDS);
+        let bytes = &mut records[..n * INDEX_RECORD];
+        read_all_at(index, bytes, at)?;
+        for record in bytes.chunks_exact(INDEX_RECORD) {
+            let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
+            let own = word(INDEX_RECORD - 4);
+            let loc = Loc {
+                offset: u64::from_le_bytes(record[KEY..KEY + 8].try_into().unwrap_or_default()),
+                path_len: word(KEY + 8),
+                len: word(KEY + 12),
+                crc: word(KEY + 16),
+            };
+            if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
+                || loc.offset < HEADER
+                || loc.offset.saturating_add(loc.record_len()) > data_len
+            {
+                bad += 1;
+                continue;
+            }
+            let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
+            // A later record of a key (one stored again after a bad read) wins.
+            // Reserve only for distinct valid hashes, not the on-disk record count.
+            let hash = key.hash();
+            if let Some(previous) = map.get_mut(&hash) {
+                *previous = loc;
+            } else {
+                map.try_reserve(1).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+                map.insert(hash, loc);
+            }
+            data_end = data_end.max(loc.offset + loc.record_len());
+        }
+        at += bytes.len() as u64;
+        left -= n;
+    }
+    Ok((map, data_end, bad))
+}
+
 /// The writer: appends each queued entry not already stored, data record
 /// first, then its index record, then makes it visible.
 fn write(store: &Store, mut files: Files) {
+    let mut room = Room::new();
+    let dir = store.data.parent().map(Path::to_path_buf).unwrap_or_default();
     loop {
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -345,6 +436,18 @@ fn write(store: &Store, mut files: Files) {
             OVER_CAP.fetch_add(1, Relaxed);
             continue;
         }
+        if !room.allows(files.data_end, loc.record_len(), || crate::modules::storage::disk_free(&dir)) {
+            if !FULL.swap(true, Relaxed) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    gb = files.data_end >> 30,
+                    keep_free_gb = KEEP_FREE >> 30,
+                    "dstorage store: its drive is nearly full; nothing more is stored"
+                );
+            }
+            OVER_CAP.fetch_add(1, Relaxed);
+            continue;
+        }
         let mut head = Vec::with_capacity(RECORD_HEAD + entry.path.len());
         head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
         head.extend_from_slice(&loc.path_len.to_le_bytes());
@@ -361,9 +464,12 @@ fn write(store: &Store, mut files: Files) {
             .and_then(|()| write_all_at(&files.data, bytes, loc.offset + head.len() as u64))
             .and_then(|()| write_all_at(&files.index, &record, files.index_end));
         if let Err(error) = written {
-            WRITING.store(false, Relaxed);
+            store.stop_writing();
             tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-            store.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            // READY readers still use these files. Keep our exclusive writer
+            // handles open: the queue is empty and closed to admission, so
+            // the next iteration parks without allowing another process to
+            // replace or truncate the files behind those readers.
             continue;
         }
         files.data_end += loc.record_len();
@@ -390,6 +496,10 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
@@ -561,7 +671,7 @@ impl Wanted<'_> {
 
     /// A copy of `bytes` for the writer, if its queue has room for them.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
-        if !WRITING.load(Relaxed) || STATE.load(Relaxed) == FAILED {
+        if !STORE.get()?.writing.load(Relaxed) || STATE.load(Relaxed) == FAILED {
             return None;
         }
         if FULL.load(Relaxed) {
@@ -586,8 +696,7 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        store.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry);
-        store.wake.notify_one();
+        store.enqueue(entry);
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -651,6 +760,116 @@ fn counter() {
 mod tests {
     use super::*;
 
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn the_store_leaves_its_drive_keep_free() {
+        // 12 GB free with 3 GB stored: 2 GB more may go, the rest stays free.
+        let mut room = Room::new();
+        assert!(room.allows(3 * GB, GB, || 12 * GB));
+        assert!(room.allows(3 * GB + (64 << 20), 128 << 20, || unreachable!("looked again too soon")));
+        let mut room = Room::new();
+        assert!(!room.allows(3 * GB, 2 * GB + 1, || 12 * GB));
+        // Already short of KEEP_FREE: nothing more.
+        let mut room = Room::new();
+        assert!(!room.allows(0, 1, || KEEP_FREE - 1));
+    }
+
+    #[test]
+    fn free_space_is_looked_at_again_after_look_every() {
+        let mut room = Room::new();
+        let mut looks = 0;
+        let mut free = |gb: u64| {
+            looks += 1;
+            gb * GB
+        };
+        assert!(room.allows(0, 1 << 20, || free(100)));
+        // Within LOOK_EVERY of the last look: the limit then still holds.
+        assert!(room.allows(LOOK_EVERY - (1 << 20), 1 << 20, || free(0)));
+        // Past it: the drive has filled up from elsewhere since.
+        assert!(!room.allows(LOOK_EVERY, 1 << 20, || free(KEEP_FREE / GB)));
+        assert_eq!(looks, 2);
+    }
+
+    #[test]
+    fn a_drive_that_cannot_say_leaves_the_cap_alone_to_rule() {
+        let mut room = Room::new();
+        assert!(room.allows(5 * GB, 1, || u64::MAX));
+    }
+
+    #[test]
+    fn chunked_index_keeps_later_records_and_rejects_bad_records() {
+        let path = std::env::temp_dir().join(format!("victory-dstorage-index-{}-{}.bin", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        let first = Key([7; KEY]);
+        let other = Key([9; KEY]);
+        let record = |key: Key, offset: u64, corrupt: bool| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&key.0);
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            for word in [4u32, 16, 0] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            let crc = zlib_rs::crc32::crc32(0, &bytes) ^ u32::from(corrupt);
+            bytes.extend_from_slice(&crc.to_le_bytes());
+            bytes
+        };
+        let mut bytes = vec![0; HEADER as usize];
+        let duplicate = record(first, 2048, false);
+        for _ in 0..32 * INDEX_CHUNK_RECORDS {
+            bytes.extend_from_slice(&duplicate);
+        }
+        bytes.extend_from_slice(&record(first, 1024, false));
+        bytes.extend_from_slice(&record(first, 3072, true));
+        bytes.extend_from_slice(&record(other, 3072, true));
+        bytes.extend_from_slice(&record(other, 4096, false)); // beyond data file
+        bytes.extend_from_slice(&[0; 7]); // torn tail
+        write_all_at(&file, &bytes, 0).unwrap();
+        let whole = (bytes.len() - HEADER as usize) / INDEX_RECORD;
+        let (map, end, bad) = read_index(&file, whole, 4096).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&first.hash()].offset, 1024);
+        let single = HashMap::from([(first.hash(), map[&first.hash()])]);
+        assert_eq!(map.capacity(), single.capacity());
+        assert_eq!(end, 2048 + map[&first.hash()].record_len());
+        assert_eq!(bad, 3);
+        // Neither an incomplete read nor an excessive declared count returns a partial map.
+        for count in [whole + 1, usize::MAX] {
+            assert_eq!(
+                read_index(&file, count, 4096).err().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+        assert_eq!(file.metadata().unwrap().len(), bytes.len() as u64);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stopped_writer_discards_queued_and_late_decodes() {
+        let store = Store {
+            data: PathBuf::new(),
+            cap: 1024,
+            index: RwLock::new(HashMap::new()),
+            queue: Mutex::new(VecDeque::new()),
+            writing: AtomicBool::new(true),
+            wake: Condvar::new(),
+        };
+        let entry = || {
+            let bytes = vec![1; 16];
+            PENDING.fetch_add(bytes.len() as u64, Relaxed);
+            Entry { key: Key([0; KEY]), path: "test".into(), bytes: Kept(bytes) }
+        };
+        store.enqueue(entry());
+        assert_eq!(store.queue.lock().unwrap().len(), 1);
+        let late = entry(); // retained by a decoder before stop
+        store.stop_writing();
+        store.enqueue(late);
+        assert!(store.queue.lock().unwrap().is_empty());
+        assert!(!store.writing.load(Relaxed));
+    }
+
     #[test]
     fn failed_reader_open_is_retried_on_the_same_worker() {
         let unique = std::time::SystemTime::now()
@@ -665,6 +884,7 @@ mod tests {
                 cap: 1024,
                 index: RwLock::new(HashMap::new()),
                 queue: Mutex::new(VecDeque::new()),
+                writing: AtomicBool::new(true),
                 wake: Condvar::new(),
             };
             let file = FileId { path: "test".into(), path_hash: 0, size: 0, time: 0 };

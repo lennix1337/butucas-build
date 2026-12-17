@@ -270,11 +270,24 @@ pub(super) enum Change {
 #[derive(Default)]
 pub(super) struct Capture {
     taken: Option<(i32, i32, i32, i32)>,
+    prompt_motion: bool,
 }
 
 impl Capture {
     pub(super) fn taken(&self) -> bool {
         self.taken.is_some()
+    }
+
+    /// Latch a deliberate relative packet, independently of net poll motion.
+    fn note_motion(&mut self, dx: i32, dy: i32) {
+        if self.taken() && dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
+            self.prompt_motion = true;
+        }
+    }
+
+    fn take_prompt_motion(&mut self) -> bool {
+        let motion = std::mem::take(&mut self.prompt_motion);
+        self.taken() && motion
     }
 
     pub(super) fn step(&mut self, now: Surroundings) -> Change {
@@ -286,6 +299,7 @@ impl Capture {
             }
             (false, Some(_)) => {
                 self.taken = None;
+                self.prompt_motion = false;
                 Change::Let
             }
             _ => Change::Nothing,
@@ -323,7 +337,7 @@ mod host {
     static WINDOW: AtomicUsize = AtomicUsize::new(0);
     /// The cursor is ours now (read by the window's `WM_SETCURSOR`).
     static TAKEN: AtomicBool = AtomicBool::new(false);
-    static CAPTURE: Mutex<Capture> = Mutex::new(Capture { taken: None });
+    static CAPTURE: Mutex<Capture> = Mutex::new(Capture { taken: None, prompt_motion: false });
     static MOTION: Motion = Motion::new();
 
     pub(crate) fn enabled() -> bool {
@@ -359,6 +373,7 @@ mod host {
             return;
         }
         let mut capture = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+        capture.prompt_motion = false;
         if capture.taken() {
             capture.taken = None;
             apply(Change::Let, hwnd);
@@ -521,6 +536,23 @@ mod host {
                     let wheel = if buttons.usButtonFlags & 0x0400 != 0 { i32::from(buttons.usButtonData as i16) } else { 0 };
                     let (dx, dy) = if relative { (mouse.lLastX, mouse.lLastY) } else { (0, 0) };
                     MOTION.add(dx, dy, wheel);
+                    // INPUTSINK also receives background packets. Only a live
+                    // foreground capture can change the prompt device.
+                    if relative && dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
+                        let mut capture = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+                        let front = GetForegroundWindow();
+                        let mut pid = 0u32;
+                        if capture.taken()
+                            && !front.is_null()
+                            && GetWindowThreadProcessId(front, &mut pid) != 0
+                            && pid == GetCurrentProcessId()
+                            && IsIconic(front) == 0
+                            && GetAsyncKeyState(0x12) >= 0
+                            && !victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+                        {
+                            capture.note_motion(dx, dy);
+                        }
+                    }
                 }
             }
         }
@@ -555,7 +587,7 @@ mod host {
 
         /// The mouse's part of the stand-in pad at this poll, given the
         /// buttons held (zero while the mouse is not ours).
-        pub(in crate::modules::gameinput) fn pad(&mut self, held: u8) -> PadState {
+        pub(in crate::modules::gameinput) fn pad(&mut self, held: u8) -> (PadState, bool) {
             tick();
             let generation = victory_gpu::keybinds::generation();
             if generation != self.tuned {
@@ -565,10 +597,13 @@ mod host {
             let now = Instant::now();
             let dt = self.last.replace(now).map_or(0.0, |was| (now - was).as_secs_f32());
             let (dx, dy, turn) = MOTION.take();
-            let ours = cursor_hidden();
+            let (ours, prompt_motion) = {
+                let mut capture = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+                (capture.taken(), capture.take_prompt_motion())
+            };
             let taps = self.wheel.step(if ours { turn } else { 0 }, &mut self.rest, (now - self.start).as_millis() as u64);
             let stick = self.look.feed(if ours { dx } else { 0 }, if ours { dy } else { 0 }, dt);
-            pad(if ours { held | taps } else { 0 }, stick, self.wheel_to)
+            (pad(if ours { held | taps } else { 0 }, stick, self.wheel_to), prompt_motion)
         }
     }
 }
@@ -714,6 +749,27 @@ mod tests {
         );
         // focus lost
         assert_eq!(c.step(Surroundings { in_front: false, ..surroundings() }), Change::Let);
+    }
+
+    #[test]
+    fn prompt_motion_is_deliberate_latched_and_cleared_on_release() {
+        let mut c = Capture::default();
+        c.note_motion(10, 0);
+        assert!(!c.take_prompt_motion());
+        c.step(surroundings());
+        c.note_motion(1, 1);
+        c.note_motion(1, 1);
+        assert!(!c.take_prompt_motion(), "small packets do not accumulate");
+        c.note_motion(2, -2);
+        c.note_motion(-2, 2);
+        assert!(c.take_prompt_motion(), "opposite packets do not cancel the latch");
+        assert!(!c.take_prompt_motion(), "each latch is consumed once");
+        c.note_motion(i32::MIN, i32::MIN);
+        assert!(c.take_prompt_motion(), "extreme values do not overflow");
+        c.note_motion(5, 0);
+        c.step(Surroundings { in_front: false, ..surroundings() });
+        c.step(surroundings());
+        assert!(!c.take_prompt_motion(), "old capture motion cannot leak");
     }
 
     #[test]

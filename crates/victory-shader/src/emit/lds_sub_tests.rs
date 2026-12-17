@@ -145,6 +145,45 @@ fn run(
     }
 }
 
+#[test]
+fn inactive_lds_reads_use_a_safe_address_and_keep_the_destination() {
+    let mut body = vec![
+        vop2(0x1a, 5, 0x82, 0), // one initialized dword per lane
+    ];
+    body.extend_from_slice(&at(DS_WRITE_B32, 0, 5, 1, 0));
+    body.extend_from_slice(&[
+        S_BARRIER,
+        vop1(1, 5, vgpr(2)), // stale address, possibly outside LDS
+        vop1(1, 6, vgpr(4)), // destination retained by inactive lanes
+        0x7D88_0002, // v_cmp_gt_u32 vcc, s2, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc
+        vop1(1, 5, 0x80), // active lanes use dword zero
+    ]);
+    body.extend_from_slice(&at(DS_READ_B32, 6, 5, 0, 0));
+    body.extend_from_slice(&[
+        0xBEFE_030C, // restore EXEC32
+        vop2(0x1a, 7, 0x84, 0), // one output per lane, four dwords apart
+        0xE070_1000,
+        0x8002_0607, // store v6 at v7
+        S_ENDPGM,
+    ]);
+    let native = native_cs(&body, LANES as u32, 512);
+    let control = lower::with_idle_lds_reads(false, || lower_cs(&native));
+    let candidate = lower::with_idle_lds_reads(true, || lower_cs(&native));
+    assert_ne!(control.dxil, candidate.dxil, "guarded LDS read was not changed");
+    assert_eq!(control.dxil, lower_cs(&native).dxil, "per-program setting leaked");
+    let check = |backend: &str, [value, _, active, sentinel]: [u32; 4], words: &[u32]| {
+        for (lane, got) in words.chunks_exact(4).enumerate() {
+            assert_eq!(got[0], if lane < active as usize { value } else { sentinel }, "{backend}: lane {lane}");
+        }
+    };
+    let safe = [0, 1, 31, 32, 33, 63, 64].map(|active| [17, 4, active, 99]);
+    let stale = [0, 1, 31, 32, 33, 63, 64].map(|active| [17, 0xffff_fffc, active, 99]);
+    run(&control, "idle reads control", &[("hardware", false)], &safe, check);
+    run(&candidate, "idle reads safe", &[("hardware", false)], &safe, check);
+    run(&candidate, "idle reads stale address", &[("hardware", false)], &stale, check);
+}
+
 fn check_forms(
     op: Operation,
     paired: bool,

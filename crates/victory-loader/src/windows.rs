@@ -202,7 +202,9 @@ pub fn load_title_dlls(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
+    let title_dir = std::fs::canonicalize(title_dir)
+        .with_context(|| format!("resolving title directory {}", title_dir.display()))?;
+    let dirs = (title_dir.as_path(), cache_dir);
     map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -218,7 +220,9 @@ pub fn load_title_dll(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
+    let title_dir = std::fs::canonicalize(title_dir)
+        .with_context(|| format!("resolving title directory {}", title_dir.display()))?;
+    let dirs = (title_dir.as_path(), cache_dir);
     map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -236,6 +240,26 @@ fn map_imports(
     Ok(())
 }
 
+/// Resolve a candidate only inside the canonical title directory. Read the
+/// resolved path, not the original link spelling. This is a path check, not
+/// a sandbox against a concurrent hostile filesystem replacement.
+fn title_dll_file(title_dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let path = title_dir.join(name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let canonical = match std::fs::canonicalize(&path) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
+    };
+    if !canonical.starts_with(title_dir) {
+        tracing::warn!(path = %path.display(), "title DLL resolves outside the title folder, skipped");
+        return Ok(None);
+    }
+    Ok(Some(canonical))
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -243,14 +267,22 @@ fn map_dll(
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    let Some(name) = crate::title_dll_name(name).map(str::to_ascii_lowercase) else {
+        return Ok(());
+    };
+    if !seen.insert(name.clone()) || !wanted(&name) {
         return Ok(());
     }
+    let Some(path) = title_dll_file(dirs.0, &name)? else {
+        return Ok(());
+    };
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
+    drop(original);
     let image = load_dll(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    // The mapped image owns its metadata; neither file buffer is needed
+    // while recursively loading the dependencies.
+    drop(prepared);
     // Crash reports name it as the title ships it, not as our copy.
     crate::crash::name_image(image.base(), &name);
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
@@ -270,6 +302,9 @@ impl ImportResolver for WithTitleDlls<'_> {
         if found != Resolution::Missing {
             return found;
         }
+        let Some(dll) = crate::title_dll_name(dll) else {
+            return Resolution::Missing;
+        };
         self.dlls
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(dll))
@@ -565,5 +600,37 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod title_dll_file_tests {
+    use super::*;
+
+    #[test]
+    fn title_file_resolution_confines_symlinks() {
+        let base = tempfile::tempdir().unwrap();
+        let title = base.path().join("title");
+        std::fs::create_dir(&title).unwrap();
+        let title = std::fs::canonicalize(title).unwrap();
+        let own = title.join("own.dll");
+        let outside = base.path().join("outside.dll");
+        std::fs::write(&own, b"MZ").unwrap();
+        std::fs::write(&outside, b"MZ").unwrap();
+        assert_eq!(title_dll_file(&title, "own.dll").unwrap(), Some(own.clone()));
+        assert_eq!(title_dll_file(&title, "missing.dll").unwrap(), None);
+        let outside_link = title.join("outside.dll");
+        match std::os::windows::fs::symlink_file(&outside, &outside_link) {
+            Ok(()) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1314) => {
+                assert!(std::env::var_os("CI").is_none(), "CI must exercise symlink confinement");
+                eprintln!("symlink case not exercised: {e}");
+                return;
+            }
+            Err(e) => panic!("creating symlink: {e}"),
+        }
+        assert_eq!(title_dll_file(&title, "outside.dll").unwrap(), None);
+        std::os::windows::fs::symlink_file(&own, title.join("alias.dll")).unwrap();
+        assert_eq!(title_dll_file(&title, "alias.dll").unwrap(), Some(own));
     }
 }

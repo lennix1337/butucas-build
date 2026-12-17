@@ -23,7 +23,17 @@ struct Asked {
     switches: Vec<String>,
 }
 
+/// These switches choose a persistent representation; a phase change
+/// cannot relabel existing entries or their accounting as the other mode.
+fn fixed_mip_switch(text: &str) -> Option<&str> {
+    text.split(',').skip(1).flat_map(|part| part.split('+')).map(str::trim)
+        .find(|name| matches!(*name, "VICTORY_MIPS_GOING_FIFO" | "VICTORY_MIPS_BC_BASE"))
+}
+
 fn parse(text: &str) -> Option<Asked> {
+    if fixed_mip_switch(text).is_some() {
+        return None;
+    }
     let mut parts = text.split(',').map(str::trim);
     let first = parts.next()?;
     let random = first.ends_with('r');
@@ -34,7 +44,14 @@ fn parse(text: &str) -> Option<Asked> {
 
 fn asked() -> Option<&'static Asked> {
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
-    ASKED.get_or_init(|| parse(&std::env::var("VICTORY_AB").ok()?)).as_ref()
+    ASKED.get_or_init(|| {
+        let text = std::env::var("VICTORY_AB").ok()?;
+        if let Some(name) = fixed_mip_switch(&text) {
+            tracing::warn!(name, "A/B disabled: switch requires a fresh process; compare matched independent runs");
+            return None;
+        }
+        parse(&text)
+    }).as_ref()
 }
 
 /// The switches that are on now, a bit each.
@@ -51,9 +68,28 @@ pub(crate) fn bit(switch: &str) -> Option<u32> {
     Some(asked()?.switches.iter().position(|s| s.split('+').any(|one| one == switch))? as u32)
 }
 
+thread_local! {
+    /// The switches this thread reads its own value of (a bit each), and those values:
+    /// the translation replay (`list/thin/replay.rs`) runs one list twice on one thread,
+    /// a switch off and on, while the other threads go by the phase.
+    static HERE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Whether the switch of that number is on now.
 pub(crate) fn on(bit: u32) -> bool {
-    BITS.load(Relaxed) >> bit & 1 != 0
+    let (mask, value) = HERE.get();
+    (if mask >> bit & 1 != 0 { value } else { BITS.load(Relaxed) }) >> bit & 1 != 0
+}
+
+/// This thread reads the switches of `mask` as `value` says until it is called again
+/// (with 0, 0: by the phase, as every thread does).
+pub(crate) fn here(mask: u32, value: u32) {
+    HERE.set((mask, value));
+}
+
+/// The names of the switches that change, in the order of their bits.
+pub(crate) fn names() -> &'static [String] {
+    asked().map_or(&[], |a| &a.switches)
 }
 
 /// The switches on in phase `number` of `asked`.
@@ -266,6 +302,9 @@ mod tests {
         assert!(parse("10").is_none());
         assert!(parse("x,VICTORY_A").is_none());
         assert!(parse("0,VICTORY_A").is_none());
+        assert!(parse("10,VICTORY_MIPS_GOING_FIFO").is_none());
+        assert!(parse("10,VICTORY_A+VICTORY_MIPS_BC_BASE").is_none());
+        assert!(parse("10,VICTORY_MIPS_TRIM_ONCE").is_some());
         assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0, 30.0, 30.0));
         assert_eq!(summary(&mut []), (0.0, 0.0, 0.0, 0.0, 0.0));
         let mut frames = (1..=100).map(|v| v as f32).collect::<Vec<_>>();

@@ -36,6 +36,7 @@ macro_rules! once {
 /// array slice, and where its rows go (the footprint's offset is from
 /// `data`) with their count. Ported from the fork CNF-Larp by recklessfish,
 /// for the card-only mip levels (`crate::mips`).
+#[derive(Clone, Copy)]
 pub(crate) struct Part {
     pub(crate) mip: u32,
     pub(crate) slice: u32,
@@ -47,7 +48,7 @@ pub(crate) struct Part {
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(layout: &victory_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+pub(crate) fn detile_into(layout: &victory_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: impl IntoIterator<Item = Part>) -> bool {
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
@@ -109,6 +110,15 @@ impl Drop for UploadMem {
 fn staging_drop_upload() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_DROP_UPLOAD").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_TEXTURE_RETIRE_UNLOCKED=0` disables this path (on by default, read once):
+/// detach the same idle staging/host copies under their registry locks,
+/// but let their owners go after the registry is unlocked. The copies
+/// remain owned until then, and host copies still use normal retirement.
+pub(crate) fn retire_unlocked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_RETIRE_UNLOCKED").is_none_or(|v| v != "0"))
 }
 
 /// A texture's upload state: the staging buffer laid out as the host
@@ -292,6 +302,8 @@ static STAGING: crate::sharded::RwLock<Option<HashMap<usize, Arc<Staging>>>> = c
 /// texture's layout first.
 pub(crate) struct Through {
     buffer: ID3D12Resource,
+    written: D3D12_RESOURCE_DESC,
+    read: D3D12_RESOURCE_DESC,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -302,7 +314,7 @@ impl Through {
     /// Whether it was made for the two textures as they are now
     /// ([`through_fits`]).
     fn fits(&self, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
-        through_fits(&self.parts, written, read)
+        through_fits(&self.written, &self.read, written, read)
     }
 }
 
@@ -316,38 +328,149 @@ fn alias_parts(d: &D3D12_RESOURCE_DESC) -> u32 {
     u32::from(d.MipLevels) * layers
 }
 
+/// A receipt, not an admission rule: match the synthetic probe's host
+/// description, and distinguish larger shapes from the exact 64x64 trial.
+/// No descriptor, producer-incarnation or simultaneous-use proof is inferred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum CastShape {
+    OtherPair,
+    OtherDimension,
+    OtherMips,
+    OtherLayers,
+    OtherSamples,
+    OtherLayout,
+    OtherFlags,
+    OtherExtent,
+    Probe64,
+}
+
+const CAST_SHAPES: [&str; 9] = [
+    "other_pair", "dimension", "mips", "layers", "samples", "layout",
+    "flags", "other_extent", "probe_64x64",
+];
+
+fn cast_shape(from: &D3D12_RESOURCE_DESC, to: &D3D12_RESOURCE_DESC) -> CastShape {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if from.Format != DXGI_FORMAT_R32_UINT || to.Format != DXGI_FORMAT_R9G9B9E5_SHAREDEXP {
+        CastShape::OtherPair
+    } else if from.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || to.Dimension != from.Dimension {
+        CastShape::OtherDimension
+    } else if from.MipLevels != 1 || to.MipLevels != 1 {
+        CastShape::OtherMips
+    } else if from.DepthOrArraySize != 1 || to.DepthOrArraySize != 1 {
+        CastShape::OtherLayers
+    } else if from.SampleDesc.Count != 1 || to.SampleDesc.Count != 1
+        || from.SampleDesc.Quality != 0 || to.SampleDesc.Quality != 0
+    {
+        CastShape::OtherSamples
+    } else if from.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || to.Layout != from.Layout {
+        CastShape::OtherLayout
+    } else if from.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        || to.Flags != D3D12_RESOURCE_FLAG_NONE
+    {
+        CastShape::OtherFlags
+    } else if (from.Width, from.Height, to.Width, to.Height) != (64, 64, 64, 64) {
+        CastShape::OtherExtent
+    } else {
+        CastShape::Probe64
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum AliasRecord {
+    Prelude,
+    Immediate,
+    RestoreWritable,
+}
+
+const ALIAS_RECORDS: [&str; 3] = ["prelude", "immediate", "restore_writable"];
+
+#[derive(Clone, Copy, Default)]
+struct CastCount {
+    records: u64,
+    parts: u64,
+    /// Logical unpadded texel bytes in ONE leg (only the RGB9E5 pair).
+    bytes: u64,
+}
+
+static CAST_CENSUS: Mutex<[[CastCount; ALIAS_RECORDS.len()]; CAST_SHAPES.len()]> =
+    Mutex::new([[CastCount { records: 0, parts: 0, bytes: 0 }; ALIAS_RECORDS.len()]; CAST_SHAPES.len()]);
+
+/// Off on the ordinary path; no resource queries, allocations, additional
+/// transitions or changes to descriptor publication. Intended for a separate
+/// census capture, not a timing comparison (the receipt uses a small lock).
+fn cast_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ALIAS_CAST_CENSUS").is_some_and(|v| v == "1");
+        crate::flight::read("VICTORY_ALIAS_CAST_CENSUS", if on { "on" } else { "off" });
+        on
+    })
+}
+
+fn note_cast_copy(through: &Through, origin: AliasRecord) {
+    if !cast_census_on() {
+        return;
+    }
+    let shape = cast_shape(&through.written, &through.read);
+    // Footprints of these two uncompressed formats are 4 bytes per texel.
+    // No assumptions about actual memory traffic, padding or compression.
+    let bytes = if shape == CastShape::OtherPair {
+        0
+    } else {
+        through.parts.iter().map(|(p, _)| {
+            let f = p.Footprint;
+            u64::from(f.Width) * u64::from(f.Height) * u64::from(f.Depth) * 4
+        }).sum()
+    };
+    let mut all = CAST_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    let c = &mut all[shape as usize][origin as usize];
+    c.records += 1;
+    c.parts += through.parts.len() as u64;
+    c.bytes += bytes;
+}
+
+/// Counts recording calls, not execution, in one coherent window. The
+/// restore_writable bucket is a conservative hazard signal, NOT proof of
+/// simultaneous read/write. Other buckets are NOT proof of its absence.
+pub(crate) fn alias_cast_census_line(frames: f64) -> Option<String> {
+    use std::fmt::Write as _;
+    if !cast_census_on() {
+        return None;
+    }
+    let counts = std::mem::take(&mut *CAST_CENSUS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut line = format!("alias cast census VICTORY_ALIAS_CAST_CENSUS frames={frames:.0}; buckets=records/parts/one_leg_texel_bytes");
+    for (shape, by_origin) in CAST_SHAPES.iter().zip(counts) {
+        for (origin, c) in ALIAS_RECORDS.iter().zip(by_origin) {
+            if c.records != 0 {
+                let _ = write!(line, " {shape}.{origin}={}/{}/{}", c.records, c.parts, c.bytes);
+            }
+        }
+    }
+    Some(line)
+}
+
 /// One part of a [`Through`]: its layout in the written texture's format,
 /// then in the read one's.
 type AliasPart = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
 
-/// Whether the layouts `parts` that [`alias`] made
-/// once for a view still hold for copies from a written texture of `written`
-/// into the view's texture of `read`: as many parts on both sides, and
-/// each side's format the one its layouts name.
-///
-/// They were kept by the view alone. The texture the view is read from is
-/// the newest the host writes at its memory (`crate::resource::alias_of`):
-/// one the title made there later, of the same size, may be of another
-/// format of the same width, and its copy into layouts of the first one's
-/// format is one the host refuses (the list then does not close,
-/// E_INVALIDARG). A view's host copy that has fewer levels than when they
-/// were made (kept as the host wrote it, `crate::resource::want_level`)
-/// was copied into by parts it does not have, the same way.
+/// The copy footprints are valid only for the exact descriptions used to make
+/// them. The newest writer of the same title memory can have the same format
+/// and mip count but different dimensions, depth or layout.
 fn through_fits(
-    parts: &[AliasPart],
+    cached_written: &D3D12_RESOURCE_DESC,
+    cached_read: &D3D12_RESOURCE_DESC,
     written: &D3D12_RESOURCE_DESC,
     read: &D3D12_RESOURCE_DESC,
 ) -> bool {
-    let Some((w, r)) = parts.first() else { return false };
-    parts.len() == alias_parts(written) as usize
-        && parts.len() == alias_parts(read) as usize
-        && w.Footprint.Format == written.Format
-        && r.Footprint.Format == read.Format
+    cached_written == written && cached_read == read
 }
 
 #[cfg(test)]
 mod alias_layout_tests {
-    use super::{AliasPart, through_fits};
+    use super::through_fits;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -364,43 +487,55 @@ mod alias_layout_tests {
         }
     }
 
-    /// The layouts `alias` makes for `written` into `read`: one pair a level.
-    fn layouts(written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> Vec<AliasPart> {
-        let part = |d: &D3D12_RESOURCE_DESC, level: u32| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-            Offset: 0,
-            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                Format: d.Format,
-                Width: (d.Width >> level) as u32,
-                Height: d.Height >> level,
-                Depth: 1,
-                RowPitch: 1024,
-            },
-        };
-        (0..u32::from(written.MipLevels))
-            .map(|level| (part(written, level), part(read, level)))
-            .collect()
-    }
-
-    /// The layouts of a view's copy hold while its two textures are as
-    /// they were made for, and not once the written one is another texture
-    /// of another format of the same width (the copy into the old layouts
-    /// is one the host refuses at the list's close) or the view's host copy
-    /// has fewer levels.
     #[test]
     fn alias_layouts_are_made_again_for_other_textures() {
         let written = texture(DXGI_FORMAT_R32_UINT, 3);
         let read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 3);
-        let parts = layouts(&written, &read);
-        assert!(through_fits(&parts, &written, &read));
-        // Another target at the view's memory, of the same size and width.
-        let other = texture(DXGI_FORMAT_R16G16_FLOAT, 3);
-        assert!(!through_fits(&parts, &other, &read));
-        // The same format with another level count, either side.
-        let fewer = texture(DXGI_FORMAT_R32_UINT, 2);
-        assert!(!through_fits(&parts, &fewer, &read));
+        assert!(through_fits(&written, &read, &written, &read));
+        let changes = [
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16_FLOAT, ..written },
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..written },
+            D3D12_RESOURCE_DESC { Width: 512, ..written },
+            D3D12_RESOURCE_DESC { Height: 128, ..written },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..written },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..written },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..written },
+            D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..written },
+        ];
+        for changed in changes {
+            assert!(!through_fits(&written, &read, &changed, &read));
+        }
+        let changed_read = D3D12_RESOURCE_DESC { Width: 128, ..read };
+        assert!(!through_fits(&written, &read, &written, &changed_read));
         let held = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1);
-        assert!(!through_fits(&parts, &written, &held));
-        assert!(!through_fits(&[], &written, &read));
+        assert!(!through_fits(&written, &read, &written, &held));
+    }
+
+    #[test]
+    fn cast_census_matches_only_the_probe_description() {
+        use super::{CastShape, cast_shape};
+        let from = D3D12_RESOURCE_DESC {
+            Width: 64, Height: 64, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..texture(DXGI_FORMAT_R32_UINT, 1)
+        };
+        let to = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            Flags: D3D12_RESOURCE_FLAG_NONE, ..from };
+        assert_eq!(cast_shape(&from, &to), CastShape::Probe64);
+        let cases = [
+            (D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_FLOAT, ..from }, CastShape::OtherPair),
+            (D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..from }, CastShape::OtherDimension),
+            (D3D12_RESOURCE_DESC { MipLevels: 2, ..from }, CastShape::OtherMips),
+            (D3D12_RESOURCE_DESC { DepthOrArraySize: 6, ..from }, CastShape::OtherLayers),
+            (D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 1 }, ..from }, CastShape::OtherSamples),
+            (D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..from }, CastShape::OtherLayout),
+            (D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..from }, CastShape::OtherFlags),
+            (D3D12_RESOURCE_DESC { Width: 256, ..from }, CastShape::OtherExtent),
+        ];
+        for (changed, expected) in cases {
+            assert_eq!(cast_shape(&changed, &to), expected);
+        }
+        let changed_to = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ..to };
+        assert_eq!(cast_shape(&from, &changed_to), CastShape::OtherFlags);
     }
 }
 
@@ -450,6 +585,7 @@ impl AliasCopy {
     /// Records the copy into `list`, the two textures already in the copy
     /// states.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        note_cast_copy(&self.through, AliasRecord::Prelude);
         record_alias_copy(list, &self.from.texture, &self.to.texture, &self.through);
     }
 }
@@ -626,6 +762,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    written: of_from,
+                    read: of_to,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -671,6 +809,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     crate::list::ensure_state(list, placed, COPY_DEST);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    note_cast_copy(&through, if before.is_some_and(|b| b & TARGET_OR_UNORDERED != 0) {
+        AliasRecord::RestoreWritable
+    } else {
+        AliasRecord::Immediate
+    });
     record_alias_copy(&list.list, from, to, &through);
     list.keep(&through.buffer);
     // A draw that also writes the source (a view of it handled before
@@ -1034,8 +1177,8 @@ pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     upload_mem_audit_line();
-    let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    let mut staging = STAGING.write().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = staging.as_mut() else {
         return;
     };
     if map.is_empty() {
@@ -1047,14 +1190,29 @@ pub(crate) fn let_go_idle() {
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
     let drop_upload = staging_drop_upload();
+    let unlocked = retire_unlocked();
+    let mut detached = Vec::new();
     map.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
         if !keep {
-            LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
-            went += 1;
-            bytes += s.bytes;
+            // The clean-upload path may already have released this entry's
+            // backing. Count only memory still owned by the idle entry.
+            let had_upload = Arc::get_mut(s).is_some_and(|s| {
+                s.last.get_mut().unwrap_or_else(|e| e.into_inner()).upload.is_some()
+            });
+            if unlocked {
+                // `retain` removes the registry's Arc; keep one until the
+                // write lock is gone so the upload piece cannot return to
+                // the pool while the registry is locked.
+                detached.push((Some(Arc::clone(s)), None));
+            }
+            if had_upload {
+                LET_GO[0].fetch_add(1, Relaxed);
+                LET_GO[1].fetch_add(s.bytes, Relaxed);
+                went += 1;
+                bytes += s.bytes;
+            }
         } else if drop_upload
             && Arc::strong_count(s) == 1
             && !s.on_demand
@@ -1064,8 +1222,13 @@ pub(crate) fn let_go_idle() {
             && let Ok(mut last) = s.last.try_lock()
             && s.uploaded.load(Relaxed)
             && !s.dirty.load(Relaxed)
-            && last.upload.take().is_some()
+            && let Some(upload) = last.upload.take()
         {
+            if unlocked {
+                detached.push((None, Some(upload)));
+            } else {
+                drop(upload);
+            }
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
@@ -1073,6 +1236,15 @@ pub(crate) fn let_go_idle() {
         }
         keep
     });
+    if unlocked {
+        drop(staging);
+        // Release in traversal order. No list held these objects when
+        // detached, and nothing new can obtain the detached upload.
+        for (staging, upload) in detached {
+            drop(staging);
+            drop(upload);
+        }
+    }
     if went > 0 {
         crate::host::trail_sweep(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
@@ -1296,6 +1468,11 @@ thread_local! {
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
+    // Once a list for each first level; check per-list first before taking the
+    // global `HOST_WRITTEN` read lock.
+    if !list.first_use(upload_key(resource, first)) {
+        return;
+    }
     let host_written = HOST_WRITTEN
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1304,11 +1481,6 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
-        return;
-    }
-    // Once a list for each first level; not again for one that the list's
-    // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
         return;
     }
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
@@ -2046,14 +2218,24 @@ impl Staging {
     /// Some(false): it was filled already, the submission (or another list's)
     /// came first; Some(true): read here. Decided and read under one hold of
     /// `last`, so a submission cannot come between the look and the read.
-    pub(crate) fn refresh_soon(&self) -> Option<bool> {
+    pub(crate) fn refresh_soon(&self, skip_busy: bool) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         if !self.once.load(Relaxed) || self.exact.load(Relaxed) || self.uploaded.load(Relaxed) {
             return None;
         }
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
-        let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut last = if skip_busy {
+            match self.last.try_lock() {
+                Ok(last) => last,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                // The submission still owns the authoritative refresh.
+                // A speculative worker can go straight to its next job.
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            }
+        } else {
+            waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()))
+        };
         if last.hash.is_some() {
             return Some(false);
         }
@@ -2429,6 +2611,13 @@ impl Staging {
         let mem = match crate::pool::staging(host, self.bytes, false, false) {
             Some((piece, buffer, base, data, _)) => UploadMem::new(buffer, base, Some(piece), data, self.bytes),
             None => {
+                // Speculative refresh must not bypass the staging growth
+                // budget through a committed upload fallback. Required
+                // uploads still attempt allocation; detile re-arms a failed
+                // refresh without claiming a copy.
+                if PICKING.get().is_some() && !BAKING.get() && !crate::residency::allow_staging_growth(false) {
+                    return None;
+                }
                 let (buffer, data) = host.upload_buffer(self.bytes)?;
                 UploadMem::new(buffer, 0, None, data, self.bytes)
             }

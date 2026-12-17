@@ -190,6 +190,16 @@ impl ImageInfo {
             }
         }
 
+        // 0 means "no entry point" (the loader clears it for patched images);
+        // a nonzero entry RVA must lie strictly inside the image.
+        let entry_rva = opt.address_of_entry_point();
+        if entry_rva != 0 && entry_rva >= opt.size_of_image() {
+            return Err(PeError::Malformed(format!(
+                "entry point RVA {entry_rva:#x} is outside the image (SizeOfImage {:#x})",
+                opt.size_of_image()
+            )));
+        }
+
         let dir_present = |index: usize| {
             file.data_directory(index)
                 .is_some_and(|d| d.virtual_address.get(LE) != 0 && d.size.get(LE) != 0)
@@ -200,8 +210,8 @@ impl ImageInfo {
             None => Vec::new(),
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
-        let exports = parse_exports(&file, opt.image_base())?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let exports = parse_exports(&file, opt.image_base(), opt.size_of_image())?;
+        let tls = parse_tls(&file, &sections, data, opt.image_base())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -216,7 +226,7 @@ impl ImageInfo {
             dll_characteristics: opt.dll_characteristics().0,
             image_base: opt.image_base(),
             size_of_image: opt.size_of_image(),
-            entry_rva: opt.address_of_entry_point(),
+            entry_rva,
             stack_reserve: opt.size_of_stack_reserve(),
             stack_commit: opt.size_of_stack_commit(),
             sections,
@@ -241,17 +251,7 @@ impl ImageInfo {
 
     /// Maps an RVA to an offset in the file, if it is backed by file data.
     pub fn rva_to_file_offset(&self, rva: u32) -> Option<u32> {
-        self.sections.iter().find_map(|s| {
-            let delta = rva.checked_sub(s.rva)?;
-            // Raw data may be padded past the virtual size; that padding is
-            // not part of the section in memory.
-            let backed = match s.virtual_size {
-                0 => s.file_size,
-                vs => vs.min(s.file_size),
-            };
-            // Header values are untrusted: an offset near 4 GiB overflows.
-            (delta < backed).then(|| s.file_offset.checked_add(delta))?
-        })
+        file_range(&self.sections, rva).map(|(offset, _)| offset)
     }
 
     pub fn import_count(&self) -> usize {
@@ -268,6 +268,30 @@ impl ImageInfo {
             _ => "other",
         }
     }
+}
+
+/// The file offset of `rva` and how many bytes of its section's file data
+/// follow it, if `rva` is backed by file data.
+fn file_range(sections: &[SectionInfo], rva: u32) -> Option<(u32, u32)> {
+    sections.iter().find_map(|s| {
+        let delta = rva.checked_sub(s.rva)?;
+        // Raw data may be padded past the virtual size; that padding is
+        // not part of the section in memory.
+        let backed = match s.virtual_size {
+            0 => s.file_size,
+            vs => vs.min(s.file_size),
+        };
+        // Header values are untrusted: an offset near 4 GiB overflows.
+        (delta < backed).then(|| Some((s.file_offset.checked_add(delta)?, backed - delta)))?
+    })
+}
+
+/// The file data at `rva` to the end of its section, mapped as
+/// [`ImageInfo::rva_to_file_offset`] maps it.
+fn data_at<'a>(sections: &[SectionInfo], data: &'a [u8], rva: u32) -> Option<&'a [u8]> {
+    let (offset, len) = file_range(sections, rva)?;
+    let start = usize::try_from(offset).ok()?;
+    data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
 }
 
 fn has_flag(value: u16, flag: u16) -> bool {
@@ -359,7 +383,11 @@ fn entries<'data>(
     Ok(entries)
 }
 
-fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>, PeError> {
+fn parse_exports(
+    file: &PeFile64<'_>,
+    image_base: u64,
+    size_of_image: u32,
+) -> Result<Vec<ExportInfo>, PeError> {
     use object::read::{ExportFlags, ExportTarget as ReadTarget, NameOrOrdinal};
 
     // The PE-specific table keeps one name per address-table slot, so two
@@ -380,7 +408,18 @@ fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>
             let (rva, forward) = match e.target() {
                 // The generic iterator adds the image base to an address.
                 ReadTarget::Address { address } => {
-                    (Some(address.wrapping_sub(image_base) as u32), None)
+                    // Header values are untrusted: an export address is an
+                    // RVA into the image, so one at or past `SizeOfImage`
+                    // cannot be real and no section backs it.
+                    let rva = address
+                        .checked_sub(image_base)
+                        .filter(|&rva| rva < u64::from(size_of_image))
+                        .ok_or_else(|| {
+                            PeError::Malformed(format!(
+                                "export #{ordinal} address {address:#x} is outside the image (size {size_of_image:#x})"
+                            ))
+                        })?;
+                    (Some(rva as u32), None)
                 }
                 ReadTarget::Reexport { library, name } => {
                     let symbol = match name {
@@ -403,6 +442,7 @@ fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>
 
 fn parse_tls(
     file: &PeFile64<'_>,
+    sections: &[SectionInfo],
     data: &[u8],
     image_base: u64,
 ) -> Result<Option<TlsInfo>, PeError> {
@@ -413,9 +453,10 @@ fn parse_tls(
     if directory_rva == 0 {
         return Ok(None);
     }
-    let sections = file.section_table();
-    let tls = sections
-        .pe_data_at(data, directory_rva)
+    // The section table as this crate maps it (a zero VirtualSize falls back
+    // to SizeOfRawData), not `object`'s `pe_data_at`, which maps nothing of
+    // such a section.
+    let tls = data_at(sections, data, directory_rva)
         .ok_or_else(|| PeError::Malformed("TLS directory outside of sections".into()))?;
     let callbacks_va = layout::read_u64(tls, layout::TLS64_ADDRESS_OF_CALLBACKS)
         .ok_or_else(|| PeError::Malformed("truncated TLS directory".into()))?;
@@ -423,8 +464,7 @@ fn parse_tls(
     let mut callback_rvas = Vec::new();
     if callbacks_va != 0 {
         let array_rva = va_to_rva(callbacks_va, image_base)?;
-        let array = sections
-            .pe_data_at(data, array_rva)
+        let array = data_at(sections, data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
         for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS) {
             let va = u64::from_le_bytes(*slot);
@@ -572,6 +612,49 @@ mod tests {
         }
     }
 
+    /// A section with VirtualSize 0 is mapped over its SizeOfRawData, as
+    /// `rva_to_file_offset` maps it; its TLS directory and callback array are
+    /// found there too.
+    #[test]
+    fn zero_virtual_size_section_holds_the_tls_directory() {
+        const BASE: u64 = 0x1_8000_0000;
+        let mut body = vec![0u8; 0x200];
+        // TLS directory at RVA 0x1000: AddressOfCallBacks, then the array at
+        // RVA 0x1100 with one callback and its terminator.
+        body[0x18..0x20].copy_from_slice(&(BASE + 0x1100).to_le_bytes());
+        body[0x100..0x108].copy_from_slice(&(BASE + 0x1180).to_le_bytes());
+        let mut data = synthetic_image(&body);
+        let opt = 0x58;
+        let sec = opt + 240;
+        // The export directory gives way to the TLS directory (entry 9).
+        data[opt + 112..opt + 120].fill(0);
+        data[opt + 184..opt + 188].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[opt + 188..opt + 192].copy_from_slice(&0x28u32.to_le_bytes());
+        data[sec + 8..sec + 12].copy_from_slice(&0u32.to_le_bytes());
+
+        let info = ImageInfo::parse(&data).expect("a zero VirtualSize section maps its raw data");
+        assert_eq!(info.rva_to_file_offset(0x1000), Some(0x200));
+        let tls = info.tls.expect("TLS directory present");
+        assert_eq!(tls.directory_rva, 0x1000);
+        assert_eq!(tls.callback_rvas, vec![0x1180]);
+    }
+
+    /// A nonzero entry RVA must lie inside the image; 0 (no entry point, as
+    /// the loader leaves a patched image) stays accepted.
+    #[test]
+    fn an_entry_point_outside_the_image_is_refused() {
+        let opt = 0x58;
+        for (entry, valid) in [(0u32, true), (0x1200, true), (0x1fff, true), (0x2000, false), (u32::MAX, false)] {
+            let mut data = synthetic_image(&[0; 0x200]);
+            data[opt + 112..opt + 120].fill(0);
+            data[opt + 16..opt + 20].copy_from_slice(&entry.to_le_bytes());
+            assert_eq!(ImageInfo::parse(&data).is_ok(), valid, "entry={entry:#x}");
+            if valid {
+                assert_eq!(ImageInfo::parse(&data).unwrap().entry_rva, entry);
+            }
+        }
+    }
+
     #[test]
     fn rejects_section_extending_beyond_file() {
         // Create a synthetic PE image.
@@ -638,6 +721,33 @@ mod tests {
             info.is_ok(),
             "section with zero raw size should be accepted"
         );
+    }
+
+    /// An export address at or past `SizeOfImage` (or one below the image
+    /// base) fails the parse instead of reaching a consumer as an address no
+    /// section backs.
+    #[test]
+    fn rejects_an_export_address_outside_the_image() {
+        let table = |target: u32| {
+            let mut body = vec![0u8; 0x100];
+            let put32 = |b: &mut Vec<u8>, at: usize, v: u32| {
+                b[at..at + 4].copy_from_slice(&v.to_le_bytes())
+            };
+            put32(&mut body, 16, 1); // ordinal base
+            put32(&mut body, 20, 1); // number of functions
+            put32(&mut body, 28, 0x1028); // address table
+            put32(&mut body, 0x28, target);
+            synthetic_image(&body)
+        };
+        // SizeOfImage is 0x2000: the last byte of the image is fine.
+        let info = ImageInfo::parse(&table(0x1fff)).expect("an address inside the image");
+        assert_eq!(info.exports[0].rva, Some(0x1fff));
+        for target in [0x2000, 0x5000, u32::MAX] {
+            assert!(
+                matches!(ImageInfo::parse(&table(target)), Err(PeError::Malformed(_))),
+                "target {target:#x}"
+            );
+        }
     }
 
     #[test]

@@ -313,7 +313,7 @@ impl Instruction {
                             | "ds_gws_sema_release_all"
                     ) {
                     0
-                } else if pair || name.contains("cmpst") || name.contains("mskor") {
+                } else if pair || name.contains("cmpst") || name.contains("mskor") || name == "ds_wrap_rtn_b32" {
                     2
                 } else {
                     1
@@ -789,7 +789,8 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
+/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`;
+/// `g16` packs the derivatives alone.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -811,6 +812,7 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         _ => {}
     }
     let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
+    let mut g16 = a16;
     if let Some(rest) = name
         .strip_prefix("image_sample")
         .or_else(|| name.strip_prefix("image_gather4"))
@@ -820,15 +822,51 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
                 "o" | "b" | "c" => whole += 1,
                 "d" | "cd" => derivs = grads,
                 "l" | "cl" => packed += 1,
+                "g16" => g16 = true,
                 _ => {}
             }
         }
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
-    } else {
-        whole + 2 * derivs + packed
+    let derivs = if g16 { 2 * derivs.div_ceil(2) } else { 2 * derivs };
+    let packed = if a16 { packed.div_ceil(2) } else { packed };
+    whole + derivs + packed
+}
+
+#[cfg(test)]
+mod operand_count_tests {
+    use super::*;
+
+    #[test]
+    fn packed_derivatives_do_not_pack_coordinates() {
+        assert_eq!(image_addr_dwords("image_sample_d_g16", 1, false), 4);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", 2, false), 7);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", 2, true), 6);
+        assert_eq!(image_addr_dwords("image_sample_c_d_g16", 1, false), 5);
+    }
+
+    #[test]
+    fn nsa_g16_stays_inside_the_instruction() {
+        let w0 = (0x3C << 26) | ((0xa2 & 0x7F) << 18) | (0xa2 >> 7) | (1 << 1) | (1 << 3) | (0xF << 8);
+        let words: [u32; 4] = [w0, 0x0000_0A01, 0x0009_0507, 0xBF81_0000];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let list = crate::gfx10::decode(&code).expect("decode");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name(), Some("image_sample_d_g16"));
+        assert_eq!(list[1].name(), Some("s_endpgm"));
+        let Fields::Image { addr, .. } = list[0].fields(false) else { panic!("image") };
+        assert_eq!(addr, [1, 7, 5, 9].map(|r| vector(r, 1)));
+    }
+
+    #[test]
+    fn wrap_uses_both_data_operands() {
+        for (opcode, expected) in [(0x34u32, 2), (0x20, 1)] {
+            let words = [(0x36 << 26) | (opcode << 18), 0x0403_0201, 0xBF81_0000];
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let list = crate::gfx10::decode(&code).expect("decode");
+            let Fields::Ds { data, .. } = list[0].fields(false) else { panic!("DS") };
+            assert_eq!(data.len(), expected);
+        }
     }
 }
