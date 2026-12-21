@@ -304,21 +304,29 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let mut changed = false;
         let mut m = map();
         let m = m.get_or_insert_with(BTreeMap::new);
-        if ticket.ended() || m.get(&dest).is_some_and(|s| s.generation > ticket.epoch) {
+        if ticket.ended() {
             return false;
         }
+        // (a list of the title's after this one was translated before it: [`behind_takes`])
+        let behind = m.get(&dest).is_some_and(|s| s.generation > ticket.epoch);
+        if behind && !m.get(&dest).is_some_and(|s| behind_takes(s, compact.source.top, &block, dest_gpu, &dest_lease)) {
+            BUILT_BEHIND[1].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let refused = |m: &mut BTreeMap<u64, Structure>| {
+            if !behind { gone(m, dest); }
+            false
+        };
         let current = m.get(&dest);
         if lease_fallback && (dest_lease.is_some() || current.is_some_and(|s| s.lease.is_some()))
             && current.map(|s| s.generation) != destination_generation
         {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            gone(m, dest);
-            return false;
+            return refused(m);
         }
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            gone(m, dest);
-            return false;
+            return refused(m);
         };
         let top_source = from.top_backing.as_ref().and_then(|b| b.copy_source((from.incarnation, from.generation)));
         let valid = {
@@ -329,8 +337,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             // A new source at the same address, a pending writer, or a
             // different/unavailable current size cannot use the old span.
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            gone(m, dest);
-            return false;
+            return refused(m);
         }
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
@@ -348,8 +355,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let geometry_payload = from.geometry_payload;
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
-            return false;
+            return refused(m);
         };
         let (resource, gpu) = (block, dest_gpu);
         // The copy's positions: the destination's own range again where it holds them, else a
@@ -374,13 +380,17 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 if f.array { return None; }
                 let own = m.get(&dest).and_then(|s| s.reusable_geometry(&resource, gpu, bytes));
                 let triangles = geometry_payload.map_or(f.triangles, |p| p.triangles);
-                own.or_else(|| allocate(bytes, triangles, false))
+                own.or_else(|| if behind { None } else { allocate(bytes, triangles, false) })
             }
         });
+        if behind && range.is_none() && from_range.is_some() {
+            // The later one's triangles lie elsewhere, and its mark would vouch for them.
+            BUILT_BEHIND[1].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         if top && range.is_none() {
             // No room for the instance array: no host structure.
-            gone(m, dest);
-            return false;
+            return refused(m);
         }
         l.note_rt_write();
         l.used_pipeline("[layer: host ray-tracing compaction]");
@@ -389,6 +399,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l4.ResourceBarrier(&[uav_barrier()]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
         }
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::note(format_args!(
+            "copy list={:x} dest={dest:x} gpu={gpu:x} size={size:x} source={source:x} from={from_gpu:x} top={top} epoch={} lease={}",
+            l.list.as_raw() as usize, ticket.epoch, dest_lease.is_some(),
+        ));
         C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
         if dest_lease.is_some() {
             C[C_LEASE_COPY].fetch_add(1, Ordering::Relaxed);
@@ -430,31 +445,47 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         if let Some(h) = &holds { keep_holds(l, h); }
         if let Some(r) = &ranges { keep_position_owner(l, r); }
         let geometry_payload = range.as_ref().filter(|r| !r.array).and(geometry_payload);
-        put(
-            m,
-            dest,
-            Structure {
-                generation: ticket.epoch,
-                incarnation: ticket.epoch,
-                resource,
-                gpu,
-                size,
-                lease: dest_lease,
-                span,
-                top,
-                updatable,
-                layout,
-                holds,
-                top_backing: None,
-                range,
-                geometry_payload,
-                ranges,
-                compactable: false,
-                compacted: None,
-                updated: None,
-                last_update: false,
-            },
-        );
+        let mark = if top {
+            None
+        } else if behind {
+            m.get(&dest).and_then(|s| s.mark.clone())
+        } else {
+            super::marks::Mark::take()
+        };
+        super::marks::write(l, &ready.marks, mark.as_slice());
+        let mut made = Structure {
+            generation: ticket.epoch,
+            incarnation: ticket.epoch,
+            resource,
+            gpu,
+            size,
+            lease: dest_lease,
+            span,
+            top,
+            updatable,
+            layout,
+            holds,
+            top_backing: None,
+            range,
+            geometry_payload,
+            ranges,
+            compactable: false,
+            compacted: None,
+            updated: None,
+            last_update: false,
+            sized: ticket.epoch,
+            mark,
+            before: None,
+        };
+        if behind {
+            BUILT_BEHIND[0].fetch_add(1, Ordering::Relaxed);
+            if top && let Some(s) = m.get(&dest) {
+                made.stand_behind(s);
+                l.keep_rt_top(TopBuild::new(dest, &made, top_source));
+            }
+            return changed;
+        }
+        put(m, dest, made);
         if top && let Some(s) = m.get(&dest) {
             l.keep_rt_top(TopBuild::new(dest, s, top_source));
         }

@@ -53,6 +53,7 @@ public static class VIctoryCaptureForeground {
  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+ [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
 }
 '@
 function ForegroundPid {
@@ -87,6 +88,13 @@ for ($attempt = 0; $attempt -lt 3; $attempt++) {
         }
         if ($targetThread -gt 0 -and $targetThread -ne $current -and $targetThread -ne $frontThread) {
             $attachedGame = [VIctoryCaptureForeground]::AttachThreadInput($current, $targetThread, $true)
+        }
+        # A notification of the shell that nobody answers keeps the front, and Windows lets only
+        # the process of the last input change it: a tap of Alt is that input. The notification
+        # is neither read nor answered.
+        if ($attempt -gt 0 -and (Get-Process -Id $frontPid -ErrorAction SilentlyContinue).ProcessName -eq 'ShellExperienceHost') {
+            [VIctoryCaptureForeground]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+            [VIctoryCaptureForeground]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
         }
         [void][VIctoryCaptureForeground]::ShowWindowAsync($handle, 9)
         [void][VIctoryCaptureForeground]::BringWindowToTop($handle)

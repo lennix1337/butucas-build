@@ -808,8 +808,10 @@ impl Player {
                 .map(|&(id, at, len)| {
                     let bytes = p.slice(id, at, len)?;
                     Ok(bytes
-                        .chunks_exact(4)
-                        .map(|c| u32::from_le_bytes(c.try_into().unwrap_or_default()))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from_le_bytes(*c))
                         .collect())
                 })
                 .collect()
@@ -942,9 +944,34 @@ impl Player {
                 if !self.pipeline_name(pso).contains(text) {
                     continue;
                 }
+                // `VICTORY_REPLAY_HASH_IDS=<id>,<id>` (replay only, an experiment): those buffers are hashed
+                // with the targets (a compute pass has none), and `VICTORY_REPLAY_PREFIX=1` runs the list's
+                // commands before this one once and takes memory after them for the start of every run,
+                // so that two shader arms (`--shaders`, `--shaders-b`) see the very same input.
+                if let Ok(ids) = std::env::var("VICTORY_REPLAY_HASH_IDS") {
+                    targets.extend(ids.split(',').filter_map(|t| t.trim().parse::<u32>().ok()));
+                }
                 targets.sort_unstable();
                 targets.dedup();
                 let reader = self.reader(&targets)?;
+                let prefixed = std::env::var_os("VICTORY_REPLAY_PREFIX").is_some_and(|v| v == "1");
+                let mut before = states.clone();
+                if prefixed && from > 0 {
+                    // Memory is at the list's start here (the masters); the prefix runs once.
+                    let prefix = Unit {
+                        submit: i,
+                        cmds,
+                        from: 0,
+                        to: from,
+                        delta: j == 0,
+                    };
+                    let at = self.at.clone();
+                    self.copy_masters(&at, &before, false)?;
+                    self.at = before.clone();
+                    self.go(&prefix, s.wait_all)?;
+                    self.commit(&prefix, &mut before)?;
+                    self.at = before.clone();
+                }
                 let unit = Unit {
                     submit: i,
                     cmds,
@@ -954,22 +981,70 @@ impl Player {
                 };
                 // Barriers before it in the list are made up for: textures
                 // are in the states the list has them in here.
-                let mut before = states.clone();
-                let mut all = Vec::new();
-                cmds[..from]
-                    .iter()
-                    .for_each(|c| states::changes(c, &mut all));
-                all.iter().for_each(|c| before.change(c));
+                if !prefixed {
+                    let mut all = Vec::new();
+                    cmds[..from]
+                        .iter()
+                        .for_each(|c| states::changes(c, &mut all));
+                    all.iter().for_each(|c| before.change(c));
+                }
                 let after = self.after(&unit, &before);
-                let mut kinds: HashMap<Vec<Vec<u64>>, u32> = HashMap::new();
-                for _ in 0..s.runs {
+                let mut arms: Vec<HashMap<u32, ID3D12PipelineState>> = vec![self.pipelines.clone()];
+                if let Some(folder) = &s.options.shaders_b {
+                    let kept = std::mem::take(&mut self.pipelines);
+                    self.make_pipelines(Some(folder), &s.options.require_shaders)?;
+                    arms.push(std::mem::replace(&mut self.pipelines, kept));
+                }
+                if prefixed {
                     let at = self.at.clone();
                     self.copy_masters(&at, &before, false)?;
                     self.at = before.clone();
-                    self.go(&unit, s.wait_all)?;
-                    self.at = after.clone();
-                    *kinds.entry(self.hashes_now(&reader, &after)?).or_default() += 1;
+                    let h = self.hashes_now(&reader, &before)?;
+                    let mut d = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hash::hash(&h, &mut d);
+                    say(format!("    input digest {:x}", std::hash::Hasher::finish(&d)));
+                    // `VICTORY_REPLAY_PEEK_WORDS=<id>:<byte offset>:<bytes>[,..]` (decimal): words of buffers at the start.
+                    if let Ok(list) = std::env::var("VICTORY_REPLAY_PEEK_WORDS") {
+                        for item in list.split(',') {
+                            let v: Vec<u64> = item.split(':').filter_map(|t| t.trim().parse().ok()).collect();
+                            if let [id, at, len] = v[..] {
+                                let bytes = self.slice(id as u32, at, len)?;
+                                let words: Vec<u32> = bytes
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|c| u32::from_le_bytes(*c))
+                                    .collect();
+                                say(format!("    buffer {id} +{at}: {words:x?}"));
+                            }
+                        }
+                    }
                 }
+                let mut kinds: HashMap<Vec<Vec<u64>>, u32> = HashMap::new();
+                for (arm, pipelines) in arms.iter().enumerate() {
+                    self.pipelines = pipelines.clone();
+                    let mut seen: Vec<(u64, u32)> = Vec::new();
+                    for _ in 0..s.runs {
+                        let at = self.at.clone();
+                        self.copy_masters(&at, &before, false)?;
+                        self.at = before.clone();
+                        self.go(&unit, s.wait_all)?;
+                        self.at = after.clone();
+                        let h = self.hashes_now(&reader, &after)?;
+                        let mut d = std::collections::hash_map::DefaultHasher::new();
+                        std::hash::Hash::hash(&h, &mut d);
+                        let d = std::hash::Hasher::finish(&d);
+                        match seen.iter_mut().find(|(k, _)| *k == d) {
+                            Some(e) => e.1 += 1,
+                            None => seen.push((d, 1)),
+                        }
+                        *kinds.entry(h).or_default() += 1;
+                    }
+                    if arms.len() > 1 || prefixed {
+                        say(format!("    arm {arm}: outcomes (digest x runs) {seen:x?}"));
+                    }
+                }
+                self.pipelines = arms.swap_remove(0);
                 let at = self.at.clone();
                 self.copy_masters(&at, &before, false)?;
                 self.at = before.clone();
@@ -984,6 +1059,10 @@ impl Player {
                     self.pipeline_name(pso),
                     counts.len()
                 ));
+                if prefixed {
+                    // (memory holds the prefix's result now, not the list's start)
+                    return Ok(());
+                }
             }
             break;
         }
@@ -1026,8 +1105,10 @@ impl Player {
         let n = n.min(count.saturating_sub(first));
         let bytes = self.slice(s.res, (at + first) * 4, n * 4)?;
         Ok(bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap_or_default()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect())
     }
 
@@ -1277,9 +1358,11 @@ impl Player {
         {
             let bytes = &reader.bytes(part)[*at as usize..];
             let words: Vec<u32> = bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .take(8)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap_or_default()))
+                .map(|c| u32::from_le_bytes(*c))
                 .collect();
             let each: HashSet<&Vec<u64>> = seen.iter().map(|s| &s.0[p]).collect();
             out.push(format!(
@@ -1314,8 +1397,10 @@ impl Player {
             let sub = part.sub.map_or(0, |s| s.0);
             let _ = std::fs::write(to.join(format!("{}-{sub}-0.bin", part.id)), &without[k]);
             let changed = |v: &[u8]| {
-                v.chunks_exact(4)
-                    .zip(without[k].chunks_exact(4))
+                v.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(without[k].as_chunks::<4>().0)
                     .filter(|(x, y)| x != y)
                     .count()
             };
@@ -1327,8 +1412,10 @@ impl Player {
             let _ = std::fs::write(to.join(format!("{}-{sub}-a.bin", part.id)), &a[k]);
             let _ = std::fs::write(to.join(format!("{}-{sub}-b.bin", part.id)), &b[k]);
             let words = |v: &[u8]| -> Vec<u32> {
-                v.chunks_exact(4)
-                    .map(|c| u32::from_le_bytes(c.try_into().unwrap_or_default()))
+                v.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
                     .collect()
             };
             let (x, y) = (words(&a[k]), words(&b[k]));

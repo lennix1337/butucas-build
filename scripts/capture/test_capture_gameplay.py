@@ -134,7 +134,7 @@ class CaptureGameplayTests(unittest.TestCase):
         # -I isolates imports; only -B also stops report.py's
         # preset_audit import from writing __pycache__ into Git.
         self.assertNotIn("python -I ", SCRIPT)
-        self.assertEqual(SCRIPT.count("python -B -I "), 5)
+        self.assertEqual(SCRIPT.count("python -B -I "), 6)
         self.assertIn('python -B -I "$HERE/report.py" "$D"', SCRIPT)
 
     def test_cleanup_only_stops_original_owned_child_on_abrupt_exit(self):
@@ -460,7 +460,7 @@ class CaptureGameplayTests(unittest.TestCase):
             ("25 8000\n35 8100\n60 13\n", "wait"),
         ]:
             self.assertEqual(bash(WORLD + '\nprintf %s ' + shlex.quote(rows) + ' | gameplay_entered'), expected)
-        self.assertIn('camera_at + 30', SCRIPT)
+        self.assertIn('camera_at + ${CAMERA_SETTLE:-30}', SCRIPT)
         self.assertIn('capture camera trigger activated', SCRIPT)
 
     def test_ladder_retention_tolerates_one_low_draw_sample(self):

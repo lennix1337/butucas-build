@@ -90,11 +90,15 @@ use signature::{half_outputs, input_packs, packed_half};
 #[cfg(test)]
 use switches::counted_loops_enabled;
 use switches::{
-    FIRST_HALF_PAIRS, IDLE_LDS_READS, LOCAL_ANY, LOCAL_WAVES, MASK_OPS_ON_NUMBERS, NEEDS, PAIR_MEETINGS,
-    PAIRED, PAIRED_HEADS, bfm64_on, f16_nearest_on, filter_3d_on, firstlane_fuse, meeting_mode, need,
-    own_bits_on, raw_cbv_diamond_on, self_mul, ticket_on,
+    bfm64_on, f16_nearest_on, filter_3d_on, firstlane_fuse,
+    is_first_half_pairs, is_idle_lds_reads, is_local_any, is_local_waves,
+    is_mask_ops_on_numbers, is_pair_meetings, is_paired, meeting_mode, need, own_bits_on,
+    push_paired_head, raw_cbv_diamond_on, restore_needs, self_mul, snapshot_needs, ticket_on,
 };
-pub use switches::{host_nvidia, host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
+pub use switches::{
+    LowerDiagnostics, LowerMode, TranslateConfig, host_nvidia, host_settings, set_host_max_wave,
+    set_host_nvidia, set_host_rdna, with_lower_mode, with_translate_config,
+};
 pub(crate) use switches::{
     COUNTED_APPLIED, LANE_EXIT_APPLIED, SELF_MUL_APPLIED, bfm64_allowed, counted_loops,
     loop_lane_exit_mode, with_bfm64,
@@ -102,7 +106,7 @@ pub(crate) use switches::{
 pub(super) use switches::{
     FIRST_HALF, host_max_wave, host_rdna, needs_every_lane, take_needs, take_paired_blame,
     with_first_half_pairs, with_idle_lds_reads, with_local_waves, with_local_waves_any,
-    with_mask_ops_on_numbers, with_pair_meetings, with_paired,
+    with_mask_ops_on_numbers, with_pair_meetings, with_paired, with_early_exits,
 };
 #[cfg(test)]
 pub(super) use switches::{
@@ -494,6 +498,10 @@ struct Lower<'a> {
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n.
     console_lanes: bool,
+    /// `emit.submerged_volume_columns`: partition 3D volume stores across owned XY columns.
+    submerged_volume_columns: bool,
+    /// Entry-block `pixelUV` IR values `(x, y)` captured for `submerged_volume_columns`.
+    submerged_pixel_uv: Option<(Value, Value)>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh first-lane exchange in blocks every thread reaches exactly once.

@@ -3701,3 +3701,5 @@ See [current cumulative native-frame findings](findings-native-cumulative-2026-1
 ## The three floors in Series X (10/12 evening): the title makes 60, the CPU chain 21.8 ms, the card 23 ms
 
 In [findings-floors-2026-12-10.md](findings-floors-2026-12-10.md).
+
+Evening of 19/12 (recorded frames, the recorder, Reflex, the driver's store): `findings-lab-2026-12-19.md`.

@@ -172,7 +172,7 @@ fn a_resting_block_is_not_certified_until_it_rests_no_more() {
 fn every_source_of_an_event_uncertifies_the_span() {
     let _lock = super::ask_once_test_lock();
     let (section, one, two) = two_views(SIZE);
-    crate::title_memory_section(section, SIZE as u64, true);
+    crate::title_memory::title_memory_section(section, SIZE as u64, true);
     let copy = Copy::new(one, two);
     let mut st = State::default();
     unsafe { (two as *mut u8).write(1) };
@@ -222,7 +222,7 @@ fn every_source_of_an_event_uncertifies_the_span() {
     check("views_mapped", &|| views_mapped(section, 0, SIZE));
     check("title_memory_remapped", &|| title_memory_remapped(one, BLOCK));
     drop_views(section, &[one, two], SIZE);
-    crate::title_memory_section_gone(section);
+    crate::title_memory::title_memory_section_gone(section);
 }
 
 #[test]

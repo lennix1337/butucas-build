@@ -494,6 +494,7 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     if let Some(indirects) = indirects {
                         text.push_str(&indirects_around(history, done as usize, &indirects));
+                        text.push_str(&crate::rt::card_counts());
                     }
                     // (Without markers a list that stopped midway says what
                     // it may have been at only by what it binds.)
@@ -507,6 +508,8 @@ impl Host {
                 plain = p.pNext;
             }
         }
+        #[cfg(feature = "diagnostics")]
+        text.push_str(&crate::indirect::trace::last());
         text
     }
 }

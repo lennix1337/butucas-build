@@ -43,6 +43,7 @@ use notes::{SHARD_SHIFT, SHARDS, Shard, pieces};
 use notes::{ASKED, Ahead, Notes, PORT7, PageHash, next_asking, shards_of, shards_of_pages};
 mod journal;
 mod asking;
+mod engine;
 mod standing;
 mod noted_writes;
 mod block_state;
@@ -68,7 +69,7 @@ pub(crate) use self::protecting::*;
 pub(crate) use self::writing::*;
 pub use self::writing::{kernel_writing, title_memory_splitting, title_memory_written, writing};
 pub(crate) use self::mapping::*;
-pub use self::mapping::{SoftViews, forget_readable, free_span, map_stats, soft_view_guards, title_memory_freed, title_memory_made_real, title_memory_reading, title_memory_reading_now, title_memory_remapped, title_memory_remapping, title_memory_unmapping, use_lazy_views, use_soft_views};
+pub use self::mapping::{SoftViews, forget_readable, free_span, map_stats, soft_view_guards, title_memory_freed, title_memory_made_real, title_memory_reading, title_memory_reading_now, title_memory_remapped, title_memory_remapped_batch, title_memory_remapping, title_memory_unmapping, title_memory_unmapping_batch, use_lazy_views, use_soft_views};
 pub(crate) use self::install_hook::*;
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's

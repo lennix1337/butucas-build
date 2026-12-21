@@ -135,26 +135,26 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let limit = if critical { 0 } else { spares(memory, crate::host::keep_freed() && !pressure) };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
-    let buried = crate::host::buried();
+    let buried = fence_floor();
     let audit = retire_audit();
     let mut blocked = [(0, 0); 6];
     let mut released = [0u64; 6];
     if let Ok(mut pool) = TEXTURES.try_lock() {
         if audit { blocked[0] = pool.fenced_behind_front(tick, buried); }
         let before = if audit { pool.blocks() as u64 * pool.size() } else { 0 };
-        pool.reclaim(tick, buried, limit, true);
+        pool.reclaim(tick, buried, limit * texture_scale(), true);
         if audit { released[0] = before.saturating_sub(pool.blocks() as u64 * pool.size()); }
     }
     if lean_virgin_texture_reserve() {
         // The ahead worker suspends its reserve under host pressure. Keep
         // the same target here; otherwise two cold, never-cut heaps stay
         // committed for the entire pressure episode even though none is wanted.
-        let keep = texture_ahead_target_for(ahead(), limit, pressure || vram_tight, critical);
+        let keep = texture_ahead_target_for(ahead(), limit, pressure || vram_tight, critical) * texture_scale();
         let gone = TEXTURES.try_lock().ok().map(|mut pool| {
-            pool.take_cold_virgin(tick, 30_000, keep, 4)
+            pool.take_cold_virgin(tick, 30_000, keep, 4 * texture_scale())
         }).unwrap_or_default();
         if !gone.is_empty() {
-            let bytes = gone.len() as u64 * BLOCK;
+            let bytes = gone.len() as u64 * texture_block_bytes();
             drop(gone);
             tracing::debug!(bytes, "cold never-cut texture heap reserve released (capacity)");
         }
@@ -241,6 +241,62 @@ fn now() -> u64 {
     crate::host::now_ms()
 }
 
+/// The submission boundary the pools reclaim by ([`crate::host::buried`]),
+/// and, beside it, word to the allocator of whether the submissions have
+/// stalled. The fence rule of `allocator::fence_strict` frees a piece when the
+/// boundary reaches the number it was given back with, and the boundary moves
+/// only when submissions finish; a stall (a load, a menu, a frozen title)
+/// would keep every piece given back until the next one, however much the
+/// pools then needed. So that nothing is kept for ever, a piece is freed by
+/// its age alone ([`allocator::REST`] after the give, the rule before this
+/// one) while all of these hold, read live by whichever thread asks: no
+/// submission has begun for [`stall_ms`]; none is running or queued
+/// (`submissions().1 >= submissions().0` and `queue::queued() == 0`: the card
+/// holds no work that names the memory). What this leaves is a list the title
+/// recorded before the give and sends after the stall: no rule that knows
+/// only submissions can tell it, and the old rule did not either.
+/// `VICTORY_POOL_FENCE_STRICT=0` turns the whole of it off.
+fn fence_floor() -> u64 {
+    if allocator::fence_strict() {
+        allocator::set_stalled(stalled());
+    }
+    crate::host::buried()
+}
+
+/// Newest submission begun at the last look of [`room`], and when it changed.
+static STALL_STARTED: AtomicU64 = AtomicU64::new(0);
+static STALL_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// How long nothing may be submitted before age alone frees a piece: the time a
+/// piece rested before the fence rule, and the same under pressure on the PC
+/// or the commit (where waiting costs a block); twice that otherwise.
+fn stall_ms() -> u64 {
+    if crate::residency::pressured() || crate::residency::critical_commit() {
+        allocator::REST
+    } else {
+        2 * allocator::REST
+    }
+}
+
+/// When the newest submission begun changes, the stall starts again. Read
+/// at every look, by whichever thread asks, so no sweep has to run for the
+/// stall to be seen.
+fn note_stall(now: u64) {
+    let started = crate::host::submissions().0;
+    if STALL_STARTED.swap(started, Ordering::Relaxed) != started {
+        STALL_SINCE.store(now, Ordering::Relaxed);
+    }
+}
+
+fn stalled() -> bool {
+    let now = now();
+    note_stall(now);
+    let (started, finished) = crate::host::submissions();
+    finished >= started
+        && crate::queue::queued() == 0
+        && now.saturating_sub(STALL_SINCE.load(Ordering::Relaxed)) >= stall_ms()
+}
+
 pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_TEXTURE_POOL")
 }
@@ -277,7 +333,7 @@ fn ripe_now() -> Ripe {
     let (started, finished) = crate::host::submissions();
     // Keep the usual size and age rules during a zero-spare sweep. The
     // allocator and background worker independently refuse speculative growth.
-    Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed).max(SPARE)) }
+    Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed).max(SPARE)) * texture_scale() }
 }
 
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
@@ -289,7 +345,52 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+/// Blocks of host textures cut from the pool. The block is [`texture_block_bytes`]
+/// (32 MiB on a card under 10 GiB, else 64 MiB), chosen on first use; every
+/// count of blocks below (spares, ahead, kept) is in blocks of 64 MiB and is
+/// scaled by [`texture_scale`], as the buffer pools do ([`scale_of`]).
+static TEXTURES: LazyLock<Mutex<Pool<ID3D12Heap>>> =
+    LazyLock::new(|| Mutex::new(Pool::sized(SPARE_KEPT * texture_scale(), texture_block_bytes())));
+/// The bytes of a block of host textures, chosen once per run before the first
+/// block is made. From VODKA 7132b81 (`texheap.rs` `select_block_size`),
+/// GPL-3.0-or-later, without its other two arms: 32 MiB when the DXGI local
+/// budget is under 10 GiB (heaps of 64 MiB strand up to 63 MiB each behind
+/// one long-lived texture, and a card under 10 GiB is where that decides
+/// whether the textures fit), else [`BLOCK`] exactly as before.
+/// `VICTORY_TEXTURE_BLOCK_MB=32` or `=64` forces one. Textures over half a
+/// block (over a whole block while blocks are made ahead) are not pooled and
+/// get memory of their own, which is exact-size: at 32 MiB that is a texture
+/// of 32 to 64 MiB, whose count is the count of such textures alive, not a
+/// growing number, and whose bytes are no more than the block it would
+/// have taken. Read once.
+pub(crate) fn texture_block_bytes() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let budget = if cfg!(test) { None } else { crate::host::host().and_then(|h| h.video_memory()).map(|m| m[0]) };
+        let size = texture_block_for(crate::switch::parsed::<u64>("VICTORY_TEXTURE_BLOCK_MB"), budget);
+        if size != BLOCK {
+            tracing::info!(mb = size >> 20, "blocks of host textures are {} MiB (budget {} MiB)", size >> 20, budget.unwrap_or(0) >> 20);
+        }
+        size
+    })
+}
+
+fn texture_block_for(mb: Option<u64>, budget: Option<u64>) -> u64 {
+    match mb {
+        Some(32) => 32 << 20,
+        Some(64) => BLOCK,
+        _ => match budget {
+            Some(b) if b > 0 && b < 10 << 30 => 32 << 20,
+            _ => BLOCK,
+        },
+    }
+}
+
+/// How many texture blocks hold what one of 64 MiB does.
+fn texture_scale() -> usize {
+    scale_of(texture_block_bytes())
+}
+
 static STAGING: LazyLock<Mutex<Pool<Upload>>> = LazyLock::new(|| Mutex::new(Pool::sized(STAGING_KEPT, staging_block())));
 /// Staging that stays with its texture ([`staging_apart`]).
 static STAGING_LASTING: LazyLock<Mutex<Pool<Upload>>> = LazyLock::new(|| Mutex::new(Pool::sized(STAGING_KEPT, staging_block())));
@@ -424,7 +525,7 @@ pub(crate) fn relocate_line() -> u64 {
         if percent > 0 {
             tracing::info!(percent, "textures in blocks under {percent} % full are made again in fuller ones (VICTORY_POOL_RELOCATE)");
         }
-        BLOCK / 100 * percent
+        texture_block_bytes() / 100 * percent
     })
 }
 
@@ -451,13 +552,13 @@ pub(crate) fn sparse_blocks() -> (usize, u64) {
 /// (`crate::texheap::bytes`, the drop rule of the card-only mip levels).
 pub(crate) fn texture_bytes() -> [u64; 2] {
     let textures = lock(&TEXTURES);
-    [textures.blocks() as u64 * BLOCK, HELD.load(Ordering::Relaxed) + textures.resting_bytes()]
+    [textures.blocks() as u64 * texture_block_bytes(), HELD.load(Ordering::Relaxed) + textures.resting_bytes()]
 }
 
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    (lock(&TEXTURES).blocks() as u64 * texture_block_bytes()).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
 /// A physical heap capacity snapshot, by pool in order: texture, staging,
@@ -490,7 +591,7 @@ pub(crate) fn memory() -> [u64; 5] {
     let textures = lock(&TEXTURES);
     let empty = textures.empty_blocks() as u64;
     [
-        textures.blocks() as u64 * (BLOCK >> 20),
+        textures.blocks() as u64 * (texture_block_bytes() >> 20),
         [&*STAGING, &*STAGING_LASTING]
             .iter()
             .map(|p| {
@@ -514,10 +615,11 @@ pub(crate) fn holes() -> ([[u64; 2]; 4], u64, u64) {
     let (mut by, mut small, mut largest) = ([[0u64; 2]; 4], 0u64, 0u64);
     for b in textures.blocks.iter().flatten() {
         let free: u64 = b.free.0.values().sum();
-        if free == BLOCK {
+        let block = texture_block_bytes();
+        if free == block {
             continue;
         }
-        let i = ((BLOCK - free) * 4 / BLOCK).min(3) as usize;
+        let i = ((block - free) * 4 / block).min(3) as usize;
         by[i][0] += 1;
         by[i][1] += free;
         for &size in b.free.0.values() {
@@ -621,9 +723,9 @@ pub(crate) fn staging(
     let taken = if staging_grow_outside() {
         // Recheck free ranges after taking the per-pool growth gate and
         // again after creation. Only a still-needed block is published.
-        take_buffer_outside(from, growth, bytes, 512, || (now(), crate::host::buried(), spares()), make)
+        take_buffer_outside(from, growth, bytes, 512, || (now(), fence_floor(), spares()), make)
     } else {
-        lock(from).take(bytes, 512, now(), crate::host::buried(), spares(), make)
+        lock(from).take(bytes, 512, now(), fence_floor(), spares(), make)
     }?;
     let owned = StagingPiece(taken.piece, from);
     // SAFETY: the piece lies in the block's mapping.
@@ -873,7 +975,7 @@ pub(crate) fn no_hole_now() -> bool {
 /// A block of memory for textures, resident and mapped when this returns.
 fn texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: BLOCK,
+        SizeInBytes: texture_block_bytes(),
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
@@ -964,8 +1066,8 @@ unsafe fn texture_in(
         info.SizeInBytes,
         info.Alignment.max(1),
         now(),
-        crate::host::buried(),
-        SPARES.load(Ordering::Relaxed),
+        fence_floor(),
+        SPARES.load(Ordering::Relaxed) * texture_scale(),
         ripe,
         grow,
         || texture_block(device),
@@ -976,7 +1078,7 @@ unsafe fn texture_in(
         nudge_blocks(device, BufferKind::Texture);
     }
     let Some(taken) = taken else {
-        if fuller.is_none() && !grow && info.SizeInBytes <= ripe.most(BLOCK) {
+        if fuller.is_none() && !grow && info.SizeInBytes <= ripe.most(texture_block_bytes()) {
             NO_HOLE.set(true);
             NO_HOLE_FOR.fetch_add(1, Ordering::Relaxed);
         }
@@ -1009,7 +1111,7 @@ unsafe fn texture_in(
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, texture_block_bytes());
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
@@ -1066,6 +1168,7 @@ impl BufferKind {
         match self {
             BufferKind::Mapped => copy_block(),
             BufferKind::Bar => bar_block(),
+            BufferKind::Texture => texture_block_bytes(),
             _ => BLOCK,
         }
     }
@@ -1104,7 +1207,7 @@ impl BufferKind {
                 SPARES.load(Ordering::Relaxed),
                 crate::residency::pressured() || TEXTURE_VRAM_TIGHT.load(Ordering::Relaxed),
                 crate::residency::critical_commit(),
-            ),
+            ) * texture_scale(),
             _ => ahead_target() * scale_of(self.block_size()),
         }
     }
@@ -1351,12 +1454,12 @@ fn placed_buffer(device: &ID3D12Device, size: u64, kind: BufferKind) -> Option<(
     };
     let (taken, empty) = if buffer_grow_outside() {
         let taken = take_buffer_outside(pool, &BUFFER_GROWTH[kind.index()], len, ALIGN,
-            || (now(), crate::host::buried(), buffer_spares_for(kind)), make);
+            || (now(), fence_floor(), buffer_spares_for(kind)), make);
         let empty = if blocks_ahead() > 0 { lock(pool).empty_blocks() } else { usize::MAX };
         (taken, empty)
     } else {
         let mut held = crate::slowmake::timed(crate::slowmake::POOL_LOCK, || lock(pool));
-        let taken = held.take(len, ALIGN, now(), crate::host::buried(), buffer_spares_for(kind), make);
+        let taken = held.take(len, ALIGN, now(), fence_floor(), buffer_spares_for(kind), make);
         let empty = if blocks_ahead() > 0 { held.empty_blocks() } else { usize::MAX };
         (taken, empty)
     };
@@ -1882,7 +1985,7 @@ mod tests {
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
-            lock(&STAGING).reclaim(u64::MAX, crate::host::buried(), SPARES.load(Ordering::Relaxed), false);
+            lock(&STAGING).reclaim(u64::MAX, fence_floor(), SPARES.load(Ordering::Relaxed), false);
             let (piece, _, _, data, again) = staging(host, 4096, false, false).unwrap();
             assert!(again);
             assert!((0..4096).all(|i| *data.add(i) == 0));
@@ -1890,7 +1993,7 @@ mod tests {
             // said to have been used before.
             std::ptr::write_bytes(data, 0xCD, 4096);
             drop(piece);
-            lock(&STAGING).reclaim(u64::MAX, crate::host::buried(), SPARES.load(Ordering::Relaxed), false);
+            lock(&STAGING).reclaim(u64::MAX, fence_floor(), SPARES.load(Ordering::Relaxed), false);
             let (_piece, _, _, data, again) = staging(host, 4096, false, true).unwrap();
             assert!(again);
             assert!((0..4096).all(|i| *data.add(i) == 0xCD));
@@ -1915,11 +2018,11 @@ mod tests {
         unsafe { std::ptr::write_bytes(data, 0xAB, 100_000) };
         let other = a.clone();
         drop(a);
-        lock(&MAPPED).reclaim(u64::MAX, crate::host::buried(), SPARES.load(Ordering::Relaxed), false);
+        lock(&MAPPED).reclaim(u64::MAX, fence_floor(), SPARES.load(Ordering::Relaxed), false);
         let held: Vec<_> = (0..8).map(|_| copy_buffer(device, 100_000).unwrap()).collect();
         assert!(held.iter().all(|(c, _)| va_of(c) != va), "held by a reference, not cut again");
         drop((other, held));
-        lock(&MAPPED).reclaim(u64::MAX, crate::host::buried(), SPARES.load(Ordering::Relaxed), false);
+        lock(&MAPPED).reclaim(u64::MAX, fence_floor(), SPARES.load(Ordering::Relaxed), false);
         let again: Vec<_> = (0..8).map(|_| copy_buffer(device, 100_000).unwrap()).collect();
         assert!(again.iter().any(|(c, _)| va_of(c) == va), "given back with its last reference");
         for (_, data) in &again {
@@ -1930,7 +2033,7 @@ mod tests {
         let (d, _) = card_buffer(device, 65536).unwrap();
         let vd = va_of(&d);
         drop(d);
-        lock(&CARD).reclaim(u64::MAX, crate::host::buried(), SPARES.load(Ordering::Relaxed), false);
+        lock(&CARD).reclaim(u64::MAX, fence_floor(), SPARES.load(Ordering::Relaxed), false);
         let cards: Vec<_> = (0..8).map(|_| card_buffer(device, 65536).unwrap()).collect();
         assert!(cards.iter().any(|(e, _)| va_of(e) == vd));
         assert!(cards.iter().all(|(e, used)| va_of(e) != vd || *used), "a card piece cut again is said to be used");

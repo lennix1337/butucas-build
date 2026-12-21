@@ -221,6 +221,38 @@ pub struct Preferences {
     pub render_api: u32,
 }
 
+impl Preferences {
+    /// The header's defaults for a D3D12 custom engine (`eAllowOTA` off).
+    pub fn new() -> Self {
+        Preferences {
+            base: BaseStructure::new(PREFERENCES, 1),
+            show_console: false,
+            log_level: LOG_DEFAULT,
+            paths_to_plugins: std::ptr::null(),
+            num_paths_to_plugins: 0,
+            path_to_logs_and_data: std::ptr::null(),
+            allocate_callback: std::ptr::null(),
+            release_callback: std::ptr::null(),
+            log_message_callback: None,
+            // Not `eAllowOTA`: nothing is downloaded behind the player's back.
+            flags: 0,
+            features_to_load: std::ptr::null(),
+            num_features_to_load: 0,
+            application_id: 0,
+            engine: ENGINE_CUSTOM,
+            engine_version: std::ptr::null(),
+            project_id: std::ptr::null(),
+            render_api: RENDER_API_D3D12,
+        }
+    }
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub type LogCallback = unsafe extern "C" fn(kind: u32, message: *const c_char);
 
 /// `sl::Resource` (version 1): for D3D12 the resource and its state are what
@@ -337,6 +369,41 @@ pub struct Constants {
     pub motion_vectors_dilated: u8,
     pub motion_vectors_jittered: u8,
     pub min_relative_linear_depth_object_separation: f32,
+}
+
+impl Constants {
+    /// Every number "invalid" until set, matching the C++ constructor.
+    pub fn unset() -> Self {
+        const UNSET_MATRIX: Float4x4 = [[INVALID_FLOAT; 4]; 4];
+        Constants {
+            base: BaseStructure::new(CONSTANTS, 2),
+            camera_view_to_clip: UNSET_MATRIX,
+            clip_to_camera_view: UNSET_MATRIX,
+            clip_to_lens_clip: UNSET_MATRIX,
+            clip_to_prev_clip: UNSET_MATRIX,
+            prev_clip_to_clip: UNSET_MATRIX,
+            jitter_offset: [INVALID_FLOAT; 2],
+            mvec_scale: [INVALID_FLOAT; 2],
+            camera_pinhole_offset: [INVALID_FLOAT; 2],
+            camera_pos: [INVALID_FLOAT; 3],
+            camera_up: [INVALID_FLOAT; 3],
+            camera_right: [INVALID_FLOAT; 3],
+            camera_fwd: [INVALID_FLOAT; 3],
+            camera_near: INVALID_FLOAT,
+            camera_far: INVALID_FLOAT,
+            camera_fov: INVALID_FLOAT,
+            camera_aspect_ratio: INVALID_FLOAT,
+            motion_vectors_invalid_value: INVALID_FLOAT,
+            depth_inverted: INVALID,
+            camera_motion_included: INVALID,
+            motion_vectors_3d: INVALID,
+            reset: INVALID,
+            orthographic_projection: FALSE,
+            motion_vectors_dilated: FALSE,
+            motion_vectors_jittered: FALSE,
+            min_relative_linear_depth_object_separation: 40.0,
+        }
+    }
 }
 
 /// `sl::ViewportHandle`.
@@ -711,6 +778,19 @@ pub struct ReflexOptions {
     pub id_thread: u32,
 }
 
+impl ReflexOptions {
+    pub fn new(mode: u32) -> Self {
+        ReflexOptions {
+            base: BaseStructure::new(REFLEX_OPTIONS, 1),
+            mode,
+            frame_limit_us: 0,
+            use_markers_to_optimize: false,
+            virtual_key: 0,
+            id_thread: 0,
+        }
+    }
+}
+
 /// `sl::ReflexReport` (version 1): the times of one frame as the driver saw
 /// them. The header names no unit for the time stamps; the two durations at
 /// the end are in microseconds by their names.
@@ -838,6 +918,71 @@ pub type SlReflexSleep = unsafe extern "C" fn(*const FrameToken) -> i32;
 pub type SlReflexGetState = unsafe extern "C" fn(*mut ReflexState) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
 
+/// `sl::Result` with C++ enumerator formatting (`sl_result.h`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlResult(pub i32);
+
+impl SlResult {
+    pub const OK: SlResult = SlResult(0);
+
+    pub fn is_ok(self) -> bool {
+        self == Self::OK
+    }
+
+    /// The enumerator's name (`sl_result.h`).
+    pub fn name(self) -> &'static str {
+        const NAMES: [&str; 40] = [
+            "eOk",
+            "eErrorIO",
+            "eErrorDriverOutOfDate",
+            "eErrorOSOutOfDate",
+            "eErrorOSDisabledHWS",
+            "eErrorDeviceNotCreated",
+            "eErrorNoSupportedAdapterFound",
+            "eErrorAdapterNotSupported",
+            "eErrorNoPlugins",
+            "eErrorVulkanAPI",
+            "eErrorDXGIAPI",
+            "eErrorD3DAPI",
+            "eErrorNRDAPI",
+            "eErrorNVAPI",
+            "eErrorReflexAPI",
+            "eErrorNGXFailed",
+            "eErrorJSONParsing",
+            "eErrorMissingProxy",
+            "eErrorMissingResourceState",
+            "eErrorInvalidIntegration",
+            "eErrorMissingInputParameter",
+            "eErrorNotInitialized",
+            "eErrorComputeFailed",
+            "eErrorInitNotCalled",
+            "eErrorExceptionHandler",
+            "eErrorInvalidParameter",
+            "eErrorMissingConstants",
+            "eErrorDuplicatedConstants",
+            "eErrorMissingOrInvalidAPI",
+            "eErrorCommonConstantsMissing",
+            "eErrorUnsupportedInterface",
+            "eErrorFeatureMissing",
+            "eErrorFeatureNotSupported",
+            "eErrorFeatureMissingHooks",
+            "eErrorFeatureFailedToLoad",
+            "eErrorFeatureWrongPriority",
+            "eErrorFeatureMissingDependency",
+            "eErrorFeatureManagerInvalidState",
+            "eErrorInvalidState",
+            "eWarnOutOfVRAM",
+        ];
+        usize::try_from(self.0).ok().and_then(|i| NAMES.get(i).copied()).unwrap_or("unknown")
+    }
+}
+
+impl std::fmt::Display for SlResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.name(), self.0)
+    }
+}
+
 /// The name of an `sl::Result`, for the log.
 pub fn result_name(code: i32) -> &'static str {
     const NAMES: [&str; 40] = [
@@ -894,38 +1039,109 @@ mod tests {
     #[test]
     fn offsets_match_the_sdk_asserts() {
         assert_eq!(size_of::<BaseStructure>(), 32);
+        assert_eq!(offset_of!(BaseStructure, kind), 8);
+        assert_eq!(offset_of!(BaseStructure, version), 24);
+
+        assert_eq!(size_of::<Preferences>(), 144);
+        assert_eq!(offset_of!(Preferences, show_console), 32);
+        assert_eq!(offset_of!(Preferences, log_level), 36);
+        assert_eq!(offset_of!(Preferences, paths_to_plugins), 40);
+        assert_eq!(offset_of!(Preferences, num_paths_to_plugins), 48);
+        assert_eq!(offset_of!(Preferences, path_to_logs_and_data), 56);
+        assert_eq!(offset_of!(Preferences, log_message_callback), 80);
+        assert_eq!(offset_of!(Preferences, flags), 88);
+        assert_eq!(offset_of!(Preferences, features_to_load), 96);
+        assert_eq!(offset_of!(Preferences, num_features_to_load), 104);
+        assert_eq!(offset_of!(Preferences, application_id), 108);
+        assert_eq!(offset_of!(Preferences, engine), 112);
+        assert_eq!(offset_of!(Preferences, engine_version), 120);
+        assert_eq!(offset_of!(Preferences, project_id), 128);
         assert_eq!(offset_of!(Preferences, render_api), 136);
+
+        assert_eq!(offset_of!(ResourceTag, resource), 32);
+        assert_eq!(offset_of!(ResourceTag, kind), 40);
+        assert_eq!(offset_of!(ResourceTag, lifecycle), 44);
         assert_eq!(offset_of!(ResourceTag, extent), 48);
+        assert_eq!(size_of::<Extent>(), 16);
+
+        assert_eq!(offset_of!(Resource, kind), 32);
+        assert_eq!(offset_of!(Resource, native), 40);
+        assert_eq!(offset_of!(Resource, state), 64);
+        assert_eq!(offset_of!(Resource, gpu_virtual_address), 88);
         assert_eq!(offset_of!(Resource, internal_flags), 104);
         assert_eq!(offset_of!(Resource, reserved), 106);
+
         assert_eq!(offset_of!(Constants, motion_vectors_jittered), 450);
         assert_eq!(offset_of!(FeatureVersion, version_ngx), 44);
         assert_eq!(offset_of!(FeatureRequirements, vk_num_optical_flow_queues_required), 176);
+
+        assert_eq!(size_of::<AdapterInfo>(), 56);
+        assert_eq!(offset_of!(AdapterInfo, device_luid_size), 40);
         assert_eq!(offset_of!(AdapterInfo, vk_physical_device), 48);
     }
 
     /// Fields the SDK does not assert, laid out as the headers' C++ would.
     #[test]
     fn feature_structures_lay_out_as_the_headers() {
+        assert_eq!(offset_of!(Constants, camera_view_to_clip), 32);
+        assert_eq!(offset_of!(Constants, clip_to_camera_view), 96);
+        assert_eq!(offset_of!(Constants, clip_to_lens_clip), 160);
+        assert_eq!(offset_of!(Constants, clip_to_prev_clip), 224);
+        assert_eq!(offset_of!(Constants, prev_clip_to_clip), 288);
         assert_eq!(offset_of!(Constants, jitter_offset), 352);
+        assert_eq!(offset_of!(Constants, mvec_scale), 360);
+        assert_eq!(offset_of!(Constants, camera_pinhole_offset), 368);
+        assert_eq!(offset_of!(Constants, camera_pos), 376);
+        assert_eq!(offset_of!(Constants, camera_up), 388);
+        assert_eq!(offset_of!(Constants, camera_right), 400);
+        assert_eq!(offset_of!(Constants, camera_fwd), 412);
         assert_eq!(offset_of!(Constants, camera_near), 424);
+        assert_eq!(offset_of!(Constants, camera_far), 428);
+        assert_eq!(offset_of!(Constants, camera_fov), 432);
+        assert_eq!(offset_of!(Constants, camera_aspect_ratio), 436);
+        assert_eq!(offset_of!(Constants, motion_vectors_invalid_value), 440);
         assert_eq!(offset_of!(Constants, depth_inverted), 444);
+        assert_eq!(offset_of!(Constants, camera_motion_included), 445);
+        assert_eq!(offset_of!(Constants, reset), 447);
         assert_eq!(offset_of!(Constants, min_relative_linear_depth_object_separation), 452);
         assert_eq!(size_of::<Constants>(), 456);
+
         assert_eq!(size_of::<ViewportHandle>(), 40);
+        assert_eq!(offset_of!(ViewportHandle, value), 32);
+
         assert_eq!(offset_of!(DlssOptions, color_buffers_hdr), 56);
         assert_eq!(offset_of!(DlssOptions, dlaa_preset), 60);
         assert_eq!(offset_of!(DlssOptions, use_auto_exposure), 84);
         assert_eq!(size_of::<DlssOptions>(), 88);
         assert_eq!(offset_of!(DlssOptimalSettings, render_height_max), 56);
+
+        assert_eq!(offset_of!(DlssgOptions, mode), 32);
+        assert_eq!(offset_of!(DlssgOptions, num_frames_to_generate), 36);
+        assert_eq!(offset_of!(DlssgOptions, flags), 40);
+        assert_eq!(offset_of!(DlssgOptions, num_back_buffers), 52);
+        assert_eq!(offset_of!(DlssgOptions, mvec_depth_width), 56);
+        assert_eq!(offset_of!(DlssgOptions, color_buffer_format), 72);
+        assert_eq!(offset_of!(DlssgOptions, ui_buffer_format), 88);
         assert_eq!(offset_of!(DlssgOptions, on_error_callback), 96);
+        assert_eq!(offset_of!(DlssgOptions, reserved15), 104);
         assert_eq!(offset_of!(DlssgOptions, queue_parallelism_mode), 108);
+        assert_eq!(offset_of!(DlssgOptions, enable_user_interface_recomposition), 112);
         assert_eq!(offset_of!(DlssgOptions, dynamic_target_frame_rate), 116);
         assert_eq!(size_of::<DlssgOptions>(), 120);
+
+        assert_eq!(size_of::<DlssgState>(), 88);
+        assert_eq!(offset_of!(DlssgState, estimated_vram_usage_in_bytes), 32);
+        assert_eq!(offset_of!(DlssgState, status), 40);
         assert_eq!(offset_of!(DlssgState, num_frames_actually_presented), 48);
+        assert_eq!(offset_of!(DlssgState, num_frames_to_generate_max), 52);
+        assert_eq!(offset_of!(DlssgState, is_vsync_support_available), 57);
         assert_eq!(offset_of!(DlssgState, inputs_processing_completion_fence), 64);
         assert_eq!(offset_of!(DlssgState, is_dynamic_mfg_supported), 80);
+
+        assert_eq!(offset_of!(ReflexOptions, frame_limit_us), 36);
+        assert_eq!(offset_of!(ReflexOptions, use_markers_to_optimize), 40);
         assert_eq!(offset_of!(ReflexOptions, virtual_key), 42);
+        assert_eq!(offset_of!(ReflexOptions, id_thread), 44);
         assert_eq!(size_of::<ReflexOptions>(), 48);
         // The Reflex state: 64 reports of 152 bytes behind two flags and a
         // message id, one more flag, 64 reports of 48 bytes.
@@ -942,6 +1158,25 @@ mod tests {
         assert_eq!(size_of::<ReflexState>(), 12848);
         assert_eq!(size_of::<Resource>(), 112);
         assert_eq!(size_of::<ResourceTag>(), 64);
+    }
+
+    /// The type GUIDs and versions the C++ compiler printed (a DLL
+    /// refuses a structure whose type or version it does not know).
+    #[test]
+    fn structures_name_their_types() {
+        let k = |t: StructType| (t.data1, t.data2, t.data3, u64::from_be_bytes(t.data4));
+        assert_eq!(k(Preferences::new().base.kind), (0x1ca1_0965, 0xbf8e, 0x432b, 0x8da1_6716_d879_fb14));
+        assert_eq!(k(Resource::texture(std::ptr::null_mut(), 0).base.kind), (0x3a9d_70cf, 0x2418, 0x4b72, 0x8391_13f8_721c_7261));
+        assert_eq!(k(ViewportHandle::new(0).base.kind), (0x171b_6435, 0x9b3c, 0x4fc8, 0x9994_fbe5_2569_aaa4));
+        assert_eq!(k(Constants::unset().base.kind), (0xdcd3_5ad7, 0x4e4a, 0x4bad, 0xa90c_e0c4_9eb2_3afe));
+        assert_eq!(k(DlssgOptions::new(DLSSG_OFF).base.kind), (0xfac5_f1cb, 0x2dfd, 0x4f36, 0xa1e6_3a9e_8652_56c5));
+        assert_eq!(k(DlssgState::default().base.kind), (0xcc8a_c8e1, 0xa179, 0x44f5, 0x97fa_e741_12f9_bc61));
+        assert_eq!(k(ReflexOptions::new(0).base.kind), (0xf03a_f81a, 0x6d0b, 0x4902, 0xa651_c496_5e21_5434));
+        assert_eq!(k(ADAPTER_INFO), (0x0677_315f, 0xa746, 0x4492, 0x9f42_cb61_42c9_c3d4));
+        assert_eq!(k(RESOURCE_TAG), (0x4c6a_5aad, 0xb445, 0x496c, 0x87ff_1af3_845b_e653));
+        assert_eq!(Constants::unset().base.version, 2);
+        assert_eq!(DlssgOptions::new(DLSSG_OFF).base.version, 5);
+        assert_eq!(DlssgState::default().base.version, 4);
     }
 
     /// Ray reconstruction's structures, laid out as sl_dlss_d.h's C++ would.
@@ -984,6 +1219,7 @@ mod tests {
 
     #[test]
     fn the_sdk_version_is_2_14_16() {
+        assert_eq!(SDK_VERSION, 0x0002_000e_0010_fedc);
         assert_eq!(SDK_VERSION >> 48, 2);
         assert_eq!((SDK_VERSION >> 32) & 0xffff, 14);
         assert_eq!((SDK_VERSION >> 16) & 0xffff, 16);
@@ -992,5 +1228,10 @@ mod tests {
         assert_eq!(result_name(26), "missing constants");
         assert_eq!(result_name(39), "warning: out of VRAM");
         assert_eq!(result_name(-1), "unknown result");
+        assert_eq!(SlResult(0).name(), "eOk");
+        assert_eq!(SlResult(4).name(), "eErrorOSDisabledHWS");
+        assert_eq!(SlResult(39).name(), "eWarnOutOfVRAM");
+        assert_eq!(SlResult(40).name(), "unknown");
+        assert_eq!(SlResult(-1).name(), "unknown");
     }
 }

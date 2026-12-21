@@ -19,9 +19,9 @@ fn title(len: usize, view: bool) -> usize {
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
             let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
             // As the runtime tells of it.
-            crate::title_memory_section(section as usize, len as u64, true);
-            crate::title_memory_remapped(at, len);
-            crate::title_memory_view(at, len, section as usize, 0);
+            crate::title_memory::title_memory_section(section as usize, len as u64, true);
+            crate::title_memory::title_memory_remapped(at, len);
+            crate::title_memory::title_memory_view(at, len, section as usize, 0);
             at
         } else {
             VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize
@@ -69,7 +69,7 @@ fn with_holes(blocks: usize) -> usize {
                 0,
             );
             assert_eq!(view.Value as usize, to);
-            crate::title_memory_remapped(to, PAGE);
+            crate::title_memory::title_memory_remapped(to, PAGE);
         }
         at
     }

@@ -326,7 +326,7 @@ static CROSSED: Mutex<(u64, Crossed)> = Mutex::new((0, BTreeMap::new()));
 pub(super) fn reads(runs: &[&HostList]) {
     let mut writes: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
     let mut all = Vec::new();
-    for item in &super::line().line {
+    for item in super::line().items() {
         if let Late::Run(flight) = item {
             for (shadow, ranges) in &flight.back {
                 writes.extend(ranges.iter().map(|&(a, b)| (shadow.clone(), a, b)));

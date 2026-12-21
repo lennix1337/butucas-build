@@ -52,7 +52,7 @@ impl<'a> Lower<'a> {
         let mut pairs: Option<u32> = None;
         let mut pair_waves = 0;
         // (and only around the LDS accesses whose order counts)
-        let mut lds_order = if PAIR_MEETINGS.get() { lds_order(p, x.st) } else { LdsOrder::default() };
+        let mut lds_order = if is_pair_meetings() { lds_order(p, x.st) } else { LdsOrder::default() };
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -95,7 +95,7 @@ impl<'a> Lower<'a> {
                 super::super::note_compute_implicit_lanes();
             }
             // (the paired form lowers every console wave64 program as a wave of 64)
-            console_lanes = implicit_lod || other_lanes || PAIRED.get() && x.native.wave64;
+            console_lanes = implicit_lod || other_lanes || is_paired() && x.native.wave64;
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -107,7 +107,7 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && !PAIRED.get() && (console_lanes || one_wave && s.lds_dwords > 0) {
+            if wave == 64 && host_max_wave() == 32 && !is_paired() && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -148,7 +148,7 @@ impl<'a> Lower<'a> {
                         // those no other access can race with ([`LdsOrder`], and one thread's
                         // own, [`single_thread_lds`]) need no meeting.
                         let mut widened = None;
-                        if !lds_ok && LOCAL_WAVES.get() {
+                        if !lds_ok && is_local_waves() {
                             let mut order = super::lds_order(p, x.st);
                             order.unordered.extend(single_thread_lds(p, x.st, cs.threads));
                             if let Some(meet) = lds_meetings(p, x.st, &all, &order.unordered) {
@@ -185,7 +185,7 @@ impl<'a> Lower<'a> {
                                 let words = if firstlane_fuse() { 4 } else { 2 }
                                     * if trail() { 2 } else { 1 }
                                     * group.div_ceil(64);
-                                if !(LOCAL_WAVES.get() && s.lds_dwords + words + 1 > HOST_LDS_DWORDS) {
+                                if !(is_local_waves() && s.lds_dwords + words + 1 > HOST_LDS_DWORDS) {
                                     s.lds_dwords += words;
                                 }
                             }
@@ -239,12 +239,12 @@ impl<'a> Lower<'a> {
                 // (host waves on their own in a program whose LDS fills the host's 32 KiB, in a
                 // group of one dimension, whose host waves take consecutive thread indices:
                 // `console_thread` reads the index instead of counting waves)
-                let linear = LOCAL_WAVES.get() && cs.threads[1] == 1 && cs.threads[2] == 1;
+                let linear = is_local_waves() && cs.threads[1] == 1 && cs.threads[2] == 1;
                 if !(linear && s.lds_dwords + 1 > HOST_LDS_DWORDS) {
                     halves = Some(s.lds_dwords);
                     s.lds_dwords += 1;
                 }
-                if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
+                if is_pair_meetings() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
                     // a counter per console wave, then two exchange buffers of four dwords each
                     // `VICTORY_WAVE_BARRIER_CUT` ([`super::super::barrier_cut`]): the exchange buffers
                     // start on a multiple of four dwords, as the counters before them take a
@@ -261,7 +261,7 @@ impl<'a> Lower<'a> {
                     pair_waves = group / 64;
                     s.lds_dwords += if aligned { pair_waves.next_multiple_of(4) } else { pair_waves } + 8 * pair_waves;
                 }
-            } else if console_lanes && group > wave && ticket_on() && !PAIRED.get() {
+            } else if console_lanes && group > wave && ticket_on() && !is_paired() {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -403,7 +403,7 @@ impl<'a> Lower<'a> {
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
                 // one refused for it ([`with_first_half_pairs`]).
-                if FIRST_HALF_PAIRS.get() && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
+                if is_first_half_pairs() && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
                     for (_, i) in &x.io.interps {
                         if let Interp::Interpolated { first, .. } = i {
                             for s in first {
@@ -423,19 +423,21 @@ impl<'a> Lower<'a> {
             writes_uavs,
             src0: None,
             console_lanes,
+            submerged_volume_columns: crate::emit::title_rules::current().submerged_volume_columns,
+            submerged_pixel_uv: None,
             split_lds,
             lds_meet,
-            local: exchange.is_some() && LOCAL_WAVES.get(),
+            local: exchange.is_some() && is_local_waves(),
             local_ok: false,
-            local_any: LOCAL_ANY.get(),
+            local_any: is_local_any(),
             uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => {
+                Some((_, false, all)) if !is_local_waves() => {
                     lane_uniform(p, x.st, all, split_lds && super::super::group_sync() != 0, &lds_order.unstable)
                 }
                 _ => HashSet::new(),
             },
             own_bits: match &exchange {
-                Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
+                Some((_, false, _)) if !is_local_waves() && own_bits_on() => {
                     super::super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
                 }
                 _ => Default::default(),
@@ -793,7 +795,7 @@ impl<'a> Lower<'a> {
         if self.s.geometry.is_some() {
             self.gs_finish().map_err(|why| unsupported(0, why))?;
         }
-        if PAIRED.get()
+        if is_paired()
             && let Err(why) = super::super::bitcode::paired::run(&mut self.s)
         {
             // (where the pass stopped, as the program's blocks: [`take_paired_blame`])
@@ -803,7 +805,7 @@ impl<'a> Lower<'a> {
                     if at != head {
                         need(at);
                     }
-                    PAIRED_HEADS.with_borrow_mut(|h| h.push(head));
+                    push_paired_head(head);
                 }
             }
             return Err(unsupported(0, why));

@@ -17,6 +17,7 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub(crate) mod stage_lifetime;
 mod compact;
+mod lines;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -1544,6 +1545,8 @@ struct Views {
     /// with the generation each was made at: past [`ownerless_cap`] the
     /// oldest is freed, so they cannot grow for the whole run.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// The entries again, flat and read without the lock ([`lines`]).
+    lines: &'static lines::Lines,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1554,11 +1557,54 @@ static VIEWS: std::sync::LazyLock<crate::sharded::RwLock<Views>> = std::sync::La
     // VICTORY_VIEW_HASH_INDEX and VICTORY_VIEW_SHAPE_COMPACT (off):
     // fixed at registry creation; the IDs already published in descriptor
     // records must retain their meaning throughout the run.
-    crate::sharded::RwLock::new(Views::new(
+    let views = Views::new(
         std::env::var_os("VICTORY_VIEW_HASH_INDEX").is_some_and(|v| v == "1"),
         std::env::var_os("VICTORY_VIEW_SHAPE_COMPACT").is_some_and(|v| v == "1"),
-    ))
+    );
+    // (Set before the registry is handed out: a reader that finds the lines finds a registry.)
+    let _ = REGISTRY_LINES.set(views.lines);
+    crate::sharded::RwLock::new(views)
 });
+
+/// The registry's [`lines`], once it exists.
+static REGISTRY_LINES: std::sync::OnceLock<&'static lines::Lines> = std::sync::OnceLock::new();
+
+/// The registry's flat lines, if they are to be read (`VICTORY_VIEW_LINES`, [`lines::on`]).
+fn registry_lines() -> Option<&'static lines::Lines> {
+    if lines::on() { REGISTRY_LINES.get().copied() } else { None }
+}
+
+/// The view of table entry `i` at `generation`: from its line if that answers, else under the
+/// registry's lock. The same answer either way ([`lines`]).
+fn entry_lookup(i: u32, generation: u32) -> Option<View> {
+    if let Some(lines) = registry_lines() {
+        match lines.entry(i, generation) {
+            lines::Read::Found(view) => return Some(view),
+            lines::Read::Gone => return None,
+            lines::Read::Ask => {}
+        }
+    }
+    views_read().lookup(i, generation)
+}
+
+/// The view of placed memory the record words name: the shape from the cache of shapes if it
+/// has it, else under the lock (and then kept in the cache), and the address from the words.
+fn placed_lookup(i: u32, generation: u32) -> Option<View> {
+    let Some(lines) = registry_lines() else {
+        return views_read().placed_of(i, generation);
+    };
+    let payload = payload(i, generation);
+    let number = (payload >> PLACED_ADDRESS_BITS) as u32;
+    let low = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    if let Some(shape) = lines.shape(number) {
+        return Some(placed_view(&shape, low));
+    }
+    // (Shapes are never changed or taken back once numbered, so what the lock gives now is
+    // what the cache keeps.)
+    let shape = views_read().shapes.get(number as usize)?;
+    lines.remember_shape(number, &shape);
+    Some(placed_view(&shape, low))
+}
 
 /// How many table entries of views without a resource are kept
 /// ([`Views::ownerless`]). Once the shapes of placed views are full (the
@@ -1690,6 +1736,16 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// The view of placed memory of `shape` at the address whose low bits are `low`.
+fn placed_view(&(unordered, is_handle, resource, rest): &Shape, low: u64) -> View {
+    let address = if is_handle { low | crate::mips::HANDLE } else { low };
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
 impl Views {
     fn new(hash_index: bool, compact_shapes: bool) -> Self {
         Self {
@@ -1700,6 +1756,7 @@ impl Views {
             shapes: compact::Shapes::new(compact_shapes),
             shape_index: compact::Index::new(compact_shapes),
             ownerless: std::collections::VecDeque::new(),
+            lines: Box::leak(Box::new(lines::Lines::new())),
         }
     }
 
@@ -1720,6 +1777,7 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        self.lines.remember_shape(at, &shape);
         VIEW_FILL[0].store(self.shapes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Some(at)
     }
@@ -1728,13 +1786,8 @@ impl Views {
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let low = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let (unordered, is_handle, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let address = if is_handle { low | crate::mips::HANDLE } else { low };
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        let shape = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        Some(placed_view(&shape, low))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -1782,6 +1835,7 @@ impl Views {
         }
         self.index.remove(&view, i);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.lines.publish(i, self.list[i as usize].1, &view);
         VIEWS_GONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.free.push(i);
     }
@@ -1793,11 +1847,14 @@ impl Views {
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
+                        self.lines.publish(i, self.list[i as usize].1, &view);
                         i
                     }
                     None => {
                         self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        let i = self.list.len() as u32 - 1;
+                        self.lines.publish(i, 1, &view);
+                        i
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -1828,6 +1885,7 @@ impl Views {
             }
             self.index.remove(&view, i);
             self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            self.lines.publish(i, self.list[i as usize].1, &view);
             VIEWS_GONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.free.push(i);
         }
@@ -2161,9 +2219,7 @@ fn view_cached(i: u32, generation: u32) -> Option<View> {
     if let Ok(Some(view)) = hit {
         return Some(view);
     }
-    let found = {
-        views_read().lookup(i, generation)
-    }?;
+    let found = entry_lookup(i, generation)?;
     let _ = CACHE.try_with(|c| {
         let mut c = c.borrow_mut();
         if c.0 == gone && c.1.len() == PLACES {
@@ -2178,9 +2234,9 @@ fn view_cached(i: u32, generation: u32) -> Option<View> {
 pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 if crate::asked_for!("VICTORY_LT_VIEW_CACHE") => view_cached(i, generation),
-        0 => views_read().lookup(i, generation),
+        0 => entry_lookup(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => placed_lookup(i, generation),
         _ => None,
     }
 }
@@ -2221,6 +2277,14 @@ fn resolve_direct_records(
 pub(crate) fn views_at_direct(records: &[Option<[u32; 3]>], output: &mut [Option<View>]) {
     if crate::asked_for!("VICTORY_LT_VIEW_CACHE") {
         resolve_direct_records(records, output, view_at);
+    } else if registry_lines().is_some() {
+        // Each record from its line, no lock for the chunk: the lock is taken only by one a
+        // line did not answer.
+        resolve_direct_records(records, output, |i, generation| match generation >> KIND_SHIFT {
+            0 => entry_lookup(i, generation),
+            PLACED => placed_lookup(i, generation),
+            _ => None,
+        });
     } else {
         let mut views = None;
         resolve_direct_records(records, output, |i, generation| {

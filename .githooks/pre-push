@@ -1,9 +1,7 @@
 #!/bin/sh
-# The asset policy before anything leaves this PC. (The translator's one file is over the size
-# limit until its next change: moving a byte of it makes every translation anew.)
+# Enforces the asset policy before push. Install with: cargo xtask install-hooks
 cd "$(git rev-parse --show-toplevel)" || exit 1
-out=$(CARGO_TARGET_DIR="${VICTORY_HOOK_TARGET:-D:/VIctory-data/tgt-xtask}" cargo xtask policy 2>&1) && exit 0
-left=$(printf '%s\n' "$out" | grep '^POLICY:' | grep -v 'emit/lower.rs: [0-9]* bytes exceeds')
-[ -z "$left" ] && printf '%s\n' "$out" | grep -q '^POLICY:' && exit 0
-printf '%s\n' "$out" | tail -8
-exit 1
+if [ -n "${VICTORY_HOOK_TARGET:-}" ]; then
+    export CARGO_TARGET_DIR="$VICTORY_HOOK_TARGET"
+fi
+exec cargo xtask policy

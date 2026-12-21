@@ -108,3 +108,42 @@ impl<T> DerefMut for WriteGuard<'_, T> {
         self.value
     }
 }
+
+/// A count that six list threads add to on every draw: one 128-byte line a thread (a shard taken
+/// by the thread's first count, round robin) in place of one shared line passed from core to
+/// core. From VODKA 45c0aaf (sharded draw counters), GPL-3.0-or-later. The sum is read at the
+/// frame line only, so a read racing an add is as stale as it was with one atomic. There is no
+/// switch: the total is the same number.
+pub(crate) struct Counter {
+    shards: [CounterShard; SHARDS],
+}
+
+#[repr(align(128))]
+struct CounterShard(std::sync::atomic::AtomicU64);
+
+impl Counter {
+    pub(crate) const fn new() -> Counter {
+        Counter { shards: [const { CounterShard(std::sync::atomic::AtomicU64::new(0)) }; SHARDS] }
+    }
+
+    /// Adds `by`; the ordering is relaxed, as the counts it replaces were.
+    #[inline]
+    pub(crate) fn fetch_add(&self, by: u64, _order: Ordering) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+        }
+        let at = SHARD.with(|c| {
+            if c.get() == usize::MAX {
+                c.set(NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS);
+            }
+            c.get()
+        });
+        self.shards[at].0.fetch_add(by, Ordering::Relaxed);
+    }
+
+    /// The sum of the shards.
+    pub(crate) fn load(&self, _order: Ordering) -> u64 {
+        self.shards.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
+    }
+}

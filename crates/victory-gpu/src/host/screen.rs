@@ -17,7 +17,7 @@ pub(super) fn screen_swap() -> Option<(u32, u32)> {
     static ON: OnceLock<bool> = OnceLock::new();
     static LAST: Mutex<Option<(u32, u32)>> = Mutex::new(None);
     static WINDOW: OnceLock<usize> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_SWAP").is_some_and(|v| v == "1") && !crate::fg::wanted() && !crate::xess::asked()) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_SWAP").is_some_and(|v| v == "1") && crate::present_backend::allows_screen_swap()) {
         return None;
     }
     let hwnd = match WINDOW.get() {

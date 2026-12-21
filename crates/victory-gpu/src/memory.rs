@@ -1030,7 +1030,7 @@ impl Dirty {
 }
 
 /// The pages as runs `[first, end)`, at most `most` of them: the smallest
-/// gaps are closed first.
+/// gaps are closed first (ties close earlier gaps first, keeping later ones).
 fn runs_of(pages: &std::collections::BTreeSet<u32>, most: usize) -> Vec<(u32, u32)> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for &page in pages {
@@ -1040,12 +1040,30 @@ fn runs_of(pages: &std::collections::BTreeSet<u32>, most: usize) -> Vec<(u32, u3
         }
     }
     let most = most.max(1);
-    while runs.len() > most {
-        let Some(at) = (1..runs.len()).min_by_key(|&i| runs[i].0 - runs[i - 1].1) else { break };
-        runs[at - 1].1 = runs[at].1;
-        runs.remove(at);
+    if runs.len() <= most {
+        return runs;
     }
-    runs
+    if most == 1 {
+        return vec![(runs[0].0, runs[runs.len() - 1].1)];
+    }
+    // Merging adjacent runs never changes any other gap size, so keeping the
+    // `most - 1` largest gaps (breaking ties toward larger index) matches the
+    // iterative smallest-earliest-gap removal in O(K) time.
+    let keep = most - 1;
+    let mut gaps: Vec<(u32, usize)> = (1..runs.len())
+        .map(|i| (runs[i].0 - runs[i - 1].1, i))
+        .collect();
+    gaps.select_nth_unstable_by(keep, |a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut splits: Vec<usize> = gaps[..keep].iter().map(|&(_, i)| i).collect();
+    splits.sort_unstable();
+    let mut out = Vec::with_capacity(most);
+    let mut start = 0;
+    for split in splits {
+        out.push((runs[start].0, runs[split - 1].1));
+        start = split;
+    }
+    out.push((runs[start].0, runs[runs.len() - 1].1));
+    out
 }
 
 struct Memory {
@@ -2965,9 +2983,9 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
         return 0;
     }
     let mut changed = 0;
-    for (t, o) in title.chunks_exact(4).zip(ours.chunks_exact_mut(4)) {
+    for (t, o) in title.as_chunks::<4>().0.iter().zip(ours.as_chunks_mut::<4>().0) {
         if t != o {
-            o.copy_from_slice(t);
+            *o = *t;
             changed += 1;
         }
     }
@@ -2992,9 +3010,9 @@ fn merge_runs(title: &[u8], ours: &mut [u8], base: usize, runs: &mut Vec<(usize,
         return 0;
     }
     let mut changed = 0;
-    for (i, (t, o)) in title.chunks_exact(4).zip(ours.chunks_exact_mut(4)).enumerate() {
+    for (i, (t, o)) in title.as_chunks::<4>().0.iter().zip(ours.as_chunks_mut::<4>().0).enumerate() {
         if t != o {
-            o.copy_from_slice(t);
+            *o = *t;
             changed += 1;
             let from = base + i * 4;
             let to = from + 4;
@@ -3718,6 +3736,37 @@ mod tests {
         assert_eq!(runs_of(&wide, 1), vec![(0, 100)]);
         // A most of nothing is one run, not a loop that cannot end.
         assert_eq!(runs_of(&wide, 0), vec![(0, 100)]);
+    }
+
+    #[test]
+    fn runs_of_matches_iterative_merge_on_ties_and_large_sets() {
+        fn brute(pages: &std::collections::BTreeSet<u32>, most: usize) -> Vec<(u32, u32)> {
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for &page in pages {
+                match runs.last_mut() {
+                    Some(run) if run.1 == page => run.1 += 1,
+                    _ => runs.push((page, page + 1)),
+                }
+            }
+            let most = most.max(1);
+            while runs.len() > most {
+                let Some(at) = (1..runs.len()).min_by_key(|&i| runs[i].0 - runs[i - 1].1) else { break };
+                runs[at - 1].1 = runs[at].1;
+                runs.remove(at);
+            }
+            runs
+        }
+        // Equal gaps of 2: earlier gaps merge first, later gaps survive.
+        let tied = pages(&[0, 3, 6, 9, 12, 15]);
+        for most in 0..=8 {
+            assert_eq!(runs_of(&tied, most), brute(&tied, most), "tied most={most}");
+        }
+        let scattered: std::collections::BTreeSet<u32> = (0..2000u32)
+            .map(|i| i * 3 + (i % 7 == 0) as u32 * 5 + (i == 900) as u32 * 100)
+            .collect();
+        for most in [1, 2, 4, 8] {
+            assert_eq!(runs_of(&scattered, most), brute(&scattered, most), "scattered most={most}");
+        }
     }
 
     #[test]

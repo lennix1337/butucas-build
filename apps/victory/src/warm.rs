@@ -135,8 +135,7 @@ fn segment_hash(path: &Path) -> std::io::Result<String> {
 /// by gameplay; missing, replaced or changed certified segments invalidate
 /// the old receipt. Legacy names remain hints, never proof of a load.
 fn receipt_adapter() -> Option<String> {
-    let (low, high) = known::adapter_luid()?;
-    Some(format!("{low:08x}{:08x}", high as u32))
+    known::adapter_make()
 }
 
 fn receipt_valid(file: &Path, adapter: &str) -> bool {
@@ -663,16 +662,65 @@ pub fn into_library(jobs: Option<usize>) -> Result<bool> {
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
     let Some(book) = known::Kept::open(&dir) else { return Ok(false) };
+    let began = Instant::now();
+    let wanted = wanted(&dir, &book);
+    store_all(jobs, &dir, &book, &wanted, began, forgotten(&book, &wanted))
+}
+
+/// The start of a game whose preload is complete by its receipts: whether the driver still has the code of the
+/// library's pipelines ([`forgotten`]), and all of them loaded once more where it has not. `None`: it has.
+pub fn remind_driver() -> Result<Option<bool>> {
+    let dir = folder()?;
+    let cfg = victory_core::Config::load()?;
+    known::use_library(cfg.cache_subdir("shaders")?);
+    let Some(book) = known::Kept::open(&dir) else { return Ok(None) };
+    let began = Instant::now();
+    let wanted = wanted(&dir, &book);
+    if !forgotten(&book, &wanted) {
+        return Ok(None);
+    }
+    println!("The driver no longer has the compiled pipelines of this program: loading them once more.");
+    store_all(None, &dir, &book, &wanted, began, true).map(Some)
+}
+
+/// Whether the driver lost its compiled code of the pipelines in our library. A pipeline of the library holds a
+/// name of that code, not the code: that lies in a store Windows keeps for each executable (`%LOCALAPPDATA%\D3DSCache`)
+/// and in the driver's own files. Where that code is gone the library still answers every load while the driver compiles
+/// (11,810 loads in 74 to 84 s with the store off or never filled, 5 s with it). What looked like the driver dropping it
+/// after a game was the store being read compressed from the disk: [`crate::driver_store`]. 48 of the pipelines a run loads first are timed; over
+/// [`FORGOTTEN_MS`] on average is a loss.
+fn forgotten(book: &known::Kept, wanted: &[((u8, usize), usize)]) -> bool {
+    const FORGOTTEN_MS: f64 = 12.0;
+    let first = &wanted[..wanted.len().min(2700)];
+    let sample: Vec<usize> = first.iter().step_by((first.len() / 48).max(1)).map(|&(_, n)| n).collect();
+    let (mut loads, mut spent, mut opened) = (0u32, 0.0, false);
+    let named = names(book, &sample); // (by place in the book)
+    for &n in &sample {
+        let Some(name) = named[n] else { continue };
+        let expected = name.map(|b| format!("{b:02x}")).concat();
+        let at = Instant::now();
+        // (the first also opens the device, the library's files and the store, which is made plain before the timing)
+        let loaded = book.make_cached(n, &expected) == Some(known::CachedOutcome::Loaded);
+        if !opened {
+            opened = true;
+            crate::driver_store::make_plain();
+        } else if loaded {
+            loads += 1;
+            spent += at.elapsed().as_secs_f64() * 1e3;
+        }
+    }
+    let mean = spent / f64::from(loads.max(1));
+    println!("the driver's copy of the library's pipelines: {loads} looked at, {mean:.1} ms each");
+    loads >= 8 && mean > FORGOTTEN_MS
+}
+
+/// The pipelines worth a place in the library: one of each host pipeline, the early ones first.
+fn wanted(dir: &Path, book: &known::Kept) -> Vec<((u8, usize), usize)> {
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-    let (bad, early, slow, heavy) =
-        (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"), read(HEAVY_FILE));
-    // (Only the refusals of this driver: `run` just made them.)
-    let bad: HashSet<Name> = recorded_keys(&bad, &made_under()).into_iter().filter_map(name_bytes).collect();
+    let (early, slow, heavy) = (read("early-pipelines.txt"), read("slow-pipelines.txt"), read(HEAVY_FILE));
     let (early, slow) = (early_list(&early), slow_list(&slow));
     let heavy = heavy_list(&heavy);
-    let began = Instant::now();
     let compute = preload_compute();
-    // One of each host pipeline, the early ones first.
     let mut wanted: Vec<((u8, usize), usize)> = (0..book.count())
         .filter_map(|n| {
             let key = book.key(n);
@@ -682,11 +730,21 @@ pub fn into_library(jobs: Option<usize>) -> Result<bool> {
         })
         .collect();
     wanted.sort_unstable();
+    wanted
+}
+
+/// `again`: those an earlier preload stored are loaded too, for the driver to have their code ([`forgotten`]).
+fn store_all(
+    jobs: Option<usize>, dir: &Path, book: &known::Kept, wanted: &[((u8, usize), usize)], began: Instant, again: bool,
+) -> Result<bool> {
+    // (Only the refusals of this driver: `run` just made them.)
+    let bad = std::fs::read_to_string(dir.join("warm-bad.txt")).unwrap_or_default();
+    let bad: HashSet<Name> = recorded_keys(&bad, &made_under()).into_iter().filter_map(name_bytes).collect();
     let threads = jobs.unwrap_or_else(cores).max(1);
     // Those an earlier preload stored are not loaded out of the library to find that they are in it
     // (12,124 of them took 44 s, and nothing was written); keyed by driver only so
     // unchanged pipelines are reused across updates and release folders.
-    let (stored_file, mut stored) = stored_hints(&dir);
+    let (stored_file, mut stored) = stored_hints(dir);
     let adapter = receipt_adapter().context("pipeline library adapter unavailable")?;
     let receipt_current = receipt_valid(&stored_file, &adapter);
     if !receipt_current {
@@ -702,15 +760,15 @@ pub fn into_library(jobs: Option<usize>) -> Result<bool> {
     // only if its representative was successfully prepared; inserting into
     // a shared `seen` set before the creation used to count failures as hits.
     let indices: Vec<_> = wanted.iter().map(|&(_, n)| n).collect();
-    let named = names(&book, &indices);
+    let named = names(book, &indices);
     let (groups, unnamed) = group_names(&indices, &named);
     let (next, count, made, failed) = (AtomicUsize::new(0), AtomicUsize::new(unnamed), AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| {
+            crate::translate::worker().spawn_scoped(s, || {
                 while let Some(&(name, n, equivalents)) = groups.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if !bad.contains(&name) {
-                        let there = stored.contains(&name) || {
+                        let there = (!again && stored.contains(&name)) || {
                             let expected = name.map(|b| format!("{b:02x}")).concat();
                             let made = book.make_cached(n, &expected);
                             if let Some(outcome) = made {
@@ -736,7 +794,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<bool> {
                         let _ = std::io::stdout().flush();
                     }
                 }
-            });
+            }).expect("a translation worker thread");
         }
     });
     let fresh = fresh.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -747,12 +805,15 @@ pub fn into_library(jobs: Option<usize>) -> Result<bool> {
         if receipt_current && !receipt_valid(&stored_file, &adapter) {
             stored.clear();
             stored.extend(fresh.iter().copied());
-            write_stored_receipt(&dir, &stored_file, &stored, &adapter)?;
+            write_stored_receipt(dir, &stored_file, &stored, &adapter)?;
             eprintln!("Previously certified segments changed; the remaining names must be checked by another preload.");
             return Ok(false);
         }
         stored.extend(fresh.iter().copied());
-        write_stored_receipt(&dir, &stored_file, &stored, &adapter)?;
+        // (nothing new to certify when they were only loaded again)
+        if newly_stored.load(Ordering::Relaxed) != 0 || !receipt_current || !again {
+            write_stored_receipt(dir, &stored_file, &stored, &adapter)?;
+        }
     }
     if !durable {
         eprintln!("Pipeline library save was incomplete; new verified names were not recorded.");
@@ -792,7 +853,7 @@ pub fn verify_compute_library() -> Result<bool> {
     let threads = cores().min(4);
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| {
+            crate::translate::worker().spawn_scoped(s, || {
                 while let Some(&(name, n, equivalents)) = groups.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let expected = name.map(|b| format!("{b:02x}")).concat();
                     let in_receipt = recorded.contains(&name);
@@ -805,7 +866,7 @@ pub fn verify_compute_library() -> Result<bool> {
                         println!("compute library miss: {} receipt={in_receipt}", book.key(n));
                     }
                 }
-            });
+            }).expect("a translation worker thread");
         }
     });
     let loaded = loaded.load(Ordering::Relaxed);

@@ -13,10 +13,10 @@ try {
     [IO.File]::WriteAllText("$tmp\fixture\title\title.toml", '')
     # FINDSTR is an existing executable: it prints the matching fixture and reports a missing --console file.
     $lines = @('@echo off', 'setlocal EnableExtensions DisableDelayedExpansion')
-    foreach ($name in @('VICTORY_GAME_DIR', 'VICTORY_DATA_DIR', 'VICTORY_TITLE_DIR', 'VICTORY_RUNNER', 'VICTORY_LOG_FILE', 'VICTORY_LOG_WINDOW', 'VICTORY_TUDO', 'VICTORY_PRELOAD_ONLY')) {
+    foreach ($name in @('VICTORY_GAME_DIR', 'VICTORY_DATA_DIR', 'VICTORY_TITLE_DIR', 'VICTORY_RUNNER', 'VICTORY_LOG_FILE', 'VICTORY_LOG_WINDOW', 'VICTORY_TUDO', 'VICTORY_PRELOAD_ONLY', 'VICTORY_PRELOAD', 'VICTORY_MENU_FILE', 'VICTORY_MENU_PLAY', 'VICTORY_MENU_ARGS')) {
         $lines += 'set "' + $name + '="'
     }
-    $lines += @('set "VICTORY_GAME_DIR=%~dp0fixture"', 'set "VICTORY_DATA_DIR=%~dp0fixture"', 'set "VICTORY_RUNNER=%SystemRoot%\System32\findstr.exe"', 'set "VICTORY_PRELOAD_AUTO=0"', 'set "VICTORY_CLEAN_MEMORY=0"', 'set "VICTORY_LOG_WINDOW=0"', 'if not "%~1"=="" set "VICTORY_LOG_FILE=%~dp0nested logs\last-run.log"', 'if "%~1"=="separate-data" set "VICTORY_DATA_DIR=%~dp0other data"', 'if "%~1"=="explicit-missing" set "VICTORY_TITLE_DIR=%~dp0missing"', 'call "%~dp0Play-VIctory.cmd"', 'exit /b %errorlevel%')
+    $lines += @('set "VICTORY_GAME_DIR=%~dp0fixture"', 'set "VICTORY_DATA_DIR=%~dp0fixture"', 'set "VICTORY_MENU_FILE=%~dp0fixture\victory-settings.txt"', 'set "VICTORY_RUNNER=%SystemRoot%\System32\findstr.exe"', 'set "VICTORY_PRELOAD_AUTO=0"', 'set "VICTORY_CLEAN_MEMORY=0"', 'set "VICTORY_LOG_WINDOW=0"', 'if not "%~1"=="" set "VICTORY_LOG_FILE=%~dp0nested logs\last-run.log"', 'if "%~1"=="separate-data" set "VICTORY_DATA_DIR=%~dp0other data"', 'if "%~1"=="explicit-missing" set "VICTORY_TITLE_DIR=%~dp0missing"', 'call "%~dp0Play-VIctory.cmd"', 'exit /b %errorlevel%')
     [IO.File]::WriteAllLines("$tmp\test.cmd", [string[]]$lines)
     function Invoke-Fixture([string]$arguments) {
         $start = New-Object System.Diagnostics.ProcessStartInfo

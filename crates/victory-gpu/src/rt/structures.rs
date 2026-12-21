@@ -59,6 +59,55 @@ pub(super) struct Structure {
     /// An update can lack a post-build buffer entirely; that must not turn its old
     /// build's compacted size into a size for this generation.
     pub(super) last_update: bool,
+    /// The generation whose build or update wrote the qword [`Structure::compacted_size`] reads:
+    /// this one's, or the build's that updates without the query kept (`plain_update`).
+    pub(super) sized: u64,
+    /// A bottom level: what says on the card that its bytes are a structure ([`super::marks`]).
+    pub(super) mark: Option<Arc<super::marks::Mark>>,
+    /// A prebuilt one that took another's place: that one, for the top levels the card builds
+    /// before it comes to this one's build.
+    pub(super) before: Option<Before>,
+}
+
+/// The structure that stood at a prebuilt one's address before it, with what keeps its bytes.
+#[derive(Clone)]
+pub(super) struct Before {
+    lease: Arc<Lease>,
+    range: Option<Arc<Range>>,
+    mark: Arc<super::marks::Mark>,
+    /// The frame it was replaced in.
+    frame: u64,
+}
+
+impl Structure {
+    /// What a structure recorded under `later` ([`behind_takes`]) has of it, as [`put`] gives one that
+    /// takes another's place.
+    pub(super) fn stand_behind(&mut self, later: &Structure) {
+        self.top_backing.clone_from(&later.top_backing);
+        self.incarnation = later.incarnation;
+    }
+}
+
+impl Before {
+    /// Frames a replaced one is offered for: more than stand between a list's translation and its
+    /// run. Past it the new one is built, or the mark refuses it.
+    const FRAMES: u64 = 8;
+
+    /// `s` as what a new build in other memory replaces; `None` for one without a mark or range of a slab.
+    pub(super) fn of(s: &Structure) -> Option<Self> {
+        Some(Self {
+            lease: s.lease.clone()?,
+            range: s.range.clone(),
+            mark: s.mark.clone()?,
+            frame: crate::frame::current(),
+        })
+    }
+
+    /// Its half of a row of [`Live::marks`]: dword, stamp, card address, the pool offset of its copy.
+    fn row(&self) -> [u32; 5] {
+        let gpu = self.lease.gpu;
+        [self.mark.slot, self.mark.stamp, gpu as u32, (gpu >> 32) as u32, self.range.as_ref().map_or(NONE, |r| r.at as u32)]
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,7 +181,7 @@ impl Structure {
     /// size through the separate shadow/guest-memory landing path.
     pub(super) fn compacted_size(&self) -> Option<u64> {
         let slot = newest_post(self.last_update, self.compacted.as_ref(), self.updated.as_ref())?;
-        slot.landed()?.for_generation(self.generation)
+        slot.landed()?.for_generation(self.sized)
     }
 
     pub(super) fn copy_source(&self) -> CopySource {
@@ -151,6 +200,15 @@ impl Structure {
         let written = |slot: &Option<PostSlot>| slot.as_ref().and_then(Self::qword).filter(|&n| n != 0);
         matches!((written(&self.updated), written(&self.compacted)), (Some(update), Some(build)) if update != build)
     }
+}
+
+/// `VICTORY_RT_UPDATE_PLAIN` (on; 0 asks as before): an update on an NVIDIA card is built without
+/// `ALLOW_COMPACTION` and without the query of its compacted size, with which the driver can hang or
+/// fault (VODKA `resolved_build_flags`, "Xid 109"). An update keeps the topology, so the size is the
+/// build's (no update was seen to leave another, `C_UPDATE_RESIZED` 0 over every run counted), and
+/// the title asks for it at full builds alone.
+pub(super) fn plain_update(flags: u32) -> bool {
+    flags & PERFORM_UPDATE != 0 && victory_shader::emit::host_nvidia() && crate::toggled!("VICTORY_RT_UPDATE_PLAIN")
 }
 
 pub(super) fn newest_post<T>(last_update: bool, build: Option<T>, update: Option<T>) -> Option<T> {
@@ -773,6 +831,30 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, usize, Option<(u64, u32, 
     })
 }
 
+/// Whether a build or copy whose list is sent before the one that mapped `later` at the same title
+/// address may still be recorded, where `later` stands: the same bytes on the same terms, so the two
+/// follow each other there as on the console.
+///
+/// Why it must be: lists are translated on several threads beside each other. With the title a frame
+/// ahead (a world's first frames, after seconds of programs being made), the later frame's list was
+/// mapped first, and the earlier frame's build was dropped as out of date, though its list and the
+/// rays of its frame went to the card first. They traced the top level of a frame long past, whose
+/// bottom levels that very list had built again elsewhere: a read through a pointer of no meaning,
+/// and the device lost (run ck-1-1219: all four losses whose lists were written down).
+///
+/// `VICTORY_RT_BUILD_BEHIND=0`: dropped, as before.
+pub(super) fn behind_takes(later: &Structure, top: bool, resource: &ID3D12Resource, gpu: u64, lease: &Option<Arc<Lease>>) -> bool {
+    crate::toggled!("VICTORY_RT_BUILD_BEHIND")
+        && later.top == top
+        && later.gpu == gpu
+        && later.resource.as_raw() == resource.as_raw()
+        && match (&later.lease, lease) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+}
+
 /// Maps `s` at `at`.
 pub(super) fn put(m: &mut BTreeMap<u64, Structure>, at: u64, mut s: Structure) {
     if s.top {
@@ -1077,6 +1159,8 @@ pub(super) fn pending_at(dest: u64) -> Option<Coming> {
 pub(super) fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if let Some(s) = &old {
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::note(format_args!("gone dest={at:x} gpu={:x} top={} epoch={}", s.gpu, s.top, s.generation));
         if s.top {
             // MAP -> HEAP_SLOTS; invalidate the old publication at removal.
             forget_shown(at, s.incarnation);
@@ -1095,6 +1179,10 @@ pub(super) fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structur
 pub(crate) struct Live {
     pub(super) table: Vec<u64>,
     pub(super) offsets: Vec<u32>,
+    /// The dword and stamp of each entry's [`super::marks::Mark`], 0 0 for none; then the same,
+    /// the card address and the copy's offset of the structure before it ([`Before`]); one dword 0.
+    pub(super) marks: Vec<[u32; 8]>,
+    _marks: Vec<Arc<super::marks::Mark>>,
     pub(super) holds: Arc<Holds>,
     pub(super) ranges: Arc<Vec<Arc<Range>>>,
     /// One immutable upload for this exact bottom-level snapshot.
@@ -1111,6 +1199,50 @@ pub(super) static TABLES: AtomicU64 = AtomicU64::new(0);
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 
+/// The frame ([`crate::frame::current`]) of the last [`live`] call, hit or miss.
+static LIVE_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// How many frames [`live`] must not have been asked for before a stale cache may go: a pause menu
+/// (frames go on, no top level is built, the same scene comes back) is left alone for this long.
+const STALE_FRAMES: u64 = 600;
+
+/// Adapted from VODKA 658fe2e (`take_stale_tables`), GPL-3.0-or-later.
+/// `VICTORY_RT_TRIM_STALE_LIVE` (on; `=0` is the kill switch, read once): once a second the sweep lets go of
+/// the cached [`Live`] when (a) a bottom level changed since it was made and that was already so at the
+/// previous sweep, and (b) no top-level build has asked for a table for [`STALE_FRAMES`] frames. Until
+/// then the cache keeps the leases, position ranges, spans and index upload of every bottom level alive at
+/// its snapshot, including those the title has freed since (a world unload with no top level built after it).
+/// A cache whose count still equals [`BOTTOMS`] is never let go: it is what the next build reuses.
+/// Why nothing in use goes: a list that built or bound a top level from the table holds its own `Arc<Live>`
+/// ([`keep_holds`], `rt_live_upload`) until it is reset, and a top level holds its [`Holds`]; the cache's
+/// reference is one more owner, so a list recorded and not yet sent, or a submission in flight, still has
+/// everything it names. Why a late reader sees a whole table, not an empty one: [`live`] finds no cache,
+/// builds the table anew from the structures alive at that moment and keeps it, as after any change of
+/// [`BOTTOMS`]. The reference goes through [`crate::host::retire`] (after the submissions running now),
+/// and with the cache's lock already let go, so the COM objects drop outside every lock of ours.
+pub(crate) fn trim_live_tables() {
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    if !crate::toggled!("VICTORY_RT_TRIM_STALE_LIVE") {
+        return;
+    }
+    let current = BOTTOMS.load(Ordering::Relaxed);
+    let previous = PREVIOUS.swap(current, Ordering::Relaxed);
+    let idle = crate::frame::current().saturating_sub(LIVE_FRAME.load(Ordering::Relaxed));
+    if idle < STALE_FRAMES {
+        return;
+    }
+    // A build asking for a table holds the lock for the whole making of it: skip, the next sweep looks again.
+    let Ok(mut kept) = LIVE.try_lock() else { return };
+    let old = match kept.as_ref() {
+        Some((made_at, _)) if *made_at < current && *made_at < previous => kept.take(),
+        _ => None,
+    };
+    drop(kept);
+    if let Some((_, live)) = old {
+        crate::host::retire(live);
+    }
+}
+
 /// Retain a shared BLAS backing exactly once, without duplicating its COM
 /// reference for each suballocation (Larp #6124). Ranges, leases and spans
 /// are separate owners and must still be retained for every bottom level.
@@ -1123,9 +1255,10 @@ fn hold_unique<T: Clone>(held: &mut std::collections::HashSet<usize>, buffers: &
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 pub(super) fn live() -> Arc<Live> {
+    LIVE_FRAME.store(crate::frame::current(), Ordering::Relaxed);
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let (at, live) = {
-        let m = map();
+        let mut m = map();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
             && *made_at == at
@@ -1134,16 +1267,29 @@ pub(super) fn live() -> Arc<Live> {
         }
         let mut table = Vec::new();
         let mut offsets = Vec::new();
+        let (mut marks, mut marks_held) = (Vec::new(), Vec::new());
         let mut buffers = Vec::new();
         let mut leases = Vec::new();
         let mut spans = Vec::new();
         let mut ranges = Vec::new();
         let mut held = std::collections::HashSet::new();
-        if let Some(m) = m.as_ref() {
+        let frame = crate::frame::current();
+        if let Some(m) = m.as_mut() {
             // BTreeMap order is the title-address order required by lookup.
-            for (&address, s) in m.iter().filter(|(_, s)| !s.top) {
+            for (&address, s) in m.iter_mut().filter(|(_, s)| !s.top) {
                 table.extend([address, s.gpu]);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+                s.before.take_if(|b| frame.saturating_sub(b.frame) > Before::FRAMES);
+                let [slot, stamp] = s.mark.as_ref().map_or([0; 2], |m| [m.slot, m.stamp]);
+                let [a, b, c, d, e] = s.before.as_ref().map_or([0; 5], Before::row);
+                marks.push([slot, stamp, a, b, c, d, e, 0]);
+                marks_held.extend(s.mark.clone());
+                if let Some(b) = &s.before {
+                    marks_held.push(b.mark.clone());
+                    hold_unique(&mut held, &mut buffers, b.lease.resource.as_raw() as usize, &b.lease.resource);
+                    leases.push(b.lease.clone());
+                    ranges.extend(b.range.clone());
+                }
                 hold_unique(&mut held, &mut buffers, s.resource.as_raw() as usize, &s.resource);
                 if let Some(lease) = &s.lease { leases.push(lease.clone()); }
                 if let Some(span) = &s.span { spans.push(span.clone()); }
@@ -1151,7 +1297,7 @@ pub(super) fn live() -> Arc<Live> {
             }
         }
         let live = Arc::new(Live {
-            table, offsets, ranges: Arc::new(ranges),
+            table, offsets, marks, _marks: marks_held, ranges: Arc::new(ranges),
             holds: Arc::new(Holds { buffers, leases, spans }),
             indexed: Mutex::default(),
         });
@@ -1356,6 +1502,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             None => pool,
         };
         count(hash, P_BOUND_HOST);
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::note(format_args!(
+            "trace list={:x} program={hash} view={view} top={title:x} gpu={:x} epoch={} array={array:x}",
+            list.list.as_raw() as usize, s.gpu, s.generation,
+        ));
         return Some((s.gpu, array));
     }
     list.keep(&ready.empty);

@@ -32,9 +32,10 @@ pub(super) struct RootShape {
 }
 
 pub(super) const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
-pub(super) const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
-/// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
-pub(super) const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+pub(super) const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 2 };
+/// [`INSTANCES`]: the copies' offsets beside the table (t2), then the entries' marks; the marks'
+/// buffer (t3, [`super::marks`]); the instance array (u2).
+pub(super) const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 4, uavs: 3 };
 pub(super) const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 pub(super) const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -181,10 +182,17 @@ pub(super) fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
+///
+/// A position that is no number, infinite or past 1e10 (a header whose bytes have not
+/// arrived) is written as the quiet NaN, which D3D12 takes for a triangle that is not there:
+/// with any other such value the build, and every ray through it, is undefined, and the card
+/// stops. Each is counted at dword 2 of the instance misses' block (u1). Source: the sibling
+/// project's 05788f5.
 pub(super) const POSITIONS: &str = r"
 cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
 ByteAddressBuffer vb : register(t0);
 RWByteAddressBuffer outb : register(u0);
+RWByteAddressBuffer misses : register(u1);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint v = id.x;
@@ -196,7 +204,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 u = asuint(o);
+    if (any((u & 0x7FFFFFFFu) > 0x501502F9u)) {
+        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        uint was;
+        misses.InterlockedAdd(8u, 1u, was);
+    }
+    outb.Store3(12u * v, u);
 }
 ";
 
@@ -205,6 +219,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
 /// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
 /// structure (it stays in its place, so instance indices do not move), and is counted.
+/// So does one whose transform has a term that is no number, infinite or past 1e10 (counted
+/// at the next dword): no ray can hit it, and D3D12 leaves a build with such a one undefined.
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
@@ -216,6 +232,7 @@ ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
+ByteAddressBuffer built : register(t3);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 [numthreads(64, 1, 1)]
@@ -231,6 +248,21 @@ void main(uint3 id : SV_DispatchThreadID) {
     d3.y &= 0x0FFFFFFFu;
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
+    uint4 far0 = uint4((d0 & 0x7FFFFFFFu) > 0x501502F9u);
+    uint4 far1 = uint4((d1 & 0x7FFFFFFFu) > 0x501502F9u);
+    uint4 far2 = uint4((d2 & 0x7FFFFFFFu) > 0x501502F9u);
+    if (any(far0 | far1 | far2)) {
+        d0 = uint4(0x3F800000u, 0u, 0u, 0u);
+        d1 = uint4(0u, 0x3F800000u, 0u, 0u);
+        d2 = uint4(0u, 0u, 0x3F800000u, 0u);
+        d3.x &= 0x00FFFFFFu;
+        d3.zw = uint2(0u, 0u);
+        if (blas.x != 0u || blas.y != 0u) {
+            uint bad;
+            misses.InterlockedAdd(4u, 1u, bad);
+        }
+        blas = uint2(0u, 0u);
+    }
     if (blas.x != 0u || blas.y != 0u) {
         uint lo = 0u;
         uint hi = entries;
@@ -248,6 +280,22 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         if (found) {
             copy = copies.Load(4u * lo);
+            // A structure the card has not built yet is memory of any content: the one that stood
+            // at its address before it, else none.
+            uint4 mark = copies.Load4(4u * entries + 32u * lo);
+            if (mark.y != 0u && built.Load(4u * mark.x) != mark.y) {
+                if (mark.w != 0u && built.Load(4u * mark.z) == mark.w) {
+                    uint3 was = copies.Load3(4u * entries + 32u * lo + 16u);
+                    d3.zw = was.xy;
+                    copy = was.z;
+                } else {
+                    copy = 4294967295u;
+                    d3.x &= 0x00FFFFFFu;
+                    d3.zw = uint2(0u, 0u);
+                    uint early;
+                    misses.InterlockedAdd(12u, 1u, early);
+                }
+            }
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);

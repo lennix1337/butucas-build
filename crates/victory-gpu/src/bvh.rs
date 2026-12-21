@@ -262,7 +262,7 @@ fn packed_indices_len(d0: u32, d1: u32, mut read_records: impl FnMut(u64, &mut [
             furthest = MAX;
             break;
         }
-        for r in bytes.chunks_exact(16) {
+        for r in bytes.as_chunks::<16>().0 {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
             furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));

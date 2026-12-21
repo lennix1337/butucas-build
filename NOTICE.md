@@ -26,6 +26,9 @@ contains are named in [CONTRIBUTORS.md](CONTRIBUTORS.md), and the READMEs of the
   The sequential XMA adaptation includes a local same-address refill guard. The local PSO provenance and shared ownership-observer hooks are not a port of the sibling's BUFOBJ/FED allocator.
   The post-R4 publication-prefix and landing flag-key changes are local adaptations of this tree's queue and relay; they do not constitute a port of the sibling's backing allocator or native compaction path.
   The deliberate raw-mouse prompt activity behavior is adapted from Clancy-Larp commit `248d74bf`; existing GameInput and capture ownership are retained. The optional wave leader ticket prologue is a local translator change.
+- **VODKA** by skuza-oss and its contributors (GPL-3.0-or-later): the ports listed in [docs/vodka-ports.md](docs/vodka-ports.md).
+  Source commits: `354bac4`, `efcd2ae`, `2bfa923`, `08aa0a4`, `aa9281b`, `c446437`, `ec760fe` (allocator tuning, which had it from
+  DarlingLucia), `7132b81`, `658fe2e`, `bcda79b` (from larpcity/larp#3635), `45c0aaf`, `7fc23cf`, `f5377c8`, `30e05ef`, `ad61e45`, `ce75e9b`.
 
 The streamed-memory allocator and the texture band choice (`VICTORY_STREAM_PAGER`, `VICTORY_TEXTURE_DROP`) are ported
 from the fork CNF-Larp by recklessfish, as are the reserved buffers and the pieces of streamed geometry

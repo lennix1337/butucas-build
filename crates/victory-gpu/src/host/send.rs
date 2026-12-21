@@ -471,28 +471,45 @@ fn trim_spare<T>(spare: &mut Vec<T>, limit: u64, state: impl Fn(&T) -> (u64, boo
     gone
 }
 
-/// `VICTORY_SEND_IDLE_TRIM=1`: under host pressure, reclaim send buffers
-/// that were not taken for at least five seconds. Keep recent spares for
-/// ordinary submissions; never inspect or release in-flight memory.
+/// Idle send buffers are let go (on by default; `VICTORY_SEND_IDLE_TRIM=0` or `VICTORY_MEM_IDLE_TRIM=0`
+/// keeps them as before). A spare no submission took for [`SEND_IDLE`] is reclaimed under host pressure,
+/// and for [`SEND_IDLE_CALM`] with none: the spare pool held 288 to 408 MB in the world against a 256 MB
+/// cap, most of it buffers that the frames in the air (16 to 25 MB sends, a few submissions deep) never
+/// reached for. Taking is smallest-fit, so a buffer idle that long is not in the working set; the clock
+/// only starts when a submission gave it back (it has run), so nothing the card may still read is
+/// touched, and a buffer made ahead for the first send (no clock) is not counted. The long calm window
+/// is the hysteresis: a burst that comes less often than that makes its buffer again on the submitting
+/// thread (as it did before this), nothing is remade every few frames.
 fn idle_trim_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_IDLE_TRIM").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SEND_IDLE_TRIM").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_MEM_IDLE_TRIM").is_none_or(|v| v != "0")
+    })
 }
 
 const SEND_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+const SEND_IDLE_CALM: std::time::Duration = std::time::Duration::from_secs(15);
 
+#[cfg(test)]
 fn expired_spares<T>(spare: &mut Vec<T>, now: std::time::Instant, since: impl Fn(&T) -> Option<std::time::Instant>) -> Vec<T> {
-    spare.extract_if(.., |m| since(m).is_some_and(|at| now.saturating_duration_since(at) >= SEND_IDLE)).collect()
+    expired_after(spare, now, SEND_IDLE, since)
 }
 
-/// The pressure sweep can run without another send having finished. Take
-/// only idle buffers out of the same pool that `memory` takes them from.
+fn expired_after<T>(spare: &mut Vec<T>, now: std::time::Instant, idle: std::time::Duration, since: impl Fn(&T) -> Option<std::time::Instant>) -> Vec<T> {
+    spare.extract_if(.., |m| since(m).is_some_and(|at| now.saturating_duration_since(at) >= idle)).collect()
+}
+
+/// The sweep (once a second, the submitting thread or its worker) takes the idle buffers out of the
+/// same pool that `memory` takes them from; the frees are made off the lock.
 pub(super) fn trim_idle() {
-    if !idle_trim_on() || !crate::residency::pressured() {
+    if !idle_trim_on() {
         return;
     }
+    let pressured = crate::residency::pressured();
+    let idle = if pressured { SEND_IDLE } else { SEND_IDLE_CALM };
     let Ok(mut spare) = SPARE.try_lock() else { return };
-    let gone = expired_spares(&mut spare, std::time::Instant::now(), |m| m.idle_since);
+    let gone = expired_after(&mut spare, std::time::Instant::now(), idle, |m| if m.ahead && !pressured { None } else { m.idle_since });
     if gone.is_empty() {
         return;
     }
@@ -500,7 +517,7 @@ pub(super) fn trim_idle() {
     LEAN[3].store(held, Ordering::Relaxed);
     drop(spare);
     let bytes = gone.iter().map(|m| m.size).sum::<u64>();
-    tracing::info!(released_mib = bytes >> 20, spare_mib = held >> 20, "idle send buffers let go under host pressure (VICTORY_SEND_IDLE_TRIM)");
+    tracing::info!(released_mib = bytes >> 20, spare_mib = held >> 20, "idle send buffers let go (VICTORY_SEND_IDLE_TRIM)");
     drop_spares(gone);
 }
 

@@ -29,119 +29,85 @@ pub type Mat = [[f32; 4]; 4];
 
 pub const IDENTITY: Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
-/// Identity of a certified camera publication, not a raw pointer, TLS
-/// selector, history-slot index, or the updater's one-bit toggle. Each
-/// value must name a non-reused incarnation in its respective domain.
-/// The continuity epoch changes on cuts, camera-mode changes and rebases.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // consumer prerequisite; not wired before independent producer identity proof
-pub(crate) struct WarpCameraIdentity {
-    pub stream: u64,
-    pub camera: u64,
-    pub world_epoch: u64,
-    pub continuity_epoch: u64,
-    pub clock_epoch: u64,
+/// The projection a camera of `fov` (vertical, radians) over a picture of `aspect` makes, as rows of
+/// `sl::Constants` (row-major, a view point as a row, depth to clip z = z c + d, clip w = z) and its
+/// inverse. Depth is 1 at the near plane and 0 at the far one when `inverted`; a far plane that is
+/// `infinite` (or not a distance) makes depth go to 0 (inverted) or 1 at infinity.
+pub(crate) fn projection(fov: f32, aspect: f32, near: f32, far: f32, inverted: bool, infinite: bool) -> (Mat, Mat) {
+    let (n, f) = (near.min(far).max(1e-4), near.max(far));
+    let infinite = infinite || !f.is_finite() || f <= n;
+    let ys = 1.0 / (fov / 2.0).tan();
+    let xs = ys / aspect;
+    let (c, d) = match (inverted, infinite) {
+        (false, false) => (f / (f - n), -n * f / (f - n)),
+        (false, true) => (1.0, -n),
+        (true, false) => (n / (n - f), -n * f / (n - f)),
+        (true, true) => (0.0, n),
+    };
+    (
+        [[xs, 0.0, 0.0, 0.0], [0.0, ys, 0.0, 0.0], [0.0, 0.0, c, 1.0], [0.0, 0.0, d, 0.0]],
+        [[1.0 / xs, 0.0, 0.0, 0.0], [0.0, 1.0 / ys, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / d], [0.0, 0.0, 1.0, -c / d]],
+    )
 }
 
-#[allow(dead_code)]
-impl WarpCameraIdentity {
-    fn valid(self) -> bool {
-        [self.stream, self.camera, self.world_epoch, self.continuity_epoch, self.clock_epoch]
-            .into_iter().all(|v| v != 0)
-    }
+/// Shared camera parameters extracted from an upscale dispatch, convertible to
+/// both `fg::Camera` and `streamline::plan::Camera` without circular imports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UpscaleCamera {
+    pub render: [u32; 2],
+    pub output: [u32; 2],
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub near: f32,
+    pub far: f32,
+    pub fov: f32,
+    pub flags: u32,
+    pub reset: bool,
 }
 
-/// Metadata for a complete, immutable producer publication. `generation`
-/// must be a monotonic producer receipt, and `tick` must come from the same
-/// monotonic clock as the dispatch and latch. Polling a matrix does not
-/// create such a receipt. This type by itself certifies no producer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // future certified updater/consumer receipt
-pub(crate) struct WarpCameraStamp {
-    pub identity: WarpCameraIdentity,
-    pub generation: u64,
-    pub tick: u64,
-}
-
-/// Binding of the rendered camera publication to the actual submitted
-/// upscale and ordered present. Not a substitute for a GPU input receipt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) struct WarpRenderedStamp {
-    pub camera: WarpCameraStamp,
-    pub dispatch: u64,
-    pub dispatch_tick: u64,
-    pub present: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum WarpTemporalReject {
-    UnknownIdentity,
-    DifferentIdentity,
-    WrongRenderedFrame,
-    RepeatedPresent,
-    RegressedRendered,
-    NonAdvancingProducer,
-    BadClockOrder,
-    StaleRendered,
-    StaleTarget,
-}
-
-/// A pure gate for the future, independently certified camera producer.
-/// It neither reads title memory nor predicts a pose. Only the serialized
-/// presenting owner may commit a successful warp submission; refusals do
-/// not mutate the watermark. A caller must still prove actual matrix,
-/// color/depth, queue and UI ownership independently.
-#[derive(Default)]
-#[allow(dead_code)]
-pub(crate) struct WarpTemporalGate {
-    last: Option<(WarpRenderedStamp, WarpCameraStamp)>,
-}
-
-#[allow(dead_code)]
-impl WarpTemporalGate {
-    /// `expected` is the exact (dispatch, present) of the submitted
-    /// rendered-frame receipt. Ages are explicit limits in the clock's
-    /// units, not invented camera timing thresholds. No clock wraparound
-    /// or generation wraparound is admitted within an incarnation.
-    pub(crate) fn check(&self, rendered: WarpRenderedStamp, target: WarpCameraStamp,
-        expected: (u64, u64), latch_tick: u64, max_render_age: u64, max_target_age: u64) -> Result<(), WarpTemporalReject> {
-        use WarpTemporalReject::*;
-        let source = rendered.camera;
-        if !source.identity.valid() || !target.identity.valid() || source.generation == 0 || target.generation == 0 {
-            return Err(UnknownIdentity);
-        }
-        if source.identity != target.identity { return Err(DifferentIdentity); }
-        if rendered.dispatch == 0 || rendered.present == 0 || (rendered.dispatch, rendered.present) != expected {
-            return Err(WrongRenderedFrame);
-        }
-        if self.last.is_some_and(|(last, _)| rendered.present <= last.present) { return Err(RepeatedPresent); }
-        if self.last.is_some_and(|(last, _)| last.camera.identity == source.identity &&
-            (rendered.dispatch <= last.dispatch || rendered.dispatch_tick <= last.dispatch_tick
-                || source.generation < last.camera.generation || source.tick < last.camera.tick
-                || (source.generation == last.camera.generation) != (source.tick == last.camera.tick))) {
-            return Err(RegressedRendered);
-        }
-        if target.generation <= source.generation || self.last.is_some_and(|(_, last)|
-            last.identity == target.identity && (target.generation <= last.generation || target.tick <= last.tick)) {
-            return Err(NonAdvancingProducer);
-        }
-        if source.tick == 0 || !(source.tick <= rendered.dispatch_tick && rendered.dispatch_tick < target.tick && target.tick <= latch_tick) {
-            return Err(BadClockOrder);
-        }
-        if max_render_age == 0 || latch_tick - source.tick > max_render_age { return Err(StaleRendered); }
-        if max_target_age == 0 || latch_tick - target.tick > max_target_age { return Err(StaleTarget); }
-        Ok(())
+impl UpscaleCamera {
+    pub fn depth_inverted(&self) -> bool {
+        self.flags & crate::streamline::plan::FFX_DEPTH_INVERTED != 0
     }
 
-    /// Revalidate the exact receipt after successful queue admission. Never
-    /// commit a recording that was discarded or an unsuccessful submission.
-    pub(crate) fn commit(&mut self, rendered: WarpRenderedStamp, target: WarpCameraStamp,
-        expected: (u64, u64), latch_tick: u64, max_render_age: u64, max_target_age: u64) -> Result<(), WarpTemporalReject> {
-        self.check(rendered, target, expected, latch_tick, max_render_age, max_target_age)?;
-        self.last = Some((rendered, target));
-        Ok(())
+    pub fn depth_infinite(&self) -> bool {
+        self.flags & crate::streamline::plan::FFX_DEPTH_INFINITE != 0
+    }
+
+    pub fn jittered(&self) -> bool {
+        self.flags & crate::streamline::plan::FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0
+    }
+
+    pub fn to_fg_camera(self) -> crate::fg::Camera {
+        crate::fg::Camera {
+            render: self.render,
+            jitter: self.jitter,
+            motion_scale: self.motion_scale,
+            near: self.near,
+            far: self.far,
+            fov: self.fov,
+            depth_inverted: self.depth_inverted(),
+            depth_infinite: self.depth_infinite(),
+            jittered: self.jittered(),
+            reset: self.reset,
+            view: None,
+        }
+    }
+
+    pub fn to_plan_camera(self) -> crate::streamline::plan::Camera {
+        crate::streamline::plan::Camera {
+            render: self.render,
+            output: self.output,
+            jitter: self.jitter,
+            motion_scale: self.motion_scale,
+            near: self.near,
+            far: self.far,
+            fov_y: self.fov,
+            reset: self.reset,
+            flags: self.flags,
+            view: None,
+            dispatch_view: None,
+        }
     }
 }
 
@@ -239,13 +205,9 @@ pub(crate) enum WarpLateReject {
 /// obligations, and no caller may manufacture those identities.
 #[allow(dead_code)] // used for boundary diagnostics; not an admitted warp
 pub(crate) struct WarpLateInput {
-    pub rendered: WarpDispatchPose,
-    pub target: WarpDispatchPose,
     pub rendered_submission: WarpPhysicalReceipt,
-    pub rendered_present: WarpTitlePresent,
     pub target_admission: WarpTitleAdmission,
     pub target_present: Option<WarpTitlePresent>,
-    rendered_claim: std::sync::Arc<WarpRecordingClaim>,
     target_claim: std::sync::Arc<WarpRecordingClaim>,
 }
 
@@ -298,36 +260,8 @@ pub(crate) fn note_warp_title_present(frame: u64, origin_token: u64, base_copy: 
 /// camera/world/continuity incarnation remain separately mandatory.
 #[allow(dead_code)] // native presenter consumer must qualify content and camera identity first
 pub(crate) struct WarpPhysicalPair {
-    pub rendered: WarpDispatchPose,
-    pub target: WarpDispatchPose,
     pub rendered_submission: WarpPhysicalReceipt,
     pub target_submission: WarpPhysicalReceipt,
-    pub rendered_present: WarpTitlePresent,
-    pub target_present: WarpTitlePresent,
-    rendered_claim: std::sync::Arc<WarpRecordingClaim>,
-    target_claim: std::sync::Arc<WarpRecordingClaim>,
-}
-
-impl WarpPhysicalPair {
-    #[allow(dead_code)] // pure final gate, no invented binding
-    pub(crate) fn camera_eligible(&self, rendered: WarpDispatchBinding, target: WarpDispatchBinding,
-        latch: u64, max_render_age: u64, max_target_age: u64) -> bool {
-        let matches = |b: WarpDispatchBinding, s: WarpPhysicalReceipt, p: WarpTitlePresent| {
-            b.publication_serial == s.serial && b.origin_token == s.origin_token
-                && b.origin_token == p.origin_token && b.present == p.frame
-        };
-        // Re-read the live receipts and bounded ledger at the latch. An
-        // old copy cannot resurrect an invalidated/duplicated observation.
-        let Some(current) = warp_physical_pair(self.rendered_present.frame, self.rendered_present.origin_token, self.rendered_present.base_copy) else { return false; };
-        std::sync::Arc::ptr_eq(&self.rendered_claim, &current.rendered_claim)
-            && std::sync::Arc::ptr_eq(&self.target_claim, &current.target_claim)
-            && self.rendered_submission == current.rendered_submission && self.target_submission == current.target_submission
-            && self.rendered_present == current.rendered_present && self.target_present == current.target_present
-            && matches(rendered, self.rendered_submission, self.rendered_present)
-            && matches(target, self.target_submission, self.target_present)
-            && self.target_submission.submitted_tick <= latch
-            && self.rendered.adjacent(self.target, rendered, target, latch, max_render_age, max_target_age)
-    }
 }
 
 impl WarpRecordingClaim {
@@ -429,52 +363,6 @@ pub struct WarpDispatchPose {
     origin: [u8; 16],
 }
 
-/// Binding from an independent exact frame/submission ledger. Both the
-/// rendered and target origin tokens must be proven, not inferred from
-/// the candidate ordinal or from this observation's dispatch counter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // no authenticated frame-binding producer yet
-pub(crate) struct WarpDispatchBinding {
-    pub provider: WarpDispatchProvider,
-    pub stream: u64,
-    pub dispatch: u64,
-    pub present: u64,
-    pub publication_serial: u64,
-    pub origin_token: u64,
-    pub identity: WarpCameraIdentity,
-}
-
-#[allow(dead_code)] // consumer not admitted yet
-impl WarpDispatchPose {
-    fn matches_binding(self, bound: WarpDispatchBinding) -> bool {
-        self.provider == bound.provider && self.stream == bound.stream && self.dispatch == bound.dispatch
-            && self.publication_serial != 0 && self.publication_serial == bound.publication_serial
-            && self.candidate_present == bound.present && self.stream == bound.identity.stream
-            && bound.origin_token != 0 && bound.identity.valid()
-    }
-
-    /// Strict N -> N+1 only. Same postFX role and exact origin bytes are
-    /// necessary but not sufficient to identify the same active camera;
-    /// the independent bindings carry that proof. No waiting or fallback
-    /// to the most recent non-adjacent observation.
-    pub(crate) fn adjacent(self, next: Self, rendered: WarpDispatchBinding, target: WarpDispatchBinding,
-        latch: u64, max_render_age: u64, max_target_age: u64) -> bool {
-        self.matches_binding(rendered) && next.matches_binding(target)
-            && rendered.identity == target.identity && target.origin_token > rendered.origin_token
-            && self.provider == next.provider && self.stream == next.stream
-            && self.dispatch.checked_add(1) == Some(next.dispatch)
-            && self.candidate_present.checked_add(1) == Some(next.candidate_present)
-            && self.origin == next.origin && self.render == next.render && self.output == next.output
-            // Until zoom/projection changes have their own continuity proof,
-            // restrict this route to the exact same unjittered projection.
-            && self.rh_projection == next.rh_projection
-            && self.capture_tick != 0 && self.capture_tick <= self.tick && self.tick < next.capture_tick
-            && next.capture_tick <= next.tick && next.tick <= latch
-            && max_render_age != 0 && max_target_age != 0
-            && latch - self.tick <= max_render_age && latch - next.tick <= max_target_age
-    }
-}
-
 #[derive(Default)]
 struct WarpDispatchNotes {
     frame: u64,
@@ -509,12 +397,6 @@ impl WarpDispatchNotes {
         if frame != self.frame || serial != self.serial { return; }
         self.latest = pose.filter(|p| p.candidate_present == frame);
         if self.latest.is_none() { self.previous = None; self.previous_claim = None; }
-    }
-
-    #[allow(dead_code)] // consumer not admitted yet
-    fn pair(&self, frame: u64) -> Option<(WarpDispatchPose, WarpDispatchPose)> {
-        let (a, b) = (self.previous?, self.latest?);
-        (a.candidate_present == frame && frame.checked_add(1) == Some(b.candidate_present)).then_some((a, b))
     }
 
     fn invalidate(&mut self) {
@@ -600,12 +482,6 @@ impl WarpDispatchPublication {
     }
 }
 
-/// Nonblocking read: a busy producer or absent exact adjacent pair skips.
-#[allow(dead_code)] // consumer not admitted yet
-pub(crate) fn warp_dispatch_pair(frame: u64) -> Option<(WarpDispatchPose, WarpDispatchPose)> {
-    WARP_DISPATCH_NOTES.try_lock().ok()?.pair(frame)
-}
-
 /// A ready pair tied by actual nonzero title submission tokens and actual
 /// first-plane PresentX calls, not by presents_asked()+1. No waiting. The
 /// caller must also prove N's color/depth content and continuity identity;
@@ -669,28 +545,7 @@ fn late_input(notes: &WarpDispatchNotes, presents: &WarpTitlePresents, frame: u6
         || rendered.capture_tick > rendered_submission.submitted_tick
         || target.capture_tick > target.tick || target.tick > latch || target.capture_tick > target_admission.tick
         || target_admission.tick > latch || rendered_submission.submitted_tick > latch { return Err(WrongClockOrder); }
-    Ok(WarpLateInput { rendered, target, rendered_submission, rendered_present, target_admission, target_present,
-        rendered_claim: rendered_claim.clone(), target_claim: target_claim.clone() })
-}
-
-impl WarpLateInput {
-    /// Camera eligibility alone, never a content-lineage receipt. The caller
-    /// must independently prove non-reused camera/world/continuity identity
-    /// for these exact publication serials; no production proof exists yet.
-    #[allow(dead_code)]
-    pub(crate) fn camera_eligible(&self, rendered: (u64, WarpCameraIdentity), target: (u64, WarpCameraIdentity),
-        latch: u64, max_render_age: u64, max_target_age: u64) -> bool {
-        let Ok(current) = warp_late_input(self.rendered_present.frame, self.rendered_present.origin_token, self.rendered_present.base_copy) else { return false; };
-        rendered.0 == self.rendered.publication_serial && target.0 == self.target.publication_serial
-            && rendered.1.valid() && rendered.1 == target.1 && rendered.1.stream == self.rendered.stream
-            && std::sync::Arc::ptr_eq(&self.rendered_claim, &current.rendered_claim)
-            && std::sync::Arc::ptr_eq(&self.target_claim, &current.target_claim)
-            && self.rendered_submission == current.rendered_submission && self.target_admission == current.target_admission
-            && self.rendered_present == current.rendered_present
-            && max_render_age != 0 && max_target_age != 0 && self.target.tick <= latch
-            && self.target_admission.tick <= latch && self.rendered_submission.submitted_tick <= latch
-            && latch - self.rendered.tick <= max_render_age && latch - self.target.tick <= max_target_age
-    }
+    Ok(WarpLateInput { rendered_submission, target_admission, target_present, target_claim: target_claim.clone() })
 }
 
 /// Observe at the actual host-present boundary, independently of the V2
@@ -750,8 +605,7 @@ fn physical_pair(notes: &WarpDispatchNotes, presents: &WarpTitlePresents, frame:
         || rendered.provider != target.provider || rendered.stream != target.stream || rendered.dispatch.checked_add(1) != Some(target.dispatch)
         || rendered.capture_tick == 0 || rendered.tick >= target.capture_tick || target.tick < target.capture_tick
         || target.tick > latch || target_submission.submitted_tick > latch { return None; }
-    Some(WarpPhysicalPair { rendered, target, rendered_submission, target_submission, rendered_present, target_present,
-        rendered_claim: rendered_claim.clone(), target_claim: target_claim.clone() })
+    Some(WarpPhysicalPair { rendered_submission, target_submission })
 }
 
 pub(crate) fn invalidate_warp_dispatch() {
@@ -1417,7 +1271,7 @@ fn record_evidence(context: &DispatchEvidence, reason: &str, sample: u32, addres
 }
 
 fn evidence_rows(window: &[u8]) -> Vec<[f32; 4]> {
-    window.chunks_exact(16).take(64).map(|row| {
+    window.as_chunks::<16>().0.iter().take(64).map(|row| {
         std::array::from_fn(|i| f32::from_le_bytes(row[4 * i..4 * i + 4].try_into().unwrap()))
     }).collect()
 }
@@ -1650,122 +1504,6 @@ mod tests {
     }
 
     #[test]
-    fn warp_dispatch_publication_never_returns_an_unfinished_duplicate_or_stale_pair() {
-        let mut notes = WarpDispatchNotes::default();
-        let a = warp_dispatch_pose(30, 20, 100);
-        let b = warp_dispatch_pose(31, 21, 120);
-        let serial = notes.begin(30).unwrap();
-        notes.finish(30, serial, Some(a));
-        assert!(notes.pair(30).is_none());
-        let serial = notes.begin(31).unwrap();
-        assert!(notes.pair(30).is_none());
-        notes.finish(31, serial, Some(b));
-        assert_eq!(notes.pair(30), Some((a, b)));
-        assert!(notes.pair(31).is_none());
-        assert!(notes.begin(31).is_none());
-        notes.finish(31, serial, Some(b)); // out-of-order completion cannot resurrect it
-        assert!(notes.pair(30).is_none());
-        let serial = notes.begin(32).unwrap();
-        notes.finish(32, serial, None); // cut, missing camera, or refused HLE call
-        let serial = notes.begin(33).unwrap();
-        notes.finish(33, serial, Some(warp_dispatch_pose(33, 23, 150)));
-        assert!(notes.pair(32).is_none());
-        let serial = notes.begin(35).unwrap(); // missing frame 34
-        notes.finish(35, serial, Some(warp_dispatch_pose(35, 25, 170)));
-        assert!(notes.pair(33).is_none());
-        assert!(notes.pair(34).is_none());
-    }
-
-    #[test]
-    fn warp_dispatch_adjacency_requires_independent_exact_bindings() {
-        let a = warp_dispatch_pose(30, 20, 100);
-        let b = warp_dispatch_pose(31, 21, 120);
-        let identity = WarpCameraIdentity { stream: 1, camera: 2, world_epoch: 3, continuity_epoch: 4, clock_epoch: 5 };
-        let source = WarpDispatchBinding { provider: a.provider, stream: 1, dispatch: 20, present: 30, publication_serial: 20, origin_token: 1000, identity };
-        let target = WarpDispatchBinding { dispatch: 21, present: 31, publication_serial: 21, origin_token: 1002, ..source };
-        let check = |b: WarpDispatchPose, target: WarpDispatchBinding, latch| a.adjacent(b, source, target, latch, 30, 10);
-        assert!(check(b, target, 125));
-        assert!(!check(b, target, 119));
-        assert!(!check(b, target, 131));
-        assert!(!check(b, WarpDispatchBinding { origin_token: 0, ..target }, 125));
-        assert!(!check(b, WarpDispatchBinding { publication_serial: 20, ..target }, 125));
-        assert!(!check(b, WarpDispatchBinding { origin_token: 1000, ..target }, 125));
-        assert!(!check(b, WarpDispatchBinding { present: 32, ..target }, 125));
-        assert!(!check(b, WarpDispatchBinding { identity: WarpCameraIdentity { continuity_epoch: 9, ..identity }, ..target }, 125));
-        assert!(!check(WarpDispatchPose { origin: [1; 16], ..b }, target, 125));
-        assert!(!check(WarpDispatchPose { capture_tick: 100, ..b }, target, 125));
-        assert!(!check(WarpDispatchPose { render: [1920, 1080], ..b }, target, 125));
-        assert!(!check(WarpDispatchPose { dispatch: 22, ..b }, WarpDispatchBinding { dispatch: 22, ..target }, 125));
-    }
-
-    fn warp_stamps() -> (WarpRenderedStamp, WarpCameraStamp) {
-        let identity = WarpCameraIdentity { stream: 1, camera: 2, world_epoch: 3, continuity_epoch: 4, clock_epoch: 5 };
-        let rendered = WarpRenderedStamp {
-            camera: WarpCameraStamp { identity, generation: 10, tick: 100 },
-            dispatch: 20, dispatch_tick: 110, present: 30,
-        };
-        (rendered, WarpCameraStamp { identity, generation: 11, tick: 120 })
-    }
-
-    #[test]
-    fn warp_rejects_unknown_or_different_camera_incarnations() {
-        let (rendered, target) = warp_stamps();
-        let gate = WarpTemporalGate::default();
-        let check = |target| gate.check(rendered, target, (20, 30), 125, 30, 10);
-        assert_eq!(check(target), Ok(()));
-        let mut other = target;
-        other.identity.camera = 0;
-        assert_eq!(check(other), Err(WarpTemporalReject::UnknownIdentity));
-        for identity in [
-            WarpCameraIdentity { stream: 9, ..target.identity },
-            WarpCameraIdentity { camera: 9, ..target.identity },
-            WarpCameraIdentity { world_epoch: 9, ..target.identity },
-            WarpCameraIdentity { continuity_epoch: 9, ..target.identity },
-            WarpCameraIdentity { clock_epoch: 9, ..target.identity },
-        ] {
-            assert_eq!(check(WarpCameraStamp { identity, ..target }), Err(WarpTemporalReject::DifferentIdentity));
-        }
-        assert_eq!(check(WarpCameraStamp { generation: 0, ..target }), Err(WarpTemporalReject::UnknownIdentity));
-    }
-
-    #[test]
-    fn warp_requires_later_publication_before_latch_and_explicit_age_budgets() {
-        let (rendered, target) = warp_stamps();
-        let gate = WarpTemporalGate::default();
-        let check = |target, latch| gate.check(rendered, target, (20, 30), latch, 30, 10);
-        assert_eq!(check(WarpCameraStamp { generation: 10, ..target }, 125), Err(WarpTemporalReject::NonAdvancingProducer));
-        assert_eq!(check(WarpCameraStamp { tick: 110, ..target }, 125), Err(WarpTemporalReject::BadClockOrder));
-        assert_eq!(check(target, 119), Err(WarpTemporalReject::BadClockOrder));
-        assert_eq!(check(target, 120), Ok(()));
-        assert_eq!(check(target, 130), Ok(()));
-        assert_eq!(check(target, 131), Err(WarpTemporalReject::StaleRendered));
-        assert_eq!(gate.check(rendered, target, (20, 30), 131, 40, 10), Err(WarpTemporalReject::StaleTarget));
-        assert_eq!(gate.check(rendered, target, (20, 30), 125, 0, 10), Err(WarpTemporalReject::StaleRendered));
-        assert_eq!(gate.check(rendered, target, (20, 30), 125, 30, 0), Err(WarpTemporalReject::StaleTarget));
-        assert_eq!(gate.check(rendered, target, (20, 31), 125, 30, 10), Err(WarpTemporalReject::WrongRenderedFrame));
-        assert_eq!(gate.check(rendered, target, (21, 30), 125, 30, 10), Err(WarpTemporalReject::WrongRenderedFrame));
-    }
-
-    #[test]
-    fn warp_watermark_advances_only_on_committed_admission() {
-        let (rendered, target) = warp_stamps();
-        let mut gate = WarpTemporalGate::default();
-        for _ in 0..2 {
-            assert_eq!(gate.check(rendered, target, (20, 30), 125, 30, 10), Ok(()));
-        }
-        assert_eq!(gate.commit(rendered, target, (20, 31), 125, 30, 10), Err(WarpTemporalReject::WrongRenderedFrame));
-        assert_eq!(gate.commit(rendered, target, (20, 30), 125, 30, 10), Ok(()));
-        assert_eq!(gate.check(rendered, target, (20, 30), 125, 30, 10), Err(WarpTemporalReject::RepeatedPresent));
-        let next = WarpRenderedStamp { dispatch: 21, dispatch_tick: 115, present: 31, ..rendered };
-        assert_eq!(gate.check(next, target, (21, 31), 125, 30, 10), Err(WarpTemporalReject::NonAdvancingProducer));
-        let later = WarpCameraStamp { generation: 12, tick: 121, ..target };
-        assert_eq!(gate.check(next, later, (21, 31), 125, 30, 10), Ok(()));
-        // A rejected candidate never consumes the later valid publication.
-        assert_eq!(gate.check(WarpRenderedStamp { dispatch: 20, ..next }, later, (20, 31), 125, 30, 10), Err(WarpTemporalReject::RegressedRendered));
-        assert_eq!(gate.commit(next, later, (21, 31), 125, 30, 10), Ok(()));
-    }
-
-    #[test]
     fn evidence_is_bounded_and_spaced() {
         let samples: Vec<_> = (0..10000).filter_map(evidence_sample).collect();
         assert_eq!(samples, (0..16).collect::<Vec<_>>());
@@ -1944,9 +1682,9 @@ mod tests {
     #[test]
     fn camera_evidence_preserves_row_order_and_bounds_the_dump() {
         let mut w = vec![0u8; 16 * 70 + 3];
-        for (i, row) in w.chunks_exact_mut(16).enumerate() {
-            for (j, f) in row.chunks_exact_mut(4).enumerate() {
-                f.copy_from_slice(&((i * 4 + j) as f32).to_le_bytes());
+        for (i, row) in w.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            for (j, f) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *f = ((i * 4 + j) as f32).to_le_bytes();
             }
         }
         let rows = evidence_rows(&w);

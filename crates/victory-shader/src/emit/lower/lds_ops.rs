@@ -133,7 +133,7 @@ impl<'a> Lower<'a> {
         // Their destination is already guarded, but their stale address
         // can be outside the group's memory. For the selected programs,
         // redirect only those inactive reads to dword zero (as in LARP).
-        let idle = guard.filter(|_| IDLE_LDS_READS.get() && name.starts_with("ds_read"));
+        let idle = guard.filter(|_| is_idle_lds_reads() && name.starts_with("ds_read"));
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
         // (out-of-bounds console accesses read 0 and drop writes).
         let dword = |l: &mut Self, bytes: u32| -> V {
@@ -335,7 +335,7 @@ impl<'a> Lower<'a> {
             Some(op) => {
                 // The paired joint form merges masked writes before extracting their value;
                 // a phi of the cmpxchg aggregate is not legal DXIL. Keep native atomics there.
-                let sub = if !PAIRED.get() && Self::lds_sub_cas_enabled() {
+                let sub = if !is_paired() && Self::lds_sub_cas_enabled() {
                     match op {
                         Rmw::Sub => Some(v0),
                         Rmw::Add => self.s.m.negated(v0),

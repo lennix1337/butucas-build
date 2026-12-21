@@ -662,6 +662,51 @@ pub(super) fn trim_spare_chunks() {
     drop(freed);
 }
 
+/// The calm-time cut of the spare scratch chunks and spare upload buffers (on by default;
+/// `VICTORY_SPARE_CALM_TRIM=0` or `VICTORY_MEM_IDLE_TRIM=0` leaves them to the pressure trim only).
+/// Without host pressure, every [`CALM_WINDOW`] the stock that no list took in the whole window is
+/// let go: [`Spare::unused`] keeps what lists turn over, and the part of the stock below the lowest
+/// point it reached in the window is what no frame needed (146 MB of idle chunks in the world, 512 MB
+/// allowed). The window is the hysteresis: a chunk is made again only by a need that comes less often
+/// than every 15 s, never every few frames, and a burst that needs more makes them as it did before.
+/// Chunks given back are idle by definition (their lists were reset after their submissions ran), so
+/// nothing the card may read is freed. The frees are made on a thread of their own when they are many:
+/// a driver free of a 4 MiB upload buffer takes about 0.3 ms.
+pub(super) fn trim_spare_calm() {
+    const CALM_WINDOW_MS: u64 = 15_000;
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !*ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SPARE_CALM_TRIM").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_MEM_IDLE_TRIM").is_none_or(|v| v != "0")
+    }) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if last == 0 {
+        // The first call opens the first window.
+        LAST.store(now.max(1), Ordering::Relaxed);
+        return;
+    }
+    if now < last + CALM_WINDOW_MS || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    send::trim_idle();
+    // a pool whose lock is taken waits for the next window; the other is still cut and counted.
+    let uploads = SPARE_UPLOADS.try_lock().map(|mut spare| spare.unused()).unwrap_or_default();
+    let chunks = SPARE.try_lock().map(|mut spare| spare.unused()).unwrap_or_default();
+    let (count, bytes) = (chunks.len() as u64, chunks.iter().map(|(_, s)| *s).sum::<u64>());
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    scratch_tier::trimmed(count, bytes);
+    if uploads.len() + chunks.len() > 8 {
+        let _ = std::thread::Builder::new().name("victory-spare-calm".into()).spawn(move || drop((uploads, chunks)));
+    }
+}
+
 /// Releases VRAM-backed (`_card.is_some()`) scratch chunks from `SPARE` when
 /// DXGI reports local VRAM pressure (`>= 85%` trims untouched card chunks;
 /// `>= 100%` drains all card chunks and stops caching returned ones until VRAM

@@ -212,9 +212,7 @@ mod sdk {
     fn conflict() -> bool {
         crate::streamline::native_ngx_owner_conflict()
             || crate::streamline::reflex_marking()
-            || crate::streamline::framegen_live()
-            || crate::fg::wanted()
-            || crate::xess::asked()
+            || crate::present_backend::has_sdk_owner()
     }
 
     fn start(mode: Mode) -> Result<Native, String> {

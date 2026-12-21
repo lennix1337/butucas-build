@@ -32,6 +32,8 @@ mod room;
 mod census;
 mod host_texture;
 mod create;
+#[cfg(windows)]
+mod ended;
 mod placed;
 pub use layout::*;
 pub(crate) use formats::*;
@@ -41,8 +43,12 @@ pub use memory::*;
 pub(crate) use hosted::*;
 pub(crate) use room::*;
 pub(crate) use census::*;
+#[cfg(windows)]
+pub use census::{MappedPages, alias_pages_from};
 pub(crate) use host_texture::*;
 pub(crate) use create::*;
+#[cfg(windows)]
+pub(crate) use ended::{Reader, free as free_ended};
 pub(crate) use placed::*;
 
 /// The interfaces every device child also answers for.
@@ -306,7 +312,12 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 extern "system" fn resource_release(this: This) -> u32 {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::announce::event(crate::announce::Category::Textures, "release a resource", this as usize, 0);
-    object::release_boxed::<Resource>(this)
+    object::release_to::<Resource>(this, |record| {
+        record.let_go();
+        // (its address may still be in the hands of a thread that translates a list: `ended`)
+        #[cfg(windows)]
+        ended::keep(record);
+    })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.

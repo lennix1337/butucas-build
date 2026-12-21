@@ -1,5 +1,5 @@
 @echo off
-rem Native Rust + Rune panel, with classic fallback when not built.
+rem Native Rust panel (victory-policy), with classic fallback when not built.
 if exist "%~dp0target\release\victory-launcher.exe" (
   start "" "%~dp0target\release\victory-launcher.exe"
   exit /b

@@ -22,6 +22,8 @@ pub mod dstorage;
 #[cfg(windows)]
 pub mod fidelityfx;
 #[cfg(windows)]
+pub(super) mod fidelityfx_abi;
+#[cfg(windows)]
 pub mod fidelityfx_ngx;
 #[cfg(windows)]
 pub mod files;

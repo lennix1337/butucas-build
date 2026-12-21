@@ -30,10 +30,8 @@ fn main() -> anyhow::Result<()> {
                 let _id = words.next();
                 pipeline = words.next().unwrap_or("").to_owned();
             }
-            "Draw" | "DrawIndexed" | "Dispatch" | "DispatchMesh" | "Indirect" => {
-                if !pipeline.is_empty() {
-                    *uses.entry(pipeline.clone()).or_default() += 1;
-                }
+            "Draw" | "DrawIndexed" | "Dispatch" | "DispatchMesh" | "Indirect" if !pipeline.is_empty() => {
+                *uses.entry(pipeline.clone()).or_default() += 1;
             }
             _ => {}
         }

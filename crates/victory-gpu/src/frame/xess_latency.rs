@@ -416,7 +416,7 @@ fn serial_token(token: u64) -> Option<SerialRecord> {
     if token == 0 || trace_read::<1>(enabled)?[0] != 1 { return None; }
     let bytes = trace_read::<{16 * 0x90}>(ring)?;
     let mut matched = None;
-    for (slot, entry) in bytes.chunks_exact(0x90).enumerate() {
+    for (slot, entry) in bytes.as_chunks::<0x90>().0.iter().enumerate() {
         let serial = u64::from_le_bytes(entry[..8].try_into().ok()?);
         let actual_token = u64::from_le_bytes(entry[8..16].try_into().ok()?);
         let phase0 = u64::from_le_bytes(entry[0x28..0x30].try_into().ok()?);

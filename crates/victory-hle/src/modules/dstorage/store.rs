@@ -365,7 +365,7 @@ fn read_index(index: &std::fs::File, whole: usize, data_len: u64) -> std::io::Re
         let n = left.min(INDEX_CHUNK_RECORDS);
         let bytes = &mut records[..n * INDEX_RECORD];
         read_all_at(index, bytes, at)?;
-        for record in bytes.chunks_exact(INDEX_RECORD) {
+        for record in bytes.as_chunks::<INDEX_RECORD>().0 {
             let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
             let own = word(INDEX_RECORD - 4);
             let loc = Loc {

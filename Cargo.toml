@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 victory-core = { path = "crates/victory-core" }
+victory-policy = { path = "crates/victory-policy" }
 victory-pe = { path = "crates/victory-pe" }
 victory-loader = { path = "crates/victory-loader" }
 victory-hle = { path = "crates/victory-hle" }
@@ -57,12 +58,6 @@ all = { level = "warn", priority = -1 }
 # (tuple-heavy signatures and indexed loops in the translator and GPU side).
 type_complexity = "allow"
 needless_range_loop = "allow"
-chunks_exact_to_as_chunks = "allow"
-sliced_string_as_bytes = "allow"
-collapsible_match = "allow"
-manual_clamp = "allow"
-implicit_saturating_sub = "allow"
-min_max = "allow"
 # Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
 # this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"

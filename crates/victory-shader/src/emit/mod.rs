@@ -121,6 +121,7 @@ mod shader;
 /// Host ray queries in place of listed structure walks (`VICTORY_RT_HOST=1`).
 pub mod sites;
 mod threading;
+mod title_rules;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -141,7 +142,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, host_nvidia, set_host_max_wave, set_host_nvidia, set_host_rdna};
+pub use lower::{
+    LowerDiagnostics, LowerMode, TranslateConfig, host_nvidia, host_settings, set_host_max_wave,
+    set_host_nvidia, set_host_rdna, with_lower_mode, with_translate_config,
+};
 pub use rect::{rect_list_gs, rect_list_gs_with};
 pub use shader::{
     MEMORY_BASE_ARENA, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
@@ -917,6 +921,22 @@ impl HostShader {
     }
 }
 
+/// Every dword of the title's constants and tables in `program`'s user data, at the index the translation
+/// gives it, whether the translation reads it or not (it leaves out a table whose constant buffers are all
+/// promoted, [`root_cbv`]): for hand-written code that stands for it.
+pub fn title_user_data(program: &crate::NativeProgram) -> Vec<UserData> {
+    let first = if crate::spill::is_spilled(program) { 16 } else { 0 };
+    let mut user = std::collections::BTreeMap::new();
+    for p in program.layout.iter().filter(|p| matches!(p.root, RootType::Constants | RootType::Table)) {
+        for dword in 0..p.sgprs {
+            if let Some(index) = (u32::from(p.user_data) + dword).checked_sub(first) {
+                user.entry(index).or_insert(UserData { index, slot: p.slot, root: p.root, dword });
+            }
+        }
+    }
+    user.into_values().collect()
+}
+
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
@@ -1174,6 +1194,11 @@ fn translate_forms(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // The rules of the title's facts for this one program (`title_rules`): none for any other.
+    title_rules::with(container, || translate_plain_in(container))
+}
+
+fn translate_plain_in(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     c.native_part().ok_or(ShaderError::Malformed("no DXIL part"))?;
     let mut programs = crate::native::container_programs(container, &c)?;
@@ -1528,7 +1553,12 @@ fn emit_paired(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result
     ];
     for (name, form) in others {
         let Some(form) = form else { continue };
-        let again = paired_form(c, native, &form);
+        let again = if name == "without early-outs" && early_exits() {
+            // The early-outs the form left out are put back as one wave-wide exit each (`lower::with_early_exits`).
+            lower::with_early_exits(&ir::early_out_blocks(p), || paired_form(c, native, &form))
+        } else {
+            paired_form(c, native, &form)
+        };
         if why {
             match &again {
                 Ok(_) => wave_why!("PAIRED lanes: {name}: translated"),
@@ -1540,6 +1570,18 @@ fn emit_paired(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result
         }
     }
     first
+}
+
+/// `VICTORY_PAIRED_EARLY_EXIT=0` (on by default, read once): the paired form of a program whose
+/// early-outs it can only make by leaving them out ([`ir::without_early_outs`]) keeps each as
+/// one wave-wide exit, as the console takes it (when no lane of the console wave is left),
+/// where it can say exactly where that is. Without it a wave with no lane to run walks the
+/// whole program with EXEC clear: a program over a screen where a few tiles have work cost most
+/// of its time in the tiles with none. Part of the translation: `victory-gpu`'s shader cache
+/// keys on the switch while it is off.
+pub fn early_exits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAIRED_EARLY_EXIT").is_none_or(|v| v != "0"))
 }
 
 fn paired_form(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
@@ -1941,6 +1983,11 @@ fn idle_lds_kernels() -> &'static [[u8; 16]] {
 pub fn water_restore_selected(bytes: &[u8]) -> bool {
     let Ok(c) = Container::parse(bytes) else { return false };
     idle_lds_kernels().contains(&c.digest) && !lower::water_init_sites(&c.digest).is_empty()
+}
+
+/// Whether the program this thread is translating takes the sun tile code rules (`title_rules`).
+pub(crate) fn sun_tile_pack_now() -> bool {
+    title_rules::current().sun_tile_pack
 }
 
 /// What the translation takes from the title's facts, for the key of cached translations: the

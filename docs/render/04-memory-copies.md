@@ -497,7 +497,7 @@ the card after shader writes (`WC_NO_BACK`, `lazy`).
   the pieces (all other threads suspended meanwhile). Needs `safecopy::on` and
   private read-write memory in whole 4 KiB pages. Kernel reads into such
   memory fail instead of faulting (a shortcut named in `lazy.rs`).
-  `VICTORY_LAZY_LANDING_ALIASED` (off, `lazy/aliased.rs`) does the same for
+  `VICTORY_LAZY_LANDING_ALIASED` (on in `play-defaults.txt`, `lazy/aliased.rs`) does the same for
   pieces in view memory the title shows at several addresses (the page pool,
   the big heaps): see 06, "Lazy landing through aliased views".
 - **upcheck** (`host/upcheck.rs`, diagnostics): `UPCOPY_CHECK=1` compares, on the
@@ -550,7 +550,7 @@ and turned on by the launcher.
 | `VICTORY_LAND_ECHO` | not set | on | `take_landed` leaves equal landed pages | live (`toggled!`) |
 | `VICTORY_LAZY_LANDING` (`_AFTER`) | not set | on if `safecopy` | pieces stay on the card until CPU touches | live; `_AFTER` once, 8 |
 | `VICTORY_LAND_ONLY_READ` | not set | off | a touch lands only the piece touched and only it is not left again (`lazy.rs`) | live (`asked_for!`) |
-| `VICTORY_LAZY_LANDING_ALIASED` | not set | off (built, not run) | pieces in view memory the title shows at several addresses are left on the card too, every view no-access (`lazy/aliased.rs`; needs `LAZY_LANDING`) | live (`toggled_off!`) |
+| `VICTORY_LAZY_LANDING_ALIASED` | 1 | off | pieces in view memory the title shows at several addresses are left on the card too, every view no-access (`lazy/aliased.rs`; needs `LAZY_LANDING`) | live (`toggled_off!`) |
 | `VICTORY_LAND_CENSUS` | not set | off | per copy fetched, put, lazy reasons, touch faults (diagnostics line) | once |
 | `VICTORY_COMPARE_HOT` | 1 | off | piece history (needed by `DECLARE_LEARNED`); never narrows the compare | live (`toggled_off!`) |
 | `VICTORY_DECLARE_LEARNED` | 1 | off | "under writes" = pieces found changed lately | live (`toggled_off!`) |
@@ -621,7 +621,15 @@ Invariants (what must hold; what breaks):
    no-access in all of them, or none, and that is the same enumeration. While it
    is so the page is neither clean nor guarded again (`lazy::overlaps` keeps
    `protect_here` and `protect_alias` off), and the piece's blocks are guarded
-   or open all alike.
+   or open all alike. Two owners then change the protection of the same page
+   (the guards, and `aliased::hold` with the landing), under no common lock, so
+   each notes itself before it looks for the other: `unguard` sets
+   `protecting::OPENING` and then looks for pieces, arming sets `PROTECTED` and
+   then asks `lazy::overlaps`, a change of mapping makes `changes()` odd and
+   then lands what is there; `hold` registers the piece and then looks at all
+   three. A piece noted read-only and left between an opening's two steps went
+   back read-only when it landed, with no guard in the books to open it: the
+   title's next write there was an access violation (run `am-6-1219-0549`).
 5. **Kernel writes must not hit a guarded block.** `kernel_writing` opens the
    blocks and keeps them open; `lazy` pieces fail kernel reads (shortcut). For
    pieces left through views the kernel's and the section window's writes land

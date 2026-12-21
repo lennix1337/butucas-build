@@ -130,7 +130,7 @@ pub struct Connection {
     options: u32,
     per_stream: u32,
     state: Arc<Mutex<State>>,
-    /// Set with `VICTORY_APU_ASYNC`; owns the decoders then.
+    /// Unless `VICTORY_APU_ASYNC=0`; owns the decoders then.
     worker: Option<Worker>,
 }
 
@@ -335,13 +335,17 @@ unsafe fn read_body(command: *const CommandId, kind: u32) -> Option<Body> {
     }
 }
 
-/// `VICTORY_APU_ASYNC=1`: decode on a worker of ours, as the console's audio
-/// processor does beside the title. Off by default. Read when a connection is
+/// Decode on a worker of ours, as the console's audio processor does beside
+/// the title. On by default (predicted -0.06 ms of p95, no measured loss; the
+/// worker keeps the commands in order, publishes each result under the queue
+/// lock after its output is written, and `XApuDisconnect` drains and joins it
+/// before the memory goes); `VICTORY_APU_ASYNC=0` decodes inline in the
+/// title's enqueue call, as before. Read when a connection is
 /// made, because a connection's decoders live either inline or in its worker,
 /// never both, so the choice cannot change under queued commands.
 fn async_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_APU_ASYNC").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_APU_ASYNC").is_none_or(|v| v != "0"))
 }
 
 struct Job {
@@ -566,6 +570,14 @@ mod tests {
     use super::*;
     use opus_pure::{Application, OpusEncoder};
 
+    /// Waits for the worker (on by default) to have published `n` results.
+    fn settle(handle: *mut Connection, n: u32) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while XApuGetResultCount(handle, std::ptr::null_mut()) < n && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {
             kind,
@@ -721,6 +733,7 @@ mod tests {
             XApuEnqueueCommand(handle, (&raw const process).cast(), &mut total),
             QUEUE_FULL
         );
+        settle(handle, 2);
         assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 2);
 
         let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
@@ -759,6 +772,7 @@ mod tests {
             XApuEnqueueCommand(handle, (&raw const stray).cast(), &mut total),
             S_OK
         );
+        settle(handle, 1);
         assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
         // SAFETY: written above.
         let error = unsafe { result.assume_init() }.error;
@@ -814,6 +828,7 @@ mod tests {
                     XApuEnqueueCommand(handle, (&raw const bad).cast(), std::ptr::null_mut()),
                     S_OK
                 );
+                settle(handle, 1);
                 let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
                 assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
                 // SAFETY: written by `XApuDequeueResult`.
@@ -836,6 +851,7 @@ mod tests {
                     XApuEnqueueCommand(handle, (&raw const activate).cast(), std::ptr::null_mut()),
                     S_OK
                 );
+                settle(handle, 1);
                 let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
                 assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
                 // SAFETY: written by `XApuDequeueResult`.
@@ -868,6 +884,7 @@ mod tests {
                     XApuEnqueueCommand(handle, (&raw const proc_cmd).cast(), std::ptr::null_mut()),
                     S_OK
                 );
+                settle(handle, 1);
                 let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
                 assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
                 // SAFETY: written by `XApuDequeueResult`.

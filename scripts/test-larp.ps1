@@ -244,13 +244,13 @@ try {
         # Bad digest must be refused
         $badRel = @{ tag = 'v1.1.12'; asset_name = 'larp-v1.1.12-windows-nvidia-FULL.zip'; download_url = $zipPath; size = 0; digest = ('sha256:' + ('0' * 64)) }
         $threw = $false
-        try { [void](Install-LarpRelease -Release $badRel -Root $larpRoot -VictoryGameDir '') } catch { $threw = $true }
+        try { [void](Install-LarpRelease -Release $badRel -Root $larpRoot -VictoryGameDir '' -AllowLocalFile) } catch { $threw = $true }
         Assert-True $threw 'mismatched digest must throw'
         Assert-True (-not (Test-Path (Join-Path $larpRoot 'v1.1.12'))) 'failed install must not create destination'
 
         # Good digest installs cleanly alongside flat install
         $goodRel = @{ tag = 'v1.1.12'; asset_name = 'larp-v1.1.12-windows-nvidia-FULL.zip'; download_url = $zipPath; size = 0; digest = "sha256:$zipHash" }
-        $dest = Install-LarpRelease -Release $goodRel -Root $larpRoot -VictoryGameDir 'X:\Fallback'
+        $dest = Install-LarpRelease -Release $goodRel -Root $larpRoot -VictoryGameDir 'X:\Fallback' -AllowLocalFile
         Assert-Eq (Join-Path $larpRoot 'v1.1.12') $dest
         Assert-Eq 'old-flat-binary' ([IO.File]::ReadAllText((Join-Path $larpRoot 'bin\larp.exe'))) 'flat install untouched'
         Assert-Eq 'new-binary' ([IO.File]::ReadAllText((Join-Path $dest 'bin\larp.exe')))
@@ -260,8 +260,99 @@ try {
 
         # Fresh root with no prior install writes game-dir.txt from VICTORY_GAME_DIR
         $freshRoot = Join-Path $tmp 'larp-fresh'
-        $dest2 = Install-LarpRelease -Release $goodRel -Root $freshRoot -VictoryGameDir 'X:\FromVictory'
+        $dest2 = Install-LarpRelease -Release $goodRel -Root $freshRoot -VictoryGameDir 'X:\FromVictory' -AllowLocalFile
         Assert-Eq 'X:\FromVictory' ([IO.File]::ReadAllText((Join-Path $dest2 'game-dir.txt')).Trim())
+    }
+
+    Test-Case 'Test-LarpSafeTag, Test-LarpSafeFileName, Test-LarpPathWithin, and Test-LarpHttpsUrl reject unsafe inputs' {
+        foreach ($okTag in @('v1.1.11', '1.2.0', 'v1.2.0-rc1', 'latest', 'local')) {
+            Assert-True (Test-LarpSafeTag $okTag) "tag '$okTag' should be allowed"
+        }
+        foreach ($badTag in @('', '.', '..', '../escape', '..\escape', 'a/b', 'a\b', '.hidden', 'v1.0.', 'C:foo', 'v1..2', "v1.1.11`n")) {
+            Assert-True (-not (Test-LarpSafeTag $badTag)) "tag '$badTag' must be rejected"
+        }
+
+        foreach ($okName in @('larp-v1.1.11-windows-nvidia-FULL.zip', 'larp-v1.2.0-rc1-windows-nvidia-FULL.zip')) {
+            Assert-True (Test-LarpSafeFileName $okName) "filename '$okName' should be allowed"
+        }
+        foreach ($badName in @('', '.', '..', '../evil.zip', '..\evil.zip', 'a/b.zip', 'a\b.zip', '.evil.zip', 'evil.zip.', 'evil.zip ', 'C:evil.zip', '\\host\share\evil.zip')) {
+            Assert-True (-not (Test-LarpSafeFileName $badName)) "filename '$badName' must be rejected"
+        }
+
+        $baseRoot = Join-Path $tmp 'contain-root'
+        Assert-True (Test-LarpPathWithin -Parent $baseRoot -Child (Join-Path $baseRoot 'v1.1.12')) 'direct child allowed'
+        Assert-True (-not (Test-LarpPathWithin -Parent $baseRoot -Child $baseRoot)) 'parent itself rejected'
+        Assert-True (-not (Test-LarpPathWithin -Parent $baseRoot -Child ($baseRoot + '-sibling'))) 'sibling prefix rejected'
+        Assert-True (-not (Test-LarpPathWithin -Parent $baseRoot -Child (Join-Path $baseRoot '..\escape'))) 'parent traversal rejected'
+
+        Assert-True (Test-LarpHttpsUrl 'https://github.com/gamingwithhomie/larp/releases/download/v1.1.11/larp.zip')
+        Assert-True (-not (Test-LarpHttpsUrl 'http://github.com/gamingwithhomie/larp/releases/download/v1.1.11/larp.zip'))
+        Assert-True (-not (Test-LarpHttpsUrl 'https://'))
+        Assert-True (-not (Test-LarpHttpsUrl '\\host\share\larp.zip'))
+        Assert-True (-not (Test-LarpHttpsUrl 'C:\temp\larp.zip'))
+    }
+
+    Test-Case 'Select-LarpReleases rejects unsafe tags and traversal asset names' {
+        $fakeHash = 'sha256:' + ('b' * 64)
+        $raw = @(
+            @{ tag_name = '../escape'; draft = $false; prerelease = $false; published_at = '2026-12-01T00:00:00Z'; assets = @(
+                @{ name = 'larp-v1.1.11-windows-nvidia-FULL.zip'; browser_download_url = 'https://example.invalid/a.zip'; size = 10; digest = $fakeHash }
+            ) },
+            @{ tag_name = '..'; draft = $false; prerelease = $false; published_at = '2026-12-01T00:00:00Z'; assets = @(
+                @{ name = 'larp-v1.1.11-windows-nvidia-FULL.zip'; browser_download_url = 'https://example.invalid/b.zip'; size = 10; digest = $fakeHash }
+            ) },
+            @{ tag_name = 'a/b'; draft = $false; prerelease = $false; published_at = '2026-12-01T00:00:00Z'; assets = @(
+                @{ name = 'larp-v1.1.11-windows-nvidia-FULL.zip'; browser_download_url = 'https://example.invalid/c.zip'; size = 10; digest = $fakeHash }
+            ) },
+            @{ tag_name = 'v1.1.12'; draft = $false; prerelease = $false; published_at = '2026-12-02T00:00:00Z'; assets = @(
+                @{ name = 'larp-../../evil-windows-nvidia-FULL.zip'; browser_download_url = 'https://example.invalid/d.zip'; size = 10; digest = $fakeHash },
+                @{ name = 'larp-..\..\evil-windows-nvidia-FULL.zip'; browser_download_url = 'https://example.invalid/e.zip'; size = 10; digest = $fakeHash }
+            ) },
+            @{ tag_name = 'v1.1.11'; draft = $false; prerelease = $false; published_at = '2026-12-03T00:00:00Z'; assets = @(
+                @{ name = 'larp-v1.1.11-windows-nvidia-FULL.zip'; browser_download_url = 'https://example.invalid/ok.zip'; size = 10; digest = $fakeHash }
+            ) }
+        )
+        $rels = @(Select-LarpReleases $raw)
+        Assert-Eq 1 $rels.Count 'only safe release must remain'
+        Assert-Eq 'v1.1.11' $rels[0].tag
+    }
+
+    Test-Case 'Install-LarpRelease rejects traversal tags/assets, http URLs, and unapproved local/UNC paths before writing files' {
+        $fakeHash = 'sha256:' + ('c' * 64)
+        $localZip = Join-Path $tmp 'unapproved-local.zip'
+        [IO.File]::WriteAllText($localZip, 'stub')
+        $guardRoot = Join-Path $tmp 'larp-guard-root'
+
+        $badCases = @(
+            @{ name = 'tag ../escape'; rel = @{ tag = '../escape'; asset_name = 'larp-v1-windows-nvidia-FULL.zip'; download_url = $localZip; size = 0; digest = $fakeHash }; allowLocal = $true },
+            @{ name = 'tag a/b'; rel = @{ tag = 'a/b'; asset_name = 'larp-v1-windows-nvidia-FULL.zip'; download_url = $localZip; size = 0; digest = $fakeHash }; allowLocal = $true },
+            @{ name = 'tag ..'; rel = @{ tag = '..'; asset_name = 'larp-v1-windows-nvidia-FULL.zip'; download_url = $localZip; size = 0; digest = $fakeHash }; allowLocal = $true },
+            @{ name = 'tag trailing dot'; rel = @{ tag = 'v1.1.12.'; asset_name = 'larp-v1-windows-nvidia-FULL.zip'; download_url = $localZip; size = 0; digest = $fakeHash }; allowLocal = $true },
+            @{ name = 'tag drive prefix'; rel = @{ tag = 'C:foo'; asset_name = 'larp-v1-windows-nvidia-FULL.zip'; download_url = $localZip; size = 0; digest = $fakeHash }; allowLocal = $true },
+            @{ name = 'traversal asset_name'; rel = @{ tag = 'v1.1.12'; asset_name = '../evil.zip'; download_url = $localZip; size = 0; digest = $fakeHash }; allowLocal = $true },
+            @{ name = 'separator asset_name'; rel = @{ tag = 'v1.1.12'; asset_name = 'sub\evil.zip'; download_url = $localZip; size = 0; digest = $fakeHash }; allowLocal = $true },
+            @{ name = 'http URL'; rel = @{ tag = 'v1.1.12'; asset_name = 'larp-v1.1.12-windows-nvidia-FULL.zip'; download_url = 'http://example.invalid/larp.zip'; size = 0; digest = $fakeHash }; allowLocal = $false },
+            @{ name = 'http URL with -AllowLocalFile'; rel = @{ tag = 'v1.1.12'; asset_name = 'larp-v1.1.12-windows-nvidia-FULL.zip'; download_url = 'http://example.invalid/larp.zip'; size = 0; digest = $fakeHash }; allowLocal = $true },
+            @{ name = 'local file without -AllowLocalFile'; rel = @{ tag = 'v1.1.12'; asset_name = 'larp-v1.1.12-windows-nvidia-FULL.zip'; download_url = $localZip; size = 0; digest = $fakeHash }; allowLocal = $false },
+            @{ name = 'UNC path without -AllowLocalFile'; rel = @{ tag = 'v1.1.12'; asset_name = 'larp-v1.1.12-windows-nvidia-FULL.zip'; download_url = '\\127.0.0.1\share\larp.zip'; size = 0; digest = $fakeHash }; allowLocal = $false },
+            @{ name = 'UNC path with -AllowLocalFile'; rel = @{ tag = 'v1.1.12'; asset_name = 'larp-v1.1.12-windows-nvidia-FULL.zip'; download_url = '\\127.0.0.1\share\larp.zip'; size = 0; digest = $fakeHash }; allowLocal = $true },
+            @{ name = 'drive-relative path with -AllowLocalFile'; rel = @{ tag = 'v1.1.12'; asset_name = 'larp-v1.1.12-windows-nvidia-FULL.zip'; download_url = 'C:larp.zip'; size = 0; digest = $fakeHash }; allowLocal = $true }
+        )
+
+        foreach ($c in $badCases) {
+            $threw = $false
+            try {
+                if ($c.allowLocal) {
+                    [void](Install-LarpRelease -Release $c.rel -Root $guardRoot -VictoryGameDir '' -AllowLocalFile)
+                } else {
+                    [void](Install-LarpRelease -Release $c.rel -Root $guardRoot -VictoryGameDir '')
+                }
+            } catch {
+                $threw = $true
+            }
+            Assert-True $threw "case '$($c.name)' must throw"
+            Assert-True (-not (Test-Path -LiteralPath $guardRoot)) "case '$($c.name)' must not create root or files"
+        }
     }
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue

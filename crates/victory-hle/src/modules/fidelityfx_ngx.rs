@@ -34,25 +34,29 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_gpu::dlss;
 use victory_gpu::external::{self, NON_PIXEL_SHADER_RESOURCE, UNORDERED_ACCESS, Work};
+use victory_gpu::streamline::plan::{
+    FFX_AUTO_EXPOSURE, FFX_DEPTH_INVERTED,
+    FFX_DISPLAY_RESOLUTION_MOTION_VECTORS, FFX_HIGH_DYNAMIC_RANGE,
+    FFX_MOTION_VECTORS_JITTER_CANCELLATION, host_state,
+};
 use victory_gpu::xess::sr;
 
+use super::fidelityfx_abi::{
+    CREATE_UPSCALE, CreateUpscale, DISPATCH_UPSCALE, DispatchUpscale, Header, LOADER_DLL, OK,
+    PARAMETER, QUERY_JITTER_PHASE_COUNT, QueryJitterPhaseCount, phase_count,
+};
 use crate::{HleModule, hle_export};
 
-// Return codes.
-const OK: u32 = 0;
+// Return codes (shared OK and PARAMETER live in `fidelityfx_abi`).
 const UNKNOWN_TYPE: u32 = 2;
 const NO_PROVIDER: u32 = 4;
-const PARAMETER: u32 = 6;
 
 // Description types (`ffx_api.h`, `ffx_upscale.h`).
 const CONFIGURE_GLOBAL_DEBUG: u64 = 7;
 const GET_VERSIONS: u64 = 4;
 const GET_PROVIDER_VERSION: u64 = 6;
-const CREATE_UPSCALE: u64 = 0x1_0000;
-const DISPATCH_UPSCALE: u64 = 0x1_0001;
 const RATIO_FROM_QUALITY: u64 = 0x1_0002;
 const RENDER_SIZE_FROM_QUALITY: u64 = 0x1_0003;
-const JITTER_PHASE_COUNT: u64 = 0x1_0004;
 const JITTER_OFFSET: u64 = 0x1_0005;
 const GENERATE_REACTIVE_MASK: u64 = 0x1_0006;
 const CONFIGURE_KEY_VALUE: u64 = 0x1_0007;
@@ -60,77 +64,9 @@ const GPU_MEMORY_USAGE: u64 = 0x1_0008;
 const GPU_MEMORY_USAGE_2: u64 = 0x1_0009;
 const RESOURCE_REQUIREMENTS: u64 = 0x1_000a;
 
-// Context flags.
-const HDR: u32 = 1 << 0;
-const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
-const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
-const DEPTH_INVERTED: u32 = 1 << 3;
-const DEPTH_INFINITE: u32 = 1 << 4;
-const AUTO_EXPOSURE: u32 = 1 << 5;
-
 /// The one provider offered, by id and name.
 const VERSION_ID: u64 = 0xd155_0001;
 const VERSION_NAME: &std::ffi::CStr = c"4.1.2 (NVIDIA DLSS)";
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Header {
-    kind: u64,
-    next: *mut Header,
-}
-
-/// An upscaler context: flags, largest render and output sizes, a message
-/// callback.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CreateUpscale {
-    header: Header,
-    flags: u32,
-    max_render: [u32; 2],
-    max_output: [u32; 2],
-    message: usize,
-}
-
-/// A resource, its description (type, format, sizes, mips, flags, usage)
-/// and the state it is in.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Resource {
-    resource: *mut c_void,
-    description: [u32; 8],
-    state: u32,
-}
-
-/// One upscaling: the command list; colour, depth, motion vectors,
-/// exposure, reactive mask, transparency mask and output; jitter,
-/// motion-vector scale, render and output sizes; then sharpening (on,
-/// amount), frame time, pre-exposure, reset, camera near, far, field of
-/// view, metres per unit, flags.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DispatchUpscale {
-    header: Header,
-    list: *mut c_void,
-    resources: [Resource; 7],
-    jitter: [f32; 2],
-    motion_scale: [f32; 2],
-    render_size: [u32; 2],
-    upscale_size: [u32; 2],
-    sharpen: u32,
-    sharpness: f32,
-    frame_ms: f32,
-    pre_exposure: f32,
-    reset: u32,
-    near: f32,
-    far: f32,
-    fov: f32,
-    meters: f32,
-    flags: u32,
-}
-
-const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
-const _: () = assert!(size_of::<Resource>() == 0x30);
-const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
 
 #[repr(C)]
 struct GetVersions {
@@ -163,14 +99,6 @@ struct RenderSizeFromQuality {
     mode: u32,
     width: *mut u32,
     height: *mut u32,
-}
-
-#[repr(C)]
-struct JitterPhaseCount {
-    header: Header,
-    render_width: u32,
-    display_width: u32,
-    count: *mut i32,
 }
 
 #[repr(C)]
@@ -278,12 +206,6 @@ fn ratio(mode: u32) -> Option<f32> {
     })
 }
 
-/// FSR's jitter phase count: 8 times the square of the ratio.
-fn phase_count(render_width: u32, display_width: u32) -> i32 {
-    let ratio = display_width as f32 / render_width.max(1) as f32;
-    (8.0 * ratio * ratio) as i32
-}
-
 /// Element `index` (from 1) of the Halton sequence of `base`.
 fn halton(mut index: i32, base: i32) -> f32 {
     let (mut f, mut result) = (1.0f32, 0.0f32);
@@ -300,23 +222,6 @@ fn halton(mut index: i32, base: i32) -> f32 {
 fn jitter(index: i32, phases: i32) -> [f32; 2] {
     let i = index.rem_euclid(phases.max(1)) + 1;
     [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
-}
-
-/// A FidelityFX resource state as a host resource state; `None` for those a
-/// host texture cannot be in (generic read, indirect arguments).
-fn host_state(state: u32) -> Option<u32> {
-    Some(match state {
-        0x1 | 0x80 => 0,  // common, present
-        0x2 => 0x8,       // unordered access
-        0x4 => 0x40,      // compute read
-        0x8 => 0x80,      // pixel read
-        0xc => 0xc0,      // both
-        0x10 => 0x800,    // copy source
-        0x20 => 0x400,    // copy destination
-        0x100 => 0x4,     // render target
-        0x200 => 0x10,    // depth write
-        _ => return None,
-    })
 }
 
 /// The kinds in a chain of descriptions, for the log.
@@ -449,9 +354,9 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
                 once!(info, display = ?q.display, mode = q.mode, render = ?[w, h], "FidelityFX: the title asked for its render size");
                 OK
             }
-            JITTER_PHASE_COUNT => {
-                let q = &mut *desc.cast::<JitterPhaseCount>();
-                match q.count.as_mut() {
+            QUERY_JITTER_PHASE_COUNT => {
+                let q = &mut *desc.cast::<QueryJitterPhaseCount>();
+                match q.phase_count.as_mut() {
                     Some(out) => {
                         *out = phase_count(q.render_width, q.display_width);
                         OK
@@ -550,8 +455,8 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
             render = ?d.render_size, output = ?output, jitter = ?d.jitter, motion_scale = ?d.motion_scale,
             color = described(0), depth = described(1), motion = described(2), exposure = described(3),
             reactive = described(4), transparency = described(5), out = described(6),
-            pre_exposure = d.pre_exposure, reset = d.reset, near = d.near, far = d.far, fov = d.fov,
-            sharpen = d.sharpen, sharpness = d.sharpness, flags = format_args!("{:#x}", d.flags),
+            pre_exposure = d.pre_exposure, reset = d.reset, near = d.camera_near, far = d.camera_far, fov = d.camera_fov_angle_vertical,
+            sharpen = d.enable_sharpening, sharpness = d.sharpness, flags = format_args!("{:#x}", d.flags),
             provider = if sr::asked() { "XeSS SR" } else { "DLSS NGX" },
             "FidelityFX: the title's first host upscaling"
         );
@@ -560,31 +465,30 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
         render: c.max_render,
         output,
         flags: dlss::Flags {
-            hdr: c.flags & HDR != 0,
-            low_res_motion: c.flags & DISPLAY_RESOLUTION_MOTION_VECTORS == 0,
-            jittered_motion: c.flags & MOTION_VECTORS_JITTERED != 0,
-            inverted_depth: c.flags & DEPTH_INVERTED != 0,
-            auto_exposure: c.flags & AUTO_EXPOSURE != 0,
+            hdr: c.flags & FFX_HIGH_DYNAMIC_RANGE != 0,
+            low_res_motion: c.flags & FFX_DISPLAY_RESOLUTION_MOTION_VECTORS == 0,
+            jittered_motion: c.flags & FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0,
+            inverted_depth: c.flags & FFX_DEPTH_INVERTED != 0,
+            auto_exposure: c.flags & FFX_AUTO_EXPOSURE != 0,
         },
     };
     let feature = made.feature.clone();
     let sr_feature = made.sr_feature.clone();
     let res = d.resources.map(|r| (r.resource as usize, r.state));
     let xess = victory_gpu::streamline::xess_inputs_ready();
-    let camera = || victory_gpu::fg::Camera {
-        // a zero render size means the context's largest, never an empty extent
-        render: [0, 1].map(|i| if d.render_size[i] == 0 { c.max_render[i] } else { d.render_size[i].min(c.max_render[i].max(1)) }),
-        jitter: d.jitter,
-        motion_scale: d.motion_scale,
-        near: d.near,
-        far: d.far,
-        fov: d.fov,
-        depth_inverted: c.flags & DEPTH_INVERTED != 0,
-        depth_infinite: c.flags & DEPTH_INFINITE != 0,
-        jittered: c.flags & MOTION_VECTORS_JITTERED != 0,
-        reset: d.reset != 0,
-        view: None,
-    };
+    let render = [0, 1].map(|i| if d.render_size[i] == 0 { c.max_render[i] } else { d.render_size[i].min(c.max_render[i].max(1)) });
+    let shared_cam = super::fidelityfx_abi::upscale_camera(
+        render,
+        output,
+        d.jitter,
+        d.motion_scale,
+        d.camera_near,
+        d.camera_far,
+        d.camera_fov_angle_vertical,
+        c.flags,
+        d.reset != 0,
+    );
+    let camera = || shared_cam.to_fg_camera();
     if let (Some(publication), Some(base), Some(dispatch)) = (warp.as_mut(), crate::runtime::main_image(), n.checked_add(1))
         && (0..2).all(|i| d.render_size[i] <= c.max_render[i]) {
         victory_gpu::fg::capture_warp_dispatch(publication, victory_gpu::fg::WarpDispatchProvider::NativeNgx,
@@ -596,23 +500,11 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> u32
         render: if sr::asked() { [0, 1].map(|i| if d.render_size[i] == 0 { c.max_render[i] } else { d.render_size[i] }) } else { d.render_size },
         reset: d.reset != 0,
         pre_exposure: d.pre_exposure,
-        frame_ms: d.frame_ms,
+        frame_ms: d.frame_time_delta,
         // The camera, for frame generation (`victory_gpu::fg`), and the presents asked for so far,
         // which name the frame this upscaling is part of.
         camera: (victory_gpu::fg::wanted() || xess).then_some(camera()),
-        xess_camera: xess.then_some(victory_gpu::streamline::plan::Camera {
-            render: [0, 1].map(|i| if d.render_size[i] == 0 { c.max_render[i] } else { d.render_size[i].min(c.max_render[i].max(1)) }),
-            output,
-            jitter: d.jitter,
-            motion_scale: d.motion_scale,
-            near: d.near,
-            far: d.far,
-            fov_y: d.fov,
-            reset: d.reset != 0,
-            flags: c.flags,
-            view: None,
-            dispatch_view: None,
-        }),
+        xess_camera: xess.then_some(shared_cam.to_plan_camera()),
         dispatch: n,
         presents: victory_gpu::fg::presents_so_far(),
         warp_serial: warp.as_ref().and_then(|p| p.observed_serial()),
@@ -786,6 +678,11 @@ fn upscale(
                 let Some(f) = feature.as_ref() else { return Err("no feature".into()) };
                 f.evaluate(work.list(), &inputs)?;
             }
+            // A photo asked for with the HDR files on: the colour before tone mapping is the
+            // upscaler's output, when the title's colour is linear HDR (one relaxed load otherwise).
+            if create.flags.hdr {
+                work.photo_scene(output, v.pre_exposure);
+            }
             work.written(res[6].0);
             if let Some(serial) = v.warp_serial {
                 work.note_warp_recording(serial, warp_claim, res[6].0, output);
@@ -809,7 +706,7 @@ fn upscale(
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "fidelityfx",
-        dlls: &["amd_fidelityfx_loader_xbox.dll"],
+        dlls: &[LOADER_DLL],
         exports: vec![
             hle_export!(ffxConfigure),
             hle_export!(ffxCreateContext),
@@ -833,14 +730,6 @@ mod tests {
         assert_eq!(jitter(0, 18), [0.0, 1.0 / 3.0 - 0.5]);
         assert_eq!(jitter(1, 18), [-0.25, 2.0 / 3.0 - 0.5]);
         assert_eq!(jitter(18, 18), jitter(0, 18));
-    }
-
-    #[test]
-    fn states_read_as_the_pc_backend_reads_them() {
-        assert_eq!(host_state(0xc), Some(0xc0));
-        assert_eq!(host_state(0x2), Some(0x8));
-        assert_eq!(host_state(0x200), Some(0x10));
-        assert_eq!(host_state(0x14), None);
     }
 
     /// Exercise the same acquisition/evaluation/restoration sequence as the

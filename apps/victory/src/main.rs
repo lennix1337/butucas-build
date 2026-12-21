@@ -154,6 +154,7 @@ mod inspect;
 #[cfg(windows)]
 mod pieces;
 mod play;
+mod ps5_pro;
 #[cfg(windows)]
 mod mips;
 #[cfg(windows)]
@@ -161,6 +162,8 @@ mod port_hooks;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+#[cfg(windows)]
+mod record_room;
 #[cfg(windows)]
 mod subrender;
 mod shader;
@@ -172,6 +175,8 @@ mod translate;
 mod upscale;
 #[cfg(windows)]
 mod warm;
+#[cfg(windows)]
+mod driver_store;
 
 use std::path::PathBuf;
 
@@ -399,10 +404,20 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
+    /// Series X, with the detail of a PS5 Pro quality profile written to the title's settings (`ps5_pro`).
+    #[value(name = "ps5-pro")]
+    Ps5Pro,
+}
+
+impl Console {
+    /// The Series X render path (the console the title sees is the same for both).
+    fn series_x(self) -> bool {
+        !matches!(self, Console::SeriesS)
+    }
 }
 
 /// Feature `pgo` (built with `-Cprofile-generate` by scripts/pgo.sh): the counters go to their file every
@@ -460,9 +475,30 @@ fn capture_preload_receipt_requires_readiness_and_fresh_path() {
     std::fs::remove_dir(&dir).unwrap();
 }
 
+/// Freed heap pages go back to Windows after 200 ms instead of mimalloc v3's 1000, and the pages of a
+/// new block are committed as they are used, not all at once: less commit held for the same live data.
+/// From VODKA ec760fe (GPL-3.0-or-later), which had it from DarlingLucia 03ad2d8. The numbers are places
+/// in `mi_option_e` of the v3 header that the pinned libmimalloc-sys 0.1.49 builds; look again when the
+/// pin moves. These are defaults only: `MIMALLOC_PURGE_DELAY=1000` and `MIMALLOC_PAGE_COMMIT_ON_DEMAND=0`
+/// in the environment still win, and give the old behaviour back.
+#[cfg(all(feature = "mimalloc", not(feature = "diagnostics"), windows))]
+fn tune_allocator() {
+    const PURGE_DELAY: i32 = 15;
+    const PAGE_COMMIT_ON_DEMAND: i32 = 40;
+    unsafe extern "C" {
+        fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    }
+    // SAFETY: writes mimalloc's own option table, at two places valid in the pinned version.
+    unsafe {
+        mi_option_set_default(PURGE_DELAY, 200);
+        mi_option_set_default(PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
 fn main() -> Result<()> {
     #[cfg(all(feature = "mimalloc", not(feature = "diagnostics"), windows))]
     {
+        tune_allocator();
         victory_hle::memcensus::start();
         victory_hle::memcensus::set_heap_probe(heap_probe);
         victory_hle::memcensus::set_heap_region_probe(mimalloc_page_probe);
@@ -476,6 +512,11 @@ fn main() -> Result<()> {
         if victory_hle::modules::audio::capture::child() {
             return Ok(());
         }
+    }
+    // Before any device: the driver's store of this program stays uncompressed.
+    #[cfg(windows)]
+    if !driver_store::keep_plain() {
+        eprintln!("Windows' store of pipelines is not as expected: it stays compressed and slow to read.");
     }
     // Started with nothing after its name (a double click): play.
     let bare = std::env::args_os().len() == 1;
@@ -494,7 +535,7 @@ fn main() -> Result<()> {
             victory_core::logging::init_with_header("info", &run_header());
             // (After the log starts, to be seen in it; the mask also moves the threads that exist.)
             victory_gpu::cpus::limit_from_env();
-            let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
+            let console = if ready.series_s { Console::SeriesS } else if ready.ps5_pro { Console::Ps5Pro } else { Console::SeriesX };
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
         });
         if let Err(e) = &done
@@ -587,6 +628,9 @@ fn main() -> Result<()> {
             let (shaders_ready, pipelines_ready) = if if_needed { warm::preload_status(preload_all)? } else { (false, false) };
             if shaders_ready && pipelines_ready {
                 println!("Shaders already preloaded for this build, its settings and this driver.");
+                if warm::remind_driver()? == Some(false) {
+                    eprintln!("Not every pipeline could be loaded again; the game makes the rest as it needs them.");
+                }
                 if let Some(path) = capture_receipt {
                     write_capture_preload_receipt(&path, true)?;
                 }

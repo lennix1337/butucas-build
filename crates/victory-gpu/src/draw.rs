@@ -366,7 +366,7 @@ fn mesh_kept(pipeline: usize) -> bool {
     let Some(at) = p.name.find("mesh ") else {
         return true;
     };
-    let hash = p.name[at + 5..].as_bytes();
+    let hash = &p.name.as_bytes()[at + 5..];
     if hash.len() < 16 {
         return true;
     }
@@ -374,7 +374,7 @@ fn mesh_kept(pipeline: usize) -> bool {
 }
 
 /// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+static DRAWN: crate::sharded::Counter = crate::sharded::Counter::new();
 
 // VICTORY_DROP_REASONS=1 (off by default): a release-frame census of calls
 // the host did not execute, separated by the point at which they stopped.

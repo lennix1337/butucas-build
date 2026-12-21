@@ -269,10 +269,8 @@ pub unsafe fn prepare(dir: &Path) -> Result<Ready, String> {
         || asked.reflex.is_some()
         || asked.present_hook
         || asked.rr
-        || crate::fg::wanted()
-        || crate::xess::asked()
+        || crate::present_backend::has_sdk_owner()
         || crate::streamline::native_ngx_owner_conflict()
-        || crate::streamline::framegen_live()
         || crate::streamline::reflex_marking()
     {
         return Err("latewarp requires native NGX without Streamline or frame generation".into());

@@ -112,12 +112,12 @@ fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, port: u8) {
             (PAGES * PAGE) as u32,
             std::ptr::null(),
         );
-        crate::title_memory_section(section as usize, (PAGES * PAGE) as u64, true);
+        crate::title_memory::title_memory_section(section as usize, (PAGES * PAGE) as u64, true);
         let all = std::array::from_fn(|_| {
             let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGES * PAGE).Value as usize;
             assert!(at != 0 && at.is_multiple_of(PAGE));
             super::title_memory_remapped(at, PAGES * PAGE);
-            crate::title_memory_view(at, PAGES * PAGE, section as usize, 0);
+            crate::title_memory::title_memory_view(at, PAGES * PAGE, section as usize, 0);
             at
         });
         (section as usize, all)
@@ -141,7 +141,7 @@ fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, port: u8) {
                     // this thread's alone.
                     let one = super::tests::view_kept(section as _, (page * PAGE) as u64, PAGE);
                     super::title_memory_remapped(one, PAGE);
-                    crate::title_memory_view(one, PAGE, section, (page * PAGE) as u64);
+                    crate::title_memory::title_memory_view(one, PAGE, section, (page * PAGE) as u64);
                     unsafe { ((one + THREADS * 8) as *mut u64).write_volatile(round as u64) };
                     let (now, written) =
                         writes(all[asked] + page * PAGE, all[asked] + (page + 1) * PAGE, true).expect("a view");

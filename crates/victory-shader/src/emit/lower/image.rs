@@ -4,7 +4,109 @@
 
 use super::*;
 
+/// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a
+/// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
+/// bit 27) clear, point magnification and minification (word 2, bits 20-23), and a point mip
+/// filter or none (word 2, bits 26-27).
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
+
+/// The DXIL shape of an image access `name` at console offset `offset` of the console's 2D array
+/// dimension: a 2D array (7), or a cube array (9) where the program in hand samples one
+/// (`title_rules`, `emit.cube_arrays`). The console has one dimension for both, and its code names a
+/// cube array's texel by the face coordinates and the face plus 8 times the slice. Only the one sample the
+/// title's facts name is a cube array: every other access of every program is a 2D array, as before.
+pub(super) fn array_kind(name: &str, offset: usize) -> u8 {
+    if name == "image_sample_lz" && crate::emit::title_rules::current().cube_array_sample == Some(offset) {
+        9
+    } else {
+        7
+    }
+}
+
 impl<'a> Lower<'a> {
+    /// `emit.submerged_volume_columns`. Traces a 3D volume coordinate
+    /// `v_cvt_u32_f32(v_mul[_legacy]_f32(cols_scalar, uv))` back to its scalar column-count operand
+    /// `cols_scalar`; `None` for any other shape of coordinate (the store is then left as it is).
+    /// (After larp-more-better, #90, via the VODKA 0.8.1 tree.)
+    fn submerged_dim_operand(&self, coord: Value) -> Option<Value> {
+        let def_of = |val: Value| -> Option<&Inst> {
+            let &b = self.def_block.get(&val)?;
+            self.x.p.blocks.get(b)?.insts.iter().find(|inst| inst.writes.iter().any(|w| w.1 == val))
+        };
+        let cvt = def_of(coord)?;
+        if cvt.name() != "v_cvt_u32_f32" {
+            return None;
+        }
+        let Fields::Valu(cv) = &cvt.fields else { return None };
+        let &Operand::Vector { reg: cv_reg, .. } = cv.src.first()? else { return None };
+        let prod = cvt.read(Reg::V(cv_reg))?;
+        let mul = def_of(prod)?;
+        if !matches!(mul.name(), "v_mul_legacy_f32" | "v_mul_f32") {
+            return None;
+        }
+        let Fields::Valu(mv) = &mul.fields else { return None };
+        for op in &mv.src {
+            if let &Operand::Scalar { code, .. } = op
+                && code != NULL
+                && let Some(sv) = mul.read(Reg::S(code))
+            {
+                return Some(sv);
+            }
+        }
+        None
+    }
+
+    /// `emit.submerged_volume_columns`. Shared half-open column bounds
+    /// `(cellBegin.x, cellBegin.y, cellEnd.x, cellEnd.y)` for a dispatch group:
+    /// `uint2(floor(saturate(float2(gid.xy + delta) * (pixelUV * 8.0)) * cols + 0.5))`. Two adjacent
+    /// groups compute the shared edge from the same integer, so no column is stored twice or missed.
+    /// Not bit-exact against a fused multiply-add of the driver's choosing: the same sequence is
+    /// emitted for both uses of an edge, and a driver treats them alike.
+    fn emit_submerged_column_bounds(
+        &mut self,
+        uv_x: Value,
+        uv_y: Value,
+        cols_x: Value,
+        cols_y: Value,
+    ) -> Result<(V, V, V, V), Why> {
+        let Val::I32(gid_x) = self.compute_id("groupId.i32", 94, 0) else {
+            return Err("submerged volume group id x");
+        };
+        let Val::I32(gid_y) = self.compute_id("groupId.i32", 94, 1) else {
+            return Err("submerged volume group id y");
+        };
+        let px_x = self.float_of(uv_x)?;
+        let px_y = self.float_of(uv_y)?;
+        let c_x = self.float_of(cols_x)?;
+        let c_y = self.float_of(cols_y)?;
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let i32t = self.s.t.i32;
+        let k8 = self.s.m.f32(8.0f32.to_bits());
+        let half = self.s.m.f32(0.5f32.to_bits());
+        let one = self.s.m.i32(1);
+        let guv_x = self.s.m.bin(c, Bin::Mul, px_x, k8);
+        let guv_y = self.s.m.bin(c, Bin::Mul, px_y, k8);
+        let bound = |l: &mut Self, gid: V, guv: V, cols: V| -> V {
+            let fg = l.s.m.cast(c, Cast::UiToFp, gid, f32t);
+            let uv = l.s.m.bin(c, Bin::Mul, fg, guv);
+            let sat = l.unary(7, uv);
+            let scaled = l.s.m.bin(c, Bin::Mul, sat, cols);
+            let biased = l.s.m.bin(c, Bin::Add, scaled, half);
+            let floored = l.unary(27, biased);
+            l.s.m.cast(c, Cast::FpToUi, floored, i32t)
+        };
+        let bx = bound(self, gid_x, guv_x, c_x);
+        let by = bound(self, gid_y, guv_y, c_y);
+        let gx1 = self.s.m.bin(c, Bin::Add, gid_x, one);
+        let gy1 = self.s.m.bin(c, Bin::Add, gid_y, one);
+        let ex = bound(self, gx1, guv_x, c_x);
+        let ey = bound(self, gy1, guv_y, c_y);
+        Ok((bx, by, ex, ey))
+    }
+
     pub(super) fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -46,7 +148,7 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name, inst.machine.offset).into(), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -91,6 +193,8 @@ impl<'a> Lower<'a> {
         }
         let rov = if ordered { 0x2000 } else { 0 };
         let props = (kind | if uav { 0x1000 } else { 0 } | rov, 0x409);
+        // Sampled by a direction: a cube, or a cube array (`array_kind`).
+        let cube = kind == 5 || kind == 9;
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -271,20 +375,66 @@ impl<'a> Lower<'a> {
                 });
             }
             let h = self.handle(site, src, false, props)?;
+            // `emit.submerged_volume_columns`: the columns this group owns, when the store is a 3D
+            // one whose two coordinates are the scaled UVs the program's setup names.
+            let submerged = if self.submerged_volume_columns && *dim == 2 && !*a16 {
+                self.submerged_pixel_uv.and_then(|(uv_x, uv_y)| {
+                    let vx = regs.first().and_then(|&r| inst.read(Reg::V(r)))?;
+                    let vy = regs.get(1).and_then(|&r| inst.read(Reg::V(r)))?;
+                    let cx = self.submerged_dim_operand(vx)?;
+                    let cy = self.submerged_dim_operand(vy)?;
+                    Some((uv_x, uv_y, cx, cy))
+                })
+            } else {
+                None
+            };
             let at = self.begin_guarded(guard);
-            let mut args = vec![h];
-            args.extend(cs);
-            args.extend(vals);
-            args.push(self.s.m.i8(0xF));
             let void = self.s.t.void;
-            self.s.op(
-                self.cur,
-                "textureStore.f32",
-                Attr::NoUnwind,
-                void,
-                67,
-                &args,
-            );
+            if let Some((uv_x, uv_y, cx, cy)) = submerged {
+                // The one store becomes a loop over the cells the group's rectangle holds: the
+                // adjacent groups round the same boundary, whichever pixel won the depth vote.
+                let (bx, by, ex, ey) = self.emit_submerged_column_bounds(uv_x, uv_y, cx, cy)?;
+                let pre = self.cur;
+                let has_x = self.s.m.cmp(pre, pred::IULT, bx, ex);
+                let has_y = self.s.m.cmp(pre, pred::IULT, by, ey);
+                let non_empty = self.s.m.bin(pre, Bin::And, has_x, has_y);
+                let y_hdr = self.s.m.new_block();
+                let x_hdr = self.s.m.new_block();
+                let y_latch = self.s.m.new_block();
+                let done = self.s.m.new_block();
+                self.s.m.terminate(pre, Term::CondBr(non_empty, y_hdr, done));
+                let i32t = self.s.t.i32;
+                let one = self.s.m.i32(1);
+                let y_phi = self.s.m.phi(y_hdr, i32t);
+                self.s.m.terminate(y_hdr, Term::Br(x_hdr));
+                let x_phi = self.s.m.phi(x_hdr, i32t);
+                let mut args = vec![h, x_phi, y_phi, cs[2]];
+                args.extend(vals);
+                args.push(self.s.m.i8(0xF));
+                self.s.op(x_hdr, "textureStore.f32", Attr::NoUnwind, void, 67, &args);
+                let x_next = self.s.m.bin(x_hdr, Bin::Add, x_phi, one);
+                let x_more = self.s.m.cmp(x_hdr, pred::IULT, x_next, ex);
+                self.s.m.terminate(x_hdr, Term::CondBr(x_more, x_hdr, y_latch));
+                self.s.m.set_phi(x_phi, vec![(bx, y_hdr), (x_next, x_hdr)]);
+                let y_next = self.s.m.bin(y_latch, Bin::Add, y_phi, one);
+                let y_more = self.s.m.cmp(y_latch, pred::IULT, y_next, ey);
+                self.s.m.terminate(y_latch, Term::CondBr(y_more, y_hdr, done));
+                self.s.m.set_phi(y_phi, vec![(by, pre), (y_next, y_latch)]);
+                self.cur = done;
+            } else {
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend(vals);
+                args.push(self.s.m.i8(0xF));
+                self.s.op(
+                    self.cur,
+                    "textureStore.f32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &args,
+                );
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -385,7 +535,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -406,7 +556,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // CalculateLOD takes spatial coordinates only. Array samples
@@ -416,9 +566,12 @@ impl<'a> Lower<'a> {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
-            if kind == 5 {
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+            if cube {
+                let (dir, slice) = self.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                 cs[..3].copy_from_slice(&dir);
+                if let Some(slice) = slice {
+                    cs[3] = slice;
+                }
             }
             if *unorm {
                 // Texel coordinates: divided by the size of level 0.
@@ -455,7 +608,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -473,6 +626,65 @@ impl<'a> Lower<'a> {
                     let t = self.s.m.bin(c, Bin::Shl, w, left);
                     let k26 = self.s.m.i32(26);
                     os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
+                }
+            }
+            // `emit.rounded_point_samples` (`VICTORY_ROUNDED_POINT_SAMPLES`, on; `=0` is the form before):
+            // a console point sampler with its truncation bit clear (word 0, bit 27) rounds the scaled
+            // coordinate to the nearest texel, where NVIDIA truncates it and, for most texels of a
+            // texture whose width is not a power of two, reads the texel before (the sun shadow's
+            // min/max pyramid, 1280 or 1536 wide: each level then holds blocks one texel up and left,
+            // and the tile classifier calls lit 16x16 tiles shadowed). For the programs the facts name
+            // only, a normalized spatial coordinate is moved by 1/512 of the sampled level's texel
+            // (half of the 1/256 grid the console rounds on), which puts the host's truncation on the
+            // texel the console reads. Not exact for every input: the two agree on the texel centres
+            // the title samples at, and a coordinate within 1/512 texel of an edge reads the next texel.
+            // (After PR 4426 of larp-more-better, via the VODKA 0.8.1 tree.)
+            if op == 62
+                && crate::emit::title_rules::current().rounded_points
+                && !*unorm
+                && !cube
+                && let Source::Constant(w) = &ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = crate::emit::StaticSampler::from_words([w0, w1, w2, w3]);
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // min
+                    let lod = self.binary(35, lod, lo); // max
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
                 }
             }
             let mut args = vec![h, sh];
@@ -629,7 +841,7 @@ impl<'a> Lower<'a> {
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -937,9 +1149,10 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// With `array` the view is a cube array (`array_kind`), whose third coordinate is the face
+    /// plus 8 times the slice: the slice too, as the host's sampler takes it (as a number in
+    /// the fourth coordinate).
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -953,14 +1166,21 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut slice = None;
+        if array {
+            let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+            let n = self.s.m.bin(c, Bin::LShr, f, three);
+            slice = Some(self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32));
+            f = self.s.m.bin(c, Bin::And, f, seven);
+        }
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
@@ -968,6 +1188,7 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 }

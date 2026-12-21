@@ -458,7 +458,7 @@ Present and upscaling:
 |---|---|
 | `compose.rs` | two-plane (scene + interface) composer |
 | `hdr.rs` | HDR10 output state |
-| `dlss.rs`, `streamline.rs`, `streamline/abi.rs`, `streamline/plan.rs`, `streamline/reflex.rs`, `streamline/targets.rs`, `fg.rs`, `fg_sl.rs` | DLSS via NGX and Streamline, Reflex, frame generation |
+| `dlss.rs`, `streamline.rs`, `streamline/abi.rs`, `streamline/runtime.rs`, `streamline/plan.rs`, `streamline/reflex.rs`, `streamline/targets.rs`, `fg.rs` | DLSS via NGX and Streamline, Reflex, frame generation |
 | `external.rs` | host work recorded into a title list in place of a console library's |
 | `tdr.rs` | timeout detection and recovery settings |
 | `loading.rs` | what is loading, for the menu lines |

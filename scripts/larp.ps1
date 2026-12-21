@@ -264,19 +264,64 @@ function Test-LarpFileSha256([string]$Path, [string]$ExpectedDigest) {
     return ($got -eq $want)
 }
 
+# Validates a Larp release tag for safe use as a single path segment and CLI argument.
+function Test-LarpSafeTag([string]$Tag) {
+    if ([string]::IsNullOrEmpty($Tag)) { return $false }
+    if ($Tag -eq '.' -or $Tag -eq '..') { return $false }
+    if ($Tag.StartsWith('.') -or $Tag.EndsWith('.')) { return $false }
+    if ($Tag.Contains('..')) { return $false }
+    if ($Tag -match '[/\\:]') { return $false }
+    if ($Tag -notmatch '\A[A-Za-z0-9._-]+\z') { return $false }
+    return $true
+}
+
+# Validates a Larp asset filename for safe use as a single file inside a working directory.
+function Test-LarpSafeFileName([string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    if ($Name.Trim() -ne $Name) { return $false }
+    if ($Name -eq '.' -or $Name -eq '..') { return $false }
+    if ($Name.StartsWith('.') -or $Name.EndsWith('.')) { return $false }
+    if ($Name -match '[/\\:]') { return $false }
+    if ($Name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { return $false }
+    if ([IO.Path]::GetFileName($Name) -ne $Name) { return $false }
+    return $true
+}
+
+# Verifies that $Child resolves strictly inside $Parent after canonical path normalization.
+function Test-LarpPathWithin([string]$Parent, [string]$Child) {
+    if ([string]::IsNullOrWhiteSpace($Parent) -or [string]::IsNullOrWhiteSpace($Child)) { return $false }
+    $fullParent = [IO.Path]::GetFullPath($Parent)
+    $fullChild = [IO.Path]::GetFullPath($Child)
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $prefix = $fullParent.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + $sep
+    $cmp = if ($sep -eq '\') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    return ($fullChild.StartsWith($prefix, $cmp) -and ($fullChild.Length -gt $prefix.Length))
+}
+
+# Verifies that $Url is an absolute HTTPS URL with a non-empty host.
+function Test-LarpHttpsUrl([string]$Url) {
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    if ($Url.Trim() -ne $Url) { return $false }
+    if ($Url -notmatch '(?i)\Ahttps://') { return $false }
+    [Uri]$uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) { return $false }
+    return ($uri.Scheme -eq 'https' -and -not [string]::IsNullOrWhiteSpace($uri.Host))
+}
+
 # Filters raw GitHub releases to those with a windows-nvidia-FULL.zip asset, newest first.
 function Select-LarpReleases($RawReleases) {
     $out = New-Object Collections.Generic.List[hashtable]
     foreach ($r in @($RawReleases)) {
         if (-not $r -or $r.draft -or -not $r.tag_name) { continue }
         $tag = [string]$r.tag_name
+        if (-not (Test-LarpSafeTag $tag)) { continue }
         $assets = @($r.assets)
         $exactName = "larp-$tag-windows-nvidia-FULL.zip"
-        $asset = $assets | Where-Object { $_.name -eq $exactName } | Select-Object -First 1
+        $asset = $assets | Where-Object { (Test-LarpSafeFileName ([string]$_.name)) -and $_.name -eq $exactName } | Select-Object -First 1
         if (-not $asset) {
-            $asset = $assets | Where-Object { $_.name -match '^larp-.*-windows-nvidia-FULL\.zip$' } | Select-Object -First 1
+            $asset = $assets | Where-Object { (Test-LarpSafeFileName ([string]$_.name)) -and $_.name -match '\Alarp-.*-windows-nvidia-FULL\.zip\z' } | Select-Object -First 1
         }
-        if (-not $asset) { continue }
+        if (-not $asset -or -not (Test-LarpSafeFileName ([string]$asset.name))) { continue }
         $pub = if ($r.published_at) { [string]$r.published_at } elseif ($r.created_at) { [string]$r.created_at } else { '' }
         $dateStr = ''
         if ($pub) {
@@ -349,14 +394,48 @@ function Get-LarpReleases([string]$ApiUrl = '') {
     return @(Select-LarpReleases $raw)
 }
 
-function Install-LarpRelease($Release, [string]$Root, [string]$VictoryGameDir = '') {
-    if (-not $Release -or -not $Release.tag -or -not $Release.download_url) {
+function Install-LarpRelease($Release, [string]$Root, [string]$VictoryGameDir = '', [switch]$AllowLocalFile) {
+    if (-not $Release -or -not $Release.tag -or -not $Release.download_url -or -not $Release.asset_name) {
         throw 'Invalid Larp release metadata.'
     }
+    if ([string]::IsNullOrWhiteSpace($Root)) {
+        throw 'Invalid Larp root directory.'
+    }
     $tag = [string]$Release.tag
+    if (-not (Test-LarpSafeTag $tag)) {
+        throw "Invalid Larp release tag '$tag'; refusing to install."
+    }
+    $assetName = [string]$Release.asset_name
+    if (-not (Test-LarpSafeFileName $assetName)) {
+        throw "Invalid Larp asset name '$assetName'; refusing to install."
+    }
+    $url = [string]$Release.download_url
+    $isHttps = Test-LarpHttpsUrl $url
+    if (-not $isHttps) {
+        if (-not $AllowLocalFile) {
+            throw "Unsupported Larp download URL (HTTPS required): $url"
+        }
+        if ($url -match '(?i)\A[a-z][a-z0-9+.-]*://') {
+            throw "Unsupported Larp download URL (HTTPS required): $url"
+        }
+        if ($url -match '\A[\\/]{2}') {
+            throw "Refusing UNC Larp path: $url"
+        }
+        if ($url -match '\A[A-Za-z]:(?![\\/])') {
+            throw "Refusing drive-relative Larp path: $url"
+        }
+        if (-not (Test-Path -LiteralPath $url -PathType Leaf)) {
+            throw "Unsupported Larp download URL: $url"
+        }
+    }
     $wantHash = Parse-LarpSha256Digest $Release.digest
     if (-not $wantHash) {
-        throw "Release $tag asset $($Release.asset_name) has no valid sha256 digest; refusing to install."
+        throw "Release $tag asset $assetName has no valid sha256 digest; refusing to install."
+    }
+
+    $dest = Join-Path $Root $tag
+    if (-not (Test-LarpPathWithin -Parent $Root -Child $dest)) {
+        throw "Refusing to install Larp outside root directory: '$dest'."
     }
 
     $installedBefore = @(Get-LarpInstalled $Root)
@@ -367,38 +446,49 @@ function Install-LarpRelease($Release, [string]$Root, [string]$VictoryGameDir = 
     }
     $newestBefore = Get-LarpNewestInstalled $installedBefore
 
-    [void](New-Item -ItemType Directory -Force -Path $Root)
-    $dest = Join-Path $Root $tag
     if (Test-Path -LiteralPath $dest) {
         throw "Destination '$dest' already exists without bin\larp.exe; refusing to overwrite."
     }
+    [void](New-Item -ItemType Directory -Force -Path $Root)
 
     $work = Join-Path $Root ('.tmp-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     [void](New-Item -ItemType Directory -Force -Path $work)
     $oldProgress = $ProgressPreference
     $ProgressPreference = 'SilentlyContinue'
     try {
-        $zip = Join-Path $work $Release.asset_name
-        $url = [string]$Release.download_url
-        if ($url -match '^https?://') {
+        $zip = Join-Path $work $assetName
+        if (-not (Test-LarpPathWithin -Parent $work -Child $zip)) {
+            throw "Refusing to write Larp archive outside working directory: '$zip'."
+        }
+        if ($isHttps) {
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
             $mb = if ($Release.size -gt 0) { " ($([math]::Round($Release.size / 1MB, 1)) MB)" } else { '' }
             Write-Host "Downloading Larp $tag$mb..."
             Invoke-WebRequest -Uri $url -OutFile $zip -UserAgent 'butucas-build-launcher' -UseBasicParsing -TimeoutSec 600
-        } elseif (Test-Path -LiteralPath $url -PathType Leaf) {
-            Copy-Item -LiteralPath $url -Destination $zip -Force
         } else {
-            throw "Unsupported Larp download URL: $url"
+            Copy-Item -LiteralPath $url -Destination $zip -Force
         }
 
         if (-not (Test-LarpFileSha256 -Path $zip -ExpectedDigest $Release.digest)) {
             $got = if (Test-Path -LiteralPath $zip) { Get-LarpFileSha256 $zip } else { '<missing>' }
-            throw "SHA-256 mismatch for $($Release.asset_name): expected $wantHash, got $got. Refusing to install."
+            throw "SHA-256 mismatch for ${assetName}: expected $wantHash, got $got. Refusing to install."
         }
         Write-Host "SHA-256 verified ($tag). Extracting..."
 
         $extractDir = Join-Path $work 'x'
+        [void](New-Item -ItemType Directory -Force -Path $extractDir)
         Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            foreach ($entry in $archive.Entries) {
+                $target = [IO.Path]::GetFullPath((Join-Path $extractDir $entry.FullName))
+                if (-not (Test-LarpPathWithin -Parent $extractDir -Child $target)) {
+                    throw "Archive entry '$($entry.FullName)' escapes extraction directory."
+                }
+            }
+        } finally {
+            $archive.Dispose()
+        }
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $extractDir)
 
         # FULL zip contains a Larp\ top folder (fall back to direct or single child folder with bin\larp.exe).

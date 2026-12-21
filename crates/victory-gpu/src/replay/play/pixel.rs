@@ -330,7 +330,7 @@ impl Player {
 
     /// Runs the frame with commands that copy to [`PROBE`], which is of
     /// `len` bytes; its bytes after that.
-    fn probed(&mut self, o: &Options, submits: &[Vec<Vec<Cmd>>], len: u64) -> Result<Vec<u8>> {
+    pub(super) fn probed(&mut self, o: &Options, submits: &[Vec<Vec<Cmd>>], len: u64) -> Result<Vec<u8>> {
         let (back, data) = gpu::buffer(
             &self.device,
             D3D12_HEAP_TYPE_READBACK,
@@ -397,9 +397,9 @@ impl Player {
             *cmds = out;
         }
         let bytes = self.probed(o, &made, asked.len() as u64 * 4)?;
-        for (key, n) in asked.iter().zip(bytes.chunks_exact(4)) {
+        for (key, n) in asked.iter().zip(bytes.as_chunks::<4>().0) {
             if let Some(most) = counts.get_mut(key) {
-                *most = (*most).min(u32::from_le_bytes([n[0], n[1], n[2], n[3]]));
+                *most = (*most).min(u32::from_le_bytes(*n));
             }
         }
         Ok(counts)

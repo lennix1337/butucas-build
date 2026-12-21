@@ -31,7 +31,7 @@ impl Title {
             let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
             assert_ne!(at, 0);
             crate::inplace::title_memory_section(section as usize, len as u64, true);
-            crate::title_memory_remapped(at, len);
+            crate::title_memory::title_memory_remapped(at, len);
             crate::inplace::title_memory_view(at, len, section as usize, 0);
             Title { at, len }
         }
@@ -438,10 +438,11 @@ fn immutable_direct_edges_preserve_conflicts_and_partial_parts() {
                 piece_at(title.at, now.as_ptr(), held.as_mut_ptr(), &parts, true, &mut notes, false,
                     std::ptr::null(), Source::Fetched { omit_equal: false, bound_edges })
             };
+            // (A job's counts are added to the shared ones when it is flushed.)
+            notes.flush();
             assert_eq!(STATS[stat::EDGE_PAGES].load(Ordering::Relaxed) - old, if bound_edges { 2 } else { 0 });
             assert_eq!(STATS[stat::EDGE_BYTES].load(Ordering::Relaxed) - old_bytes,
                 if bound_edges { 2 * (PAGE as u64 - 256) } else { 0 });
-            notes.flush();
             (put, held, title.bytes()[..before.len()].to_vec())
         };
         assert_eq!(run(false), run(true));

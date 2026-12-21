@@ -551,6 +551,21 @@ impl Recorder {
         if let Some(id) = self.ids.get(p as usize) {
             return id;
         }
+        // A buffer not seen made is one the layer made before the hooks. Taken in as a swap chain buffer it has
+        // no contents in the snapshot and its CPU writes are not kept. With the heap properties it has, it is a
+        // buffer like any other. (A reserved one has none to ask for: `VICTORY_NATIVE_R2` is off while recording.)
+        // SAFETY: a live resource; the properties are read into locals.
+        unsafe {
+            let object = borrow::<ID3D12Resource>(p);
+            if object.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+                let (mut props, mut flags) = (D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAGS::default());
+                if object.GetHeapProperties(Some(&mut props), Some(&mut flags)).is_ok() {
+                    self.problem("a buffer not seen made was taken in with its heap's properties");
+                    let place = Place::Committed { props: gpu::from_props(&props), flags: flags.0 };
+                    return self.add(p, place, 0, None);
+                }
+            }
+        }
         self.add(p, Place::BackBuffer {}, 0, None)
     }
 
@@ -981,6 +996,10 @@ fn device_table(t: &mut [usize; hook::SLOTS]) {
         ID3D12Device_Vtbl.CreateDescriptorHeap = create_descriptors
     );
     set!(t, ID3D12Device_Vtbl.CreateRootSignature = create_root);
+    set!(
+        t,
+        ID3D12Device_Vtbl.CreateReservedResource = create_reserved
+    );
     set!(t, ID3D12Device_Vtbl.CreateConstantBufferView = create_cbv);
     set!(t, ID3D12Device_Vtbl.CreateShaderResourceView = create_srv);
     set!(t, ID3D12Device_Vtbl.CreateUnorderedAccessView = create_uav);
@@ -1010,7 +1029,6 @@ fn device_table(t: &mut [usize; hook::SLOTS]) {
 
 fn device_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
     not_recorded!(t, DEVICE, NAMES:
-        ID3D12Device_Vtbl.CreateReservedResource,
         ID3D12Device_Vtbl.OpenSharedHandle,
         ID3D12Device4_Vtbl.CreateCommandList1,
         ID3D12Device4_Vtbl.CreateCommittedResource1,
@@ -1697,6 +1715,29 @@ unsafe extern "system" fn create_committed(
                 flags: flags.0,
             };
             r.add(p, place, state.0, clear_of(clear));
+        }
+        hr
+    }
+}
+
+/// A reserved resource is taken in as one whole in the card's memory: its tile mappings are not recorded, and a copy of a
+/// tile with none gives zeros. Not seen made it was taken in at its first use, as a swap chain's buffer is, without
+/// contents: the streamed geometry's buffers (`crate::sparse`, 5 of 256 MB, named by 19,000 bindings of two frames) read as
+/// zeros in a replay whose picture was still the recorded bytes (19/12).
+unsafe extern "system" fn create_reserved(
+    this: Ptr,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const GUID,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: as above.
+    unsafe {
+        let hr = own!(this, ID3D12Device_Vtbl.CreateReservedResource)(this, desc, state, clear, iid, out);
+        if let Some((r, p)) = made(hr, out) {
+            let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            r.add(p, Place::Committed { props: gpu::from_props(&props), flags: 0 }, state.0, clear_of(clear));
         }
         hr
     }

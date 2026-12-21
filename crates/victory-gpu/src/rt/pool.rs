@@ -63,7 +63,9 @@ pub(super) struct Ready {
     /// The sites' counters (`victory_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here.
     pub(super) counts: ID3D12Resource,
-    #[cfg(feature = "diagnostics")]
+    /// The stamps of the bottom levels the card has built ([`super::marks`]).
+    pub(super) marks: ID3D12Resource,
+    #[cfg(any(feature = "diagnostics", feature = "aftermath"))]
     pub(super) counts_data: usize,
     pub(super) copies: Copies,
 }
@@ -156,17 +158,21 @@ fn make_ready() -> Option<Ready> {
     // add crosses the bus. A release build has them in the card's own memory, written by
     // shaders and never read: the same bytes counted, with no trip over the bus. Source:
     // larp 1da3c203 (a device-local counts buffer for builds without diagnostics).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "aftermath"))]
     let (counts, data) = {
-        let (counts, data) = host.shared_buffer(u64::from(dwords) * 4)?;
+        let bytes = CRUMBS.map_or(u64::from(dwords) * 4, |(at, len)| at + len);
+        let (counts, data) = host.shared_buffer(bytes)?;
         // SAFETY: the mapping of a buffer of that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
         (counts, data)
     };
     // (A device-local buffer is made zeroed, as the mapping above was.)
-    #[cfg(not(feature = "diagnostics"))]
+    #[cfg(not(any(feature = "diagnostics", feature = "aftermath")))]
     let counts = host.uav_buffer(u64::from(dwords) * 4)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
+    // (made zeroed, and no stamp is 0)
+    let marks = host.uav_buffer(u64::from(super::marks::MARKS) * 4)?;
+    crate::host::name(&marks, || "host ray tracing built marks".into());
     let empty = make_empty(host, &device)?;
     Some(Ready {
         device,
@@ -175,7 +181,8 @@ fn make_ready() -> Option<Ready> {
         positions,
         empty,
         counts,
-        #[cfg(feature = "diagnostics")]
+        marks,
+        #[cfg(any(feature = "diagnostics", feature = "aftermath"))]
         counts_data: data as usize,
         copies,
     })
@@ -228,6 +235,21 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 pub(super) const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+/// With the `aftermath` feature, bytes of the counts buffer (from, how many) for a replacement under
+/// test to write what each of its lanes is about to do. They lie in the PC's memory and outlive the
+/// device: after a fault the lanes that never reached their end name the read that did not return.
+#[cfg(any(feature = "diagnostics", feature = "aftermath"))]
+const CRUMBS: Option<(u64, u64)> = if cfg!(feature = "aftermath") { Some((1 << 16, 8 << 20)) } else { None };
+
+/// Those bytes, after the device was found removed.
+#[cfg(feature = "aftermath")]
+pub(crate) fn crumbs() -> Option<Vec<u8>> {
+    let (at, len) = CRUMBS?;
+    let data = made()?.counts_data + at as usize;
+    // SAFETY: inside the mapping made with the buffer, which lives as long as the process.
+    Some(unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) }.to_vec())
+}
 
 // ---- the pool ----
 

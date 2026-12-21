@@ -69,20 +69,34 @@ impl Shadow {
         }
         let mut planned_parts = Vec::new();
         let mut put = 0;
-        for (lo, hi, now) in pieces {
-            if lo >= hi || hi > self.len as usize {
-                continue;
-            }
-            let old_parts;
-            let parts = if planned {
+        // The pieces of the run are cut by what they leave out first when
+        // the guards of those that touch are opened together
+        // (`VICTORY_LAND_OPEN_AHEAD`, [`crate::land::open_ahead`]); the
+        // buffers are the thread's own, kept between runs.
+        let ahead = planned && crate::land::open_ahead_wanted() && pieces.len() > 1;
+        let mut cut = if ahead { take_cut() } else { Cut::default() };
+        if ahead {
+            for (lo, hi, now) in pieces.clone() {
+                if lo >= hi || hi > self.len as usize {
+                    continue;
+                }
                 crate::land::unskipped_parts(lo, hi, &skip, &mut planned_parts);
-                &planned_parts
-            } else {
-                let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-                old_parts = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
-                &old_parts
+                let from = cut.parts.len();
+                cut.parts.extend_from_slice(&planned_parts);
+                cut.pieces.push((lo, hi, now, from, cut.parts.len()));
+            }
+            // SAFETY: the pieces are the ones put below, in this order; the
+            // fetched bytes and the CPU's side are ours for the run (the
+            // caller's, and the merge lock).
+            unsafe {
+                crate::land::open_ahead(
+                    notes,
+                    cut.pieces.iter().map(|&(lo, _, now, a, b)| (self.start as usize + lo, now as *const u8, self.data.add(lo), &cut.parts[a..b])),
+                )
             };
-            // SAFETY: inside the mapping (checked above), in a range
+        }
+        let mut one = |lo: usize, hi: usize, now: usize, parts: &[(usize, usize)]| -> u64 {
+            // SAFETY: inside the mapping (checked by the caller), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
@@ -126,8 +140,32 @@ impl Shadow {
                 self.note_landing(lo, hi);
                 crate::land::census::put(self, merged);
             }
-            put += merged;
+            merged
+        };
+        if ahead {
+            for &(lo, hi, now, a, b) in &cut.pieces {
+                put += one(lo, hi, now, &cut.parts[a..b]);
+            }
+            keep_cut(cut);
+        } else {
+            for (lo, hi, now) in pieces {
+                if lo >= hi || hi > self.len as usize {
+                    continue;
+                }
+                let old_parts;
+                let parts = if planned {
+                    crate::land::unskipped_parts(lo, hi, &skip, &mut planned_parts);
+                    &planned_parts
+                } else {
+                    let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+                    old_parts = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+                    &old_parts
+                };
+                put += one(lo, hi, now, parts);
+            }
         }
+        // (What was opened or looked at for this copy is of no use to the next.)
+        notes.end_run();
         put
     }
 
@@ -187,6 +225,34 @@ impl Shadow {
     }
 }
 
+/// A run's pieces cut by what they leave out: offsets in the copy, where
+/// the fetched bytes are, and the range of `parts` that belongs to each.
+#[derive(Default)]
+struct Cut {
+    pieces: Vec<(usize, usize, usize, usize, usize)>,
+    parts: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static CUT: std::cell::RefCell<Cut> = std::cell::RefCell::new(Cut::default());
+}
+
+/// The thread's buffers for [`Cut`], emptied.
+fn take_cut() -> Cut {
+    let mut cut = CUT.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    cut.pieces.clear();
+    cut.parts.clear();
+    cut
+}
+
+/// Keeps the buffers for the next run, unless a run made them very large.
+fn keep_cut(cut: Cut) {
+    const MOST: usize = 1 << 14;
+    if cut.pieces.capacity() <= MOST && cut.parts.capacity() <= MOST * 4 {
+        CUT.with(|c| *c.borrow_mut() = cut);
+    }
+}
+
 #[cfg(test)]
 mod land_tests {
     use super::{Card, PIECE, Shadow};
@@ -223,7 +289,7 @@ mod land_tests {
             let section = mem::CreateFileMappingW(-1isize as _, std::ptr::null(), mem::PAGE_READWRITE, 0, len as u32, std::ptr::null());
             let at = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, len).Value as usize;
             crate::inplace::title_memory_section(section as usize, len as u64, true);
-            crate::title_memory_remapped(at, len);
+            crate::title_memory::title_memory_remapped(at, len);
             crate::inplace::title_memory_view(at, len, section as usize, 0);
             at
         }

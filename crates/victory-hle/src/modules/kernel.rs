@@ -809,6 +809,8 @@ mod host {
     }
 
     pub(super) fn exit(code: i32) -> ! {
+        // Saves queued in the background are finished before the process ends.
+        crate::modules::xgamesave::drain(std::time::Duration::from_secs(10));
         // SAFETY: see above.
         unsafe { crt_exit(code) }
     }
@@ -819,6 +821,10 @@ mod host {
     }
 
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
+        // SAFETY: a plain query of the current process's pseudo-handle.
+        if process == unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() } {
+            crate::modules::xgamesave::drain(std::time::Duration::from_secs(10));
+        }
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
     }

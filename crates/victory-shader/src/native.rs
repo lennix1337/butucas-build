@@ -205,7 +205,7 @@ impl NativeProgram {
             // every lane: both are left out, so EXEC stays as the wave enters it.
             const NOP: u32 = 0xBF80_0000;
             const EXEC: u32 = 126;
-            for word in code.chunks_exact_mut(4) {
+            for word in code.as_chunks_mut::<4>().0 {
                 let w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
                 let sop2 = w >> 30 == 0b10 && w >> 23 & 0x7F != 0x7F;
                 let to_exec = w >> 16 & 0x7F == EXEC;

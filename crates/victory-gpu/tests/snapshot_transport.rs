@@ -117,13 +117,13 @@ fn decode(packet: &[u8], out: &mut [u8]) -> Option<usize> {
     let end = HEADER + TAGS + payload;
     let data = packet.get(HEADER+TAGS..end)?;
     let mut at = 0usize;
-    for (i, cell) in out.chunks_exact_mut(32).enumerate() {
+    for (i, cell) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
         match (tag_plane[i/4] >> (2*(i%4))) & 3 {
             0 => cell.fill(0),
             1 => {
                 let v = data.get(at..at+4)?;
                 if v == [0, 0, 0, 0] { return None; }
-                for w in cell.chunks_exact_mut(4) { w.copy_from_slice(v); }
+                for w in cell.as_chunks_mut::<4>().0 { w.copy_from_slice(v); }
                 at += 4;
             }
             2 => { cell.copy_from_slice(data.get(at..at+32)?); at += 32; }
@@ -136,9 +136,9 @@ fn decode(packet: &[u8], out: &mut [u8]) -> Option<usize> {
 /// Independent CPU size oracle. Ties deliberately use RAW.
 fn wire_size(tile: &[u8]) -> usize {
     assert_eq!(tile.len(), TILE);
-    let payload: usize = tile.chunks_exact(32).map(|c| {
+    let payload: usize = tile.as_chunks::<32>().0.iter().map(|c| {
         if c.iter().all(|&b| b == 0) { 0 }
-        else if c.chunks_exact(4).all(|w| w == &c[..4]) { 4 }
+        else if c.as_chunks::<4>().0.iter().all(|w| w == &c[..4]) { 4 }
         else { 32 }
     }).sum();
     HEADER + TILE.min(TAGS + payload)
@@ -147,14 +147,14 @@ fn wire_size(tile: &[u8]) -> usize {
 fn fixture(kind: usize, tiles: usize) -> Vec<u8> {
     let mut data = vec![0; tiles*TILE];
     let mut rng = 0x8ef9_54c1u32;
-    for (i, tile) in data.chunks_exact_mut(TILE).enumerate() {
-        for (j, cell) in tile.chunks_exact_mut(32).enumerate() {
+    for (i, tile) in data.as_chunks_mut::<TILE>().0.iter_mut().enumerate() {
+        for (j, cell) in tile.as_chunks_mut::<32>().0.iter_mut().enumerate() {
             let mode = if kind == 3 { match i % 4 { 0 => 0, 1 => 1, 2 => 2, _ => (i+j)%3 } }
                 else if kind == 4 { if j == 0 { 0 } else { 2 } } else { kind };
             let repeated = (1 + i as u32 * 128 + j as u32).to_le_bytes();
-            for w in cell.chunks_exact_mut(4) {
+            for w in cell.as_chunks_mut::<4>().0 {
                 rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-                w.copy_from_slice(&match mode { 0 => [0;4], 1 => repeated, _ => rng.to_le_bytes() });
+                *w = match mode { 0 => [0;4], 1 => repeated, _ => rng.to_le_bytes() };
             }
         }
     }
@@ -350,7 +350,7 @@ fn snapshot_transport() {
         let mut decoded=vec![0u8;bytes];
         let unpack=|decoded:&mut [u8], verify:bool| {
             let mut total=0; let mut raws=0;
-            for (i,(dst,src)) in decoded.chunks_exact_mut(TILE).zip(expected.chunks_exact(TILE)).enumerate() {
+            for (i,(dst,src)) in decoded.as_chunks_mut::<TILE>().0.iter_mut().zip(expected.as_chunks::<TILE>().0).enumerate() {
                 // Read only this header and then validated actual wire bytes,
                 // except the explicit sentinel check in the first validation.
                 let p=unsafe { packed_ptr.add(i*SLOT) };
@@ -514,7 +514,7 @@ fn snapshot_transport_local_dma() {
     };
     for (kind,name) in ["zero","repeat","dense","mixed","tie-raw"].into_iter().enumerate() {
         let expected=fixture(kind,tiles);
-        let expected_sizes:Vec<_>=expected.chunks_exact(TILE).map(wire_size).collect();
+        let expected_sizes:Vec<_>=expected.as_chunks::<TILE>().0.iter().map(|t| wire_size(t)).collect();
         let expected_total:usize=expected_sizes.iter().sum();
         let expected_raws=expected_sizes.iter().filter(|&&n| n==SLOT).count();
         unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(),up,bytes); }
@@ -555,7 +555,7 @@ fn snapshot_transport_local_dma() {
             let now=Instant::now();
             let payload=unsafe { std::slice::from_raw_parts(payload_ptr,total) };
             let mut raws=0;
-            for (dst,&(at,n)) in out.chunks_exact_mut(TILE).zip(&ranges) {
+            for (dst,&(at,n)) in out.as_chunks_mut::<TILE>().0.iter_mut().zip(&ranges) {
                 let packet=&payload[at..at+n];
                 assert_eq!(decode(packet,dst),Some(n),"VSP1 exact packet length");
                 raws+=usize::from(word(packet,4)==Some(0));

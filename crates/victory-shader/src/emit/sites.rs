@@ -317,6 +317,16 @@ pub fn enabled() -> bool {
         && *ON.get_or_init(|| std::env::var_os("VICTORY_RT_HOST").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_RT_COMMITTED_GUARD` (on; `=0` is the form before): the committed-hit getters of a host
+/// query (instance, geometry, primitive, barycentrics, front face) are read only in lanes whose query
+/// committed a triangle hit. D3D12 allows only status and RayT on a miss; the older form read them in
+/// every lane that traced and selected the result afterwards. Part of the key of each listed program
+/// ([`key`]), and so of none that is not.
+pub(crate) fn committed_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_COMMITTED_GUARD").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 static HOST_BINDS: AtomicBool = AtomicBool::new(false);
 
 /// The host calls this before its first translation or cache lookup, when it can bind the
@@ -489,6 +499,14 @@ pub fn hash(container: &[u8]) -> u64 {
 /// translation ([`SLOT_RT_COUNTS`]). An edit of the table retranslates the programs it
 /// changes and no others.
 pub fn key(container: &[u8]) -> Vec<u8> {
+    // (the per-program rules of the title's facts, `title_rules`, are named here too: this is the one
+    // place the shader cache asks for what applies to a single program)
+    let mut key = rt_key(container);
+    key.extend(super::title_rules::key(container));
+    key
+}
+
+fn rt_key(container: &[u8]) -> Vec<u8> {
     if table().is_empty() {
         return Vec::new();
     }
@@ -497,7 +515,8 @@ pub fn key(container: &[u8]) -> Vec<u8> {
         return Vec::new();
     };
     let ordinal = counted().then(|| first_ordinal(hash));
-    format!("rt-host {ordinal:?} {:?}", entry.sites).into_bytes()
+    let guard = if committed_guard() { "" } else { " unguarded" };
+    format!("rt-host {ordinal:?} {:?}{guard}", entry.sites).into_bytes()
 }
 
 /// What a synthetic instruction does.

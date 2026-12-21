@@ -112,7 +112,7 @@ Write-Host "NVIDIA Streamline $StreamlineTag with DLSS and frame generation, fro
 function Test-Nvidia([string]$file) {
     if (-not (Test-Path -LiteralPath $file)) { return $false }
     $s = Get-AuthenticodeSignature -LiteralPath $file
-    $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'NVIDIA'
+    $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'CN=NVIDIA Corporation(?:,|$)'
 }
 $missing = @($dlls | Where-Object { -not (Test-Nvidia (Join-Path $bin $_)) })
 if (-not $missing) {

@@ -45,13 +45,17 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# Diagnostics only: recording our own audio (`modules::audio::capture`).
-windows = { workspace = true, optional = true, features = [
+# Recording our own audio (diagnostics, `modules::audio::capture`) and the
+# pad's trigger motors through Windows.Gaming.Input (`modules::gameinput`).
+windows = { workspace = true, features = [
+    "Foundation_Collections",
+    "Gaming_Input",
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
 ] }
 # `#[implement]` names it.
 windows-core = { workspace = true, optional = true }
@@ -62,7 +66,8 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scripted keys and the like).
 ab = ["victory-gpu/ab"]
-diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows", "dep:windows-core"]
+aftermath = ["victory-gpu/aftermath"]
+diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows-core"]
 
 [lints]
 workspace = true

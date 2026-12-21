@@ -836,6 +836,10 @@ impl State {
             counter.as_ref().map(|(s, address)| (&s.buffer, s.offset(*address), *address)),
             at, clamped,
         );
+        #[cfg(feature = "diagnostics")]
+        if let Some(trace) = trace.as_mut() {
+            trace.inputs = crate::indirect::trace::inputs(list, &self.user);
+        }
         let joining = merge::on();
         let verdict;
         let joined = {

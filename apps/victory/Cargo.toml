@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 victory-core.workspace = true
+victory-policy.workspace = true
 victory-pe.workspace = true
 victory-loader.workspace = true
 victory-hle.workspace = true
@@ -41,6 +42,8 @@ agility = []
 # the host debug layer, scripted keys). Off in a plain release build.
 # `VICTORY_AB` in a build that is otherwise the one players run (see victory-gpu).
 ab = ["victory-hle/ab"]
+# NVIDIA's record of a fault of the card (`VICTORY_AFTERMATH`), for a hunt.
+aftermath = ["victory-hle/aftermath"]
 diagnostics = [
     "victory-core/diagnostics",
     "victory-hle/diagnostics",

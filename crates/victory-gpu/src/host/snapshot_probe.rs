@@ -81,11 +81,11 @@ fn vsp_size(bytes: &[u8], aligned: bool) -> (bool, usize) {
     if !aligned || !bytes.len().is_multiple_of(4) {
         return (false, raw);
     }
-    let cells = bytes.chunks_exact(32);
-    let mut payload = cells.remainder().len();
+    let (cells, rest) = bytes.as_chunks::<32>();
+    let mut payload = rest.len();
     for c in cells {
         let word = &c[..4];
-        payload += if c.chunks_exact(4).all(|w| w == word) {
+        payload += if c.as_chunks::<4>().0.iter().all(|w| w == word) {
             if word == [0; 4] { 0 } else { 4 }
         } else {
             32

@@ -169,7 +169,7 @@ pub(crate) fn groups(verts: &[Vertex], lowest: u32, ids: &[u32], elements: usize
     }
     let at = |i: u32| verts.get(i.checked_sub(lowest)? as usize);
     let mut out: Vec<Group> = Vec::new();
-    for t in ids.chunks_exact(3) {
+    for t in ids.as_chunks::<3>().0 {
         let first = at(t[0])?;
         let mut valid = true;
         for &i in t {
@@ -333,7 +333,7 @@ fn remake(src: &Source, device: Device) -> Option<Built> {
     if src.index == 0 || !crate::host::read_into(at as *const u8, &mut raw) {
         return None;
     }
-    let ids: Vec<u32> = raw.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect();
+    let ids: Vec<u32> = raw.as_chunks::<2>().0.iter().map(|c| u32::from(u16::from_le_bytes(*c))).collect();
     let (lo, hi) = ids.iter().fold((u32::MAX, 0), |(lo, hi), &i| (lo.min(i), hi.max(i)));
     let from = i64::from(src.base) + i64::from(lo);
     if from < 0 || src.vertex == 0 {
@@ -347,7 +347,7 @@ fn remake(src: &Source, device: Device) -> Option<Built> {
         let indices = ids.iter().map(|&i| u16::try_from(i - lo).ok()).collect::<Option<Vec<u16>>>()?;
         Some(Built { vertices: vb, indices, changed: 0 })
     };
-    let verts: Vec<Vertex> = vb.chunks_exact(VERTEX_BYTES).map(Vertex::read).collect();
+    let verts: Vec<Vertex> = vb.as_chunks::<VERTEX_BYTES>().0.iter().map(|c| Vertex::read(c)).collect();
     let (caddr, csize) = src.cbv;
     let Some(found) = groups(&verts, lo, &ids, (csize / 64) as usize) else {
         return plain(vb);
@@ -501,7 +501,7 @@ pub(crate) fn collect(state: &crate::draw::State, indices: u32, first: u32, base
     if !crate::host::read_into(at as *const u8, &mut raw) {
         return;
     }
-    let ids: Vec<u32> = raw.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect();
+    let ids: Vec<u32> = raw.as_chunks::<2>().0.iter().map(|c| u32::from(u16::from_le_bytes(*c))).collect();
     let lo = ids.iter().copied().min().unwrap_or(0);
     let hi = ids.iter().copied().max().unwrap_or(0);
     let from = i64::from(base) + i64::from(lo);
@@ -513,7 +513,7 @@ pub(crate) fn collect(state: &crate::draw::State, indices: u32, first: u32, base
     if !crate::host::read_into((vertex.address + from as u64 * 16) as *const u8, &mut vb) {
         return;
     }
-    let verts: Vec<Vertex> = vb.chunks_exact(VERTEX_BYTES).map(Vertex::read).collect();
+    let verts: Vec<Vertex> = vb.as_chunks::<VERTEX_BYTES>().0.iter().map(|c| Vertex::read(c)).collect();
     let Some(found) = groups(&verts, lo, &ids, (csize / 64) as usize) else {
         return;
     };

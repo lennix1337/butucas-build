@@ -753,6 +753,22 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        // `emit.submerged_volume_columns`: the program's per-pixel UV (two dwords of the setup buffer
+        // at byte 0x28, read in the entry block) that the 3D volume store partition needs.
+        if self.submerged_volume_columns
+            && site.0 == 0
+            && self.submerged_pixel_uv.is_none()
+            && inst.name() == "s_buffer_load_dwordx2"
+            && let Fields::Smem {
+                data: Some(Operand::Scalar { code, .. }),
+                offset: 0x28,
+                soffset: Operand::Scalar { code: NULL, .. },
+                ..
+            } = &inst.fields
+            && let (Some(vx), Some(vy)) = (inst.write(Reg::S(*code)), inst.write(Reg::S(*code + 1)))
+        {
+            self.submerged_pixel_uv = Some((vx, vy));
+        }
         let Fields::Smem {
             data,
             offset,

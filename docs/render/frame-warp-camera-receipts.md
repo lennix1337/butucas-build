@@ -41,15 +41,11 @@ thread's TLS, controller input counts, or historical matrices. A matching
 double read of arbitrary memory is not evidence of a complete producer
 publication.
 
-`WarpTemporalGate` is a pure consumer-side prerequisite: reject unknown or
-different incarnations, the wrong dispatch/present, repeat/regression,
-non-advancing producer receipts, a publication not strictly after the
-rendered dispatch and at/before the latch, and age beyond caller-supplied
-limits. The watermark advances only after admitted submission, not an
-eligibility query. This gate cannot authenticate matrices or certify GPU
-resource ownership; its inputs must come from independently proven sources.
-It intentionally does not supply an age policy, extrapolation or fallback
-pose. Refusal means the original native rendered image, with no warp.
+The consumer-side temporal gate (`WarpTemporalGate`) had no caller and was
+removed. A future warp consumer must re-establish the same prerequisites:
+known incarnation, matching dispatch/present, advancing producer receipts,
+publication after the rendered dispatch and at/before the latch, and bounded
+age. Refusal means the original native rendered image, with no warp.
 
 ## Narrow N+1 dispatch alternative
 
@@ -131,14 +127,9 @@ both actual title presents and a strictly later already published pose.
 It may conservatively skip many or all frames; no measured coverage is
 claimed. An opt-in bounded present trace reports a match or refusal.
 
-`WarpPhysicalPair::camera_eligible` additionally requires separately
-certified camera/world/continuity identities and exact actual bindings,
-and revalidates the live claim/ledger. It is not a pixel lineage gate:
-the actual displayed base may have other writers, copies or composites.
-There is no production caller that asserts such a proof. No numeric
-identity or camera continuity is manufactured from the submission token,
-stream or postFX selector. A production warp still refuses until these
-independent prerequisites are met.
+The physical-pair camera eligibility check had no caller and was removed.
+No production path asserts certified camera/world/continuity identities or
+pixel lineage, so a production warp still refuses.
 
 ## 15/12 capture and corrected asymmetric late-input gate
 

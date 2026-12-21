@@ -35,6 +35,7 @@ The approved default compatibility inputs are embedded through `victory_core::ti
 | Crate | Role |
 |-------|------|
 | `victory-core` | config, asset-policy guard, logging |
+| `victory-policy` | shared launch policy and settings schema |
 | `victory-pe` | read-only PE32+ and import-library analysis |
 | `victory-loader` | prepare, map, bind and start the title image |
 | `victory-hle` | console API implementations, host pass-through policy |
@@ -44,6 +45,7 @@ The approved default compatibility inputs are embedded through `victory_core::ti
 | `victory-pipeline` | converter trait, content-addressed cache |
 | `victory-game` | the title-specific formats, build identities, hooks |
 | `apps/victory` | command-line front end |
+| `launcher-native` | standalone Win32 launcher workspace using `victory-policy` |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
 

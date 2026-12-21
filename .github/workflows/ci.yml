@@ -22,10 +22,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
@@ -35,9 +35,39 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked -- --skip lds_sub_ --skip wave_local_tests --skip med3_clamp_matches --skip minmax_nonzero_matches --skip parked_waiters_get_the_claim_after_release
-      - name: Launcher preflight
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-launch-log.ps1
       - name: Native launcher lint
         run: cargo clippy --release --locked --manifest-path launcher-native/Cargo.toml --target-dir launcher-native/target --all-targets -- -D warnings
       - name: Native launcher tests
         run: cargo test --release --locked --manifest-path launcher-native/Cargo.toml --target-dir launcher-native/target
+
+  script-tests:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: PowerShell script tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = @(Get-ChildItem -Path scripts -Filter 'test-*.ps1' -File | Sort-Object Name)
+          if ($scripts.Count -eq 0) {
+            throw 'No PowerShell test scripts found under scripts/'
+          }
+          foreach ($script in $scripts) {
+            Write-Host "=== Running $($script.Name) ==="
+            $global:LASTEXITCODE = 0
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $script.FullName
+            if ($LASTEXITCODE -ne 0) {
+              throw "$($script.Name) failed with exit code $LASTEXITCODE"
+            }
+          }
+      - name: Python script tests
+        shell: pwsh
+        env:
+          VICTORY_TEST_GIT_BASH: C:\Program Files\Git\bin\bash.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -B -m unittest scripts/test-compile-replace-shaders.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s scripts/capture -p 'test_*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

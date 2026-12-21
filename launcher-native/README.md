@@ -1,8 +1,9 @@
 # Native VIctory launcher
 
-Windows GUI built with Rust, native Win32 controls and Rune 0.14.2 launch
-policy. No WPF or webview. The event loop is idle until input arrives; Rune
-is compiled and run only when preparing the launch environment. The existing
+Windows GUI built with Rust, native Win32 controls and the shared
+`victory-policy` launch-policy crate. No WPF or webview. The event loop is
+idle until input arrives; policy evaluation runs only when preparing the
+launch environment. The existing
 `Play-VIctory.cmd` remains the backend, including its preload and memory
 preflight. The optional native log view follows the backend child, keeps a
 bounded tail, and does not launch the PowerShell log viewer.
@@ -16,7 +17,7 @@ engine's shader cache or rebuild its translation crates.
 The public release workflow builds this standalone workspace with its
 locked dependencies and packages the native executable beside victory.exe.
 CI checks the launcher separately. Both entry points are included in the
-release; no Rust or Rune installation is needed on the player's machine.
+release; no Rust toolchain is needed on the player's machine.
 
 `Launcher.cmd` uses the native executable when present. The classic panel
 remains accessible through `Launcher-Legacy.cmd` and the native panel's
@@ -58,7 +59,7 @@ run log. Normal Jogar still uses the release route.
 
 Validation modes:
 
-- `--print <output-file> [id=value ...]`: evaluate Rune policy and write
+- `--print <output-file> [id=value ...]`: evaluate launch policy and write
   the environment without launching or changing settings.
 - `--probe-ui`: open the native UI without activation and block launch,
   legacy transitions and settings writes, for UI and idle memory checks.

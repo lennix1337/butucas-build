@@ -32,7 +32,7 @@ unzip -q -o "$ZIP" -d "$D" \
 # Every DLL must carry NVIDIA's signature (Streamline's own advice before loading it).
 if command -v powershell.exe >/dev/null 2>&1; then
     BIN=$(cygpath -w "$D/bin/x64")
-    bad=$(powershell.exe -NoProfile -Command "Get-ChildItem '$BIN\\*.dll' | ForEach-Object { \$s = Get-AuthenticodeSignature \$_.FullName; if (\$s.Status -ne 'Valid' -or \$s.SignerCertificate.Subject -notmatch 'NVIDIA') { \$_.Name } }" | tr -d '\r')
+    bad=$(powershell.exe -NoProfile -Command "Get-ChildItem '$BIN\\*.dll' | ForEach-Object { \$s = Get-AuthenticodeSignature \$_.FullName; if (\$s.Status -ne 'Valid' -or \$s.SignerCertificate.Subject -notmatch 'CN=NVIDIA Corporation(?:,|\$)') { \$_.Name } }" | tr -d '\r')
     if [ -n "$bad" ]; then
         echo "not signed by NVIDIA: $bad" >&2
         exit 1

@@ -80,7 +80,7 @@ pub(super) fn flying() -> bool {
     }
     let line = line();
     // (With the relay: also while flights are being landed.)
-    line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
+    line.has_flying_runs()
 }
 
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
@@ -91,10 +91,10 @@ pub(super) fn flying() -> bool {
 pub(super) fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let (written, copies) = {
         let line = line();
-        if line.written.is_empty() {
+        if line.written().is_empty() {
             return None;
         }
-        (line.written.clone(), card_steps::copies(&line))
+        (line.written().to_vec(), card_steps::copies(&line))
     };
     blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
 }

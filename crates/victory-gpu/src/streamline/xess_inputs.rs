@@ -36,6 +36,48 @@ const REPEATED: usize = 14;
 const EXPIRED: usize = 15;
 const BAD_CAMERA: usize = 16;
 static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+const FG_NOT_ORDERED: usize = 0;
+const FG_MOTION_SIZE: usize = 1;
+const FG_NO_COPY: usize = 2;
+const FG_NO_STATE: usize = 3;
+const FG_NOT_READ: usize = 4;
+const FG_SAME_RES: usize = 5;
+const FG_BAD_DESC: usize = 6;
+const FG_POOL_BUSY: usize = 7;
+const FG_ALLOC_FAILED: usize = 8;
+static FG_REFUSED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+fn fg_refuse(which: usize) -> Option<SnapshotLease> {
+    FG_REFUSED[which].fetch_add(1, Relaxed);
+    None
+}
+
+pub(super) fn take_fg_refused() -> [u64; 9] {
+    FG_REFUSED.each_ref().map(|c| c.swap(0, Relaxed))
+}
+
+pub(super) fn fg_pool_summary() -> (u64, u64, u64, u64) {
+    let (mut pending, mut direct_queue, mut reading, mut free_slots) = (0u64, 0u64, 0u64, 0u64);
+    let slots = super::lock(&POOL);
+    for slot in slots.iter() {
+        let Slot::Ready { pair, .. } = slot else { continue };
+        match &*super::lock(&pair.fg_read) {
+            FgRead::Free => free_slots += 1,
+            FgRead::Pending => pending += 1,
+            FgRead::DirectQueue => direct_queue += 1,
+            FgRead::Reading(fence, value) => {
+                // SAFETY: the receipt owns its fence interface.
+                let done = unsafe { fence.GetCompletedValue() };
+                if done != u64::MAX && done >= *value {
+                    free_slots += 1;
+                } else {
+                    reading += 1;
+                }
+            }
+        }
+    }
+    (pending, direct_queue, reading, free_slots)
+}
 
 fn count(which: usize) { COUNTS[which].fetch_add(1, Relaxed); }
 
@@ -273,6 +315,10 @@ fn make_pair(device: &ID3D12Device, shape: Shape, state: u32) -> Option<Arc<Pair
 }
 
 fn pool(shape: Shape, state: u32, deferred: bool) -> Option<Arc<Pair>> {
+    pool_reason(shape, state, deferred).ok()
+}
+
+fn pool_reason(shape: Shape, state: u32, deferred: bool) -> Result<Arc<Pair>, usize> {
     let (at, old) = {
         let mut pool = super::lock(&POOL);
         let slots = &mut pool[..slot_limit(deferred)];
@@ -282,18 +328,20 @@ fn pool(shape: Shape, state: u32, deferred: bool) -> Option<Arc<Pair>> {
                 Some(pair.clone())
             }
             _ => None,
-        }) { return Some(pair); }
+        }) { return Ok(pair); }
         let at = slots.iter().position(|s| matches!(s, Slot::Empty))
             .or_else(|| slots.iter().position(|s| matches!(s, Slot::Ready { pair, .. } if free(pair))));
-        let Some(at) = at else { count(POOL_BUSY); return None };
+        let Some(at) = at else { count(POOL_BUSY); return Err(FG_POOL_BUSY) };
         // Never allocate with a lock needed by another recording thread.
         (at, std::mem::replace(&mut slots[at], Slot::Building))
     };
     drop(old);
     let made = crate::host::host().and_then(|host| make_pair(&host.device, shape, state));
     super::lock(&POOL)[at] = made.as_ref().map_or(Slot::Empty, |pair| Slot::Ready { pair: pair.clone(), idle: None });
-    if made.is_none() { count(ALLOC_FAILED); }
-    made
+    made.ok_or_else(|| {
+        count(ALLOC_FAILED);
+        FG_ALLOC_FAILED
+    })
 }
 
 fn cold(idle: &mut Option<Instant>, free: bool, now: Instant, pressure: bool, teardown: bool) -> bool {
@@ -345,13 +393,27 @@ impl SnapshotLease {
     }
 
     pub(super) fn fg_completed(&self, fence: Option<ID3D12Fence>, value: u64) {
-        let mut read = super::lock(&self.0.fg_read);
-        if matches!(*read, FgRead::Pending) {
-            *read = match fence {
-                Some(fence) if value != 0 && value != u64::MAX => FgRead::Reading(fence, value),
-                _ if value == 0 => FgRead::DirectQueue,
-                _ => FgRead::Pending,
-            };
+        let mut stuck = false;
+        let has_fence = fence.is_some();
+        {
+            let mut read = super::lock(&self.0.fg_read);
+            if matches!(*read, FgRead::Pending) {
+                *read = match fence {
+                    Some(fence) if value != 0 && value != u64::MAX => FgRead::Reading(fence, value),
+                    _ if value == 0 => FgRead::DirectQueue,
+                    _ => {
+                        stuck = true;
+                        FgRead::Pending
+                    }
+                };
+            }
+        }
+        if stuck {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            let n = LOGGED.fetch_add(1, Relaxed);
+            if n < 4 || n.is_multiple_of(64) {
+                tracing::warn!(has_fence, value, count = n + 1, "DLSS Frame Generation: snapshot completion receipt missing; pool slot stays Pending");
+            }
         }
     }
 
@@ -512,17 +574,18 @@ fn record_copy_states(list: &ID3D12GraphicsCommandList, sources: [&ID3D12Resourc
 /// The recorded barriers restore the list's actual state, including a wider
 /// read state retained by VICTORY_TEX_READ_SUPERSET.
 pub(super) fn snapshot_fg(list: &HostList, depth: (This, &ID3D12Resource), motion: (This, &ID3D12Resource), camera: Camera) -> Option<SnapshotLease> {
-    if !ordered(list) || camera.motion_size() != camera.render { return None; }
-    let exact = |(title, actual): (This, &ID3D12Resource)| {
-        let copy = crate::resource::made_copy(title)?;
-        if copy.texture.as_raw() != actual.as_raw() { return None; }
-        let state = list.recorded_texture_state(&copy)?;
-        if state & 0xc0 == 0 { return None; }
-        Some((copy, state))
+    if !ordered(list) { return fg_refuse(FG_NOT_ORDERED); }
+    if camera.motion_size() != camera.render { return fg_refuse(FG_MOTION_SIZE); }
+    let exact = |(title, actual): (This, &ID3D12Resource)| -> Result<_, usize> {
+        let copy = crate::resource::made_copy(title).ok_or(FG_NO_COPY)?;
+        if copy.texture.as_raw() != actual.as_raw() { return Err(FG_NO_COPY); }
+        let state = list.recorded_texture_state(&copy).ok_or(FG_NO_STATE)?;
+        if state & 0xc0 == 0 { return Err(FG_NOT_READ); }
+        Ok((copy, state))
     };
-    let (depth, depth_state) = exact(depth)?;
-    let (motion, motion_state) = exact(motion)?;
-    if depth.texture.as_raw() == motion.texture.as_raw() { return None; }
+    let (depth, depth_state) = match exact(depth) { Ok(v) => v, Err(why) => return fg_refuse(why) };
+    let (motion, motion_state) = match exact(motion) { Ok(v) => v, Err(why) => return fg_refuse(why) };
+    if depth.texture.as_raw() == motion.texture.as_raw() { return fg_refuse(FG_SAME_RES); }
     // SAFETY: exact retained host resources; descriptor queries only.
     let (d, m) = unsafe { (depth.texture.GetDesc(), motion.texture.GetDesc()) };
     let Some(shape) = Shape::from_desc(d, m, camera.render) else {
@@ -530,9 +593,12 @@ pub(super) fn snapshot_fg(list: &HostList, depth: (This, &ID3D12Resource), motio
         SAID.call_once(|| tracing::warn!(depth_format = d.Format.0, depth_size = ?[d.Width, u64::from(d.Height)], motion_format = m.Format.0,
             motion_size = ?[m.Width, u64::from(m.Height)], render = ?camera.render,
             "DLSS Frame Generation: unsupported exact depth/motion snapshot descriptor"));
-        return None;
+        return fg_refuse(FG_BAD_DESC);
     };
-    let pair = pool(shape, SHADER_READ, false)?;
+    let pair = match pool_reason(shape, SHADER_READ, false) {
+        Ok(pair) => pair,
+        Err(why) => return fg_refuse(why),
+    };
     record_copy_states(&list.list, [&depth.texture, &motion.texture], [depth_state, motion_state], &pair);
     let lease = SnapshotLease(pair);
     lease.retain_for_list(list);

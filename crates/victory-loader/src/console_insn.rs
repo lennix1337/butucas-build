@@ -206,16 +206,28 @@ static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// # Safety
 /// `at` is in code that stays mapped, and `patch` does for it what `was` does.
 unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool {
+    // SAFETY: caller upholds the same contract as `patch_slice`.
+    unsafe { patch_slice(at, &was, &patch) }
+}
+
+/// Replaces the bytes at `at`, which are `was`, by `replacement`, in one 16-byte compare-and-swap
+/// that other threads see whole; returns whether they are replaced now (false when crossing a
+/// 16-byte boundary, lengths differ or exceed 16, or the page cannot be written).
+///
+/// # Safety
+/// `at` is in code that stays mapped, and `replacement` does for it what `was` does.
+unsafe fn patch_slice(at: usize, was: &[u8], replacement: &[u8]) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
+    let n = was.len();
+    if n == 0 || n != replacement.len() || n > 16 || (at & 15) + n > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
         return false;
     }
     let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let word = (at & !15) as *mut u128;
-    let here = (at & 15)..(at & 15) + N;
+    let here = (at & 15)..(at & 15) + n;
     let mut old = 0u32;
     // SAFETY: the aligned 16 bytes around the instruction lie in one page of mapped code, made
     // writable for the store and put back; the processor has the instruction (asked above).
@@ -227,11 +239,11 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         let mut now = std::arch::x86_64::cmpxchg16b(word, 0, 0, SeqCst, SeqCst);
         let done = loop {
             let bytes = &now.to_le_bytes()[here.clone()];
-            if bytes == patch {
+            if bytes == replacement {
                 // (Another thread's fault at the same place: done already.)
                 break true;
             }
-            let Some(new) = (bytes == was).then(|| with_patch(now, at, &patch)).flatten() else {
+            let Some(new) = (bytes == was).then(|| with_patch(now, at, replacement)).flatten() else {
                 break false;
             };
             let there = std::arch::x86_64::cmpxchg16b(word, now, new, SeqCst, SeqCst);
@@ -430,16 +442,13 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
-            // nothing to write back on the PC: patched to NOPs, no exception next time
-            use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-            let mut old = 0u32;
-            let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the instruction's own bytes, made writable for the patch and restored.
-            unsafe {
-                if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
-                    std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
-                    VirtualProtect(rip as *const _, len, old, &mut old);
-                }
+            // Nothing to write back on the PC: atomically patch aligned `clwb` to NOPs;
+            // sites crossing a 16-byte boundary stay unpatched and are stepped over below.
+            let nops = [0x90u8; 16];
+            // SAFETY: the title's code where `clwb` just faulted; NOPs match its PC semantics.
+            if len <= nops.len() && unsafe { patch_slice(rip, &code[..len], &nops[..len]) } {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
             }
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {

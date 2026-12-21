@@ -129,7 +129,7 @@ pub fn run(
         "native Reflex currently requires the Frame Warp qualification path");
     if warp_requested {
         anyhow::ensure!(ngx, "Frame Warp qualification requires VICTORY_DLSS=ngx");
-        anyhow::ensure!(matches!(console, Console::SeriesX), "Frame Warp qualification requires the Series X render path");
+        anyhow::ensure!(console.series_x(), "Frame Warp qualification requires the Series X render path");
         anyhow::ensure!(!asked.any() && !asked.present_hook && asked.reflex.is_none() && !asked.rr && !xess && !xess_sr,
             "Frame Warp qualification cannot share Streamline, Reflex or XeSS ownership");
     }
@@ -183,7 +183,7 @@ pub fn run(
     // has a folder of its own. (`VICTORY_DLSS=1` is the Streamline path above.)
     // For XeSS on Series X use the same verified output and scene patches
     // as Streamline SR, instead of the older Series S NGX-only image patch.
-    let legacy_ngx_image = ngx && !warp_requested && !(xess && matches!(console, Console::SeriesX));
+    let legacy_ngx_image = ngx && !warp_requested && !(xess && console.series_x());
     anyhow::ensure!(
         !legacy_ngx_image || !std::env::var("VICTORY_DISPLAY_WIDE").is_ok_and(|s| s.trim().eq_ignore_ascii_case("host")),
         "monitor-native output needs the Series X output patch, not the legacy NGX image"
@@ -192,7 +192,7 @@ pub fn run(
         crate::upscale::prepare(&mut prepared, mode)?;
         cfg.cache_subdir(&format!("images/dlss-{}", mode.name()))?
     } else if native_1440p {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
+        anyhow::ensure!(console.series_x(), "1440p output needs the Series X profile");
         if upscaler.is_some() && render_1080p {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
@@ -298,6 +298,8 @@ pub fn run(
     #[cfg(windows)]
     {
         crate::subrender::recording_threads(&original_hash.to_hex(), image.base());
+        // `VICTORY_RECORD_POOL` (on, `0` off): room in the pool of draw records and an end that does not crash.
+        crate::record_room::install(image.base());
     }
     println!(
         "mapped at      {:#x} (preferred {:#x})",
@@ -336,7 +338,7 @@ pub fn run(
         let output = if native_1440p {
             let (w, h) = asked_wide.unwrap_or((native_1440p::WIDTH, native_1440p::HEIGHT));
             [w, h]
-        } else if matches!(console, Console::SeriesX) {
+        } else if console.series_x() {
             [3840, 2160]
         } else {
             [1920, 1080]
@@ -363,9 +365,12 @@ pub fn run(
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
-        Console::SeriesX => victory_hle::console::Console::SeriesX,
+        Console::SeriesX | Console::Ps5Pro => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
+    if console == Console::Ps5Pro {
+        crate::ps5_pro::apply();
+    }
     println!("console        {}", victory_hle::console::current().name());
     for (line, warning) in victory_hle::pagefile::report() {
         println!("{}{line}", if warning { "WARNING        " } else { "memory         " });
@@ -503,6 +508,7 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         title_race_hooks(&image, &original_hash);
+        sunlight_hooks(&image, &original_hash);
         heap_feed_hooks(&image, &original_hash);
         let pager = stream_hooks(&image, &original_hash)?;
         // SAFETY: all ownership entries are still quiescent. Check the
@@ -711,6 +717,36 @@ fn title_table_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
             pair(["tables.global_bind.0", "tables.global_bind.1"], binds, &tables::BINDS)
         });
         said("global table binds", placed.map(|_| 2));
+    }
+}
+
+/// `VICTORY_WHITER_SUNLIGHT` (off unless set, read here once; `victory_gpu::sunlight`): the two hooks on the
+/// title's light update, both or neither, at the places of the title folder's facts (`sunlight.*`). Unset,
+/// or with the facts missing or the bytes different, the title runs untouched.
+#[cfg(windows)]
+fn sunlight_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
+    use victory_gpu::sunlight;
+    use victory_loader::title_detour::{entry, present};
+    let Some(percent) = sunlight::asked() else { return };
+    let (base, size) = (image.base(), image.info().size_of_image as usize);
+    let Some(places) = sunlight::Places::from_facts().filter(|p| p.frame < size && p.names < size && p.name_count < size) else {
+        println!("sunlight       asked for and not hooked (the title folder has no places for it); the light stays as it is");
+        return;
+    };
+    // SAFETY: the image stays mapped, nothing of it has run yet, and each hook has the signature of what
+    // it stands for (a pass number; nothing).
+    let placed = unsafe {
+        present(base, size, hash, "sunlight.layers")
+            && present(base, size, hash, "sunlight.grade")
+            && entry(base, size, hash, "sunlight.layers", sunlight::layers as *const () as usize, &sunlight::ORIGINAL_LAYERS)
+            && entry(base, size, hash, "sunlight.grade", sunlight::grade as *const () as usize, &sunlight::ORIGINAL_GRADE)
+    };
+    if placed {
+        sunlight::set_percent(percent);
+        sunlight::mark_hooked(base, places, true);
+        println!("sunlight       installed 2 hooks; {percent:.0} % whiter (F1 menu: live)");
+    } else {
+        println!("sunlight       asked for and not hooked (facts missing or bytes differ); the light stays as it is");
     }
 }
 

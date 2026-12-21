@@ -17,14 +17,35 @@ pub(crate) const REST: u64 = 2500;
 /// `after` value for a piece that only waits for [`REST`].
 pub(crate) const ONLY_REST: u64 = u64::MAX;
 
-/// `VICTORY_POOL_FENCE_STRICT=1` (off by default, read once): a returned
-/// placed resource's region waits for its submission boundary even after
-/// [`REST`]. Staging and failed creations (`ONLY_REST`) still wait only for
-/// time. The strict mode can retain more memory if submissions stop before
-/// the boundary is buried, so it needs an in-game pressure check before use.
-fn fence_strict() -> bool {
+/// `VICTORY_POOL_FENCE_STRICT=0` (on by default, read once; the rule of VODKA
+/// ownedslab, GPL-3.0-or-later: a slot is reused only after the submissions
+/// that could name it have finished): a returned placed resource's region
+/// waits for its submission boundary and not for [`REST`] alone. `=0` is the
+/// old rule, where 2.5 s after the give reused it even if the boundary (the
+/// newest submission finished less `bury_lag`, the lag that
+/// covers lists recorded and not yet sent) was not reached, which a stall of
+/// the submissions, a list kept recorded for long or a slow queue made wrong.
+/// Staging and failed creations (`ONLY_REST`) still wait only for time. A
+/// boundary that submissions never reach is not waited for for ever: once
+/// nothing has been submitted for a while and the card is idle, the pool
+/// owner says so ([`set_stalled`], from `pool::fence_floor`) and the old rule,
+/// with its [`REST`] after the give, holds until submissions go on. The unit
+/// tests of this module keep the old default, as they assert it.
+pub(super) fn fence_strict() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FENCE_STRICT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !cfg!(test) && std::env::var_os("VICTORY_POOL_FENCE_STRICT").is_none_or(|v| v != "0"))
+}
+
+/// Whether the submissions have stalled ([`fence_strict`]).
+static STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn set_stalled(stalled: bool) {
+    STALLED.store(stalled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The fence rule, unless the submissions have stalled.
+fn strict_now() -> bool {
+    fence_strict() && !STALLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `VICTORY_POOL_READY_SCAN=1` (off by default): once per sweep, free
@@ -253,7 +274,7 @@ impl<B: Clone> Pool<B> {
         // after the cut: a live request can use an already committed block
         // instead of dropping it and asking the driver for another one.
         if spare_limit == 0 {
-            self.retire_with_policy(now, buried, false, fence_strict(), ready_scan(), false);
+            self.retire_with_policy(now, buried, false, strict_now(), ready_scan(), false);
         } else {
             self.reclaim(now, buried, spare_limit, false);
         }
@@ -429,14 +450,14 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough (or whose submissions are
     /// buried) free, and lets go of empty blocks past `limit`.
     pub(super) fn reclaim(&mut self, now: u64, buried: u64, limit: usize, sweep: bool) {
-        self.reclaim_with_policy(now, buried, limit, sweep, fence_strict(), ready_scan(), sweep && fenced_sweep());
+        self.reclaim_with_policy(now, buried, limit, sweep, strict_now(), ready_scan(), sweep && fenced_sweep());
     }
 
     /// Counts only pieces blocked behind a non-ready FIFO front that could
     /// already retire by their GPU fence (or their time-only REST). This is a
     /// bound on reclaimable pieces, not necessarily on whole OS heap blocks.
     pub(super) fn fenced_behind_front(&self, now: u64, buried: u64) -> (u64, u64) {
-        self.fenced_behind_front_with_mode(now, buried, fence_strict() || ready_scan())
+        self.fenced_behind_front_with_mode(now, buried, strict_now() || ready_scan())
     }
 
     fn fenced_behind_front_with_mode(&self, now: u64, buried: u64, strict: bool) -> (u64, u64) {

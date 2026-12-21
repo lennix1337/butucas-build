@@ -308,6 +308,37 @@ fn publish<T>(
     Ok(())
 }
 
+fn file_hash(file: &std::path::Path) -> Option<String> {
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(std::fs::File::open(file).ok()?).ok()?;
+    Some(hash.finalize().to_hex().to_string())
+}
+
+/// The receipts of a preload (`stored-*.segments`, apps/victory `warm.rs`) name each file by its hash. A run goes on
+/// storing into the last file while that is small, and the changed hash voided the whole receipt: the next start loaded
+/// all 11,800 pipelines again to certify them, 85 to 240 s, for one pipeline more. What is written here is the library
+/// loaded from that very file (or written by this process, which holds the writer's lease) with pipelines added, none
+/// taken away: every name the receipt certifies is still in it, so the receipt is given the new hash. Only where it
+/// held the old one. Cut short between the two writes, the receipt is void, as before.
+fn renew_receipts(dir: &std::path::Path, number: u64, before: &str, after: &str) {
+    let (old, new) = (format!("{number} {before}"), format!("{number} {after}"));
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !entry.file_name().to_str().is_some_and(|n| n.starts_with("stored-") && n.ends_with(".segments")) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        if !text.lines().skip(1).any(|l| l == old) {
+            continue;
+        }
+        let mut renewed: String = text.lines().map(|l| if l == old { new.as_str() } else { l }).collect::<Vec<_>>().join("\n");
+        renewed.push('\n');
+        if let Err(e) = write_atomically(&path, renewed.as_bytes(), false) {
+            tracing::warn!(error = %e, id = "E-GPU-PIPELINE-LIBRARY-RECEIPT", "pipeline library receipt not renewed: the next preload certifies it anew");
+        }
+    }
+}
+
 fn save_once(dir: &std::path::Path, library: &Library, slowly: bool) -> bool {
     let result = save_inner(dir, library, slowly);
     library.persist_paused.store(!result || library.persist_oversized.load(Ordering::Acquire), Ordering::Release);
@@ -345,7 +376,13 @@ fn save_inner(dir: &std::path::Path, library: &Library, slowly: bool) -> bool {
         };
         let was_retry = snapshot.sealed && snapshot.added == 0;
         if let Err(e) = publish(&snapshot, &library.added, &library.sealed, || {
-            write_atomically(&file_of(dir, snapshot.number), &snapshot.bytes, slowly)
+            let file = file_of(dir, snapshot.number);
+            let before = file_hash(&file);
+            write_atomically(&file, &snapshot.bytes, slowly)?;
+            if let Some(before) = before {
+                renew_receipts(dir, snapshot.number, &before, &blake3::hash(&snapshot.bytes).to_hex());
+            }
+            Ok(())
         }) {
             tracing::warn!(error = %e, number = snapshot.number, "host pipeline snapshot write failed");
             binary_ok = false;

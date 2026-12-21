@@ -32,15 +32,15 @@ pub(crate) const BLOCK: u64 = crate::pool::BLOCK;
 /// Pool::take_ripe can make a block for the requested texture and a second
 /// empty block when its ahead count is nonzero and WAIT_RESIDENT=2 is off.
 /// Budget both potential new blocks, not just the one the texture uses.
-fn potential_growth_for(ripe_ahead: bool, ahead_apart: bool) -> u64 {
-    BLOCK * if ripe_ahead && !ahead_apart { 2 } else { 1 }
+fn potential_growth_for(block: u64, ripe_ahead: bool, ahead_apart: bool) -> u64 {
+    block * if ripe_ahead && !ahead_apart { 2 } else { 1 }
 }
 
 fn potential_growth() -> u64 {
     static RIPE_AHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ripe_ahead = *RIPE_AHEAD
         .get_or_init(|| crate::switch::parsed::<usize>("VICTORY_RIPE_BLOCKS").unwrap_or(12) > 0);
-    potential_growth_for(ripe_ahead, crate::host::resident_for_slots_only())
+    potential_growth_for(crate::pool::texture_block_bytes(), ripe_ahead, crate::host::resident_for_slots_only())
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, cut from a
@@ -157,8 +157,8 @@ mod tests {
     fn eager_pool_growth_can_create_two_blocks_per_texture() {
         assert_eq!(BLOCK, 64 << 20);
         // Worst-case bound of pool::take_ripe: one requested, one ahead.
-        assert_eq!(potential_growth_for(true, false), 128 << 20);
-        assert_eq!(potential_growth_for(false, false), BLOCK);
-        assert_eq!(potential_growth_for(true, true), BLOCK);
+        assert_eq!(potential_growth_for(BLOCK, true, false), 128 << 20);
+        assert_eq!(potential_growth_for(BLOCK, false, false), BLOCK);
+        assert_eq!(potential_growth_for(BLOCK, true, true), BLOCK);
     }
 }

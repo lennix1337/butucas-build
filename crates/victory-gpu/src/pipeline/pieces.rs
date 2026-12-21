@@ -747,10 +747,12 @@ fn probe_extra_stage(d: &GraphicsDesc) {
             "unread".into()
         };
         let words: Vec<String> = packet[..got]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter_map(|(i, c)| {
-                let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let v = u32::from_le_bytes(*c);
                 (v != 0).then(|| format!("{:x}={v:x}", i * 4))
             })
             .collect();
@@ -770,18 +772,22 @@ fn probe_extra_stage(d: &GraphicsDesc) {
     let n = (d.packet.len as usize).min(pieces::MAX_PACKET);
     let got = crate::host::read_there(d.packet.address as *const u8, &mut packet[..n]);
     let dwords: Vec<String> = packet[..got]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .filter_map(|(i, c)| {
-            let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let v = u32::from_le_bytes(*c);
             (v != 0).then(|| format!("+{:#x}={v:#x}", i * 4))
         })
         .collect();
     let mut code = [0u8; 32];
     let read = if w[0] >= 0x1_0000 { crate::host::read_there(w[0] as *const u8, &mut code) } else { 0 };
     let code: Vec<String> = code[..read]
-        .chunks_exact(4)
-        .map(|c| format!("{:#x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| format!("{:#x}", u32::from_le_bytes(*c)))
         .collect();
     // Info: a dump kept for the open question of which stage the extra slot
     // holds (logged once per slot); the pipeline's own refusal is the warning.

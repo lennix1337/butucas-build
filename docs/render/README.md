@@ -55,9 +55,11 @@ the title's fences are set. A present ends the frame.
 ## Open faults and doubts found while writing this
 
 - Landing over memory the title was told it may use again (06, `EARLY_SIGNAL`).
-- Switches the launcher sets and nothing reads: `VICTORY_UNDER_PARTS`,
-  `VICTORY_RTV_STRIDE_112`.
-- `fg.rs::present_end` sleeps with a lock held on the presenting thread (09, inferred).
+- Legacy `scripts/play-foxhound.ps1` still sets retired switches nothing reads:
+  `VICTORY_UNDER_PARTS`, `VICTORY_RTV_STRIDE_112` (not set by `Play-VIctory.cmd`,
+  `apps/victory/play-defaults.txt`, or `launcher-native`).
+- `fg.rs::present_end` sleeps (`r.sl.reflex_sleep`) while holding `r.control`
+  on the presenting thread (09, confirmed at `crates/victory-gpu/src/fg.rs`).
 - The asset policy names shader identities in the tree as a fault: they exist in
   `draw.rs`, `streamline.rs`, `pipeline/make.rs`, `emit/mod.rs` and the launcher
   (08, 09). Known, not cleaned up.

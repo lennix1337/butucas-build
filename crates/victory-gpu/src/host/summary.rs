@@ -164,43 +164,45 @@ impl Summary {
         let mut copy_or_run = false;
         let mut reads_exact = true;
         let mut has_refresh_set = false;
-        let mut reads = Vec::new();
+        // The working vectors and set of this thread's last summary, empty: a summary used to grow each of them
+        // from nothing at every list (some 8 reallocations of `reads` alone). `reads` is handed on exact below.
+        let mut scratch = take_scratch();
+        let Scratch { reads: scratch_reads, written: scratch_written, seen } = &mut *scratch;
         // Dispatches declare the same ranges thousands of times a frame.
-        let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
-        let mut written: Vec<(usize, usize)> = Vec::new();
+        let written = scratch_written;
         for step in steps {
             kinds[step.kind() as usize] += 1;
             if let Some(w) = &mut workload { w.step(step); }
             match step {
                 &Step::Copy(dst, src, len) => {
                     copy_or_run = true;
-                    reads.push(Read::Copy(dst, src, len));
+                    scratch_reads.push(Read::Copy(dst, src, len));
                 }
                 Step::Run(_) => {
                     copy_or_run = true;
-                    reads.push(Read::Run);
+                    scratch_reads.push(Read::Run);
                 }
                 &Step::Fill(_, src, len, ref to) => {
                     if matches!(to, Some(card_steps::FillTo::View(_))) {
                         reads_exact = false;
                     } else {
-                        reads.push(Read::Fill(src, len));
+                        scratch_reads.push(Read::Fill(src, len));
                     }
                 }
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
-                    reads.push(Read::Texture(at, len));
+                    scratch_reads.push(Read::Texture(at, len));
                 }
-                &Step::Plane((at, len), _) => reads.push(Read::Plane(at, len)),
+                &Step::Plane((at, len), _) => scratch_reads.push(Read::Plane(at, len)),
                 Step::Placed(_) => reads_exact = false,
                 Step::GpuWrite(shadow, address, len) => {
                     if seen.insert((Arc::as_ptr(shadow) as usize, *address, *len)) {
-                        hot::may_write(shadow, *address, *address + *len, &mut written);
+                        hot::may_write(shadow, *address, *address + *len, written);
                     }
                 }
                 &Step::Host(_, (from, to)) => {
                     if from < to {
-                        reads.push(Read::Host(from, to));
+                        scratch_reads.push(Read::Host(from, to));
                     }
                 }
                 Step::RefreshSet(_) => has_refresh_set = true,
@@ -209,8 +211,13 @@ impl Summary {
         }
         written.extend(d.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(d.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
-        let mut joined = Vec::new();
-        join_ranges(&mut joined, written);
+        // Joined in the scratch vector (`more` empty: `join_ranges` keeps the order and the result of joining a
+        // vector extended from the same ranges), then taken out at its exact length.
+        written.retain(|r| r.0 < r.1);
+        join_ranges(written, std::iter::empty());
+        let joined = written.to_vec();
+        let mut reads = Vec::with_capacity(scratch_reads.len());
+        reads.append(scratch_reads);
         let fused = !has_refresh_set && crate::toggled_off!("VICTORY_SUMMARY_FUSED_SPANS");
         let (front, front_plan, fused_spans) = if let Some((front, indices, spans)) =
             fused.then(|| refresh::list_front_fold(steps, true, front_plan::MOST_LIST, true)).flatten()
@@ -245,6 +252,67 @@ impl Summary {
             bounds,
             reads_exact,
         }
+    }
+}
+
+/// What one summary works in, kept on its thread between summaries (the six list threads make one a list; the
+/// submit thread makes the late ones). Held empty: `reads` is drained and `written` and `seen` cleared when it
+/// goes back. Capacities above these bounds are let go instead (about 128 KiB, 64 KiB and 100 KiB a thread at most:
+/// a list of a few hundred steps stays far under them), so a freak list does not leave its memory on the thread.
+struct Scratch {
+    reads: Vec<Read>,
+    written: Vec<(usize, usize)>,
+    seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+}
+
+const SCRATCH_READS: usize = 4096;
+const SCRATCH_WRITTEN: usize = 4096;
+const SCRATCH_SEEN: usize = 4096;
+
+thread_local! {
+    static SCRATCH: std::cell::Cell<Option<Box<Scratch>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The thread's scratch, or a new one; it goes back on drop. (Taken out of the cell, so a summary made while
+/// another is being made on the same thread would get a scratch of its own, not the same one twice.)
+struct Held(Option<Box<Scratch>>);
+
+fn take_scratch() -> Held {
+    let kept = SCRATCH.try_with(|cell| cell.take()).ok().flatten();
+    Held(Some(kept.unwrap_or_else(|| {
+        Box::new(Scratch { reads: Vec::new(), written: Vec::new(), seen: Default::default() })
+    })))
+}
+
+impl std::ops::Deref for Held {
+    type Target = Scratch;
+    fn deref(&self) -> &Scratch {
+        self.0.as_ref().expect("scratch is held until drop")
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Scratch {
+        self.0.as_mut().expect("scratch is held until drop")
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let Some(mut scratch) = self.0.take() else { return };
+        scratch.reads.clear();
+        scratch.written.clear();
+        scratch.seen.clear();
+        if scratch.reads.capacity() > SCRATCH_READS {
+            scratch.reads = Vec::new();
+        }
+        if scratch.written.capacity() > SCRATCH_WRITTEN {
+            scratch.written = Vec::new();
+        }
+        if scratch.seen.capacity() > SCRATCH_SEEN {
+            scratch.seen = Default::default();
+        }
+        let _ = SCRATCH.try_with(|cell| cell.set(Some(scratch)));
     }
 }
 

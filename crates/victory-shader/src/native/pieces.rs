@@ -630,7 +630,7 @@ fn vertex_elements<'a>(
         return Err(BAD);
     }
     let mut packed = Vec::new();
-    for (row, e) in extra.chunks_exact(ELEMENT).enumerate() {
+    for (row, e) in extra.as_chunks::<ELEMENT>().0.iter().enumerate() {
         let format = u32_at(e, NAME + 4)?;
         if packed_only && format != R10G10B10A2_UNORM {
             continue;
@@ -1726,7 +1726,7 @@ impl Graphics {
     pub fn vertex_with(&self, code: usize, metadata: usize, heaps: bool) -> Result<Draft, Refusal> {
         sizes(code, metadata, GRAPHICS_METADATA.1)?;
         let mut extra = vec![0u8; ELEMENT * self.elements.len()];
-        for (e, to) in self.elements.iter().zip(extra.chunks_exact_mut(ELEMENT)) {
+        for (e, to) in self.elements.iter().zip(extra.as_chunks_mut::<ELEMENT>().0) {
             to[..e.name.len()].copy_from_slice(e.name.as_bytes());
             // semantic index, format, slot, byte offset
             for (i, v) in [e.semantic_index, e.format, e.slot, e.offset].into_iter().enumerate() {

@@ -75,6 +75,109 @@ fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Submits run off the title's thread (from VODKA ad61e45, GPL-3.0-or-later,
+// as a ticket line rather than its worker thread: the same order, and a
+// completion that runs the title's callback can never wait on its own
+// thread). An update is all or nothing and its `sync_all`s cost tens of
+// milliseconds a save; run on the title's thread, they were frames.
+//
+// What keeps the order of the title's calls: `submit_async` takes a ticket
+// on the title's thread, and a queued submit runs when every earlier ticket
+// is over (`Turn::wait`); a call that reads, lists, deletes, asks the quota
+// or opens a container or provider first calls `settle`, which waits for
+// the tickets issued before it. Each queued submit owns a copy of the
+// update (the title may close the handle at once), and its completion is
+// reported after its files are committed, with the failure when they were
+// not. Closing a handle needs no wait: a queued submit holds its own copy
+// of the container's name and folder. The tickets are over, for a clean
+// exit, in `drain`.
+//
+// `VICTORY_BACKGROUND_SAVES=0` runs every submit on the caller's thread, as
+// before; so does a block that is null (nothing to complete later). Read once.
+
+/// The tickets issued and the tickets over (in order).
+struct Line {
+    issued: u64,
+    over: u64,
+}
+static LINE: Mutex<Line> = Mutex::new(Line { issued: 0, over: 0 });
+static TURNS: std::sync::Condvar = std::sync::Condvar::new();
+
+fn background_saves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BACKGROUND_SAVES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Waits until `over` reaches `target`, or `limit` has passed.
+fn wait_over(target: u64, limit: Option<std::time::Duration>) -> bool {
+    let until = limit.map(|l| std::time::Instant::now() + l);
+    let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+    while line.over < target {
+        line = match until {
+            None => TURNS.wait(line).unwrap_or_else(|e| e.into_inner()),
+            Some(until) => {
+                let Some(left) = until.checked_duration_since(std::time::Instant::now()) else {
+                    return false;
+                };
+                TURNS.wait_timeout(line, left).unwrap_or_else(|e| e.into_inner()).0
+            }
+        };
+    }
+    true
+}
+
+/// Waits for every submit queued before this call. Never call it with the
+/// saves lock held (a queued submit takes it).
+fn settle() {
+    let target = LINE.lock().unwrap_or_else(|e| e.into_inner()).issued;
+    wait_over(target, None);
+}
+
+/// Waits (at most `limit`) for the queued submits at the end of the run, so
+/// a suspend or an exit does not cut a save in two. Called from the exit
+/// paths of the title and of the layer.
+pub fn drain(limit: std::time::Duration) {
+    let target = LINE.lock().unwrap_or_else(|e| e.into_inner()).issued;
+    if !wait_over(target, Some(limit)) {
+        tracing::warn!(id = "E-HLE-XGAMESAVE-GAME-SAVE", "game save: a queued save was still running when the run ended");
+    }
+}
+
+/// One place in the line. Dropped without having run (a call the runtime
+/// refused), it takes its turn and ends at once, so the line never stops.
+struct Turn {
+    ticket: u64,
+    over: bool,
+}
+impl Turn {
+    fn take() -> Turn {
+        let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        line.issued += 1;
+        Turn { ticket: line.issued - 1, over: false }
+    }
+    fn wait(&self) {
+        let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        while line.over < self.ticket {
+            line = TURNS.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    fn end(&mut self) {
+        if !self.over {
+            self.over = true;
+            LINE.lock().unwrap_or_else(|e| e.into_inner()).over = self.ticket + 1;
+            TURNS.notify_all();
+        }
+    }
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if !self.over {
+            self.wait();
+            self.end();
+        }
+    }
+}
+
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
 /// byte becomes `%XX`. The result never contains a dot.
 fn file_name(name: &str) -> String {
@@ -450,6 +553,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -484,12 +588,14 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+        settle();
         let _saves = saves_lock();
         containers(&root); // converts old containers now
         Ok(Provider { root })
     }
 
     fn remaining(&self) -> u64 {
+        settle();
         let _saves = saves_lock();
         remaining(&self.root)
     }
@@ -598,6 +704,7 @@ impl Update {
 
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
+    settle();
     let _saves = saves_lock();
     let dir = container_dir(root, name);
     match current_named(&dir, name) {
@@ -618,6 +725,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    settle();
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
@@ -736,6 +844,7 @@ pub struct BlobInfo {
 /// Calls `callback` with the information of each container that passes
 /// `keep` until it returns false; never under our lock (it may call us).
 fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
+    settle();
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
         let _saves = saves_lock();
         containers(root)
@@ -882,6 +991,9 @@ extern "system" fn create_container(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
+    // (A container is only a name and a folder; the settle makes what a
+    // queued submit leaves behind visible to what the title does next.)
+    settle();
     put(out, give(p.container(&name)))
 }
 extern "system" fn close_container(_: This, container: *mut Container) {
@@ -899,6 +1011,7 @@ extern "system" fn enumerate_blobs(
         return E_INVALIDARG;
     };
     let prefix = text(prefix).unwrap_or_default();
+    settle();
     let blobs = {
         let _saves = saves_lock();
         let version = current_named(&c.dir, &c.name).ok().flatten();
@@ -1063,8 +1176,27 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let Some(update) = get(update) else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    if block.is_null() || !background_saves() {
+        // On the caller's thread. Earlier queued submits go first.
+        settle();
+        return xasync::finished(block, (&raw const SUBMIT).cast(), update.submit());
+    }
+    // The title may close the update as soon as this returns: the queued
+    // submit owns a copy (`changes` holds each blob's bytes already, copied
+    // out of the title at `write_blob`). The ticket is taken here, on the
+    // title's thread, so the order is the order of its calls.
+    let mine = update.clone();
+    let mut turn = Turn::take();
+    xasync::pending_with(block, (&raw const SUBMIT).cast(), move || {
+        turn.wait();
+        // A panic is a failed save, not a call that never ends.
+        let hr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mine.submit())).unwrap_or(NO_ACCESS);
+        turn.end();
+        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();

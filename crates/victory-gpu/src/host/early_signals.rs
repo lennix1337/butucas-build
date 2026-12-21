@@ -91,7 +91,7 @@ pub(crate) fn early_bound() {
         BEFORE.store(0, Ordering::Relaxed);
         return;
     }
-    let now = line().target;
+    let now = line().target();
     let before = BEFORE.swap(now, Ordering::Relaxed);
     let Some(host) = host() else { return };
     // SAFETY: our fence; no event: the call returns when it has the value,
@@ -129,10 +129,9 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
         return false;
     }
     let mut line = line();
-    if line.line.is_empty() && !line.settling {
+    if !line.enqueue_signal(fence, value) {
         return false;
     }
-    line.line.push(Late::Signal(crate::fence::OwnedFence::retain(fence as crate::object::This), value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     signal_age::lined(fence, value);
@@ -149,7 +148,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
 /// set when they land. Only signals not yet taken out for landing count: one being landed is met in a
 /// moment anyway.
 pub(crate) fn late_fence_pending(fence: usize, value: u64) -> bool {
-    late() && !early_signals() && line().line.iter().any(|l| matches!(l, Late::Signal(f, v) if f.addr() == fence && *v >= value))
+    late() && !early_signals() && line().has_pending_signal(fence, value)
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -174,12 +173,12 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
 
 pub(super) fn late_met_in(line: &Line, wait: &crate::list::ValueWait) -> Option<bool> {
     let (address, bytes) = wait.place();
-    if line.line.is_empty() && line.in_hand.is_empty() {
+    if line.is_empty() && line.in_hand().is_empty() {
         return Some(false);
     }
-    let mut unsure = touches(&line.written, address, address + bytes);
+    let mut unsure = touches(line.written(), address, address + bytes);
     // (With the relay: first the writes of flights being landed.)
-    let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
+    let writes = line.in_hand().iter().map(|(at, what, n)| (at, what, n)).chain(line.items().iter().filter_map(|item| match item {
         Late::Write(at, what, n) => Some((at, what, n)),
         _ => None,
     }));
@@ -215,7 +214,7 @@ pub(crate) fn late_met_by(wait: &crate::list::ValueWait) -> Option<u64> {
     let (address, bytes) = wait.place();
     let line = line();
     let mut flight = None;
-    for item in &line.line {
+    for item in line.items() {
         match item {
             Late::Run(f) => flight = Some(f.number),
             Late::Write(at, crate::queue::Written::Value(v), n) if *at == address && *n >= bytes && wait.holds_for(*v) => {

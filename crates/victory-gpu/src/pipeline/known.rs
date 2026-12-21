@@ -586,11 +586,19 @@ pub fn driver() -> i64 {
 
 /// The actual device instance for a persisted-library readiness receipt.
 /// A changed LUID requires revalidation, not recompilation of matching PSOs.
-pub fn adapter_luid() -> Option<(u32, i32)> {
+///
+/// By its make (vendor, device, board, revision), not its LUID: Windows gives a new LUID at every start of the PC, and
+/// each one had all 11,800 stored pipelines loaded again to be certified (85 to 240 s). The driver itself refuses a
+/// library file of another adapter or driver when it is opened.
+pub fn adapter_make() -> Option<String> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     let host = crate::host::host()?;
-    // SAFETY: a plain query on the live device.
-    let luid = unsafe { host.device.GetAdapterLuid() };
-    Some((luid.LowPart, luid.HighPart))
+    // SAFETY: plain queries on the live device and a factory of our own.
+    let d = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()).ok()?.GetDesc1().ok()?
+    };
+    Some(format!("{:04x}-{:04x}-{:08x}-{:02x}", d.VendorId, d.DeviceId, d.SubSysId, d.Revision))
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -738,7 +746,7 @@ impl Kept {
         let entry = self.entry(n);
         let (heads, g) = critical_graphics_state(entry)?;
         let mut shaders = Vec::with_capacity(heads.len() / 33);
-        for head in heads.chunks_exact(33) {
+        for head in heads.as_chunks::<33>().0 {
             let stage = *STAGES.get(usize::from(head[0]))?;
             let hash: [u8; 32] = head[1..].try_into().ok()?;
             let (stored_stage, range) = self.places.get(&hash)?;
@@ -1016,8 +1024,8 @@ impl GraphicsState {
             let (numbers, after) = after.split_first_chunk::<24>()?;
             rest = after;
             let mut v = [0u32; 6];
-            for (v, b) in v.iter_mut().zip(numbers.chunks_exact(4)) {
-                *v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            for (v, b) in v.iter_mut().zip(numbers.as_chunks::<4>().0) {
+                *v = u32::from_le_bytes(*b);
             }
             elements.push((CString::new(name).ok()?, v));
         }

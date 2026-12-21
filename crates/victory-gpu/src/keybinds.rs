@@ -15,8 +15,8 @@
 //!
 //! Only keys the input module reports can be used: 0x08 to 0xFE, no mouse
 //! buttons (below 0x08) and no shift, ctrl or alt without a side (0x10 to
-//! 0x12; the left and right ones, 0xA0 to 0xA5, are reported). F1 and F3
-//! open the settings menu and the stats panel, so they are kept for those.
+//! 0x12; the left and right ones, 0xA0 to 0xA5, are reported). F1, F3 and F12
+//! open the settings menu, the stats panel and take a photo, so they are kept for those.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -140,7 +140,7 @@ pub fn read_file_text(text: &str) -> Saved {
 /// every binding when an unrelated comment contains non-UTF-8 codepage bytes.
 fn decode_file(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], order: fn([u8; 2]) -> u16| {
-        char::decode_utf16(rest.chunks_exact(2).map(|pair| order([pair[0], pair[1]])))
+        char::decode_utf16(rest.as_chunks::<2>().0.iter().map(|pair| order(*pair)))
             .map(|ch| ch.unwrap_or('\u{fffd}'))
             .collect()
     };
@@ -347,7 +347,7 @@ pub fn prompt_cap(name: &str, mouse: bool) -> Option<String> {
 
 /// Whether the input module reports `vk` and nothing else of ours owns it.
 pub fn usable(vk: u8) -> bool {
-    vk >= 0x08 && !(0x10..=0x12).contains(&vk) && vk != 0x70 && vk != 0x72 && vk != 0xFF
+    vk >= 0x08 && !(0x10..=0x12).contains(&vk) && vk != 0x70 && vk != 0x72 && vk != 0x7B && vk != 0xFF
 }
 
 /// A variable's value as a key: `0x57` (hexadecimal), or one letter or digit.

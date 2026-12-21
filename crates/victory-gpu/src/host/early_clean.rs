@@ -47,7 +47,7 @@ impl Flight {
             if crate::indirect::trace::enabled() || crate::draw::decal_capture::enabled() {
                 return false;
             }
-            deferred.backs.is_empty() && deferred.texture_backs.is_empty() && deferred.rt_posts.is_empty()
+            deferred.backs.is_empty() && deferred.texture_backs.is_empty() && deferred.rt_posts.is_empty() && deferred.photo.is_none()
         })
     }
 }

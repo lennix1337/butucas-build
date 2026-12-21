@@ -165,10 +165,48 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `victory_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
+/// XAppCaptureTakeScreenshotResult from the public XAppCapture header.
+#[cfg(windows)]
+#[repr(C)]
+struct TakeScreenshotResult {
+    local_id: [u8; 250],
+    available_formats: u16,
+}
+
+#[cfg(windows)]
+const _: () = assert!(size_of::<TakeScreenshotResult>() == 252);
+#[cfg(windows)]
+const _: () = assert!(std::mem::offset_of!(TakeScreenshotResult, available_formats) == 250);
+
+/// The title's photo mode saves a picture: the next frame presented is written
+/// as a full-size PNG, and with `VICTORY_PHOTO_EXR` / `VICTORY_PHOTO_TIFF` as
+/// the colour before tone mapping too, to the data folder's `photos`
+/// (`victory_gpu::photo`). The call does not wait for the frame: it answers once
+/// the photo is asked for (the files are written by a thread of the layer's,
+/// a frame or two later), so the title's thread is never held for a present.
+/// The only format offered is SDR (1), the PNG.
+#[cfg(windows)]
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut TakeScreenshotResult) -> HRESULT {
+    use windows_sys::Win32::Foundation::E_FAIL;
+    if result.is_null() {
+        return super::xasync::E_INVALIDARG;
+    }
+    match victory_gpu::photo::request() {
+        Ok(stem) if stem.len() < 250 => {
+            let mut value = TakeScreenshotResult { local_id: [0; 250], available_formats: 1 };
+            value.local_id[..stem.len()].copy_from_slice(stem.as_bytes());
+            tracing::info!(%stem, "screenshot: photo asked for");
+            put(result, value)
+        }
+        Ok(_) => E_FAIL,
+        Err(why) => {
+            tracing::info!(why, "screenshot not taken");
+            E_FAIL
+        }
+    }
+}
+
+#[cfg(not(windows))]
 extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
     tracing::info!("screenshot not taken");
     NOT_SUPPORTED

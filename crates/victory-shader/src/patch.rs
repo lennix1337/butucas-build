@@ -188,22 +188,46 @@ pub(crate) fn apply_decal(programs: &mut [crate::NativeProgram]) -> bool {
 
 fn apply_rule(code: &mut [u8], rule: &Rule) {
     let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
-    for (word, at) in words.zip(code[rule.from..rule.to].chunks_exact_mut(4)) {
-        at.copy_from_slice(&word.to_le_bytes());
+    for (word, at) in words.zip(code[rule.from..rule.to].as_chunks_mut::<4>().0) {
+        *at = word.to_le_bytes();
     }
+}
+
+/// `VICTORY_SUN_TILE_PACK` (on; `=0` is the code as the title stored it): the rules of `shader.sun_tile_pack`
+/// (the same string form as `shader.patch`), for the one program `emit.sun_tile_pack` names
+/// ([`crate::emit`] `title_rules`; no other program takes them, whatever its code). They pack the sun
+/// shadow's per-tile result into the word the tile store reads, with integer scalar code only: the
+/// result is exact for every input, and `s_nop` fills nothing. Not part of `VICTORY_SHADER_PATCH`.
+fn sun_tile_rules() -> &'static [Rule] {
+    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        if std::env::var("VICTORY_SUN_TILE_PACK").ok().as_deref().map(str::trim) == Some("0") {
+            return Vec::new();
+        }
+        victory_core::title::list("shader.sun_tile_pack").into_iter().filter_map(parse).collect()
+    })
+}
+
+/// The rules as written, for the cache key of the program that takes them.
+pub(crate) fn sun_tile_key() -> String {
+    format!(";sun-tile-pack:{}", victory_core::title::list("shader.sun_tile_pack").join(";"))
 }
 
 /// `code` (a program's GFX10 code as stored) with what the rules replace in it. Any thread that translates.
 pub(crate) fn apply(code: &mut [u8]) {
     let rules = rules();
+    // (the sun tile rules are the program's own: the thread translating it says so)
+    let sun = if crate::emit::sun_tile_pack_now() { sun_tile_rules() } else { &[] };
     // (only for a host of 32-lane waves: with the console's waves the title's code has its form; asked
     // each time, as the host is known only once its device is made)
-    if crate::emit::host_settings()[0] != 32 || !rules.iter().any(|r| r.len == code.len()) {
+    if crate::emit::host_settings()[0] != 32
+        || !rules.iter().chain(sun).any(|r| r.len == code.len())
+    {
         return;
     }
     let (len, fnv) = (code.len(), fnv1a(code));
     let mut any = false;
-    for rule in rules.iter().filter(|r| r.len == len && r.fnv == fnv) {
+    for rule in rules.iter().chain(sun).filter(|r| r.len == len && r.fnv == fnv) {
         apply_rule(code, rule);
         any = true;
     }

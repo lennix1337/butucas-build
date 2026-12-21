@@ -341,7 +341,7 @@ struct Views {
     sections: BTreeMap<usize, (u64, bool)>,
     /// Observational only: alias-pool section lifetimes and creation mode.
     /// Never consulted by whole_of, beside, or the placement path.
-    pool_sections: BTreeMap<usize, (u64, bool, Option<std::sync::Arc<crate::PoolCommit>>)>,
+    pool_sections: BTreeMap<usize, (u64, bool, Option<std::sync::Arc<crate::land::pool_commit::PoolCommit>>)>,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: BTreeMap<usize, usize>,
@@ -388,7 +388,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// HLE's explicit alias-pool section creation, for observations only.
 /// Kept outside `sections`: these handles must not become eligible for
 /// opening a whole view or placement because of the diagnostic.
-pub fn title_memory_pool_section(section: usize, bytes: u64, committed: bool) -> Option<std::sync::Arc<crate::PoolCommit>> {
+pub fn title_memory_pool_section(section: usize, bytes: u64, committed: bool) -> Option<std::sync::Arc<crate::land::pool_commit::PoolCommit>> {
     let enabled = crate::land::pool_commit::on();
     if !enabled
         && !crate::land::fault_sample::origins_on()
@@ -398,7 +398,7 @@ pub fn title_memory_pool_section(section: usize, bytes: u64, committed: bool) ->
         return None;
     }
     let audit = if !committed && enabled {
-        usize::try_from(bytes).ok().and_then(crate::PoolCommit::new)
+        usize::try_from(bytes).ok().and_then(crate::land::pool_commit::PoolCommit::new)
     } else { None };
     views_mut().pool_sections.insert(section, (bytes, committed, audit.clone()));
     audit
@@ -489,57 +489,84 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    title_memory_views(&[(at, len, section, offset)]);
+}
+
+/// Batched [`title_memory_view`]: registers each `(at, len, section, offset)`
+/// view under one `VIEWS` write lock, then notifies `crate::watch` once for
+/// all mapped sections. Call after [`crate::title_memory_remapped_batch`] of
+/// the same batch so [`views_gone_batch`] does not remove these views.
+pub fn title_memory_views(views: &[(usize, usize, usize, u64)]) {
+    if views.is_empty() {
+        return;
+    }
     {
         let mut v = views_mut();
-        v.views.insert(at, (len, section, offset));
-        for k in 0..len.div_ceil(K64) {
-            let page = at + k * K64;
-            let twice = match v.pages.entry((section, offset + (k * K64) as u64)) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(PageAliases::One(page));
-                    false
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    let shown = entry.get_mut();
-                    let twice = shown.as_slice().len() == 1;
-                    shown.push(page);
-                    twice
-                }
-            };
-            v.pages_twice += usize::from(twice);
+        for &(at, len, section, offset) in views {
+            v.views.insert(at, (len, section, offset));
+            for k in 0..len.div_ceil(K64) {
+                let page = at + k * K64;
+                let twice = match v.pages.entry((section, offset + (k * K64) as u64)) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(PageAliases::One(page));
+                        false
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        let shown = entry.get_mut();
+                        let twice = shown.as_slice().len() == 1;
+                        shown.push(page);
+                        twice
+                    }
+                };
+                v.pages_twice += usize::from(twice);
+            }
         }
     }
-    // This view is writable from now on: a guard over the same bytes at
-    // another view must look at them again, and the pages are noted written
+    // These views are writable from now on: guards over the same bytes at
+    // other views must look at them again, and the pages are noted written
     // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    crate::watch::views_mapped_batch(views);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
+#[allow(dead_code)]
 pub(crate) fn views_gone(at: usize, len: usize) {
+    views_gone_batch(&[(at, len)]);
+}
+
+/// Batched [`views_gone`]: acquires the `VIEWS` write lock once for all `ranges`.
+pub(crate) fn views_gone_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
     }
-    let end = at.saturating_add(len);
-    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
-    for base in gone {
-        let Some((bytes, section, offset)) = v.views.remove(&base) else {
+    for &(at, len) in ranges {
+        if len == 0 {
             continue;
-        };
-        for k in 0..bytes.div_ceil(K64) {
-            let key = (section, offset + (k * K64) as u64);
-            if let Some(pages) = v.pages.get_mut(&key) {
-                let page = base + k * K64;
-                let before = pages.as_slice().len();
-                let after = pages.remove(page);
-                if after == 0 {
-                    v.pages.remove(&key);
+        }
+        let end = at.saturating_add(len);
+        let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+        let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+        for base in gone {
+            let Some((bytes, section, offset)) = v.views.remove(&base) else {
+                continue;
+            };
+            for k in 0..bytes.div_ceil(K64) {
+                let key = (section, offset + (k * K64) as u64);
+                if let Some(pages) = v.pages.get_mut(&key) {
+                    let page = base + k * K64;
+                    let before = pages.as_slice().len();
+                    let after = pages.remove(page);
+                    if after == 0 {
+                        v.pages.remove(&key);
+                    }
+                    v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
                 }
-                v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
         }
     }
@@ -587,23 +614,36 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
 /// The title views that show any of the physical bytes `[offset, offset +
 /// len)` of `section`, as `(address, bytes)` ranges in address order; not
 /// those of a page shown in very many views (`MANY_VIEWS`).
+#[allow(dead_code)]
 pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(usize, usize)> {
-    if len == 0 {
+    views_of_sections(&[(0, len, section, offset)])
+}
+
+/// Batched [`views_of_section`]: acquires the `VIEWS` read lock once for all
+/// `(_, len, section, offset)` entries and returns merged `(address, bytes)`
+/// runs in address order.
+pub(crate) fn views_of_sections(entries: &[(usize, usize, usize, u64)]) -> Vec<(usize, usize)> {
+    if !entries.iter().any(|&(_, len, _, _)| len != 0) {
         return Vec::new();
     }
     let v = views();
-    let end = offset.saturating_add(len as u64);
     let mut pages: Vec<usize> = Vec::new();
-    let mut at = offset - offset % K64 as u64;
-    while at < end {
-        if let Some(shown) = v.pages.get(&(section, at))
-            && shown.as_slice().len() <= crate::watch::MANY_VIEWS
-        {
-            pages.extend_from_slice(shown.as_slice());
+    for &(_, len, section, offset) in entries {
+        if len == 0 {
+            continue;
         }
-        match at.checked_add(K64 as u64) {
-            Some(next) => at = next,
-            None => break,
+        let end = offset.saturating_add(len as u64);
+        let mut at = offset - offset % K64 as u64;
+        while at < end {
+            if let Some(shown) = v.pages.get(&(section, at))
+                && shown.as_slice().len() <= crate::watch::MANY_VIEWS
+            {
+                pages.extend_from_slice(shown.as_slice());
+            }
+            match at.checked_add(K64 as u64) {
+                Some(next) => at = next,
+                None => break,
+            }
         }
     }
     pages.sort_unstable();

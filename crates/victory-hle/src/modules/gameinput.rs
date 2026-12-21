@@ -123,6 +123,17 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The same with the impulse trigger levels (left, right) the title
+    /// sends in the fourth and third words of its rumble call. A source with
+    /// no trigger motors drops them.
+    fn rumble_triggers(&mut self, slot: usize, low: u16, high: u16, _left: u16, _right: u16) {
+        self.rumble(slot, low, high);
+    }
+    /// Whether the host can really move trigger motors (or stand in for
+    /// them): only then are they reported to the title.
+    fn supports_trigger_rumble(&self) -> bool {
+        false
+    }
     /// Whether the pad in host slot `slot` is a Sony pad (read as HID, not
     /// through XInput), as of the last look at it.
     fn sony(&self, _slot: usize) -> bool {
@@ -325,7 +336,7 @@ fn kind(index: usize) -> u32 {
 }
 
 impl Device {
-    fn new(index: usize) -> Device {
+    fn new(index: usize, triggers: bool) -> Device {
         let mut id = [0; 32];
         id[..7].copy_from_slice(b"victory");
         id[31] = index as u8 + 1;
@@ -334,8 +345,13 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index <= FALLBACK { 0x3 } else { 0 },
+            // Low and high frequency, plus the two trigger motors only when
+            // the host backend can drive them (`triggers`).
+            rumble_motors: match (index <= FALLBACK, triggers) {
+                (true, true) => 0xF,
+                (true, false) => 0x3,
+                _ => 0,
+            },
             ..Default::default()
         };
         Device {
@@ -496,12 +512,13 @@ fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+        let triggers = source.supports_trigger_rumble();
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
-            devices: std::array::from_fn(Device::new),
+            devices: std::array::from_fn(|index| Device::new(index, triggers)),
             source: Mutex::new(source),
             one_pad,
             touch: Mutex::new(Touch::default()),
@@ -731,7 +748,7 @@ impl State {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
-    Box::new(host::Host::default())
+    Box::new(host::Host::new())
 }
 
 #[cfg(not(windows))]
@@ -1160,10 +1177,9 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped (XInput has none). The host API that
-// drives them without a redistributable is Windows.Gaming.Input (WinRT
-// `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
-// diagnostics builds; the title sends trigger levels in slot 0x50.
+// The four levels are the two body motors and the two impulse triggers; the
+// triggers reach the host through `Source::rumble_triggers` (Windows.Gaming.
+// Input for Xbox pads, folded onto the body motors for a DualShock 4).
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1171,7 +1187,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left, right] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
@@ -1183,11 +1199,17 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // The one pad is every host pad.
         for slot in 0..PADS {
             if source.pad(slot).is_some() {
-                source.rumble(slot, speed(low), speed(high));
+                source.rumble_triggers(slot, speed(low), speed(high), speed(left), speed(right));
             }
         }
     } else {
-        source.rumble(device.index, speed(low), speed(high));
+        source.rumble_triggers(
+            device.index,
+            speed(low),
+            speed(high),
+            speed(left),
+            speed(right),
+        );
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -1333,6 +1355,8 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(windows)]
 mod ds4;
+#[cfg(windows)]
+mod triggers;
 
 /// Detect a PlayStation pad before the title loads its button-icon movie.
 /// This also recognises a Sony pad when an XInput pad is attached beside it.
@@ -1486,9 +1510,24 @@ mod host {
         /// Started at the first poll with `VICTORY_MOUSE=1`.
         mouse: Option<super::mouse::Mouse>,
         camera: CaptureCamera,
+        /// Sets Xbox pads' motors, triggers included, off the title's
+        /// thread; `None` with `VICTORY_TRIGGER_RUMBLE=0` or without WinRT.
+        triggers: Option<super::triggers::Triggers>,
+        /// A DualShock 4 was there at the start: its body motors stand in
+        /// for the triggers it lacks.
+        dualshock4: bool,
     }
 
     impl Host {
+        pub(super) fn new() -> Host {
+            let mut host = Host::default();
+            if super::triggers::enabled() {
+                host.triggers = super::triggers::Triggers::start();
+                host.dualshock4 = super::ds4::dualshock4_present();
+            }
+            host
+        }
+
         /// What stands in an empty XInput slot.
         fn empty(&mut self, slot: usize) -> Option<PadState> {
             if slot != DS4_SLOT {
@@ -1600,12 +1639,25 @@ mod host {
             self.mouse.get_or_insert_with(super::mouse::Mouse::new).pad(held)
         }
 
+        fn supports_trigger_rumble(&self) -> bool {
+            self.triggers.as_ref().is_some_and(|t| t.present()) || self.dualshock4
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            self.rumble_triggers(slot, low, high, 0, 0);
+        }
+
+        fn rumble_triggers(&mut self, slot: usize, low: u16, high: u16, left: u16, right: u16) {
             // A Sony pad in its stand-in slot is not one of XInput's.
             if self.sony[slot] {
                 if let Some(ds4) = &self.ds4 {
-                    ds4.rumble(low, high);
+                    let (left, right) = if self.dualshock4 { (left, right) } else { (0, 0) };
+                    ds4.rumble(low, high, left, right);
                 }
+                return;
+            }
+            if let Some(triggers) = &self.triggers {
+                triggers.rumble(slot, [low, high, left, right]);
                 return;
             }
             let speeds = XINPUT_VIBRATION {

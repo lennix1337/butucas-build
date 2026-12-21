@@ -258,11 +258,21 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// writable, so the same bytes guarded at another view must be checked
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
+#[allow(dead_code)]
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
-    if !view_guard() && !crate::dirty::armed() && !crate::fresh::armed() {
+    views_mapped_batch(&[(0, len, section, offset)]);
+}
+
+/// Batched [`views_mapped`]: looks up all affected views once and acquires
+/// `GUARDS` and `fresh::OWN` at most once for the whole batch.
+pub(crate) fn views_mapped_batch(entries: &[(usize, usize, usize, u64)]) {
+    if entries.is_empty() || (!view_guard() && !crate::dirty::armed() && !crate::fresh::armed()) {
         return;
     }
-    let ranges = crate::inplace::views_of_section(section, offset, len);
+    let ranges = crate::inplace::views_of_sections(entries);
+    if ranges.is_empty() {
+        return;
+    }
     // A view of pages whose bytes stayed on the card is readable from now on: they land first.
     if crate::lazy::aliased::any() {
         for &(at, n) in &ranges {
@@ -286,7 +296,9 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
             ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
         #[cfg(feature = "diagnostics")]
         ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        unguard(&g, &blocks);
+        if !blocks.is_empty() {
+            unguard(&g, &blocks);
+        }
     }
     if crate::fresh::armed() {
         let changed: Vec<(usize, usize)> = ranges.iter().map(|&(at, n)| (at, at.saturating_add(n))).collect();

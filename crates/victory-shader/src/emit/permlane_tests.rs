@@ -127,8 +127,10 @@ fn permlane_alone_declares_the_required_host_wave_size() {
         let mut program = native(cross, false, false, false, true);
         let mut words: Vec<u32> = program
             .code
-            .chunks_exact(4)
-            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
             .collect();
         // Remove the EXEC save/restore from the fixture. The permutation
         // is then the only operation that requires console lane ordering.
@@ -151,8 +153,10 @@ fn permlane_fetch_inactive_outside_the_host_branch_is_rejected() {
     let mut native = native(true, true, false, false, false);
     let mut words: Vec<u32> = native
         .code
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
         .collect();
     // Skip the permutation when EXEC is empty. Structurisation turns this
     // into a host lane branch, so FI cannot read lanes that took the skip.
@@ -249,7 +253,7 @@ fn permlane_rows_and_inactive_sources() {
                                 .dispatch_raw_uav_batch(&root, &pso, THREADS, &user_datas)
                                 .expect("dispatch permlane");
                             for (&(selectors, mask), row) in
-                                combos.iter().zip(out.chunks_exact(THREADS as usize))
+                                combos.iter().zip(out.as_chunks::<{ THREADS as usize }>().0)
                             {
                                 for t in 0..THREADS {
                                     let pos = t % 16;

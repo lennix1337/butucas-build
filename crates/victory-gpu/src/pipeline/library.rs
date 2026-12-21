@@ -265,7 +265,11 @@ impl Blob {
     /// With writable mapping the old file is pinned and denies in-place
     /// writes; persistence only replaces its name by renaming a new file.
     fn of(path: &std::path::Path, written: bool) -> Blob {
-        let writable_map = holds() && crate::toggled_off!("VICTORY_LIBRARY_MAP_WRITABLE");
+        // The small writable segment is mapped too, deny-write and share-delete, in place of a private heap copy
+        // (up to half a segment, 54 MB measured in the world): clean file pages are reclaimable, heap bytes are not.
+        // A save renames a new file over the name and the old view keeps the old file. On by default;
+        // `VICTORY_LIBRARY_MAP_WRITABLE=0` reads it into a buffer as before.
+        let writable_map = holds() && crate::toggled!("VICTORY_LIBRARY_MAP_WRITABLE");
         Self::of_with_policy(path, written, mapped(), writable_map)
     }
 
@@ -1565,9 +1569,9 @@ mod tests {
 
     /// The bytes at `at` of the pattern the test below writes.
     fn pattern(at: usize, out: &mut [u8]) {
-        for (i, word) in out.chunks_exact_mut(4).enumerate() {
+        for (i, word) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let v = ((at / 4 + i) as u32).wrapping_mul(2_654_435_761).wrapping_add(1);
-            word.copy_from_slice(&v.to_le_bytes());
+            *word = v.to_le_bytes();
         }
     }
 

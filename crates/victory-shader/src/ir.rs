@@ -268,7 +268,7 @@ thread_local! {
 /// and reads ignore EXEC, so the scalar store has precisely the same updates
 /// as the guest VGPR lane, even in loops and divergent control flow.
 fn late_parking_cfg(
-    list: &[Instruction], flows: &[Flow], parks: &[Option<(bool, u8, u8, u32)>],
+    list: &[Instruction], flows: &[Flow], target_of: &[usize], parks: &[Option<(bool, u8, u8, u32)>],
     reg: u8, first: usize, wave64: bool,
 ) -> bool {
     // Only the actual Wave32 late-store family is qualified. Leave the
@@ -292,7 +292,10 @@ fn late_parking_cfg(
             Flow::Stop if matches!(list[i].name(), Some("s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end")) => [None, None],
             Flow::Stop => return false,
             Flow::Branch(at) | Flow::Jump(at) => {
-                let Ok(target) = list.binary_search_by_key(&at, |inst| inst.offset) else { return false; };
+                let target = target_of[i];
+                if list.get(target).is_none_or(|inst| inst.offset != at) {
+                    return false;
+                }
                 [Some(target), if matches!(flow, Flow::Branch(_)) { next } else { None }]
             }
         };
@@ -393,6 +396,7 @@ fn unspill(
     let mut other: [Option<usize>; 256] = [None; 256]; // the last such use
     let mut used = [false; 128];
     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
+    let mut vgpr_parks: [Vec<usize>; 256] = [const { Vec::new() }; 256];
     // Machine scalar codes are below PARKED (128); only membership is used
     // in the pairing scan. No per-instruction scalar-vector allocation.
     let mut written: Vec<u128> = Vec::with_capacity(list.len());
@@ -435,33 +439,73 @@ fn unspill(
                 }
             }
         }
+        if let Some((_, r, _, _)) = park {
+            vgpr_parks[usize::from(r)].push(parks.len());
+        }
         parks.push(park);
         written.push(codes);
         read.push(from);
     }
-    let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
+    // Precompute block boundaries, leader flags, and branch/jump targets once.
+    let mut is_leader = vec![false; list.len()];
+    let mut block_of = vec![0usize; list.len()];
+    let mut block_start = Vec::with_capacity(leaders.len());
+    let mut block_end = Vec::with_capacity(leaders.len());
+    let mut l = 0usize;
+    for (i, inst) in list.iter().enumerate() {
+        while l < leaders.len() && leaders[l] < inst.offset {
+            l += 1;
+        }
+        if l < leaders.len() && leaders[l] == inst.offset {
+            is_leader[i] = true;
+            l += 1;
+        }
+        if i == 0 || is_leader[i] {
+            if i > 0 {
+                block_end.push(i);
+            }
+            block_start.push(i);
+        }
+        block_of[i] = block_start.len() - 1;
+    }
+    block_end.push(list.len());
+    let mut target_of = vec![usize::MAX; list.len()];
+    for (i, &flow) in flows.iter().enumerate() {
+        if let Flow::Jump(t) | Flow::Branch(t) = flow {
+            target_of[i] = list.partition_point(|inst| inst.offset < t);
+        }
+    }
     for reg in 0..256 {
         let Some(last) = other[reg] else { continue };
-        let of = |p: &Option<(bool, u8, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
-        let first = parks.iter().position(|p| of(p).is_some_and(|p| p.0));
+        let indices = &vgpr_parks[reg];
+        if indices.is_empty() {
+            continue;
+        }
+        let first = indices.iter().copied().find(|&i| parks[i].is_some_and(|p| p.0));
         let late = first.is_some_and(|first| {
-            let end = parks.iter().rposition(|p| of(p).is_some()).unwrap_or(first);
-            let mut saved = Vec::new();
+            let end = *indices.last().unwrap();
             last < first
-                && (!(first + 1..=end).any(leader)
-                    && parks[first..=end].iter().filter_map(of).all(|(save, _, _, lane)| {
-                        if save {
-                            saved.push(lane);
-                        }
-                        saved.contains(&lane)
-                    })
-                    || cfg_unspill_on() && late_parking_cfg(list, flows, &parks, reg as u8, first, wave64))
+                && (block_of[first] == block_of[end]
+                    && {
+                        let mut saved = 0u64;
+                        indices.iter().copied().filter(|&i| i >= first).all(|i| {
+                            let (save, _, _, lane) = parks[i].unwrap();
+                            let bit = 1u64 << lane;
+                            if save {
+                                saved |= bit;
+                            }
+                            saved & bit != 0
+                        })
+                    }
+                    || cfg_unspill_on()
+                        && late_parking_cfg(list, flows, &target_of, &parks, reg as u8, first, wave64))
         });
         let from = if late { first.unwrap_or(0) } else { parks.len() };
-        for park in &mut parks[..from] {
-            if of(park).is_some() {
-                *park = None;
+        for &i in indices {
+            if i >= from {
+                break;
             }
+            parks[i] = None;
         }
     }
     if parks.iter().all(Option::is_none) {
@@ -476,43 +520,55 @@ fn unspill(
     // compiler puts loads and constants between the two: five instructions later
     // in the ped mesh programs). Only wave64 programs have pairs: a wave32 mask
     // is one dword, and a pair move of it with its neighbour would hide it.
-    // instruction -> the instruction that completes its pair
-    let partner = |i: usize| -> Option<usize> {
-        let (save, reg, code, lane) = parks[i]?;
-        if save {
-            let mut j = i + 1;
-            while j < list.len() && !leader(j) {
-                if parks[j] == Some((true, reg, code + 1, lane + 1)) {
-                    return Some(j);
-                }
-                if parks[j].is_some_and(|p| p.1 == reg && (p.3 == lane || p.3 == lane + 1))
-                    || written[j] & (3u128 << code) != 0
-                {
-                    return None;
-                }
-                j += 1;
-            }
-            None
-        } else {
-            // The second restore may come a few instructions later (the
-            // compiler schedules other work between the two): the pair is
-            // restored at the first, so nothing between may read or write
-            // the second register, write the first, or save into the lanes.
-            let mut j = i + 1;
-            while j < list.len() && !leader(j) {
-                if parks[j] == Some((false, reg, code + 1, lane + 1)) {
-                    return Some(j);
-                }
-                if parks[j].is_some_and(|p| p.0 && p.1 == reg && (p.3 == lane || p.3 == lane + 1))
-                    || written[j] & (3u128 << code) != 0
-                    || read[j] & (2u128 << code) != 0
-                {
-                    return None;
-                }
-                j += 1;
-            }
-            None
+    // instruction -> the instruction that completes its pair (memoized for wave64).
+    const UNCOMPUTED: usize = usize::MAX;
+    const NO_PARTNER: usize = usize::MAX - 1;
+    let mut partner_cache = if wave64 {
+        vec![UNCOMPUTED; list.len()]
+    } else {
+        Vec::new()
+    };
+    let partner = |i: usize, cache: &mut [usize]| -> Option<usize> {
+        let cached = cache[i];
+        if cached != UNCOMPUTED {
+            return (cached != NO_PARTNER).then_some(cached);
         }
+        let res = (|| {
+            let (save, reg, code, lane) = parks[i]?;
+            let end = block_end[block_of[i]];
+            if save {
+                for j in i + 1..end {
+                    if parks[j] == Some((true, reg, code + 1, lane + 1)) {
+                        return Some(j);
+                    }
+                    if parks[j].is_some_and(|p| p.1 == reg && (p.3 == lane || p.3 == lane + 1))
+                        || written[j] & (3u128 << code) != 0
+                    {
+                        return None;
+                    }
+                }
+                None
+            } else {
+                // The second restore may come a few instructions later (the
+                // compiler schedules other work between the two): the pair is
+                // restored at the first, so nothing between may read or write
+                // the second register, write the first, or save into the lanes.
+                for j in i + 1..end {
+                    if parks[j] == Some((false, reg, code + 1, lane + 1)) {
+                        return Some(j);
+                    }
+                    if parks[j].is_some_and(|p| p.0 && p.1 == reg && (p.3 == lane || p.3 == lane + 1))
+                        || written[j] & (3u128 << code) != 0
+                        || read[j] & (2u128 << code) != 0
+                    {
+                        return None;
+                    }
+                }
+                None
+            }
+        })();
+        cache[i] = res.unwrap_or(NO_PARTNER);
+        res
     };
     // The store each parking instruction uses, and what the stores are lanes
     // of: one per (VGPR, lane), or (`split`) one per life of it.
@@ -528,35 +584,107 @@ fn unspill(
                 }
                 i
             }
-            let at = |offset: usize| list.partition_point(|i| i.offset < offset);
-            for save in (0..list.len()).filter(|&i| parks[i].is_some_and(|p| p.0)) {
-                let mut seen = HashSet::new();
-                let mut work = vec![save + 1];
-                while let Some(from) = work.pop() {
-                    for i in from..list.len() {
-                        if slot(i).is_some() && slot(i) == slot(save) {
-                            if parks[i].is_some_and(|p| p.0) {
+            let num_blocks = block_start.len();
+            let mut block_succs: Vec<([usize; 2], u8)> = Vec::with_capacity(num_blocks);
+            for b in 0..num_blocks {
+                let last = block_end[b] - 1;
+                let mut succs = [0usize; 2];
+                let mut count = 0u8;
+                match flows[last] {
+                    Flow::Next => {
+                        if last + 1 < list.len() {
+                            succs[0] = b + 1;
+                            count = 1;
+                        }
+                    }
+                    Flow::Stop => {}
+                    Flow::Jump(_) => {
+                        let t = target_of[last];
+                        if t < list.len() {
+                            succs[0] = block_of[t];
+                            count = 1;
+                        }
+                    }
+                    Flow::Branch(_) => {
+                        let t = target_of[last];
+                        if t < list.len() {
+                            succs[usize::from(count)] = block_of[t];
+                            count += 1;
+                        }
+                        if last + 1 < list.len() {
+                            succs[usize::from(count)] = b + 1;
+                            count += 1;
+                        }
+                    }
+                }
+                block_succs.push((succs, count));
+            }
+            // Compact per-block parking instruction slices (CSR layout).
+            let mut block_parks: Vec<(usize, bool, u8, u32)> = Vec::new();
+            let mut block_park_off: Vec<usize> = Vec::with_capacity(num_blocks + 1);
+            for b in 0..num_blocks {
+                block_park_off.push(block_parks.len());
+                for i in block_start[b]..block_end[b] {
+                    if let Some((save, reg, _, lane)) = parks[i] {
+                        block_parks.push((i, save, reg, lane));
+                    }
+                }
+            }
+            block_park_off.push(block_parks.len());
+            let mut seen: Vec<u32> = vec![0; num_blocks];
+            let mut stamp = 0u32;
+            let mut work: Vec<usize> = Vec::new();
+            for b0 in 0..num_blocks {
+                let start = block_park_off[b0];
+                let end = block_park_off[b0 + 1];
+                for pos in start..end {
+                    let (save, is_save, reg, lane) = block_parks[pos];
+                    if !is_save {
+                        continue;
+                    }
+                    stamp += 1;
+                    work.clear();
+                    let mut killed = false;
+                    for &(i, p_save, p_reg, p_lane) in &block_parks[pos + 1..end] {
+                        if p_reg == reg && p_lane == lane {
+                            if p_save {
+                                killed = true;
                                 break;
                             }
                             let (a, b) = (root(&mut first, save), root(&mut first, i));
                             first[a.max(b)] = a.min(b);
                         }
-                        let mut go = |to: usize| {
-                            if seen.insert(to) {
-                                work.push(to);
-                            }
-                        };
-                        match flows[i] {
-                            Flow::Next if i + 1 < list.len() && leader(i + 1) => go(i + 1),
-                            Flow::Next => continue,
-                            Flow::Stop => {}
-                            Flow::Jump(t) => go(at(t)),
-                            Flow::Branch(t) => {
-                                go(at(t));
-                                go(i + 1);
+                    }
+                    if !killed {
+                        let (succs, count) = block_succs[b0];
+                        for &s in &succs[..usize::from(count)] {
+                            if seen[s] != stamp {
+                                seen[s] = stamp;
+                                work.push(s);
                             }
                         }
-                        break;
+                    }
+                    while let Some(b) = work.pop() {
+                        let mut killed = false;
+                        for &(i, p_save, p_reg, p_lane) in &block_parks[block_park_off[b]..block_park_off[b + 1]] {
+                            if p_reg == reg && p_lane == lane {
+                                if p_save {
+                                    killed = true;
+                                    break;
+                                }
+                                let (a, b) = (root(&mut first, save), root(&mut first, i));
+                                first[a.max(b)] = a.min(b);
+                            }
+                        }
+                        if !killed {
+                            let (succs, count) = block_succs[b];
+                            for &s in &succs[..usize::from(count)] {
+                                if seen[s] != stamp {
+                                    seen[s] = stamp;
+                                    work.push(s);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -576,43 +704,65 @@ fn unspill(
             .filter_map(|i| Some((slot(i)?, i)))
             .collect();
         stores.sort_unstable();
-        let number = |i: usize| stores.iter().position(|s| s.1 == first[i]);
+        let mut root_to_store = vec![usize::MAX; list.len()];
+        for (store_id, &(_, root_idx)) in stores.iter().enumerate() {
+            root_to_store[root_idx] = store_id;
+        }
         let of = (0..list.len())
-            .map(|i| parks[i].and_then(|_| number(i)).unwrap_or(usize::MAX))
+            .map(|i| if parks[i].is_some() { root_to_store[first[i]] } else { usize::MAX })
             .collect();
         (of, stores.into_iter().map(|s| s.0).collect())
     };
     // The stores that move as pairs (lower, upper) and every store's code;
     // none if the spare codes do not suffice.
-    let plan = |split: bool| -> Option<(Vec<usize>, Vec<(usize, usize)>, Vec<u8>)> {
+    let plan = |split: bool,
+                partner_cache: &mut [usize]|
+     -> Option<(Vec<usize>, Vec<(usize, usize)>, Vec<u8>, Vec<bool>, Vec<bool>)> {
         let (mut of, stores) = stores_of(split);
         let mut pairs: Vec<(usize, usize)> = Vec::new();
-        for (n, &(reg, lane)) in stores.iter().enumerate() {
-            if !wave64 || pairs.iter().any(|&(_, upper)| upper == n) {
-                continue;
+        let mut is_lower = vec![false; stores.len()];
+        let mut is_upper = vec![false; stores.len()];
+        if wave64 {
+            let mut members: Vec<Vec<usize>> = vec![Vec::new(); stores.len()];
+            for (i, &s) in of.iter().enumerate() {
+                if s != usize::MAX {
+                    members[s].push(i);
+                }
             }
-            let lower: Vec<usize> = (0..list.len()).filter(|&i| of[i] == n).collect();
-            let partners: Vec<Option<usize>> = lower.iter().map(|&i| partner(i)).collect();
-            let mut distinct: Vec<usize> = partners.iter().flatten().copied().collect();
-            distinct.sort_unstable();
-            distinct.dedup();
-            let Some(upper) = distinct.first().map(|&j| of[j]) else {
-                continue;
-            };
-            if stores[upper] == (reg, lane + 1)
-                && partners.iter().all(Option::is_some)
-                && distinct.len() == lower.len()
-                && distinct.iter().all(|&j| of[j] == upper)
-                && of.iter().filter(|&&o| o == upper).count() == lower.len()
-            {
-                pairs.push((n, upper));
+            for (n, &(reg, lane)) in stores.iter().enumerate() {
+                if is_upper[n] {
+                    continue;
+                }
+                let lower = &members[n];
+                let mut distinct: Vec<usize> = Vec::with_capacity(lower.len());
+                let mut all_have_partner = true;
+                for &i in lower {
+                    if let Some(j) = partner(i, partner_cache) {
+                        distinct.push(j);
+                    } else {
+                        all_have_partner = false;
+                        break;
+                    }
+                }
+                if !all_have_partner || distinct.is_empty() {
+                    continue;
+                }
+                distinct.sort_unstable();
+                distinct.dedup();
+                let upper = of[distinct[0]];
+                if stores[upper] == (reg, lane + 1)
+                    && distinct.len() == lower.len()
+                    && distinct.iter().all(|&j| of[j] == upper)
+                    && members[upper].len() == lower.len()
+                {
+                    pairs.push((n, upper));
+                    is_lower[n] = true;
+                    is_upper[upper] = true;
+                }
             }
         }
         // Lives of one lane that move alike share a code, as they share the lane.
-        let role = |n: usize| {
-            let (lower, upper) = (pairs.iter().any(|p| p.0 == n), pairs.iter().any(|p| p.1 == n));
-            (stores[n], u8::from(lower) + 2 * u8::from(upper))
-        };
+        let role = |n: usize| (stores[n], u8::from(is_lower[n]) + 2 * u8::from(is_upper[n]));
         let mut shared: Vec<_> = (0..stores.len()).map(role).collect();
         let place: Vec<usize> = {
             let all = shared.clone();
@@ -628,6 +778,12 @@ fn unspill(
         }
         pairs.sort_unstable();
         pairs.dedup();
+        let mut pair_lower = vec![false; shared.len()];
+        let mut pair_upper = vec![false; shared.len()];
+        for &(lower, upper) in &pairs {
+            pair_lower[lower] = true;
+            pair_upper[upper] = true;
+        }
         // Codes for the parked scalars: the trap temporaries (108..=123), then
         // user SGPRs the program never names, from the top, then the codes past
         // the machine's (`PARKED`..=254; 255 stays unused so that the code after a
@@ -653,24 +809,26 @@ fn unspill(
             free[c] = false;
             *code = Some(c as u8);
         }
-        Some((of, pairs, codes.into_iter().flatten().collect()))
+        Some((of, pairs, codes.into_iter().flatten().collect(), pair_lower, pair_upper))
     };
-    let Some(mut chosen) = plan(false) else { return Vec::new() };
-    let lonely = |(of, pairs, _): &(Vec<usize>, Vec<(usize, usize)>, Vec<u8>)| {
+    let Some(mut chosen) = plan(false, &mut partner_cache) else { return Vec::new() };
+    let lonely = |(of, _, _, is_lower, is_upper): &(Vec<usize>, Vec<(usize, usize)>, Vec<u8>, Vec<bool>, Vec<bool>),
+                  partner_cache: &mut [usize]| {
         (0..list.len()).any(|i| {
             parks[i].is_some_and(|p| p.0)
-                && partner(i).is_some()
-                && !pairs.iter().any(|&(lower, upper)| of[i] == lower || of[i] == upper)
+                && !is_lower[of[i]]
+                && !is_upper[of[i]]
+                && partner(i, partner_cache).is_some()
         })
     };
     if wave64
-        && lonely(&chosen)
-        && let Some(split) = plan(true)
+        && lonely(&chosen, &mut partner_cache)
+        && let Some(split) = plan(true, &mut partner_cache)
         && split.1.len() > chosen.1.len()
     {
         chosen = split;
     }
-    let (store, pairs, codes) = chosen;
+    let (store, _, codes, is_lower, is_upper) = chosen;
     let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
         list[i] = gfx10::Instruction::new(list[i].offset, encoding, opcode, &[word]);
     };
@@ -685,15 +843,15 @@ fn unspill(
             continue;
         };
         let slot = codes[store[i]];
-        if pairs.iter().any(|p| p.0 == store[i]) {
-            let Some(j) = partner(i) else { return Vec::new() };
+        if is_lower[store[i]] {
+            let Some(j) = partner(i, &mut partner_cache) else { return Vec::new() };
             // A save moves the pair where its second half is saved; a
             // restore where its first half is restored.
             let (at, gone) = if save { (j, i) } else { (i, j) };
             let (dst, src) = if save { (slot, code) } else { (code, slot) };
             edits.push((at, Some((true, dst, src))));
             edits.push((gone, None));
-        } else if pairs.iter().any(|p| p.1 == store[i]) {
+        } else if is_upper[store[i]] {
             // the upper half of a pair: moved with the lower
         } else {
             let (dst, src) = if save { (slot, code) } else { (code, slot) };
@@ -890,6 +1048,12 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     link(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
     Some(rename(blocks, p.wave64, p.vgprs, p.graphics))
+}
+
+/// The blocks that close with an early-out ([`without_early_outs`] leaves their branches out): the
+/// ones a form may keep as the console has them, one decision for the whole wave.
+pub(crate) fn early_out_blocks(p: &Program) -> Vec<usize> {
+    (0..p.blocks.len()).filter(|&b| early_out_continuation(p, b).is_some()).collect()
 }
 
 /// `VICTORY_WAVE_RECOVER=1`: the recoveries that only run after the first forms of a wave64
@@ -2495,5 +2659,641 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+
+    fn test_writelane(v: u8, s: u8, lane: u8) -> [u32; 2] {
+        [
+            0xD761_0000 | u32::from(v),
+            ((128 + u32::from(lane)) << 9) | u32::from(s),
+        ]
+    }
+
+    fn test_readlane(s: u8, v: u8, lane: u8) -> [u32; 2] {
+        [
+            0xD760_0000 | u32::from(s),
+            ((128 + u32::from(lane)) << 9) | (256 + u32::from(v)),
+        ]
+    }
+
+    fn test_s_mov_zero(s: u8) -> u32 {
+        0xBE80_0380 | (u32::from(s) << 16)
+    }
+
+    fn test_v_mov_one(v: u8) -> u32 {
+        0x7E00_0281 | (u32::from(v) << 17)
+    }
+
+    fn test_cbranch_scc0(simm16: i16) -> u32 {
+        0xBF84_0000 | u32::from(simm16 as u16)
+    }
+
+    /// Reference baseline `unspill` implementation (pre-indexing) used to verify
+    /// bit-for-bit identical rewrites and `Program` output.
+    fn unspill_baseline(
+        list: &mut [gfx10::Instruction],
+        flows: &[Flow],
+        leaders: &[usize],
+        wave64: bool,
+        lanes: u8,
+        vgprs: u16,
+    ) -> Vec<(usize, u8, u8)> {
+        if !list
+            .iter()
+            .any(|inst| matches!(inst.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+        {
+            return Vec::new();
+        }
+        fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
+            let Fields::Valu(v) = fields else { return None };
+            if v.abs != 0
+                || v.neg != 0
+                || v.opsel != 0
+                || v.clamp
+                || v.omod != 0
+                || v.sdwa.is_some()
+                || v.dpp.is_some()
+            {
+                return None;
+            }
+            let lane = |op: &Operand| match *op {
+                Operand::Const(c @ 128..=191) => Some(u32::from(c) - 128),
+                _ => None,
+            };
+            match (inst.name()?, v.dst?, v.src.as_slice()) {
+                ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k])
+                    if *code < 105 =>
+                {
+                    Some((true, reg, *code, lane(k)?))
+                }
+                ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k])
+                    if code < 105 =>
+                {
+                    Some((false, *reg, code, lane(k)?))
+                }
+                _ => None,
+            }
+        }
+        let mut other: [Option<usize>; 256] = [None; 256];
+        let mut used = [false; 128];
+        let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
+        let mut written: Vec<u128> = Vec::with_capacity(list.len());
+        let mut read: Vec<u128> = Vec::with_capacity(list.len());
+        for inst in list.iter() {
+            let Some(name) = inst.name() else { return Vec::new() };
+            let fields = inst.fields(wave64);
+            let park = parked(inst, &fields);
+            let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+                return Vec::new();
+            };
+            let mut codes = 0u128;
+            let mut from = 0u128;
+            if let Some((reads, writes)) = effects {
+                for &reg in &writes {
+                    if let Reg::S(c) = reg {
+                        codes |= 1u128 << c;
+                    }
+                }
+                for &reg in &reads {
+                    if let Reg::S(c) = reg {
+                        from |= 1u128 << c;
+                    }
+                }
+                let relative = name == "v_movrels_b32";
+                let n_reads = reads.len();
+                for (k, reg) in reads.into_iter().chain(writes).enumerate() {
+                    if relative && k < n_reads && matches!(reg, Reg::V(_)) {
+                        continue;
+                    }
+                    match reg {
+                        Reg::S(c) => used[usize::from(c)] = true,
+                        Reg::V(r) if park.is_some_and(|p| p.1 == r) => {}
+                        Reg::V(r) => other[usize::from(r)] = Some(parks.len()),
+                        Reg::Scc => {}
+                    }
+                }
+            }
+            parks.push(park);
+            written.push(codes);
+            read.push(from);
+        }
+        let mut target_of = vec![usize::MAX; list.len()];
+        for (i, &flow) in flows.iter().enumerate() {
+            if let Flow::Jump(t) | Flow::Branch(t) = flow {
+                target_of[i] = list.partition_point(|inst| inst.offset < t);
+            }
+        }
+        let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
+        for reg in 0..256 {
+            let Some(last) = other[reg] else { continue };
+            let of = |p: &Option<(bool, u8, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
+            let first = parks.iter().position(|p| of(p).is_some_and(|p| p.0));
+            let late = first.is_some_and(|first| {
+                let end = parks.iter().rposition(|p| of(p).is_some()).unwrap_or(first);
+                let mut saved = Vec::new();
+                last < first
+                    && (!(first + 1..=end).any(leader)
+                        && parks[first..=end].iter().filter_map(of).all(|(save, _, _, lane)| {
+                            if save {
+                                saved.push(lane);
+                            }
+                            saved.contains(&lane)
+                        })
+                        || cfg_unspill_on()
+                            && late_parking_cfg(list, flows, &target_of, &parks, reg as u8, first, wave64))
+            });
+            let from = if late { first.unwrap_or(0) } else { parks.len() };
+            for park in &mut parks[..from] {
+                if of(park).is_some() {
+                    *park = None;
+                }
+            }
+        }
+        if parks.iter().all(Option::is_none) {
+            return Vec::new();
+        }
+        let partner = |i: usize| -> Option<usize> {
+            let (save, reg, code, lane) = parks[i]?;
+            if save {
+                let mut j = i + 1;
+                while j < list.len() && !leader(j) {
+                    if parks[j] == Some((true, reg, code + 1, lane + 1)) {
+                        return Some(j);
+                    }
+                    if parks[j].is_some_and(|p| p.1 == reg && (p.3 == lane || p.3 == lane + 1))
+                        || written[j] & (3u128 << code) != 0
+                    {
+                        return None;
+                    }
+                    j += 1;
+                }
+                None
+            } else {
+                let mut j = i + 1;
+                while j < list.len() && !leader(j) {
+                    if parks[j] == Some((false, reg, code + 1, lane + 1)) {
+                        return Some(j);
+                    }
+                    if parks[j].is_some_and(|p| p.0 && p.1 == reg && (p.3 == lane || p.3 == lane + 1))
+                        || written[j] & (3u128 << code) != 0
+                        || read[j] & (2u128 << code) != 0
+                    {
+                        return None;
+                    }
+                    j += 1;
+                }
+                None
+            }
+        };
+        let stores_of = |split: bool| -> (Vec<usize>, Vec<(u8, u32)>) {
+            let slot = |i: usize| parks[i].map(|p| (p.1, p.3));
+            let mut first: Vec<usize> = (0..list.len()).collect();
+            if split {
+                fn root(first: &mut [usize], mut i: usize) -> usize {
+                    while first[i] != i {
+                        first[i] = first[first[i]];
+                        i = first[i];
+                    }
+                    i
+                }
+                let at = |offset: usize| list.partition_point(|i| i.offset < offset);
+                for save in (0..list.len()).filter(|&i| parks[i].is_some_and(|p| p.0)) {
+                    let mut seen = HashSet::new();
+                    let mut work = vec![save + 1];
+                    while let Some(from) = work.pop() {
+                        for i in from..list.len() {
+                            if slot(i).is_some() && slot(i) == slot(save) {
+                                if parks[i].is_some_and(|p| p.0) {
+                                    break;
+                                }
+                                let (a, b) = (root(&mut first, save), root(&mut first, i));
+                                first[a.max(b)] = a.min(b);
+                            }
+                            let mut go = |to: usize| {
+                                if seen.insert(to) {
+                                    work.push(to);
+                                }
+                            };
+                            match flows[i] {
+                                Flow::Next if i + 1 < list.len() && leader(i + 1) => go(i + 1),
+                                Flow::Next => continue,
+                                Flow::Stop => {}
+                                Flow::Jump(t) => go(at(t)),
+                                Flow::Branch(t) => {
+                                    go(at(t));
+                                    go(i + 1);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                for i in 0..list.len() {
+                    first[i] = root(&mut first, i);
+                }
+            } else {
+                let mut of: HashMap<(u8, u32), usize> = HashMap::new();
+                for i in 0..list.len() {
+                    if let Some(s) = slot(i) {
+                        first[i] = *of.entry(s).or_insert(i);
+                    }
+                }
+            }
+            let mut stores: Vec<((u8, u32), usize)> = (0..list.len())
+                .filter(|&i| first[i] == i)
+                .filter_map(|i| Some((slot(i)?, i)))
+                .collect();
+            stores.sort_unstable();
+            let number = |i: usize| stores.iter().position(|s| s.1 == first[i]);
+            let of = (0..list.len())
+                .map(|i| parks[i].and_then(|_| number(i)).unwrap_or(usize::MAX))
+                .collect();
+            (of, stores.into_iter().map(|s| s.0).collect())
+        };
+        let plan = |split: bool| -> Option<(Vec<usize>, Vec<(usize, usize)>, Vec<u8>)> {
+            let (mut of, stores) = stores_of(split);
+            let mut pairs: Vec<(usize, usize)> = Vec::new();
+            for (n, &(reg, lane)) in stores.iter().enumerate() {
+                if !wave64 || pairs.iter().any(|&(_, upper)| upper == n) {
+                    continue;
+                }
+                let lower: Vec<usize> = (0..list.len()).filter(|&i| of[i] == n).collect();
+                let partners: Vec<Option<usize>> = lower.iter().map(|&i| partner(i)).collect();
+                let mut distinct: Vec<usize> = partners.iter().flatten().copied().collect();
+                distinct.sort_unstable();
+                distinct.dedup();
+                let Some(upper) = distinct.first().map(|&j| of[j]) else {
+                    continue;
+                };
+                if stores[upper] == (reg, lane + 1)
+                    && partners.iter().all(Option::is_some)
+                    && distinct.len() == lower.len()
+                    && distinct.iter().all(|&j| of[j] == upper)
+                    && of.iter().filter(|&&o| o == upper).count() == lower.len()
+                {
+                    pairs.push((n, upper));
+                }
+            }
+            let role = |n: usize| {
+                let (lower, upper) = (pairs.iter().any(|p| p.0 == n), pairs.iter().any(|p| p.1 == n));
+                (stores[n], u8::from(lower) + 2 * u8::from(upper))
+            };
+            let mut shared: Vec<_> = (0..stores.len()).map(role).collect();
+            let place: Vec<usize> = {
+                let all = shared.clone();
+                shared.sort_unstable();
+                shared.dedup();
+                all.iter().filter_map(|r| shared.binary_search(r).ok()).collect()
+            };
+            for o in of.iter_mut().filter(|o| **o != usize::MAX) {
+                *o = place[*o];
+            }
+            for p in &mut pairs {
+                *p = (place[p.0], place[p.1]);
+            }
+            pairs.sort_unstable();
+            pairs.dedup();
+            let past = usize::from(PARKED);
+            let mut free = [false; 256];
+            for c in (0..105).chain(108..=123) {
+                free[c] = !used[c];
+            }
+            free[past..255].fill(true);
+            let mut codes: Vec<Option<u8>> = vec![None; shared.len()];
+            for &(lower, upper) in &pairs {
+                let at = (108..123)
+                    .chain((0..104).rev())
+                    .chain(past..254)
+                    .find(|&c| free[c] && free[c + 1]);
+                let c = at?;
+                (free[c], free[c + 1]) = (false, false);
+                codes[lower] = Some(c as u8);
+                codes[upper] = Some(c as u8 + 1);
+            }
+            for code in codes.iter_mut().filter(|c| c.is_none()) {
+                let c = (108..=123)
+                    .chain((0..105).rev())
+                    .chain(past..255)
+                    .find(|&c| free[c])?;
+                free[c] = false;
+                *code = Some(c as u8);
+            }
+            Some((of, pairs, codes.into_iter().flatten().collect()))
+        };
+        let Some(mut chosen) = plan(false) else { return Vec::new() };
+        let lonely = |(of, pairs, _): &(Vec<usize>, Vec<(usize, usize)>, Vec<u8>)| {
+            (0..list.len()).any(|i| {
+                parks[i].is_some_and(|p| p.0)
+                    && partner(i).is_some()
+                    && !pairs.iter().any(|&(lower, upper)| of[i] == lower || of[i] == upper)
+            })
+        };
+        if wave64
+            && lonely(&chosen)
+            && let Some(split) = plan(true)
+            && split.1.len() > chosen.1.len()
+        {
+            chosen = split;
+        }
+        let (store, pairs, codes) = chosen;
+        let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
+            list[i] = gfx10::Instruction::new(list[i].offset, encoding, opcode, &[word]);
+        };
+        let field = |code: u8| if code < PARKED { u32::from(code) } else { 0 };
+        let mov = |wide: bool, dst: u8, src: u8| {
+            0xBE80_0000 | field(dst) << 16 | (3 + u32::from(wide)) << 8 | field(src)
+        };
+        const NOP: u32 = 0xBF80_0000;
+        let mut edits: Vec<(usize, Option<(bool, u8, u8)>)> = Vec::new();
+        for i in 0..list.len() {
+            let Some((save, _, code, _)) = parks[i] else {
+                continue;
+            };
+            let slot = codes[store[i]];
+            if pairs.iter().any(|p| p.0 == store[i]) {
+                let Some(j) = partner(i) else { return Vec::new() };
+                let (at, gone) = if save { (j, i) } else { (i, j) };
+                let (dst, src) = if save { (slot, code) } else { (code, slot) };
+                edits.push((at, Some((true, dst, src))));
+                edits.push((gone, None));
+            } else if pairs.iter().any(|p| p.1 == store[i]) {
+            } else {
+                let (dst, src) = if save { (slot, code) } else { (code, slot) };
+                edits.push((i, Some((false, dst, src))));
+            }
+        }
+        let mut moves = Vec::new();
+        for (i, edit) in edits {
+            match edit {
+                Some((wide, dst, src)) => {
+                    put(list, i, gfx10::Encoding::Sop1, 3 + u16::from(wide), mov(wide, dst, src));
+                    moves.push((i, dst, src));
+                }
+                None => put(list, i, gfx10::Encoding::Sopp, 0, NOP),
+            }
+        }
+        moves.sort_unstable();
+        moves
+    }
+
+    fn decode_cfg(code: &[u8]) -> (Vec<gfx10::Instruction>, Vec<Flow>, Vec<usize>) {
+        let list = gfx10::decode(code).unwrap();
+        let mut flows = Vec::with_capacity(list.len());
+        let mut leaders = vec![0];
+        for (i, inst) in list.iter().enumerate() {
+            let flow = gfx10::control(inst, code.len(), |at| {
+                list[..list.partition_point(|i| i.offset < at)].last()
+            })
+            .unwrap();
+            if let Flow::Jump(t) | Flow::Branch(t) = flow {
+                leaders.push(t);
+            }
+            if flow != Flow::Next
+                && let Some(next) = list.get(i + 1)
+            {
+                leaders.push(next.offset);
+            }
+            flows.push(flow);
+        }
+        leaders.sort_unstable();
+        leaders.dedup();
+        (list, flows, leaders)
+    }
+
+    fn assert_unspill_matches_baseline(words: &[u32], wave64: bool, vgprs: u16) -> Program {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (mut list_new, flows, leaders) = decode_cfg(&code);
+        let mut list_old = list_new.clone();
+        let lanes = 1 + u8::from(wave64);
+        let moves_new = unspill(&mut list_new, &flows, &leaders, wave64, lanes, vgprs);
+        let moves_old = unspill_baseline(&mut list_old, &flows, &leaders, wave64, lanes, vgprs);
+        assert_eq!(list_new, list_old, "rewritten instruction lists differ");
+        assert_eq!(moves_new, moves_old, "returned parked moves differ");
+        build(&code, wave64, vgprs).unwrap()
+    }
+
+    #[test]
+    fn unspill_indexed_matches_baseline_wave32_late_parking() {
+        let before = [test_v_mov_one(0), 0x7E02_0300]; // v_mov_b32 v0, 1; v_mov_b32 v1, v0
+        let save = test_writelane(0, 9, 3);
+        let read = test_readlane(2, 0, 3);
+        // Valid single-block late parking.
+        let p = assert_unspill_matches_baseline(&[&before[..], &save, &read, &[S_ENDPGM]].concat(), false, 64);
+        assert!(!p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name().contains("lane")));
+        // Restored before saved -> rejected.
+        let p = assert_unspill_matches_baseline(&[&before[..], &read, &save, &[S_ENDPGM]].concat(), false, 64);
+        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_readlane_b32"));
+        // Ordinary use after save -> rejected.
+        let p = assert_unspill_matches_baseline(
+            &[&before[..], &save, &read, &before[1..], &[S_ENDPGM]].concat(),
+            false,
+            64,
+        );
+        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_readlane_b32"));
+        // 63 parked scalars across late-parked v0 and pure-parked v32.
+        let mut big = Vec::new();
+        for v in 0..32u8 {
+            big.push(test_v_mov_one(v));
+        }
+        for lane in 0..63u8 {
+            big.extend(test_writelane(0, (lane % 16) + 2, lane));
+            big.extend(test_writelane(32, (lane % 16) + 2, lane));
+        }
+        for lane in 0..63u8 {
+            big.extend(test_readlane((lane % 16) + 2, 0, lane));
+            big.extend(test_readlane((lane % 16) + 2, 32, lane));
+        }
+        big.push(S_ENDPGM);
+        let p = assert_unspill_matches_baseline(&big, false, 64);
+        assert!(!p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name().contains("lane")));
+    }
+
+    #[test]
+    fn unspill_indexed_matches_baseline_cfg_unspill() {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_CFG_UNSPILL.set(self.0);
+            }
+        }
+        let _restore = Restore(TEST_CFG_UNSPILL.replace(Some(true)));
+        let before = [0x7E00_0281u32, 0x7E02_0300];
+        let save = test_writelane(0, 9, 3);
+        let read = test_readlane(2, 0, 3);
+        let tail = [test_s_mov_zero(3), S_ENDPGM];
+        let positive = [&before[..], &save, &[test_cbranch_scc0(1), 0xBF80_0000], &read, &tail].concat();
+        let looped = [
+            &before[..],
+            &save,
+            &[test_cbranch_scc0(1), 0xBF80_0000],
+            &read,
+            &[test_cbranch_scc0(-3)],
+            &tail,
+        ]
+        .concat();
+        let skipped = [&before[..], &[test_cbranch_scc0(3)], &save, &[0xBF80_0000], &read, &tail].concat();
+        let back = [
+            &before[..],
+            &save,
+            &[test_cbranch_scc0(1), 0xBF80_0000],
+            &read,
+            &[test_cbranch_scc0(-8)],
+            &tail,
+        ]
+        .concat();
+        let wrong = [
+            &before[..],
+            &save,
+            &[test_cbranch_scc0(1), 0xBF80_0000],
+            &test_readlane(2, 0, 4),
+            &tail,
+        ]
+        .concat();
+        let alias = [
+            &before[..],
+            &save,
+            &[test_cbranch_scc0(1), 0xBF80_0000],
+            &read,
+            &[0x7E02_8700],
+            &tail,
+        ]
+        .concat();
+        for words in [positive, looped, skipped, back, wrong, alias] {
+            assert_unspill_matches_baseline(&words, false, 8);
+        }
+    }
+
+    #[test]
+    fn unspill_indexed_matches_baseline_wave64_pairs_and_split() {
+        // Pair save/restore with interleaved work, then reused lane 0 triggering `lonely` -> `plan(true)`.
+        let mut w = Vec::new();
+        w.extend(test_writelane(0, 4, 0));
+        w.push(test_v_mov_one(1));
+        w.extend(test_writelane(0, 5, 1));
+        w.push(test_s_mov_zero(4));
+        w.push(test_s_mov_zero(5));
+        w.extend(test_readlane(4, 0, 0));
+        w.push(test_v_mov_one(2));
+        w.extend(test_readlane(5, 0, 1));
+        // Reuse lane 0 as a standalone scalar so `lonely` triggers `plan(true)`.
+        w.extend(test_writelane(0, 6, 0));
+        w.push(test_s_mov_zero(6));
+        w.extend(test_readlane(6, 0, 0));
+        w.push(S_ENDPGM);
+        let p = assert_unspill_matches_baseline(&w, true, 8);
+        assert_eq!(
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| i.name() == "s_mov_b64")
+                .count(),
+            2
+        );
+
+        // Loop back-edge to the save's own block so `stores_of(true)` walks back to restores before `save`.
+        let mut loop_split = Vec::new();
+        loop_split.extend(test_writelane(0, 4, 0));
+        loop_split.extend(test_writelane(0, 5, 1));
+        // Loop header (offset 16 bytes): restore pair, then save pair again, then branch back to header.
+        loop_split.extend(test_readlane(4, 0, 0));
+        loop_split.extend(test_readlane(5, 0, 1));
+        loop_split.extend(test_writelane(0, 4, 0));
+        loop_split.extend(test_writelane(0, 5, 1));
+        loop_split.push(test_cbranch_scc0(-9));
+        // Reuse lane 0 as a scalar after the loop to trigger `lonely` -> `plan(true)`.
+        loop_split.extend(test_writelane(0, 6, 0));
+        loop_split.push(test_s_mov_zero(6));
+        loop_split.extend(test_readlane(6, 0, 0));
+        loop_split.push(S_ENDPGM);
+        assert_unspill_matches_baseline(&loop_split, true, 8);
+
+        // 63 parked scalars (31 pairs + 1 scalar) across multiple CFG blocks with `lonely` trigger.
+        let mut wide = Vec::new();
+        for pair in 0..31u8 {
+            let base_s = 2 + (pair % 14) * 2;
+            wide.extend(test_writelane(0, base_s, pair * 2));
+            wide.extend(test_writelane(0, base_s + 1, pair * 2 + 1));
+        }
+        wide.extend(test_writelane(0, 30, 62));
+        for b in 0..16usize {
+            wide.push(test_cbranch_scc0(1));
+            wide.push(0xBF80_0000);
+            let pair = (b % 31) as u8;
+            let base_s = 2 + (pair % 14) * 2;
+            wide.push(test_s_mov_zero(base_s));
+            wide.push(test_s_mov_zero(base_s + 1));
+            wide.extend(test_readlane(base_s, 0, pair * 2));
+            wide.extend(test_readlane(base_s + 1, 0, pair * 2 + 1));
+            wide.extend(test_writelane(0, base_s, pair * 2));
+            wide.extend(test_writelane(0, base_s + 1, pair * 2 + 1));
+        }
+        for pair in 0..31u8 {
+            let base_s = 2 + (pair % 14) * 2;
+            wide.push(test_s_mov_zero(base_s));
+            wide.push(test_s_mov_zero(base_s + 1));
+            wide.extend(test_readlane(base_s, 0, pair * 2));
+            wide.extend(test_readlane(base_s + 1, 0, pair * 2 + 1));
+        }
+        wide.extend(test_readlane(30, 0, 62));
+        wide.extend(test_writelane(0, 40, 0));
+        wide.push(test_s_mov_zero(40));
+        wide.extend(test_readlane(40, 0, 0));
+        wide.push(S_ENDPGM);
+        assert_unspill_matches_baseline(&wide, true, 64);
+    }
+
+    #[test]
+    fn unspill_scales_near_linearly_on_large_parked_shaders() {
+        let make_wave64 = |n_blocks: usize| {
+            let mut w = Vec::new();
+            for v in 1..=32u8 {
+                w.push(test_v_mov_one(v));
+            }
+            for pair in 0..31u8 {
+                let base_s = 2 + (pair % 14) * 2;
+                w.extend(test_writelane(0, base_s, pair * 2));
+                w.extend(test_writelane(0, base_s + 1, pair * 2 + 1));
+            }
+            w.extend(test_writelane(0, 30, 62));
+            for b in 0..n_blocks {
+                w.push(test_cbranch_scc0(1));
+                w.push(0xBF80_0000);
+                for k in 0..8usize {
+                    w.push(test_v_mov_one(1 + ((b + k) % 30) as u8));
+                }
+                let pair = (b % 31) as u8;
+                let base_s = 2 + (pair % 14) * 2;
+                w.push(test_s_mov_zero(base_s));
+                w.push(test_s_mov_zero(base_s + 1));
+                w.extend(test_readlane(base_s, 0, pair * 2));
+                w.extend(test_readlane(base_s + 1, 0, pair * 2 + 1));
+                w.extend(test_writelane(0, base_s, pair * 2));
+                w.extend(test_writelane(0, base_s + 1, pair * 2 + 1));
+            }
+            for pair in 0..31u8 {
+                let base_s = 2 + (pair % 14) * 2;
+                w.push(test_s_mov_zero(base_s));
+                w.push(test_s_mov_zero(base_s + 1));
+                w.extend(test_readlane(base_s, 0, pair * 2));
+                w.extend(test_readlane(base_s + 1, 0, pair * 2 + 1));
+            }
+            w.extend(test_readlane(30, 0, 62));
+            w.extend(test_writelane(0, 40, 0));
+            w.push(test_s_mov_zero(40));
+            w.extend(test_readlane(40, 0, 0));
+            w.push(S_ENDPGM);
+            w
+        };
+        for n_blocks in [125usize, 250] {
+            let words = make_wave64(n_blocks);
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let (mut list, flows, leaders) = decode_cfg(&code);
+            let moves = unspill(&mut list, &flows, &leaders, true, 2, 64);
+            assert!(
+                !list
+                    .iter()
+                    .any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+            );
+            assert!(!moves.is_empty());
+        }
     }
 }

@@ -268,11 +268,7 @@ pub(super) fn publish_land_early(flights: &[&Flight]) {
         backs.extend(flight.readback_ranges.iter().copied());
     }
     {
-        let mut line = line();
-        let Line { line: items, written, .. } = &mut *line;
-        // (As at the end of the landing, from what is in the line now.)
-        rebuild_written(written, items, backs);
-        LAND_EARLY_OUT.store(true, Ordering::Relaxed);
+        line().publish_land_early(backs);
     }
     LAND_EARLY[0].fetch_add(1, Ordering::Relaxed);
     LINE_LANDED.notify_all();

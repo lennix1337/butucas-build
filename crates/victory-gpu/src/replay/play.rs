@@ -30,12 +30,15 @@ use super::wire::{
     Slot, Va, ZERO, slot,
 };
 
+mod args_census;
 mod bound;
 pub mod dispatch_census;
+pub mod ei_census;
 pub mod diverge;
 pub mod look;
 mod merge;
 pub mod pixel;
+mod root_flags;
 mod upcopies;
 
 /// The name of the argument clamp's pipeline, by which its passes are
@@ -75,6 +78,19 @@ fn native_cfg() -> Option<(u64, u64, u64)> {
         let mut it = v.split(':').map(|x| x.trim().parse::<u64>().ok());
         Some((it.next()??, it.next()??, it.next()??))
     })
+}
+
+/// `VICTORY_REPLAY_SKIP_EMPTY=<file>[,bars]` (replay only): leaves out the indirect executions whose places
+/// `--args-census` wrote to the file (`VICTORY_REPLAY_EMPTY_OUT`), those that ran nothing: what the card spends on
+/// them, a bound no layer can pass. With `,bars` also the global barriers nothing stands between any more.
+fn idle_cfg() -> Option<&'static (HashSet<usize>, bool)> {
+    static CFG: std::sync::OnceLock<Option<(HashSet<usize>, bool)>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let v = std::env::var("VICTORY_REPLAY_SKIP_EMPTY").ok()?;
+        let (file, bars) = v.strip_suffix(",bars").map_or((v.as_str(), false), |f| (f, true));
+        Some((std::fs::read_to_string(file).ok()?.lines().filter_map(|l| l.parse().ok()).collect(), bars))
+    })
+    .as_ref()
 }
 
 /// `VICTORY_REPLAY_COPY_CENSUS=<b1>,<b2>,..` (replay only): the layer's copies from PC memory
@@ -1511,8 +1527,12 @@ impl Player {
                 // (Made for another set of shaders: the root signatures are the same.)
                 continue;
             }
+            // `VICTORY_REPLAY_ROOT=<bits>` (replay.rs `root_flags`): the views' data declared static.
+            let restyled = std::env::var("VICTORY_REPLAY_ROOT").ok().and_then(|v| v.trim().parse::<u32>().ok())
+                .and_then(|bits| root_flags::restyle(&blob.0, bits));
+            let bytes: &[u8] = restyled.as_deref().unwrap_or(&blob.0);
             // SAFETY: a blob the host took.
-            let root = unsafe { self.device.CreateRootSignature(0, &blob.0) }
+            let root = unsafe { self.device.CreateRootSignature(0, bytes) }
                 .with_context(|| format!("root signature {id}"))?;
             self.roots.insert(*id, root);
         }
@@ -1976,6 +1996,22 @@ impl Player {
             self.notes.push(format!("table index buffer (identity) at view slot {identity} of the heaps"));
             self._indices = Some(indices);
         }
+        // Verdict on the capture: a buffer taken in as a swap chain buffer has no contents here.
+        let bare: Vec<String> = self
+            .frame
+            .resources
+            .iter()
+            .filter(|r| matches!(r.place, Place::BackBuffer {}))
+            .map(|r| match r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                true => format!("#{} ({} MB)", r.id, r.desc.width >> 20),
+                false => format!("#{} ({}x{} f{})", r.id, r.desc.width, r.desc.height, r.desc.format),
+            })
+            .collect();
+        self.notes.push(if bare.is_empty() {
+            "verdict: no buffer without contents (a capture of before 19/12 may still lack the card's own native R2 heap)".to_owned()
+        } else {
+            format!("verdict: NOT FAITHFUL, resources seen only in use (no contents, no CPU writes; a swap chain makes up to three of its own): {}", bare.join(" "))
+        });
         if versions.len() > 1 {
             self.notes.push(format!(
                 "{} versions of the descriptor heaps (views replaced during the frame)",
@@ -2789,6 +2825,7 @@ impl Player {
         let (mut skipped, mut title_skipped, mut hashed, mut small, mut oracle, mut uavs, mut merged) = (0, 0, 0, 0, 0, 0, 0);
         let mut bar_counts = [0u32; 5];
         let mut dropped = (0u32, 0u64);
+        let (mut indirects, mut idled) = (0usize, (0u32, 0u32));
         let census = census_cuts();
         let mut xtable: BTreeMap<String, u32> = BTreeMap::new();
         let mut xdone = 0u32;
@@ -2889,9 +2926,38 @@ impl Player {
                 if let Some((w, lo, hi)) = native_cfg() {
                     cmds = self.native_drop(cmds, w, lo, hi, &mut dropped);
                 }
+                if let Some((idle, bars)) = idle_cfg() {
+                    // (A barrier that says again what the last one said, with nothing that works between, goes too.)
+                    let mut last: Option<Cmd> = None;
+                    cmds.retain(|c| {
+                        if matches!(c, Cmd::Indirect { .. }) {
+                            indirects += 1;
+                            if idle.contains(&(indirects - 1)) {
+                                idled.0 += 1;
+                                return false;
+                            }
+                        }
+                        if !bars {
+                            return true;
+                        }
+                        match c {
+                            c if c.is_barrier() && last.as_ref() == Some(c) => {
+                                idled.1 += 1;
+                                return false;
+                            }
+                            c if c.is_barrier() => last = Some(c.clone()),
+                            c if !c.works() => {}
+                            _ => last = None,
+                        }
+                        true
+                    });
+                }
                 lists.push(cmds);
             }
             out.push(lists);
+        }
+        if idle_cfg().is_some() {
+            report.notes.push(format!("VICTORY_REPLAY_SKIP_EMPTY: {} of {indirects} indirect executions and {} barriers left out", idled.0, idled.1));
         }
         if let Some((w, lo, hi)) = native_cfg() {
             report.notes.push(format!(
@@ -3458,8 +3524,9 @@ impl Player {
                     c if c.runs_shaders() => bound,
                     // Copies to textures by what they go to.
                     Cmd::CopyResource { dst, .. }
+                    | Cmd::CopyBuffer { dst, .. }
                     | Cmd::CopyTexture {
-                        dst: Loc::Sub { res: dst, .. },
+                        dst: Loc::Sub { res: dst, .. } | Loc::Placed { res: dst, .. },
                         ..
                     } => COPY_TO | dst,
                     _ => NONE,

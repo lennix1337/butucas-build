@@ -27,9 +27,46 @@ const OOM_RETRY_MS: u64 = 500;
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
     Card = 0,
+    /// The card's memory in heaps of [`SMALL_HEAP`], for the ray tracing structures' tiles and the positions' pool
+    /// chunks (64 KiB and 1 MiB, let go in no order and never moved): in the 128 MiB heaps of the frame's other
+    /// buffers they kept those from emptying, and a heap goes back only with its last piece. `VICTORY_RT_TILE_HEAPS=0`
+    /// (or `VICTORY_MEM_RIGHTSIZE=0`) cuts them from [`Kind::Card`] as before.
+    CardSmall = 1,
+}
+
+/// The heaps of [`Kind::CardSmall`]: 4 MiB, so that one empties as soon as its few pieces are given back and a heap
+/// kept as the spare is 4 MiB and not 128.
+const SMALL_HEAP: u64 = 4 << 20;
+/// The largest piece cut from a [`Kind::CardSmall`] heap.
+const SMALL_MOST: u64 = 1 << 20;
+
+/// The kind a chunk of `len` bytes of a reserved buffer of ray tracing memory is cut from.
+pub(crate) fn rt_kind(len: u64) -> Kind {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_RT_TILE_HEAPS").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_MEM_RIGHTSIZE").is_none_or(|v| v != "0")
+    });
+    if on && len <= SMALL_MOST { Kind::CardSmall } else { Kind::Card }
 }
 
 impl Kind {
+    /// A heap of the kind, in bytes.
+    fn heap_size(self) -> u64 {
+        match self {
+            Kind::Card => HEAP,
+            Kind::CardSmall => SMALL_HEAP,
+        }
+    }
+
+    /// The largest piece cut from a heap of the kind.
+    fn most(self) -> u64 {
+        match self {
+            Kind::Card => MOST,
+            Kind::CardSmall => SMALL_MOST,
+        }
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
         crate::hostmem::Place::Card
@@ -39,6 +76,8 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    /// Its bytes ([`Kind::heap_size`]).
+    size: u64,
 }
 
 /// Free-list bookkeeping independent of the D3D12 heap's lifetime.
@@ -93,7 +132,7 @@ impl Free {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free.empty(HEAP)
+        self.free.empty(self.size)
     }
 }
 
@@ -130,9 +169,12 @@ impl Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 1]> = Mutex::new([Pool { heaps: Vec::new(), refused: false, retry_at: 0 }]);
+static POOLS: Mutex<[Pool; 2]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false, retry_at: 0 },
+    Pool { heaps: Vec::new(), refused: false, retry_at: 0 },
+]);
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 1]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; 2]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -174,9 +216,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     }
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: kind.heap_size(),
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardSmall => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
         },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -197,10 +239,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::hostmem::heap_of_pieces(kind.place(), kind.heap_size());
     crate::residency::set_heap(device, &heap, crate::residency::Priority::Critical);
     crate::host::name(&heap, || "a heap of reserved buffers' tiles".into());
-    let made = Heap { heap: heap.clone(), free: Free::first_taken(HEAP, len) };
+    let made = Heap { heap: heap.clone(), free: Free::first_taken(kind.heap_size(), len), size: kind.heap_size() };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -234,7 +276,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP);
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
         drop(h);
     }
 }
@@ -258,7 +300,7 @@ pub(crate) fn trim_empty(memory: Option<[u64; 4]>) {
         pool.heaps.iter_mut().find(|h| h.as_ref().is_some_and(Heap::empty)).and_then(Option::take)
     };
     if let Some(heap) = released {
-        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP);
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, heap.size);
         drop(heap);
     }
 }
@@ -318,7 +360,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > kind.most() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;

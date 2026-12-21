@@ -83,11 +83,6 @@ impl<T> Light<T> {
         }
     }
 
-    /// The data, for a caller that has the lock by `&mut self` (no poison).
-    pub(crate) fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
-    }
-
     #[cold]
     fn spin_slow(&self) {
         let mut waited = 0u32;

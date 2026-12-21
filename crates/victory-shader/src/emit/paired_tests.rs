@@ -168,7 +168,7 @@ fn paired_readlane_wraps_dynamic_indices_to_six_bits() {
     check(&shader, &cases, |[_, seed, a, b]| {
         let mut out = vec![0; 128];
         // V_READLANE_B32 uses S1[5:0], including when S1 is an SGPR.
-        for pair in out.chunks_exact_mut(2) {
+        for pair in out.as_chunks_mut::<2>().0 {
             pair[0] = seed.wrapping_add(a & 63);
             pair[1] = seed.wrapping_add(b & 63);
         }

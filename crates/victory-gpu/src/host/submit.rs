@@ -90,28 +90,23 @@ impl Host {
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
-            let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                pending_write_ranges(&sent.back, &sent.readback_ranges),
-            );
-            *flying += order.len();
-            *target = *submitted;
-            items.push(Late::Run(Box::new(Flight {
-                number: sent.number,
-                fence: *target,
-                lists,
-                order,
-                card: sent.card,
-                card_late: sent.card_late,
-                back: sent.back,
-                own: sent.own,
-                _xess_snapshots: Vec::new(),
-                readback_ranges: sent.readback_ranges,
-            })));
-            tell_writes(items, sent.writes);
-            *flying >= late_most()
+            let lists_added = order.len();
+            line().enqueue_flight(
+                Flight {
+                    number: sent.number,
+                    fence: *submitted,
+                    lists,
+                    order,
+                    card: sent.card,
+                    card_late: sent.card_late,
+                    back: sent.back,
+                    own: sent.own,
+                    _xess_snapshots: Vec::new(),
+                    readback_ranges: sent.readback_ranges,
+                },
+                lists_added,
+                sent.writes,
+            )
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -121,7 +116,7 @@ impl Host {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            relay_wait(WHY_MOST, |line| line.lists() < late_most());
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -131,7 +126,7 @@ impl Host {
         // The landed lists are reset by the helper thread ([`late_helper`]):
         // here it held up the next submission while the card stood idle
         // (some 3 ms a frame of the card's idle time, run tl-main).
-        late_poke::after_send();
+        poke_after_send();
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
         prep::commit(after.elapsed());
     }
@@ -157,27 +152,22 @@ impl Host {
         let number = sent.number;
         let after = std::time::Instant::now();
         {
-            let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                pending_write_ranges(&sent.back, &sent.readback_ranges),
+            line().enqueue_flight(
+                Flight {
+                    number,
+                    fence: *submitted,
+                    lists: Vec::new(),
+                    order: Vec::new(),
+                    card: sent.card,
+                    card_late: sent.card_late,
+                    back: sent.back,
+                    own: sent.own,
+                    _xess_snapshots: snapshots,
+                    readback_ranges: sent.readback_ranges,
+                },
+                1,
+                sent.writes,
             );
-            *flying += 1;
-            *target = *submitted;
-            items.push(Late::Run(Box::new(Flight {
-                number,
-                fence: *target,
-                lists: Vec::new(),
-                order: Vec::new(),
-                card: sent.card,
-                card_late: sent.card_late,
-                back: sent.back,
-                own: sent.own,
-                _xess_snapshots: snapshots,
-                readback_ranges: sent.readback_ranges,
-            })));
-            tell_writes(items, sent.writes);
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         wake_late_helper();
@@ -347,7 +337,7 @@ impl Host {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| {
-                    blocked_by(&line.written, flights, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), flights)
+                    blocked_by(line.written(), flights, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), flights)
                 });
             } else {
                 self.settle(&mut submitted, why);
@@ -595,7 +585,7 @@ impl Host {
         split.part(1);
         prep::cut(&mut model, prep::SEC_STALE);
         // What flights in the air may write.
-        let mut air = line().written.clone();
+        let mut air = line().written().to_vec();
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -622,7 +612,7 @@ impl Host {
             for (shadow, from, to) in again {
                 shadow.update(from, to - from);
             }
-            air = line().written.clone();
+            air = line().written().to_vec();
         }
         prep::cut(&mut model, prep::SEC_REFRESH);
         stage.next("submit: the lists' steps");
@@ -671,6 +661,13 @@ impl Host {
             }
             {
                 let d = list.deferred();
+                #[cfg(feature = "aftermath")]
+                if d.rt_read || d.rt_write {
+                    let native = actual.as_ref().map_or(0, |a: &ID3D12CommandList| a.as_raw() as usize);
+                    crate::aftermath::note(format_args!(
+                        "sent list={native:x} number={this_submission} read={} write={}", d.rt_read, d.rt_write
+                    ));
+                }
                 if !d.rt_tops.is_empty() {
                     let Some(native) = &actual else { fail(format_args!("recorded RT producer has no native command list")); };
                     rt_top_runs.push((native.as_raw() as usize, d.rt_tops.clone()));

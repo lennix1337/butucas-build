@@ -199,6 +199,17 @@ fn refresh_memo() -> bool {
     crate::toggled_off!("VICTORY_REFRESH_MEMO")
 }
 
+/// Whether [`Batch::add`] remembers the last range of `ahead` that held a
+/// refresh and answers the next refreshes of that copy from it
+/// (`VICTORY_ADD_MEMO=0` probes the table every time, as before). Same answer
+/// either way: the memo is a copy of one entry of the table, cleared by every
+/// change of the table, and only the submitting thread touches either.
+/// The walk over the steps makes some 20,000 such refreshes a frame, most of
+/// them following another of the same copy.
+fn add_memo() -> bool {
+    crate::toggled!("VICTORY_ADD_MEMO")
+}
+
 /// Whether a flush decides which of its spans copy nothing cheaply
 /// (`VICTORY_CLEAN_FAST=1`; off by default; read at every flush, so one run's
 /// A/B flips it: `VICTORY_AB=<s>,VICTORY_CLEAN_FAST`).
@@ -995,6 +1006,13 @@ pub(super) struct Batch {
     pub(super) placed: Vec<(Arc<Shadow>, usize, Vec<u8>)>,
     pub(super) fills: Vec<(usize, usize, usize)>,
     ahead: ByCopy<(usize, usize)>,
+    /// The last entry of `ahead` that [`Batch::add`] found to hold a refresh
+    /// (copy, from, to; copy 0: none), so that the next refresh of the same
+    /// copy, which most are (a list reads the title's big heaps through many
+    /// ranges one after another), is answered without a probe of the table
+    /// (`VICTORY_ADD_MEMO`). Every place that changes `ahead` clears it
+    /// ([`Batch::ahead_changed`]), so it is never older than the table.
+    hit: (usize, usize, usize),
     front: bool,
     /// With [`super::front_ahead`]: the spans [`Batch::refresh_front`] is
     /// still to do, known before the asking ([`Batch::plan_front`]).
@@ -1122,6 +1140,7 @@ impl Batch {
         self.placed.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.ahead_changed();
         self.front = false;
         self.planned = None;
         self.marks = (0, 0);
@@ -1337,6 +1356,12 @@ impl Batch {
         }).collect()
     }
 
+    /// `ahead` was, or is about to be, changed: what [`Batch::hit`] holds is
+    /// not known to be in it any more.
+    fn ahead_changed(&mut self) {
+        self.hit.0 = 0;
+    }
+
     /// Notes a fill of upload memory to be done with the others
     /// ([`Batch::fills`]).
     ///
@@ -1390,8 +1415,21 @@ impl Batch {
             && watch_lazy::add_cover(pieces, address, end)
         {
             self.ahead.remove(&key);
+            self.ahead_changed();
         }
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        // (Kept in step with `ahead`: the same answer as its table gives, for
+        // the copy refreshed last.)
+        let memo = add_memo();
+        if memo && self.hit.0 == key && self.hit.1 <= address && end <= self.hit.2 {
+            return;
+        }
+        if let Some(&(from, to)) = self.ahead.get(&key)
+            && from <= address
+            && end <= to
+        {
+            if memo {
+                self.hit = (key, from, to);
+            }
             return;
         }
         if self.marks.1 != 0 && crate::fresh::look().fresh(&shadow.taken, shadow.id(), self.marks.0, address, end).is_some() {
@@ -1469,6 +1507,7 @@ impl Batch {
         // With `VICTORY_WRITES_BESIDE`: the refreshes the threads make for
         // this copy are done before the lane looks at it.
         self.beside.wait_writes_for(Arc::as_ptr(shadow) as usize);
+        self.ahead_changed();
         if !self.front {
             self.ahead.remove(&(Arc::as_ptr(shadow) as usize));
         }
@@ -1563,6 +1602,7 @@ impl Batch {
     pub(super) fn title_written(&mut self, by: lean::Cause, over: Option<&[(usize, usize)]>) {
         // (`flush` waits for the refreshes the threads make.)
         self.flush(by);
+        self.ahead_changed();
         match over {
             Some(ranges) if lean::title_write_range() && !self.range_off => {
                 let dropped = keep_outside(&mut self.ahead, ranges);
@@ -1620,6 +1660,7 @@ impl Batch {
                 );
             }
             self.ahead.remove(&(Arc::as_ptr(&shadow) as usize));
+            self.hit.0 = 0;
             self.sets.dropped(from, to);
             self.range_off = true;
         }
@@ -1630,6 +1671,7 @@ impl Batch {
     /// rest is planned for [`Batch::refresh_front`]. Without summaries of all
     /// the lists nothing was done ahead that can be told.
     pub(super) fn plan_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        self.ahead_changed();
         let early = super::front_ahead::early_on();
         let marked = self.marks.1 != 0;
         // A marked plan can widen spans before marks are voided. Preserve
@@ -1826,10 +1868,8 @@ impl Batch {
                             touches.push(Touch::Refresh(key, *at, *at + *len));
                         }
                         Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(Arc::as_ptr(shadow) as usize)),
-                        Step::Texture(staging) if wide_textures() => {
-                            if self.texture_due(staging) {
-                                due.push(staging.clone());
-                            }
+                        Step::Texture(staging) if wide_textures() && self.texture_due(staging) => {
+                            due.push(staging.clone());
                         }
                         _ => {}
                     }
@@ -1843,6 +1883,7 @@ impl Batch {
         };
         planning.end();
         self.front = true;
+        self.ahead_changed();
         for (shadow, from, to) in &spans {
             self.ahead.insert(Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -2079,6 +2120,7 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
+        self.ahead_changed();
         for (shadow, from, to) in &due {
             self.ahead.insert(Arc::as_ptr(shadow) as usize, (*from, *to));
         }

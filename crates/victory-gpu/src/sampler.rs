@@ -241,6 +241,28 @@ fn note_flags(flags: u32) {
     }
 }
 
+/// `VICTORY_SECONDARY_MIP_BIAS=0` leaves word 12 (the secondary bias) out of
+/// the LOD bias, as before; on by default. The console adds that signed 1.4
+/// field to the primary bias in the sampler, and the host sampler has one
+/// bias, so a description that sets only the secondary one (distant signs
+/// came out blurred) got none. Read once.
+fn secondary_bias_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SECONDARY_MIP_BIAS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The primary and secondary bias as one, from VODKA f5377c8
+/// (GPL-3.0-or-later). The secondary is signed 1.4 (-2 to 31/16). Combined
+/// before [`tuned`] runs, so a sampler that now has a bias is left alone by
+/// the upscale switch like any other one that has a bias; a lone primary
+/// stays as it was (including -0).
+fn level_bias(primary: f32, secondary: f32, use_secondary: bool) -> f32 {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let secondary = if use_secondary { finite(secondary).clamp(-2.0, 31.0 / 16.0) } else { 0.0 };
+    // the host clamp (and its NaN rule) in `Fields::host` still applies
+    if secondary == 0.0 { primary } else { finite(primary) + secondary }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -256,7 +278,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12), secondary_bias_enabled()),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],

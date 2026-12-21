@@ -498,7 +498,16 @@ impl crate::sparse::Sends for Host {
         // Mappings taken out: behind every compute flight and every prior
         // copy that may still use them. New ones need no wait.
         if unmaps {
-            async_compute::before_tiles(self);
+            if async_compute::tracking() {
+                async_compute::before_tiles(self);
+            } else {
+                // `before_tiles` returns early with the switch off, and the
+                // unmap is then made inline on the queue: a list still held
+                // by the send thread (handed over, not yet executed) would
+                // come after it and read tiles that are gone. `wait_idle`
+                // returns at once when the thread holds nothing.
+                super::send_thread::wait_idle();
+            }
         } else if async_compute::tracking() {
             super::send_thread::wait_idle();
         }

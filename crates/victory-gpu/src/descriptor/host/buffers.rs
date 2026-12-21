@@ -993,7 +993,7 @@ impl HostHeap {
         stale
     }
 
-    /// Writes `word` (stride | format kind) for view-heap slot `index` into
+    /// Writes `word` (stride | format kind, or [`STRUCTURE_WORD`]) for view-heap slot `index` into
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table, and `address`
     /// ([`entered_address`]) into the view addresses after it.
     #[inline]

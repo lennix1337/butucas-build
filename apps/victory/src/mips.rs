@@ -478,9 +478,12 @@ enum Warn {
     /// The colour ramp's texture is no loaded handle's, or has no plain
     /// image (a resource object).
     RampTexture,
+    /// A loaded texture whose bytes the layer cannot rebuild for an object's
+    /// rows: the object is left with no rows.
+    RowsMemory,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -2311,6 +2314,21 @@ extern "system" fn rows_from_memory(object: u64) {
                 }
             }
         };
+        // The bytes the rows are read from: a loaded texture's from the
+        // layer, by its handle. Fetched before the rows are allocated or
+        // published: with no bytes to read, the object stays as the clearing
+        // at 0x14404D7BD left it (no rows), as when no texture qualifies.
+        let memory = get::<u64>(tex + 0x18);
+        let placed = if layer::is_loaded(memory) {
+            let Some(bytes) = rows_memory(memory, 4 * rows as usize * row_len as usize) else {
+                return;
+            };
+            Some(bytes)
+        } else if layer::is_handle(memory) {
+            unreached(0x1_4404_D956, "the rows' texture is a mip texture, whose memory is a handle")
+        } else {
+            None
+        };
         // 0x14404D87B
         if get::<u32>(o + 0x20) < rows {
             // 0x14404D89A: room for the rows.
@@ -2332,16 +2350,6 @@ extern "system" fn rows_from_memory(object: u64) {
         }
         std::ptr::write_bytes(rows_at as *mut u8, 0, 16 * rows as usize);
         put::<u32>(o + 0x24, rows);
-        // The bytes the rows are read from: a loaded texture's from the
-        // layer, by its handle.
-        let memory = get::<u64>(tex + 0x18);
-        let placed = if layer::is_loaded(memory) {
-            Some(rows_memory(memory, 4 * rows as usize * row_len as usize))
-        } else if layer::is_handle(memory) {
-            unreached(0x1_4404_D956, "the rows' texture is a mip texture, whose memory is a handle")
-        } else {
-            None
-        };
         let mut values = Vec::with_capacity(row_len as usize);
         for row in 0..rows {
             // 0x14404D934: the row's place, by the texture's fields again.
@@ -2389,21 +2397,29 @@ extern "system" fn rows_from_memory(object: u64) {
 
 /// Prefer original bytes before a resource object can change the texture;
 /// retain the existing reconstructed readback path for other loaded handles.
-fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
+fn rows_memory(handle: u64, len: usize) -> Option<std::sync::Arc<[u8]>> {
     if let Some(bytes) = layer::placed_row_prefix(handle, len) {
-        return bytes;
+        return Some(bytes);
     }
     if let Some(bytes) = ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).get(&handle)
         && bytes.len() >= len
     {
-        return bytes.clone();
+        return Some(bytes.clone());
     }
+    // None when the layer cannot rebuild the bytes: the handle has no shown
+    // texture yet, or a level's image is not there (the layer says which, as
+    // a premise of `E-GPU-MIPS-PREMISE`). The caller leaves the object with
+    // no rows, which is its state when no texture qualifies, and asks again
+    // at its next call.
     let Some(bytes) = layer::memory_start(handle, len) else {
-        unreached(0x1_4404_D956, "the rows' loaded texture has no memory the layer can rebuild")
+        warn(Warn::RowsMemory, || {
+            format!("the rows' loaded texture {handle:#x} has no memory the layer can rebuild for {len} bytes: its object is left with no rows (said once)")
+        });
+        return None;
     };
     let bytes: std::sync::Arc<[u8]> = bytes.into();
     ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).insert(handle, bytes.clone());
-    bytes
+    Some(bytes)
 }
 
 extern "system" fn fill0() -> u64 {
@@ -3044,7 +3060,7 @@ mod row_tests {
 
         assert!(layer::memory_start(handle, len).is_none());
         assert!(layer::placed_row_prefix(handle, len + 1).is_none());
-        let recovered = rows_memory(handle, len);
+        let recovered = rows_memory(handle, len).unwrap();
         assert_eq!(&*recovered, expected.as_slice());
         assert_eq!(recovered.len(), len);
         assert!(!ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).contains_key(&handle));
@@ -3073,11 +3089,13 @@ mod row_tests {
             row_prefix_len: 32,
         });
         layer::field_names(handle, true);
-        let recovered = rows_memory(handle, 32);
+        let recovered = rows_memory(handle, 32).unwrap();
         layer::field_names(handle, false);
         let words: Vec<u32> = recovered
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
             .collect();
         assert_eq!(words.as_slice(), &[42, ROW_END]);
         assert_eq!(recovered.len(), source.len());

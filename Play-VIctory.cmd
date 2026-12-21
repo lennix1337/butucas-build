@@ -1,5 +1,7 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+set "play_self=%~f0"
+set "play_arg=%~1"
 set "diag="
 if /i "%~1"=="diag" set "diag=1"
 if not "%~1"=="" if /i not "%~1"=="pareto-residency" if not defined diag (
@@ -60,7 +62,21 @@ if not exist "%~dp0apps\victory\play-defaults.txt" (
   exit /b 2
 )
 for /f "usebackq eol=# tokens=1* delims==" %%a in ("%~dp0apps\victory\play-defaults.txt") do if not defined %%a set "%%a=%%b"
-rem Native launcher selections take precedence over local.cmd/tudo/defaults.
+rem F1 settings menu persistence: shared override file and restart contract.
+if not defined VICTORY_MENU_FILE if defined LOCALAPPDATA set "VICTORY_MENU_FILE=%LOCALAPPDATA%\victory\victory-settings.txt"
+if not defined VICTORY_MENU_PLAY set "VICTORY_MENU_PLAY=%play_self%"
+if not defined VICTORY_MENU_ARGS set "VICTORY_MENU_ARGS=%play_arg%"
+set "menu_has_console="
+set "menu_has_res="
+set "menu_has_sr="
+set "menu_has_dlss="
+set "menu_has_fg="
+set "menu_has_fps="
+if defined VICTORY_MENU_FILE if exist "%VICTORY_MENU_FILE%" (
+  for /f "usebackq eol=# delims=" %%L in ("%VICTORY_MENU_FILE%") do call :parse_menu_line "%%L"
+)
+call :apply_menu_choices
+rem Native launcher selections take precedence over local.cmd/tudo/defaults/F1 overrides.
 rem An absent marker preserves CLI and classic launcher behavior.
 if /i "%VICTORY_LAUNCHER_FRAME_WARP%"=="off" (
   set "VICTORY_FRAME_WARP_RUNTIME_DIR="
@@ -70,21 +86,27 @@ if /i "%VICTORY_LAUNCHER_FRAME_WARP%"=="off" (
 if /i "%VICTORY_LAUNCHER_FRAME_WARP%"=="qualify" (
   if not defined VICTORY_LAUNCHER_FRAME_WARP_DIR (echo Frame Warp qualification requires a local runtime directory. 1>&2 & exit /b 2)
   if not exist "%VICTORY_LAUNCHER_FRAME_WARP_DIR%\nvngx_latewarp.dll" (echo Frame Warp runtime missing. 1>&2 & exit /b 2)
+  set "VICTORY_CONSOLE=series-x"
   set "VICTORY_FRAME_WARP_RUNTIME_DIR=%VICTORY_LAUNCHER_FRAME_WARP_DIR%"
   set "VICTORY_FRAME_WARP_CAMERA_RECEIPTS=1"
   set "VICTORY_FRAME_WARP_UI_PROBE=1"
   set "VICTORY_DLSS=ngx"
   set "VICTORY_FRAMEGEN=0"
+  set "VICTORY_FRAMEGEN_X="
   set "VICTORY_FRAME_GEN=0"
+  set "VICTORY_FRAME_GEN_FRAMES="
   set "VICTORY_DLSS_G=0"
   set "VICTORY_STREAMLINE_PRESENT=0"
+  set "VICTORY_STREAMLINE_DIR="
   set "VICTORY_DLSS_RR=0"
   set "VICTORY_REFLEX=off"
   set "VICTORY_XESS_FG=0"
   set "VICTORY_XESS_SR=0"
+  set "VICTORY_XESS_ADAPTIVE=0"
+  set "VICTORY_XESS_DEFER_TAG=0"
   set "VICTORY_LOG=info"
 )
-rem The console the title sees: series-s (what is measured) or series-x. Launcher.cmd sets this and the rest of a player's choices.
+rem The console the title sees: series-s (what is measured), series-x or ps5-pro (series-x with more detail). Launcher.cmd sets this and the rest of a player's choices.
 if "%VICTORY_RT_HOST%"=="1" if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-x"
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"
 rem Host DXR 1.1 ray tracing (VICTORY_RT_HOST=1) uses replacement shaders in shaders-replace\out\rt
@@ -148,15 +170,20 @@ if defined diag if not defined VICTORY_DSTORAGE_STATS set "VICTORY_DSTORAGE_STAT
 if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=performance"
 if defined diag if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=info"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
+call :sync_menu_vars
 rem VICTORY_PRELOAD_ONLY=1: translate every shader and build the known pipelines with this start's
 rem settings (they are part of the translations' key), then stop without starting the game.
 rem capture.sh does it before a run whose exe or switches were not preloaded yet.
 if "%VICTORY_PRELOAD_ONLY%"=="1" goto preload_only
-rem A start whose translator, switches, driver or exe path were not preloaded yet preloads first, in this window, and
-rem then starts the game (victory preload --if-needed; the key is in the cache's pipelines\preloaded.txt). A cold start
-rem after a translator change made its pipelines while it loaded, and the title's own hang watchdog ended it 59 s in
-rem (the deliberate write to 0). The preload's warnings go to last-preload-auto.log. VICTORY_PRELOAD_AUTO=0: never.
-if not "%VICTORY_PRELOAD_AUTO%"=="0" (
+rem VICTORY_PRELOAD=1: requested by the F1 menu ("PRELOAD SHADERS"), run a full preload then start the game.
+if "%VICTORY_PRELOAD%"=="1" (
+  set "VICTORY_PRELOAD="
+  if not exist "%VICTORY_DATA_DIR%" mkdir "%VICTORY_DATA_DIR%"
+  title VIctory - preload
+  call "%runner%" preload "%VICTORY_GAME_DIR%"
+  if errorlevel 1 echo Preload stopped ^(code %errorlevel%^); starting with what was cached.
+  title VIctory
+) else if not "%VICTORY_PRELOAD_AUTO%"=="0" (
   if not exist "%VICTORY_DATA_DIR%" mkdir "%VICTORY_DATA_DIR%"
   title VIctory - preload
   call "%runner%" preload --if-needed "%VICTORY_GAME_DIR%" 2> "%VICTORY_DATA_DIR%\last-preload-auto.log"
@@ -191,3 +218,249 @@ exit /b %errorlevel%
 :preload_only
 "%runner%" preload "%VICTORY_GAME_DIR%"
 exit /b %errorlevel%
+
+:parse_menu_line
+set "menu_line=%~1"
+if not defined menu_line exit /b 0
+set "menu_k="
+set "menu_v="
+for /f "tokens=1* delims==" %%a in ("%menu_line%") do (
+  set "menu_k=%%a"
+  set "menu_v=%%b"
+)
+if not defined menu_k exit /b 0
+if "%menu_line%"=="%menu_k%" exit /b 0
+if not "%menu_k: =%"=="%menu_k%" exit /b 0
+if /i not "%menu_k:~0,8%"=="VICTORY_" exit /b 0
+if /i "%menu_k%"=="VICTORY_MENU_FILE" exit /b 0
+if /i "%menu_k%"=="VICTORY_MENU_PLAY" exit /b 0
+if /i "%menu_k%"=="VICTORY_MENU_ARGS" exit /b 0
+if /i "%menu_k:~0,17%"=="VICTORY_LAUNCHER_" exit /b 0
+if /i "%menu_k%"=="VICTORY_MENU_CONSOLE" set "menu_has_console=1"
+if /i "%menu_k%"=="VICTORY_MENU_RES" set "menu_has_res=1"
+if /i "%menu_k%"=="VICTORY_MENU_SR" set "menu_has_sr=1"
+if /i "%menu_k%"=="VICTORY_MENU_DLSS" set "menu_has_dlss=1"
+if /i "%menu_k%"=="VICTORY_MENU_FRAMEGEN" set "menu_has_fg=1"
+if /i "%menu_k%"=="VICTORY_MENU_FPS" set "menu_has_fps=1"
+set "%menu_k%=%menu_v%"
+exit /b 0
+
+:apply_menu_choices
+if defined menu_has_console (
+  if /i "%VICTORY_MENU_CONSOLE%"=="series-s" (
+    set "VICTORY_CONSOLE=series-s"
+    set "VICTORY_NATIVE_1440P="
+    set "VICTORY_RENDER_1080P="
+    set "VICTORY_DISPLAY_WIDE="
+  ) else if /i "%VICTORY_MENU_CONSOLE%"=="series-x" (
+    set "VICTORY_CONSOLE=series-x"
+  ) else if /i "%VICTORY_MENU_CONSOLE%"=="ps5-pro" (
+    set "VICTORY_CONSOLE=ps5-pro"
+  )
+)
+if defined menu_has_res if /i not "%VICTORY_CONSOLE%"=="series-s" (
+  if /i "%VICTORY_MENU_RES%"=="1440" (
+    set "VICTORY_NATIVE_1440P=1"
+    set "VICTORY_RENDER_1080P="
+    set "VICTORY_DISPLAY_WIDE="
+  ) else if /i "%VICTORY_MENU_RES%"=="1080to1440" (
+    set "VICTORY_NATIVE_1440P="
+    set "VICTORY_RENDER_1080P=1"
+    set "VICTORY_DISPLAY_WIDE="
+  ) else if /i "%VICTORY_MENU_RES%"=="4k" (
+    set "VICTORY_NATIVE_1440P="
+    set "VICTORY_RENDER_1080P="
+    set "VICTORY_DISPLAY_WIDE="
+  ) else if /i "%VICTORY_MENU_RES%"=="wide" (
+    set "VICTORY_NATIVE_1440P=1"
+    set "VICTORY_RENDER_1080P="
+    set "VICTORY_DISPLAY_WIDE=5120x1440"
+  ) else if /i "%VICTORY_MENU_RES%"=="ultrawide" (
+    set "VICTORY_NATIVE_1440P=1"
+    set "VICTORY_RENDER_1080P="
+    set "VICTORY_DISPLAY_WIDE=3440x1440"
+  )
+)
+if defined menu_has_console if /i not "%VICTORY_CONSOLE%"=="series-s" if not defined menu_has_res (
+  if not defined VICTORY_NATIVE_1440P if not defined VICTORY_RENDER_1080P if not defined VICTORY_DISPLAY_WIDE set "VICTORY_NATIVE_1440P=1"
+)
+if defined menu_has_fps call :apply_menu_fps
+if defined menu_has_sr call :apply_menu_upscale
+if not defined menu_has_sr if defined menu_has_dlss call :apply_menu_upscale
+if not defined menu_has_sr if not defined menu_has_dlss if defined menu_has_fg call :apply_menu_upscale
+exit /b 0
+
+:apply_menu_fps
+if not defined VICTORY_MENU_FPS exit /b 0
+if "%VICTORY_MENU_FPS:~0,1%"=="0" exit /b 0
+for /f "delims=0123456789" %%x in ("%VICTORY_MENU_FPS%") do exit /b 0
+set /a "menu_fps_num=%VICTORY_MENU_FPS%" 2>nul
+if %menu_fps_num% LSS 1 exit /b 0
+if %menu_fps_num% GTR 1000 exit /b 0
+set /a "menu_fps_us=(1000000 + menu_fps_num / 2) / menu_fps_num"
+if "%menu_fps_num%"=="60" (
+  set "VICTORY_FRAME_INTERVAL_MS=16.667"
+) else (
+  set "VICTORY_FRAME_INTERVAL_MS="
+)
+set "VICTORY_FRAME_INTERVAL_US=%menu_fps_us%"
+exit /b 0
+
+:apply_menu_upscale
+set "menu_sr=%VICTORY_MENU_SR%"
+if not defined menu_sr (
+  if "%VICTORY_XESS_SR%"=="1" (set "menu_sr=xess") else (set "menu_sr=dlss")
+)
+set "menu_dlss=%VICTORY_MENU_DLSS%"
+if not defined menu_dlss (
+  set "menu_dlss=performance"
+  if defined VICTORY_DLSS_MODE set "menu_dlss=%VICTORY_DLSS_MODE%"
+  if "%VICTORY_DLSS%"=="0" if not "%VICTORY_XESS_SR%"=="1" set "menu_dlss=off"
+)
+set "menu_fg=%VICTORY_MENU_FRAMEGEN%"
+if not defined menu_fg (
+  set "menu_fg=0"
+  if "%VICTORY_FRAME_GEN%"=="1" set "menu_fg=2"
+  if "%VICTORY_FRAMEGEN%"=="1" if defined VICTORY_FRAMEGEN_X set "menu_fg=%VICTORY_FRAMEGEN_X%"
+  if "%VICTORY_XESS_FG%"=="1" (
+    set "menu_fg=xess"
+    if "%VICTORY_XESS_ADAPTIVE%"=="1" set "menu_fg=xess-adaptive"
+  )
+)
+if "%menu_fg%"=="1" set "menu_fg=2"
+set "menu_prebuilt="
+if exist "%~dp0target\release\PREBUILT" set "menu_prebuilt=1"
+set "menu_is_x="
+if /i "%VICTORY_CONSOLE%"=="series-x" set "menu_is_x=1"
+if /i "%VICTORY_CONSOLE%"=="ps5-pro" set "menu_is_x=1"
+if /i "%menu_dlss%"=="off" (
+  set "VICTORY_DLSS=0"
+  set "VICTORY_XESS_SR=0"
+  set "VICTORY_XESS_FG=0"
+  set "VICTORY_XESS_ADAPTIVE=0"
+  set "VICTORY_FRAMEGEN=0"
+  set "VICTORY_FRAMEGEN_X="
+  set "VICTORY_FRAME_GEN=0"
+  set "VICTORY_FRAME_GEN_FRAMES="
+  set "VICTORY_STREAMLINE_PRESENT=0"
+  exit /b 0
+)
+set "VICTORY_DLSS_MODE=%menu_dlss%"
+if /i "%menu_sr%"=="xess" (
+  set "VICTORY_XESS_SR=1"
+  set "VICTORY_DLSS=0"
+) else (
+  set "VICTORY_XESS_SR=0"
+  if /i "%menu_fg%"=="xess" (
+    set "VICTORY_DLSS=ngx"
+  ) else if /i "%menu_fg%"=="xess-adaptive" (
+    set "VICTORY_DLSS=ngx"
+  ) else if defined menu_is_x (
+    set "VICTORY_DLSS=1"
+  ) else if defined menu_prebuilt (
+    set "VICTORY_DLSS=1"
+  ) else (
+    set "VICTORY_DLSS=ngx"
+  )
+)
+if /i "%menu_fg%"=="xess" (
+  set "VICTORY_XESS_FG=1"
+  set "VICTORY_XESS_ADAPTIVE=0"
+  set "VICTORY_FRAMEGEN=0"
+  set "VICTORY_FRAMEGEN_X="
+  set "VICTORY_FRAME_GEN=0"
+  set "VICTORY_FRAME_GEN_FRAMES="
+  set "VICTORY_STREAMLINE_PRESENT=0"
+  set "VICTORY_REFLEX=0"
+  set "VICTORY_DLSS_RR=0"
+) else if /i "%menu_fg%"=="xess-adaptive" (
+  set "VICTORY_XESS_FG=1"
+  set "VICTORY_XESS_ADAPTIVE=1"
+  set "VICTORY_FRAMEGEN=0"
+  set "VICTORY_FRAMEGEN_X="
+  set "VICTORY_FRAME_GEN=0"
+  set "VICTORY_FRAME_GEN_FRAMES="
+  set "VICTORY_STREAMLINE_PRESENT=0"
+  set "VICTORY_REFLEX=0"
+  set "VICTORY_DLSS_RR=0"
+) else if "%menu_fg%"=="0" (
+  set "VICTORY_XESS_FG=0"
+  set "VICTORY_XESS_ADAPTIVE=0"
+  set "VICTORY_FRAMEGEN=0"
+  set "VICTORY_FRAMEGEN_X="
+  set "VICTORY_FRAME_GEN=0"
+  set "VICTORY_FRAME_GEN_FRAMES="
+  if "%VICTORY_DLSS%"=="1" set "VICTORY_STREAMLINE_PRESENT=1"
+) else (
+  set "VICTORY_XESS_FG=0"
+  set "VICTORY_XESS_ADAPTIVE=0"
+  if "%VICTORY_DLSS%"=="1" (
+    set "VICTORY_FRAMEGEN=1"
+    set "VICTORY_FRAMEGEN_X=%menu_fg%"
+    set "VICTORY_FRAME_GEN=0"
+    set "VICTORY_FRAME_GEN_FRAMES="
+    set "VICTORY_TEXTURE_ROOM_PERCENT=80"
+  ) else if /i "%VICTORY_DLSS%"=="ngx" (
+    set "VICTORY_FRAMEGEN=0"
+    set "VICTORY_FRAMEGEN_X="
+    set "VICTORY_FRAME_GEN=1"
+    set "VICTORY_FRAME_GEN_FRAMES=1"
+    if "%menu_fg%"=="3" set "VICTORY_FRAME_GEN_FRAMES=2"
+    if "%menu_fg%"=="4" set "VICTORY_FRAME_GEN_FRAMES=3"
+    if "%menu_fg%"=="5" set "VICTORY_FRAME_GEN_FRAMES=4"
+    if "%menu_fg%"=="6" set "VICTORY_FRAME_GEN_FRAMES=5"
+    set "VICTORY_TEXTURE_ROOM_PERCENT=80"
+  )
+)
+exit /b 0
+
+:sync_menu_vars
+set "VICTORY_MENU_CONSOLE=%VICTORY_CONSOLE%"
+if /i "%VICTORY_DISPLAY_WIDE%"=="5120x1440" (
+  set "VICTORY_MENU_RES=wide"
+) else if /i "%VICTORY_DISPLAY_WIDE%"=="3440x1440" (
+  set "VICTORY_MENU_RES=ultrawide"
+) else if "%VICTORY_RENDER_1080P%"=="1" (
+  set "VICTORY_MENU_RES=1080to1440"
+) else if "%VICTORY_NATIVE_1440P%"=="1" (
+  set "VICTORY_MENU_RES=1440"
+) else if /i not "%VICTORY_CONSOLE%"=="series-s" (
+  set "VICTORY_MENU_RES=4k"
+) else if not defined VICTORY_MENU_RES (
+  set "VICTORY_MENU_RES=1440"
+)
+if "%VICTORY_XESS_SR%"=="1" (
+  set "VICTORY_MENU_SR=xess"
+) else (
+  set "VICTORY_MENU_SR=dlss"
+)
+if "%VICTORY_XESS_SR%"=="1" (
+  set "VICTORY_MENU_DLSS=%VICTORY_DLSS_MODE%"
+) else if "%VICTORY_DLSS%"=="0" (
+  set "VICTORY_MENU_DLSS=off"
+) else (
+  set "VICTORY_MENU_DLSS=%VICTORY_DLSS_MODE%"
+)
+set "VICTORY_MENU_FRAMEGEN=0"
+if "%VICTORY_FRAME_GEN%"=="1" (
+  set "VICTORY_MENU_FRAMEGEN=2"
+  if "%VICTORY_FRAME_GEN_FRAMES%"=="2" set "VICTORY_MENU_FRAMEGEN=3"
+  if "%VICTORY_FRAME_GEN_FRAMES%"=="3" set "VICTORY_MENU_FRAMEGEN=4"
+  if "%VICTORY_FRAME_GEN_FRAMES%"=="4" set "VICTORY_MENU_FRAMEGEN=5"
+  if "%VICTORY_FRAME_GEN_FRAMES%"=="5" set "VICTORY_MENU_FRAMEGEN=6"
+)
+if "%VICTORY_FRAMEGEN%"=="1" if defined VICTORY_FRAMEGEN_X set "VICTORY_MENU_FRAMEGEN=%VICTORY_FRAMEGEN_X%"
+if "%VICTORY_XESS_FG%"=="1" (
+  set "VICTORY_MENU_FRAMEGEN=xess"
+  if "%VICTORY_XESS_ADAPTIVE%"=="1" set "VICTORY_MENU_FRAMEGEN=xess-adaptive"
+)
+if not defined VICTORY_MENU_FPS (
+  if "%VICTORY_FRAME_INTERVAL_MS%"=="33.333" (
+    set "VICTORY_MENU_FPS=30"
+  ) else if "%VICTORY_FRAME_INTERVAL_MS%"=="8.333" (
+    set "VICTORY_MENU_FPS=120"
+  ) else (
+    set "VICTORY_MENU_FPS=60"
+  )
+)
+exit /b 0

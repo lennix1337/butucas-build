@@ -30,90 +30,11 @@ use victory_gpu::streamline::{self, Taken, Upscale, plan::Camera};
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 
-/// The DLL the title imports the API from (it loads the upscaler itself).
-pub const LOADER_DLL: &str = "amd_fidelityfx_loader_xbox.dll";
-
-// Return codes.
-const OK: u32 = 0;
-const PARAMETER: u32 = 6;
-
-// Description types.
-const CREATE_UPSCALE: u64 = 0x1_0000;
-const DISPATCH_UPSCALE: u64 = 0x1_0001;
-const QUERY_JITTER_PHASE_COUNT: u64 = 0x1_0004;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct Header {
-    kind: u64,
-    next: *mut Header,
-}
-
-/// An upscaler context: flags, largest render and output sizes, a message
-/// callback.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct CreateUpscale {
-    header: Header,
-    flags: u32,
-    max_render: [u32; 2],
-    max_output: [u32; 2],
-    message: usize,
-}
-
-/// A resource, its description (type, format, sizes, mips, flags, usage)
-/// and the state it is in.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct Resource {
-    resource: *mut c_void,
-    description: [u32; 8],
-    state: u32,
-}
-
-/// One upscaling: the command list, then colour, depth, motion vectors,
-/// exposure, reactive mask, transparency mask and output; jitter,
-/// motion-vector scale, sizes, sharpening, frame time (ms), pre-exposure,
-/// reset, camera and flags. (The C `bool`s are read as bytes.)
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct DispatchUpscale {
-    header: Header,
-    list: *mut c_void,
-    resources: [Resource; 7],
-    jitter: [f32; 2],
-    motion_scale: [f32; 2],
-    render_size: [u32; 2],
-    upscale_size: [u32; 2],
-    enable_sharpening: u8,
-    sharpness: f32,
-    frame_time_delta: f32,
-    pre_exposure: f32,
-    reset: u8,
-    camera_near: f32,
-    camera_far: f32,
-    camera_fov_angle_vertical: f32,
-    view_space_to_meters_factor: f32,
-    flags: u32,
-}
-
-/// The jitter phase count query: render width, display width, and where
-/// the answer goes. The title passes its upscaler's
-/// render and output widths and keeps the answer as the length of its
-/// jitter ring, which it later takes the frame's index modulo.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct QueryJitterPhaseCount {
-    header: Header,
-    render_width: u32,
-    display_width: u32,
-    phase_count: *mut i32,
-}
-
-const _: () = assert!(size_of::<QueryJitterPhaseCount>() == 0x20);
-const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
-const _: () = assert!(size_of::<Resource>() == 0x30);
-const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
+pub use super::fidelityfx_abi::LOADER_DLL;
+use super::fidelityfx_abi::{
+    CREATE_UPSCALE, CreateUpscale, DISPATCH_UPSCALE, DispatchUpscale, Header, OK, PARAMETER,
+    QUERY_JITTER_PHASE_COUNT, QueryJitterPhaseCount, phase_count,
+};
 
 type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
@@ -319,17 +240,6 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     code
 }
 
-/// FidelityFX's jitter phase count for an upscaling from `render_width` to
-/// `display_width`: 8 times the square of the scale (the SDK's
-/// `ffxFsr3GetJitterPhaseCount`), at least 1.
-fn phase_count(render_width: u32, display_width: u32) -> i32 {
-    if render_width == 0 {
-        return 8;
-    }
-    let scale = f64::from(display_width) / f64::from(render_width);
-    ((8.0 * scale * scale) as i32).max(1)
-}
-
 /// Makes sure the title's phase count query leaves a count of 1 or more.
 /// The shipping FSR4 refuses sizes it has no tables for, and a context it
 /// failed to make: then it writes nothing, the title's ring stays 0 long,
@@ -391,10 +301,10 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if let Some(base) = crate::runtime::main_image() {
         if let Some(publication) = warp.as_mut() {
             let c = up.camera;
-            let camera = victory_gpu::fg::Camera { render: c.render, jitter: c.jitter, motion_scale: c.motion_scale,
-                near: c.near, far: c.far, fov: c.fov_y, depth_inverted: c.depth_inverted(),
-                depth_infinite: c.flags & streamline::plan::FFX_DEPTH_INFINITE != 0,
-                jittered: c.flags & streamline::plan::FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0, reset: c.reset, view: None };
+            let shared = super::fidelityfx_abi::upscale_camera(
+                c.render, c.output, c.jitter, c.motion_scale, c.near, c.far, c.fov_y, c.flags, c.reset,
+            );
+            let camera = shared.to_fg_camera();
             victory_gpu::fg::capture_warp_dispatch(publication, victory_gpu::fg::WarpDispatchProvider::TitleFfx,
                 &camera, c.output, base, created.stream, created.dispatch, d.flags, victory_loader::title_tls_index());
         }
@@ -483,17 +393,12 @@ fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fidelityfx_abi::Resource;
     use super::*;
-    use std::mem::offset_of;
     use std::ptr::null_mut;
 
     #[test]
     fn a_missing_phase_count_is_answered() {
-        // the SDK's values: 8 at 1x, 18 at 1.5x, 32 at 2x
-        assert_eq!(phase_count(2560, 2560), 8);
-        assert_eq!(phase_count(1706, 2560), 18);
-        assert_eq!(phase_count(1280, 2560), 32);
-        assert_eq!(phase_count(0, 2560), 8);
         let mut slot = 0i32;
         let q = QueryJitterPhaseCount {
             header: Header { kind: QUERY_JITTER_PHASE_COUNT, next: std::ptr::null_mut() },
@@ -508,23 +413,6 @@ mod tests {
         slot = 5;
         assert_eq!(answer_phase_count(q, OK), OK);
         assert_eq!(slot, 5);
-    }
-
-    #[test]
-    fn descriptions_lay_out_as_the_sdk() {
-        assert_eq!(offset_of!(CreateUpscale, flags), 0x10);
-        assert_eq!(offset_of!(CreateUpscale, max_output), 0x1c);
-        assert_eq!(offset_of!(Resource, state), 0x28);
-        assert_eq!(offset_of!(DispatchUpscale, list), 0x10);
-        assert_eq!(offset_of!(DispatchUpscale, resources), 0x18);
-        assert_eq!(offset_of!(DispatchUpscale, jitter), 0x168);
-        assert_eq!(offset_of!(DispatchUpscale, render_size), 0x178);
-        assert_eq!(offset_of!(DispatchUpscale, upscale_size), 0x180);
-        assert_eq!(offset_of!(DispatchUpscale, enable_sharpening), 0x188);
-        assert_eq!(offset_of!(DispatchUpscale, frame_time_delta), 0x190);
-        assert_eq!(offset_of!(DispatchUpscale, reset), 0x198);
-        assert_eq!(offset_of!(DispatchUpscale, camera_near), 0x19c);
-        assert_eq!(offset_of!(DispatchUpscale, flags), 0x1ac);
     }
 
     fn resource(at: usize, state: u32) -> Resource {

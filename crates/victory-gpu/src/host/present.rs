@@ -9,12 +9,30 @@ use super::*;
 pub(super) fn present_interval() -> u32 {
     static ASKED: OnceLock<bool> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| crate::switch::on("VICTORY_VSYNC"));
-    u32::from(asked && !crate::fg::wanted() && !crate::streamline::framegen_live() && !crate::xess::asked())
+    crate::present_backend::active_backend().present_interval(asked)
 }
 
 /// Both Streamline callers must accept OFF before old swap-chain buffers go.
 fn resize_allowed(fg_off: bool, streamline_off: bool) -> bool {
     fg_off && streamline_off
+}
+
+/// Takes DXGI's own Alt+Enter away from `hwnd` on the swap chain's parent
+/// factory (the one DXGI asks), with the factory that made it as the
+/// fallback. A flip-model chain that DXGI switches to exclusive full screen
+/// behind the title's back can present nothing, and the title handles its
+/// own window. The branches that make a plain chain (no XeSS SDK, a failed
+/// Streamline proxy, `present_hooked`) lacked this; from VODKA 30e05ef
+/// (GPL-3.0-or-later), the fullscreen-leave part not taken (nothing here
+/// enters full screen once the association is set). Always on.
+fn no_alt_enter(chain: &IDXGISwapChain3, made_by: &IDXGIFactory2, hwnd: HWND) {
+    // SAFETY: plain DXGI calls on our own swap chain and window.
+    unsafe {
+        let _ = match chain.GetParent::<IDXGIFactory1>() {
+            Ok(parent) => parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER),
+            Err(_) => made_by.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER),
+        };
+    }
 }
 
 /// A swap chain cannot display frames after its HWND has been destroyed.
@@ -285,10 +303,13 @@ impl Host {
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
+            // A photo asked for (`crate::photo`): this frame is read back at once, so it has a list
+            // of its own and is waited for, as a saved frame is. One relaxed load when none waits.
+            let photo = crate::photo::claim();
             #[cfg(feature = "diagnostics")]
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            let read_now = photo.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
-            let read_now = false;
+            let read_now = photo.is_some();
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -443,6 +464,19 @@ impl Host {
                     }
                 })
                 .flatten();
+            // The photo's frame, before our panel and menu are drawn on it: the card copies the
+            // composed back buffer (in the copy-destination state, put back after), or the
+            // title's plane (already in the copy-source state), into a buffer made for the photo.
+            let photo_frame = photo.is_some().then(|| {
+                if composed {
+                    list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let res = crate::photo::read_back(&self.device, list, &back);
+                    list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    res
+                } else {
+                    crate::photo::read_back(&self.device, list, texture)
+                }
+            });
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() || composed {
                 None
@@ -525,6 +559,10 @@ impl Host {
                 }
             };
             xess_timing.mark(2);
+            // (Not sent ahead, so the copy has run.) The files are written on a thread of their own.
+            if let Some(claimed) = photo {
+                crate::photo::finish(claimed, photo_frame.flatten(), hdr.then(crate::hdr::paper_white_nits));
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -715,7 +753,9 @@ impl Host {
             } else if crate::xess::asked() {
                 // SDK unavailable or unsupported adapter: a normal native
                 // swap chain, with NGX SR still enabled.
-                (factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?, None)
+                let chain = factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
+                no_alt_enter(&chain, &factory, hwnd);
+                (chain, None)
             } else {
             let proxied = crate::streamline::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy
@@ -735,13 +775,17 @@ impl Host {
                 }
                 Some(Err(e)) => {
                     crate::streamline::swap_chain_made(false, Some(&e));
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+                    let chain = factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
+                    no_alt_enter(&chain, &factory, hwnd);
+                    chain
                 }
                 // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame
                 // generation: Streamline's proxy of it, for its present hook.)
-                None => crate::streamline::present_hooked(
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                ),
+                None => {
+                    let chain = factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
+                    no_alt_enter(&chain, &factory, hwnd);
+                    crate::streamline::present_hooked(chain)
+                }
             };
                 (swap_chain, None)
             };

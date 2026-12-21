@@ -235,7 +235,7 @@ pub(crate) fn decode_into(packet: &[u8], out: &mut [u8]) -> Result<(), Error> {
         let n = count * 4;
         let dst = &mut out[at..at + n];
         if repeat {
-            for word in dst.chunks_exact_mut(4) {
+            for word in dst.as_chunks_mut::<4>().0 {
                 word.copy_from_slice(data);
             }
         } else {

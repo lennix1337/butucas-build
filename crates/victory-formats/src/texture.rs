@@ -950,11 +950,12 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
-        for z in 0..depth {
+        // Rows `y0..y1` of depth slice `z`; `dst` starts at byte `at` of the linear image.
+        let rows = |dst: &mut [u8], at: usize, z: u32, y0: u32, y1: u32| {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+            for y in y0..y1 {
+                let linear_row = z as usize * depth_pitch + y as usize * row_pitch - at;
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
@@ -975,7 +976,70 @@ impl Layout {
                     copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                 }
             }
+        };
+        // Large levels are detiled in row bands on helper threads (from VODKA bcda79b,
+        // GPL-3.0-or-later; larpcity/larp#3635). Only the plain walk: `tile`, the XOR walk, the
+        // macro strips and the mip tails stay serial. The bands are disjoint pieces of `dst`
+        // carved by `split_at_mut` (a row of a band starts at or after the end of the one before:
+        // `row_pitch >= bytes` and, past one slice, `depth_pitch >= slice_bytes`, both checked
+        // above), each is only written, and the bytes are those the serial walk writes.
+        let wanted = if DETILE && detile_threads() > 1 {
+            let total = depth as usize * m.height as usize * bytes;
+            let cap = detile_threads()
+                .min(total / DETILE_PER_THREAD)
+                .min(m.height as usize * depth as usize / 8);
+            if total >= DETILE_MIN_BYTES { cap } else { 1 }
+        } else {
+            1
+        };
+        let helpers = if wanted > 1 { Helpers::take(wanted - 1) } else { Helpers(0) };
+        let threads = helpers.0 + 1;
+        if threads == 1 {
+            for z in 0..depth {
+                rows(&mut *dst, 0, z, 0, m.height);
+            }
+            return Ok(());
         }
+        // Units in destination order: (z, y0, y1) with its byte range in `dst`.
+        let band = (m.height as usize).div_ceil(threads) as u32;
+        let mut units = Vec::new();
+        let mut rest = &mut *dst;
+        let mut used = 0usize;
+        for z in 0..depth {
+            let mut y0 = 0;
+            while y0 < m.height {
+                let y1 = (y0 + band).min(m.height);
+                let from = z as usize * depth_pitch + y0 as usize * row_pitch;
+                let to = z as usize * depth_pitch + (y1 as usize - 1) * row_pitch + bytes;
+                debug_assert!(from >= used && to > from);
+                let (skip, tail) = std::mem::take(&mut rest).split_at_mut(from - used);
+                let _ = skip;
+                let (piece, tail) = tail.split_at_mut(to - from);
+                rest = tail;
+                used = to;
+                units.push((piece, from, z, y0, y1));
+                y0 = y1;
+            }
+        }
+        // The threads draw bands from one list, and the caller draws until it is empty: a helper that
+        // Windows refuses to start (no commit left) costs time, not a band and not a panic.
+        let units = std::sync::Mutex::new(units.into_iter());
+        let work = || {
+            loop {
+                let unit = units.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some((piece, at, z, y0, y1)) = unit else { break };
+                rows(piece, at, z, y0, y1);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                if std::thread::Builder::new().name("victory-detile".into()).spawn_scoped(scope, work).is_err() {
+                    break;
+                }
+            }
+            work();
+        });
+        drop(helpers);
         Ok(())
     }
 
@@ -998,7 +1062,7 @@ impl Layout {
         if xs.len() != bw as usize || ys.len() != bh as usize || !xs.len().is_multiple_of(run)
             || !xs.chunks_exact(run).all(|x| x[0].is_multiple_of(64)
                 && x.iter().enumerate().all(|(i, &at)| at == x[0] + (i * n) as u32))
-            || !ys.chunks_exact(4).all(|y| y[0].is_multiple_of(64)
+            || !ys.as_chunks::<4>().0.iter().all(|y| y[0].is_multiple_of(64)
                 && y.iter().enumerate().all(|(i, &at)| at == y[0] + (i * 16) as u32))
         {
             return false;
@@ -1021,6 +1085,50 @@ impl Layout {
             }
         }
         true
+    }
+}
+
+/// Levels below this many bytes of linear output are detiled on the calling thread.
+const DETILE_MIN_BYTES: usize = 16 << 20;
+/// Each helper must have at least this much to do (a spawn costs some 50-100 us).
+const DETILE_PER_THREAD: usize = 2 << 20;
+/// Helper threads running across the whole process at once.
+const DETILE_HELPERS: usize = 3;
+static DETILE_HELPERS_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Threads one large detile may use, itself included (`VICTORY_DETILE_THREADS`: on by default at
+/// up to 4; `0` or `1` detiles on the calling thread, as before; another number is the cap).
+fn detile_threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| match std::env::var("VICTORY_DETILE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.min(8),
+        None => std::thread::available_parallelism().map_or(1, |n| n.get()).min(4),
+    })
+}
+
+/// Helper threads taken from the process-wide budget; given back on drop.
+struct Helpers(usize);
+
+impl Helpers {
+    fn take(want: usize) -> Helpers {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut now = DETILE_HELPERS_BUSY.load(Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0);
+            }
+            match DETILE_HELPERS_BUSY.compare_exchange_weak(now, now + n, Relaxed, Relaxed) {
+                Ok(_) => return Helpers(n),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        DETILE_HELPERS_BUSY.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

@@ -336,7 +336,7 @@ fn stamped_lists(
     }
 }
 
-/// `VICTORY_BURN_CARD` (see `crate::burn`): about 4 ms of the drawing queue, alone on it.
+/// `VICTORY_BURN_CARD` (see `crate::burn`): 1.19 ms of the drawing queue on an RTX 4070 SUPER (timed alone with timestamps, 19/12; written down as "about 4 ms" until then), alone on it.
 #[cfg(feature = "ab")]
 pub(crate) fn burn(host: &super::Host) {
     struct Lists(Vec<Option<ID3D12CommandList>>, #[allow(dead_code)] (ID3D12Resource, ID3D12CommandAllocator, ID3D12PipelineState));

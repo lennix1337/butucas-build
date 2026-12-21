@@ -29,12 +29,11 @@ pub(crate) fn settle_now(why: usize) {
     if relay() && settle_unlocked() {
         let want = {
             let _held = host.hold(hold_kind(why));
-            let line = line();
-            put_in_line(line.landed_total, line.landing_n, line.line.len())
+            line().total_enqueued()
         };
         // Not the holder of the lock: the clocks of its work and its waits
         // for the card are not ours to stop.
-        relay_wait_as(why, false, |line| line.landed_total >= want);
+        relay_wait_as(why, false, |line| line.landed_total() >= want);
         return;
     }
     let mut submitted = host.hold(hold_kind(why));
@@ -60,13 +59,13 @@ pub(crate) fn size_prefix_snapshot() -> Option<(u64, u64)> {
     let host = host()?;
     let _held = host.hold(hold_kind(WHY_SYNC));
     let line = line();
-    Some((line.landed_total, put_in_line(line.landed_total, line.landing_n, line.line.len())))
+    Some((line.landed_total(), line.total_enqueued()))
 }
 
 /// Wait for the actual relay publication boundary, not FINISHED (which
 /// can advance before bottom-of-pipe writes or signals are published).
 pub(crate) fn wait_size_prefix(want: u64) {
-    relay_wait_as(WHY_SYNC, false, |line| line.landed_total >= want);
+    relay_wait_as(WHY_SYNC, false, |line| line.landed_total() >= want);
 }
 
 /// Number of host GPU flights that have landed so far.
@@ -106,11 +105,7 @@ fn early_settle_does_not_initialize_host() {
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 pub(super) fn land() {
-    let landed: Vec<_> = {
-        let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
-        line.landed.drain(..n).collect()
-    };
+    let landed: Vec<_> = line().take_landed_to_recycle(bury_lag() as usize);
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
     }
@@ -140,23 +135,15 @@ impl Host {
             // nothing is being landed. Every point that settled before
             // comes here, so each still sees title memory, fences and
             // bottom-of-pipe values as after a settle.
-            relay_wait(why, |line| line.line.is_empty() && !line.settling);
+            relay_wait(why, |line| line.is_empty() && !line.is_settling());
             return;
         }
         let was_working = working(true);
         let _settling = crate::timeline::span("settling flights");
         let mut counted = false;
         loop {
-            let items = {
-                let mut line = line();
-                if line.line.is_empty() {
-                    line.settling = false;
-                    break;
-                }
-                line.settling = true;
-                line.written.clear();
-                line.lists = 0;
-                std::mem::take(&mut line.line)
+            let Some(items) = line().take_all_for_settle() else {
+                break;
             };
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
             if !counted {
@@ -275,7 +262,7 @@ impl Host {
                 FINISHED.fetch_max(last, Ordering::AcqRel);
                 bury(last);
             }
-            line().landed.extend(landed);
+            line().extend_landed(landed);
         }
         if counted {
             self.log_messages();
@@ -283,7 +270,7 @@ impl Host {
             // What was settled may be what a queue stands at, and the
             // caller may not be one that looks (a read-back, a present).
             if why != WHY_CARD_DONE {
-                line().poke = true;
+                line().set_poke(true);
                 LINE_MOVED.notify_one();
             }
         }

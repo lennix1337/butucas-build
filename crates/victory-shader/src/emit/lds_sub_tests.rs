@@ -173,7 +173,7 @@ fn inactive_lds_reads_use_a_safe_address_and_keep_the_destination() {
     assert_ne!(control.dxil, candidate.dxil, "guarded LDS read was not changed");
     assert_eq!(control.dxil, lower_cs(&native).dxil, "per-program setting leaked");
     let check = |backend: &str, [value, _, active, sentinel]: [u32; 4], words: &[u32]| {
-        for (lane, got) in words.chunks_exact(4).enumerate() {
+        for (lane, got) in words.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(got[0], if lane < active as usize { value } else { sentinel }, "{backend}: lane {lane}");
         }
     };
@@ -217,7 +217,7 @@ fn cells(paired: bool, masked: bool) {
     };
     for op in OPERATIONS {
         check_forms(op, paired, false, masked, &cases, |backend, [old, data, left, right], words| {
-            for (lane, got) in words.chunks_exact(4).enumerate() {
+            for (lane, got) in words.as_chunks::<4>().0.iter().enumerate() {
                 let active = !masked || lane < left as usize;
                 let want = [
                     if op.returns && active { old } else { right },
@@ -225,7 +225,7 @@ fn cells(paired: bool, masked: bool) {
                     left,
                     right,
                 ];
-                assert_eq!(got, want, "{backend}, paired={paired}, {op:?}, lane={lane}, old={old:#x}, data={data:#x}");
+                assert_eq!(*got, want, "{backend}, paired={paired}, {op:?}, lane={lane}, old={old:#x}, data={data:#x}");
             }
         });
     }
@@ -245,14 +245,14 @@ fn contended(paired: bool, masked: bool) {
         check_forms(op, paired, true, masked, &cases, |backend, [old, data, left, right], words| {
             let active = if masked { left as usize } else { LANES };
             let final_value = old.wrapping_sub(data.wrapping_mul(active as u32));
-            for (lane, got) in words.chunks_exact(4).enumerate() {
+            for (lane, got) in words.as_chunks::<4>().0.iter().enumerate() {
                 assert_eq!(&got[1..], &[final_value, left, right], "{backend}, paired={paired}, {op:?}, active={active}, lane={lane}");
                 if !op.returns || lane >= active {
                     assert_eq!(got[0], right, "a non-returning or inactive LDS operation changed v6: lane={lane}, active={active}");
                 }
             }
             if op.returns {
-                let mut actual: Vec<_> = words.chunks_exact(4).take(active).map(|w| w[0]).collect();
+                let mut actual: Vec<_> = words.as_chunks::<4>().0.iter().take(active).map(|w| w[0]).collect();
                 let mut expected: Vec<_> = (0..active as u32)
                     .map(|i| old.wrapping_sub(data.wrapping_mul(i))).collect();
                 actual.sort_unstable();

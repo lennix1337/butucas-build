@@ -241,19 +241,37 @@ const STAGING_MAX_MB: u64 = 512;
 /// `u128`, so one past `u64` clamps like any other huge value and does not
 /// fall back to the default; and the caller's shift to bytes cannot lose
 /// bits of it.
+#[cfg(test)]
 fn staging_floor_mb(value: Option<&str>) -> u64 {
+    staging_floor_mb_for(value, None)
+}
+
+/// [`staging_floor_mb`] with the default scaled to the installed RAM when `ram_gib` is known:
+/// 96 MiB from 20 GiB, 64 from 14 GiB, 32 below. The staging is the ceiling of bytes read ahead
+/// of the card's use, and a PC that runs near its commit limit pays for every MiB the scheduler
+/// lets pile up. `None` keeps the flat 256 MiB (also what `VICTORY_MEM_RIGHTSIZE=0` gives).
+fn staging_floor_mb_for(value: Option<&str>, ram_gib: Option<u64>) -> u64 {
+    let default = match ram_gib {
+        Some(gb) if gb >= 20 => 96,
+        Some(gb) if gb >= 14 => 64,
+        Some(_) => 32,
+        None => 256,
+    };
     value
         .and_then(|v| v.trim().parse::<u128>().ok())
-        .map_or(256, |mb| mb.min(u128::from(STAGING_MAX_MB)) as u64)
+        .map_or(default, |mb| mb.min(u128::from(STAGING_MAX_MB)) as u64)
 }
 
 /// The title asks for 32 MiB and stops if this fails. Give PC worker threads
-/// enough staging headroom (default 256 MiB) so multi-MB RPF chunks don't
-/// starve the remaining cores.
+/// enough staging headroom (scaled to the RAM, see [`staging_floor_mb_for`]) so multi-MB RPF
+/// chunks don't starve the remaining cores.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let floor = *FLOOR_MB.get_or_init(|| {
-        staging_floor_mb(std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok().as_deref())
+        // `VICTORY_MEM_RIGHTSIZE=0` (the group switch of the memory right-sizing cuts) goes back to the flat 256 MiB.
+        let scaled = std::env::var("VICTORY_MEM_RIGHTSIZE").map_or(true, |v| v.trim() != "0");
+        let ram = if scaled { physical_ram_gib().0 } else { None };
+        staging_floor_mb_for(std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok().as_deref(), ram)
     }) << 20;
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -437,7 +455,21 @@ impl Files {
     }
 
     /// Reads at `offset`; as [`FileExt::seek_read`].
+    #[cfg(test)]
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.read_raw(out.as_mut_ptr(), out.len(), offset, true)
+    }
+
+    /// Whether [`Files::read_raw`] can fill memory that is not initialized yet: every way but the
+    /// one past the file cache, which may bounce through a buffer of its own and reads `out` as a slice.
+    fn takes_uninit(&self) -> bool {
+        self.io != Io::Direct
+    }
+
+    /// [`Files::read_at`] over `len` bytes at `out`. `init` says the bytes are initialized; when
+    /// it is false (only if [`Files::takes_uninit`]) no reference to them is made, the host's read
+    /// stores into them through the pointer.
+    fn read_raw(&self, out: *mut u8, len: usize, offset: u64, init: bool) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
         let flags = match self.io {
             Io::One | Io::Handles => 0,
@@ -449,9 +481,12 @@ impl Files {
             n => self.others[this_thread() % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
         };
         match (other, self.io) {
-            (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
-            (Some(file), Io::Direct) => read_direct(file, out, offset),
-            (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
+            (Some(file), Io::Overlapped) => read_overlapped_raw(file, out, len, offset),
+            // SAFETY: `init` is true here (`takes_uninit`), so the bytes are an initialized slice.
+            (Some(file), Io::Direct) => read_direct(file, unsafe { std::slice::from_raw_parts_mut(out, len) }, offset),
+            // SAFETY: the same.
+            (file, _) if init => file.unwrap_or(&self.first).seek_read(unsafe { std::slice::from_raw_parts_mut(out, len) }, offset),
+            (file, _) => seek_read_raw(file.unwrap_or(&self.first), out, len, offset),
         }
     }
 }
@@ -483,6 +518,36 @@ fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
 
 /// A read through a handle opened for overlapped reads, waited for.
 fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    read_overlapped_raw(file, out.as_mut_ptr(), out.len(), offset)
+}
+
+/// A read at `offset` through a handle that is not overlapped, into `len` bytes at `out` that need
+/// not be initialized: what `FileExt::seek_read` does (the offset in an `OVERLAPPED`, at most
+/// `u32::MAX` bytes, end of file as 0 bytes), without making a slice of the destination.
+fn seek_read_raw(file: &std::fs::File, out: *mut u8, len: usize, offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let mut overlapped = OVERLAPPED::default();
+    overlapped.Anonymous.Anonymous.Offset = offset as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    let mut n = 0;
+    // SAFETY: the caller owns `len` writable bytes at `out` until this returns, and a handle that
+    // is not overlapped finishes the read before it returns.
+    let done = unsafe { ReadFile(file.as_raw_handle(), out, len.min(u32::MAX as usize) as u32, &mut n, &mut overlapped) } != 0;
+    if done {
+        return Ok(n as usize);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(code) if code == ERROR_HANDLE_EOF as i32 => Ok(0),
+        _ => Err(error),
+    }
+}
+
+/// [`read_overlapped`] over `len` bytes at `out`, which need not be initialized.
+fn read_overlapped_raw(file: &std::fs::File, out: *mut u8, len: usize, offset: u64) -> std::io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
@@ -508,12 +573,12 @@ fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io
         let mut overlapped = OVERLAPPED { hEvent: done.0, ..Default::default() };
         overlapped.Anonymous.Anonymous.Offset = offset as u32;
         overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-        let len = out.len().min(1 << 30) as u32;
+        let len = len.min(1 << 30) as u32;
         let mut n = 0;
         // SAFETY: `out` and `overlapped` stay until the read is done, which
         // is waited for.
         let mut read = unsafe {
-            ReadFile(file.as_raw_handle(), out.as_mut_ptr(), len, std::ptr::null_mut(), &mut overlapped)
+            ReadFile(file.as_raw_handle(), out, len, std::ptr::null_mut(), &mut overlapped)
         } != 0;
         let mut error = std::io::Error::last_os_error();
         if read || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
@@ -1103,7 +1168,7 @@ fn work(scheduler: &'static Scheduler) {
         // Written with the scheduler's lock let go: the title takes it at
         // every enqueue and submit, and a line goes to a pipe the launcher
         // reads one line at a time. Only when it is written at all.
-        let remaps = window.is_some().then(victory_gpu::map_stats::take).flatten();
+        let remaps = window.is_some().then(victory_gpu::title_memory::map_stats::take).flatten();
         if let Some(window) = window
             && (stats() || tracing::enabled!(tracing::Level::DEBUG) || submit_phase_on() || reuse_source || private_zlib_chunks_on())
         {
@@ -2375,7 +2440,7 @@ fn execute_with_source(request: &Request, into: Option<&Destination>, scratch: &
         }
         None => {
             let from = thread_cycles();
-            let done = inflate(source, out);
+            let done = inflate_request(request, source, out);
             charge(1, from);
             done.map_err(|hr| fail(hr, "zlib"))
         }
@@ -2428,18 +2493,27 @@ thread_local! {
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
+#[cfg(test)]
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    // SAFETY: `u8` and `MaybeUninit<u8>` have the same layout, and every byte
+    // that is initialized stays so (the inflater only stores into the slice).
+    inflate_uninit(source, unsafe { &mut *(out as *mut [u8] as *mut [std::mem::MaybeUninit<u8>]) })
+}
+
+/// [`inflate`] over memory that need not be initialized. On `Ok(n)` the first
+/// `n` bytes of `out` are written; on an error nothing is promised about them.
+fn inflate_uninit(source: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Result<usize, HRESULT> {
     INFLATE.with_borrow_mut(|state| {
         state.reset(true);
         // `Inflate::decompress` cannot distinguish a valid empty stream from
         // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
         // destination and verify `written <= out_len` afterward.
         let out_len = out.len();
-        let mut scratch = [0u8; 1];
+        let mut scratch = [std::mem::MaybeUninit::<u8>::uninit(); 1];
         let dest = if out_len == 0 { &mut scratch[..] } else { out };
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         let status = loop {
-            match state.decompress(
+            match state.decompress_uninit(
                 &source[in_pos..],
                 &mut dest[out_pos..],
                 zlib_rs::InflateFlush::NoFlush,
@@ -2466,6 +2540,79 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
+}
+
+/// `VICTORY_DSTORAGE_UNCACHED_RETRY=0` turns the retry of [`inflate_request`] off.
+fn uncached_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_UNCACHED_RETRY").is_none_or(|v| v != "0"))
+}
+
+/// Requests whose zlib stream failed and was read again past the file cache,
+/// and those the second read saved.
+static UNCACHED_RETRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`inflate`] of a request's source. A zlib stream carries its own checksum,
+/// so a failure on bytes that came from a file may be a bad page of the host's
+/// file cache and not a bad archive (a second buffered read would see the same
+/// page). Only then, and only here, the source is read again through a handle
+/// that skips the cache, and inflated again if the bytes differ. The
+/// first read's bytes are never altered, the output is rewritten from its
+/// start, and a failure of the second read leaves the first error. Cold: it
+/// costs nothing while streams are good. Idea of faisalkindi's
+/// recompdev/tequila#8 (VODKA 8824de0), without that tree's decoded-stream cache.
+fn inflate_request(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    // SAFETY: as in `inflate`: the same bytes, only stored into.
+    inflate_request_uninit(request, source, unsafe { &mut *(out as *mut [u8] as *mut [std::mem::MaybeUninit<u8>]) })
+}
+
+/// [`inflate_request`] over memory that need not be initialized (the
+/// intermediate of a zlib-then-BCPack request, which the inflater fills and
+/// nothing reads past what it wrote).
+fn inflate_request_uninit(request: &Request, source: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Result<usize, HRESULT> {
+    let first = inflate_uninit(source, out);
+    let Err(hr) = first else { return first };
+    if request.options & MEMORY_SOURCE != 0
+        || source.is_empty()
+        || source.len() != request.source_size as usize
+        || !uncached_retry()
+    {
+        return first;
+    }
+    let again = reread_uncached(request, source.len());
+    let differs = again.as_ref().map(|bytes| bytes.as_slice() != source);
+    tracing::warn!(
+        offset = request.offset,
+        source_size = request.source_size,
+        reread = again.is_some(),
+        differs = ?differs,
+        id = "E-HLE-DSTORAGE-ZLIB-RETRY",
+        "dstorage: a zlib stream failed; its source was read again past the file cache"
+    );
+    UNCACHED_RETRIES[0].fetch_add(1, Ordering::Relaxed);
+    let (Some(again), Some(true)) = (again, differs) else { return Err(hr) };
+    let done = inflate_uninit(&again, out)?;
+    UNCACHED_RETRIES[1].fetch_add(1, Ordering::Relaxed);
+    Ok(done)
+}
+
+/// The request's source read again through a handle with no buffering; none
+/// when the host refuses the handle or the read comes short.
+#[cold]
+fn reread_uncached(request: &Request, len: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+    // SAFETY: a file object we created; the executing request holds its reference.
+    let files = &unsafe { &*request.source.cast::<Instance<File>>() }.state.files;
+    let handle = reopen(&files.first, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING)?;
+    let mut bytes = vec![0u8; len];
+    let mut done = 0;
+    while done < len {
+        match read_direct(&handle, &mut bytes[done..], request.offset + done as u64) {
+            Ok(n) if n != 0 => done += n,
+            _ => return None,
+        }
+    }
+    Some(bytes)
 }
 
 const PRIVATE_ZLIB_CHUNK: usize = 64 << 10;
@@ -2498,7 +2645,32 @@ fn inflate_chunks(
     mut read: impl FnMut(usize, &mut [u8]) -> Result<(), HRESULT>,
 ) -> Result<usize, HRESULT> {
     if chunk_len == 0 { return Err(E_INVALIDARG); }
-    let mut chunk = vec![0u8; source_len.min(chunk_len)];
+    // One chunk buffer a thread, kept at the private chunk size at most (no growth past it), instead
+    // of a zeroed allocation for every request. Taken out of the cell so that nothing is borrowed
+    // while the reads run; put back when the request is over.
+    thread_local! {
+        static CHUNK: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let wanted = source_len.min(chunk_len);
+    let keep = lean_buffers() && chunk_len <= PRIVATE_ZLIB_CHUNK;
+    let mut chunk = if keep { CHUNK.with_borrow_mut(std::mem::take) } else { Vec::new() };
+    if chunk.len() < wanted {
+        chunk = vec![0u8; wanted];
+    }
+    let done = inflate_chunks_in(source_len, wanted, &mut chunk, out, &mut read);
+    if keep {
+        CHUNK.with_borrow_mut(|cell| *cell = chunk);
+    }
+    done
+}
+
+fn inflate_chunks_in(
+    source_len: usize,
+    wanted: usize,
+    chunk: &mut [u8],
+    out: &mut [u8],
+    read: &mut impl FnMut(usize, &mut [u8]) -> Result<(), HRESULT>,
+) -> Result<usize, HRESULT> {
     INFLATE.with_borrow_mut(|state| {
         state.reset(true);
         let out_len = out.len();
@@ -2507,7 +2679,7 @@ fn inflate_chunks(
         let mut terminal: Option<Result<usize, HRESULT>> = None;
         let mut at = 0;
         while at < source_len {
-            let n = chunk.len().min(source_len - at);
+            let n = wanted.min(source_len - at);
             read(at, &mut chunk[..n])?;
             let final_chunk = at + n == source_len;
             if terminal.is_none() {
@@ -2641,18 +2813,40 @@ fn with_unpacked_source<R>(
                 *packed = vec![0; packed_size];
             }
             let from = thread_cycles();
-            let n = inflate(&source, &mut packed[..packed_size]);
+            let n = inflate_request(request, &source, &mut packed[..packed_size]);
             charge(1, from);
             let n = n.map_err(|hr| fail(hr, "zlib"))?;
             f(&packed[..n])
         });
     }
+    if lean_buffers() {
+        // The intermediate is written by the inflater from its first byte and read only as far as
+        // the inflater wrote: zeroing it first (a page-sized memset a request, over 1 MiB or
+        // without the worker scratch) is work nothing sees.
+        let mut packed: Vec<u8> = Vec::with_capacity(packed_size);
+        let from = thread_cycles();
+        let n = inflate_request_uninit(request, &source, &mut packed.spare_capacity_mut()[..packed_size]);
+        charge(1, from);
+        let n = n.map_err(|hr| fail(hr, "zlib"))?;
+        // SAFETY: `inflate_request_uninit` wrote the first `n` bytes, and `n <= packed_size`
+        // (it fails when the stream is longer than the output).
+        unsafe { packed.set_len(n) };
+        return f(&packed);
+    }
     let mut packed = vec![0; packed_size];
     let from = thread_cycles();
-    let n = inflate(&source, &mut packed);
+    let n = inflate_request(request, &source, &mut packed);
     charge(1, from);
     let n = n.map_err(|hr| fail(hr, "zlib"))?;
     f(&packed[..n])
+}
+
+/// `VICTORY_DSTORAGE_LEAN_BUFFERS=0` (on by default, read once) goes back to the zeroed
+/// intermediate of a large zlib-then-BCPack request and to a fresh 64 KiB chunk buffer for each
+/// private zlib request.
+fn lean_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_LEAN_BUFFERS").is_none_or(|v| v != "0"))
 }
 
 fn read_source<'a>(request: &Request, scratch: &'a mut Vec<u8>, reuse: bool) -> Result<Cow<'a, [u8]>, HRESULT> {
@@ -2731,6 +2925,19 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
         return Ok(Vec::new());
     }
     check_file_extent(request)?;
+    // The read fills every byte or fails (and then the vector is dropped): zeroing a large source
+    // first was a memset of all of it (`VICTORY_DSTORAGE_LEAN_BUFFERS=0` keeps it). Not past the file
+    // cache, whose way of reading takes a slice.
+    // SAFETY: a file request's source is a file object we created, the executing request holds its reference.
+    let uninit = request.options & MEMORY_SOURCE == 0
+        && unsafe { &*request.source.cast::<Instance<File>>() }.state.files.takes_uninit();
+    if lean_buffers() && uninit {
+        let mut bytes: Vec<u8> = Vec::with_capacity(size);
+        read_raw_with_retries(request, bytes.as_mut_ptr(), size, 0, &mut 0, false)?;
+        // SAFETY: the read returned `Ok`, so all `size` bytes were stored.
+        unsafe { bytes.set_len(size) };
+        return Ok(bytes);
+    }
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes, 0)?;
     Ok(bytes)
@@ -2829,13 +3036,20 @@ fn read_into(request: &Request, out: &mut [u8], at: usize) -> Result<(), HRESULT
 }
 
 fn read_into_with_retries(request: &Request, out: &mut [u8], at: usize, tries: &mut u32) -> Result<(), HRESULT> {
+    read_raw_with_retries(request, out.as_mut_ptr(), out.len(), at, tries, true)
+}
+
+/// [`read_into_with_retries`] over `len` bytes at `out`; `init` false when they are not initialized
+/// yet (only when the file's way of reading takes them so, [`Files::takes_uninit`]; a memory
+/// source always does).
+fn read_raw_with_retries(request: &Request, out: *mut u8, len: usize, at: usize, tries: &mut u32, init: bool) -> Result<(), HRESULT> {
     let cycles = thread_cycles();
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds at + out.len() bytes until
         // completion. Raw memory-to-memory copies can overlap (or be
         // identical), so memmove semantics avoid constructing aliased Rust
         // shared and mutable slices.
-        unsafe { std::ptr::copy(request.source.cast::<u8>().add(at), out.as_mut_ptr(), out.len()) };
+        unsafe { std::ptr::copy(request.source.cast::<u8>().add(at), out, len) };
         charge(0, cycles);
         return Ok(());
     }
@@ -2846,10 +3060,11 @@ fn read_into_with_retries(request: &Request, out: &mut [u8], at: usize, tries: &
     let started = std::time::Instant::now();
     let mut done = 0;
     let result = loop {
-        if done == out.len() {
+        if done == len {
             break Ok(());
         }
-        let error = match files.read_at(&mut out[done..], request.offset + (at + done) as u64) {
+        // SAFETY: `done < len`, inside the caller's bytes.
+        let error = match files.read_raw(unsafe { out.add(done) }, len - done, request.offset + (at + done) as u64, init) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => {
                 done += n;
@@ -2862,7 +3077,7 @@ fn read_into_with_retries(request: &Request, out: &mut [u8], at: usize, tries: &
         tracing::warn!(
             %error,
             offset = request.offset,
-            size = out.len(),
+            size = len,
             done,
             tries = *tries,
             id = "E-HLE-DSTORAGE-DSTORAGE-READ-FILE-FAILED",
@@ -2917,7 +3132,7 @@ fn into_destination(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
-        let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+        let writing = victory_gpu::title_memory::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -2926,9 +3141,9 @@ fn into_destination(
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
-            victory_gpu::kernel_will_write(request.destination as usize, len);
+            victory_gpu::title_memory::kernel_will_write(request.destination as usize, len);
         } else {
-            victory_gpu::title_memory_written(request.destination as usize, len, false);
+            victory_gpu::title_memory::title_memory_written(request.destination as usize, len, false);
         }
         return filled;
     }

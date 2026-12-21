@@ -60,6 +60,10 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
+    /// The PS5 Pro quality profile: Series X with more detail written to the title's settings (see `ps5_pro`;
+    /// about 1 GiB more video memory, 12 GB cards and up).
+    #[arg(long, conflicts_with = "series_s")]
+    ps5_pro: bool,
     /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
     /// upscaled by the title; 4k: the stock 3840x2160 output; wide: the Series X
     /// output and scene made for 5120x1440 (32:9), the interface kept 16:9 in the
@@ -189,13 +193,7 @@ fn streamline_dir(here: &Path) -> Option<PathBuf> {
 
 /// The lines `NAME=value` of the menu's file.
 fn parse_menu(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-        .filter(|(k, _)| {
-            k.starts_with("VICTORY_") && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        })
-        .collect()
+    victory_policy::parse_menu_lines(text)
 }
 
 /// The settings of a start and whether it is the Series S profile: the
@@ -204,6 +202,7 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    let ps5_pro = !series_s && saved("VICTORY_MENU_CONSOLE").map_or(o.ps5_pro, |c| c == "ps5-pro");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
     let raw = |key: &str| o.more.iter().filter_map(|m| m.split_once('=')).rev().find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim());
@@ -326,7 +325,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         s.get("VICTORY_DLSS_MODE").filter(|v| DLSS_MODES.contains(&v.as_str())).cloned().unwrap_or_else(|| dlss.to_owned())
     } else if dlss_on { dlss.to_owned() } else { "off".to_owned() };
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
-    set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
+    set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else if ps5_pro { "ps5-pro" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_SR", if selected_xess_sr { "xess" } else { "dlss" });
     set("VICTORY_MENU_DLSS", &menu_dlss);
@@ -449,6 +448,7 @@ fn title_dir(here: &Path, game: Option<&Path>, named: Option<PathBuf>) -> Result
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
     pub(crate) series_s: bool,
+    pub(crate) ps5_pro: bool,
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -536,7 +536,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
     );
     let log = log_file(&home.join("logs"))?;
-    let console = if series_s { "series-s" } else { "series-x" };
+    let ps5_pro = s.get("VICTORY_MENU_CONSOLE").is_some_and(|c| c == "ps5-pro");
+    let console = if series_s { "series-s" } else if ps5_pro { "ps5-pro" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
     std::fs::write(&log, format!("# console={console} build=release switches: {}\n", line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
@@ -556,7 +557,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             std::env::set_var(k, v);
         }
     }
-    Ok(Ready { exe, series_s })
+    Ok(Ready { exe, series_s, ps5_pro })
 }
 
 /// After a start that went wrong in a window of its own (a double click):
@@ -577,6 +578,7 @@ mod tests {
         Play {
             exe: None,
             series_s: false,
+            ps5_pro: false,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
             framegen: None,

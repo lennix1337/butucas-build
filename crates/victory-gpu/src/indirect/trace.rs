@@ -29,6 +29,15 @@
 //! present boundaries identify intervals in the Host retirement-fence domain,
 //! not which draw produced a pixel. Replayed recordings remain ambiguous.
 
+//!
+//! For a card that stops: the last snapshots are told by the report of a removed device
+//! ([`last`]) from a mapping made with the buffer, whatever their fence says (a copy stands
+//! before the execution it belongs to; one that never ran reads as zeros).
+//! `VICTORY_INDIRECT_TRACE_INPUTS=<user word>:<descriptor>:<byte>:<bytes>,..` adds to each
+//! snapshot bytes of the buffer that descriptor of the table at that user data word names.
+//! `VICTORY_INDIRECT_TRACE_ALL=1` takes every matching operation of a frame, not a pipeline's
+//! first, and logs none that landed.
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -54,6 +63,10 @@ struct Config {
     samples: u32,
     per_frame: u32,
     records: u32,
+    /// Every matching operation, told only by the report of a removed device.
+    all: bool,
+    /// Beside the arguments: (user data word, descriptor of its table, first byte, bytes).
+    inputs: Vec<(usize, u32, u64, u32)>,
 }
 
 fn number(name: &str, default: u32, most: u32) -> u32 {
@@ -75,6 +88,12 @@ fn config() -> Option<&'static Config> {
             samples: number("VICTORY_INDIRECT_TRACE_SAMPLES", 64, MAX_SAMPLES),
             per_frame: number("VICTORY_INDIRECT_TRACE_PER_FRAME", 8, 32),
             records: number("VICTORY_INDIRECT_TRACE_RECORDS", 4, MAX_RECORDS),
+            all: std::env::var("VICTORY_INDIRECT_TRACE_ALL").is_ok_and(|v| v == "1"),
+            inputs: std::env::var("VICTORY_INDIRECT_TRACE_INPUTS").unwrap_or_default().split(',').filter_map(|part| {
+                let n: Vec<u32> = part.split(':').map_while(|v| v.trim().parse().ok()).collect();
+                let [word, descriptor, from, bytes] = n[..] else { return None };
+                (from % 4 == 0 && bytes % 4 == 0 && (4..=4096).contains(&bytes)).then_some((word as usize, descriptor, from.into(), bytes))
+            }).take(8).collect(),
         };
         tracing::warn!(directory = %config.directory.display(), filters = ?config.filters,
             frames = config.frames, samples = config.samples, per_frame = config.per_frame,
@@ -93,10 +112,14 @@ pub(crate) fn enabled() -> bool {
 /// Count plus raw/executed arguments, sized for the largest supported kind.
 /// These ordinary committed buffers use 64 KiB placement, not tight alignment.
 fn readback_capacity(samples: u32, records: u32) -> Option<usize> {
+    readback_capacity_with(samples, records, 0)
+}
+
+fn readback_capacity_with(samples: u32, records: u32, inputs: usize) -> Option<usize> {
     if !(1..=MAX_SAMPLES).contains(&samples) || !(1..=MAX_RECORDS).contains(&records) {
         return None;
     }
-    let each = 4 + 2 * records as usize * MAX_RECORD_BYTES;
+    let each = 4 + 2 * records as usize * MAX_RECORD_BYTES + inputs;
     let bytes = each.checked_mul(samples as usize)?;
     let alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as usize;
     let capacity = bytes.checked_add(alignment - 1)? / alignment * alignment;
@@ -127,6 +150,8 @@ impl ReadbackSlots {
 struct ReadbackArena {
     buffer: Option<ID3D12Resource>,
     device: usize,
+    /// The buffer's mapping, for the report of a removed device (`Map` fails after one).
+    mapped: usize,
     slots: ReadbackSlots,
     snapshots: u32,
     allocation_failed: bool,
@@ -135,7 +160,7 @@ struct ReadbackArena {
 // Host and async_compute::State each own one queue for the entire process.
 // Only those queues execute HostLists; the retire and relay copy queues do not.
 static READBACK: [Mutex<ReadbackArena>; READBACK_ENGINES] = [const { Mutex::new(ReadbackArena {
-    buffer: None, device: 0, slots: ReadbackSlots { used: 0, capacity: 0 },
+    buffer: None, device: 0, mapped: 0, slots: ReadbackSlots { used: 0, capacity: 0 },
     snapshots: 0, allocation_failed: false,
 }) }; READBACK_ENGINES];
 static READBACK_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -146,7 +171,8 @@ static READBACK_MISSES: AtomicU64 = AtomicU64::new(0);
 fn reserve_readback(engine: usize, bytes: usize) -> Result<(ID3D12Resource, usize), &'static str> {
     let config = config().ok_or("trace disabled")?;
     let host = host().ok_or("no host")?;
-    let capacity = readback_capacity(config.samples, config.records).ok_or("invalid readback byte budget")?;
+    let inputs = config.inputs.iter().map(|i| i.3 as usize).sum();
+    let capacity = readback_capacity_with(config.samples, config.records, inputs).ok_or("invalid readback byte budget")?;
     let arena = READBACK.get(engine).ok_or("unsupported host engine")?;
     let mut arena = arena.lock().unwrap_or_else(|e| e.into_inner());
     if arena.allocation_failed {
@@ -157,6 +183,11 @@ fn reserve_readback(engine: usize, bytes: usize) -> Result<(ID3D12Resource, usiz
             arena.allocation_failed = true;
             return Err("no shared readback buffer");
         };
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: a readback buffer of ours, mapped for the process's life.
+        if unsafe { buffer.Map(0, None, Some(&mut mapped)) }.is_ok() {
+            arena.mapped = mapped as usize;
+        }
         arena.device = host.device.as_raw() as usize;
         arena.slots.capacity = capacity;
         arena.buffer = Some(buffer);
@@ -247,7 +278,7 @@ impl Window {
         let bit = 1u64 << (index % 64);
         let seen = &mut identity.frames[index as usize / 64];
         let in_frame = &mut self.per_frame[index as usize];
-        if *seen & bit != 0 || *in_frame >= config.per_frame || self.samples >= config.samples {
+        if (*seen & bit != 0 && !config.all) || *in_frame >= config.per_frame || self.samples >= config.samples {
             identity.limited += 1;
             self.limited += 1;
             return None;
@@ -555,6 +586,46 @@ pub(crate) struct Request {
     count: Option<(ID3D12Resource, u64, u64)>,
     at: u64,
     clamp_pass: bool,
+    /// Buffers beside the arguments (`VICTORY_INDIRECT_TRACE_INPUTS`): offset, bytes.
+    pub(crate) inputs: Vec<(ID3D12Resource, u64, u32)>,
+}
+
+/// The buffers `VICTORY_INDIRECT_TRACE_INPUTS` names for an execution with user data `words`.
+pub(crate) fn inputs(list: &HostList, words: &[u32]) -> Vec<(ID3D12Resource, u64, u32)> {
+    let Some(config) = config() else { return Vec::new() };
+    config.inputs.iter().filter_map(|&(word, descriptor, from, bytes)| {
+        let slot = words.get(word)? / 32 + descriptor;
+        let (address, len) = crate::descriptor::host::slot_range(slot)?;
+        (from + u64::from(bytes) <= len).then_some(())?;
+        let shadow = crate::shadow::find_any(address + from, bytes.into())?;
+        list.keep_resource(&shadow.buffer);
+        Some((shadow.buffer.clone(), shadow.offset(address + from), bytes))
+    }).collect()
+}
+
+/// A snapshot as the report of a removed device reads it.
+struct Kept {
+    what: String,
+    engine: usize,
+    at: usize,
+    dwords: usize,
+}
+
+static KEPT: Mutex<std::collections::VecDeque<Kept>> = Mutex::new(std::collections::VecDeque::new());
+
+/// The last snapshots recorded, from the mapping (after the device was removed).
+pub(crate) fn last() -> String {
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut text = String::new();
+    for k in kept.iter() {
+        let mapped = READBACK[k.engine].lock().unwrap_or_else(|e| e.into_inner()).mapped;
+        if mapped == 0 { continue; }
+        // SAFETY: a slot of the buffer, mapped for the process's life; the card is gone.
+        let words: Vec<u32> = (0..k.dwords)
+            .map(|i| unsafe { ((mapped + k.at) as *const u32).add(i).read_volatile() }).collect();
+        text.push_str(&format!("; indirect trace {}: {words:x?}", k.what));
+    }
+    text
 }
 
 impl Request {
@@ -583,7 +654,7 @@ impl Request {
             kind, stride, max, records: max.min(config.records),
             source: (source.0.clone(), source.1, source.2),
             count: count.map(|(b, at, title)| (b.clone(), at, title)),
-            at, clamp_pass,
+            at, clamp_pass, inputs: Vec::new(),
         })
     }
 
@@ -606,7 +677,8 @@ impl Request {
     pub(crate) fn record(self, list: &HostList, buffer: &ID3D12Resource, (at, stride, max): (u64, u32, u32)) {
         let Some(words) = super::min_stride(self.kind).map(|bytes| bytes as usize / 4) else { return };
         let records = self.records as usize;
-        let bytes = 4 + 2 * records * words * 4;
+        let arguments = 4 + 2 * records * words * 4;
+        let bytes = arguments + self.inputs.iter().map(|i| i.2 as usize).sum::<usize>();
         let fits = |buffer: &ID3D12Resource, base: u64, step: u32, n: usize, size: u64| {
             // SAFETY: a live resource; bounds only, no CPU argument reads.
             let desc = unsafe { buffer.GetDesc() };
@@ -644,6 +716,11 @@ impl Request {
                 list.list.CopyBufferRegion(&back, (back_at + 4 + i * words * 4) as u64,
                     &self.source.0, self.source.1 + i as u64 * u64::from(self.stride), (words * 4) as u64);
             }
+            let mut to = (back_at + arguments) as u64;
+            for (input, from, bytes) in &self.inputs {
+                list.list.CopyBufferRegion(&back, to, input, *from, u64::from(*bytes));
+                to += u64::from(*bytes);
+            }
             if records > 0 {
                 list.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 for i in 0..records {
@@ -652,6 +729,14 @@ impl Request {
                 }
                 list.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
             }
+        }
+        {
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() >= 24 { kept.pop_front(); }
+            kept.push_back(Kept {
+                what: format!("{} frame {} list {:#x} {}", self.sample, self.frame, self.list, self.name),
+                engine: list.engine as usize, at: back_at, dwords: bytes / 4,
+            });
         }
         list.keep_indirect_trace(Snapshot {
             request: self, back, back_at, _source: buffer.clone(), bytes, words,
@@ -741,6 +826,7 @@ fn invalid(kind: u32, record: &[u32], widest: u32) -> bool {
 
 impl Snapshot {
     fn land(&self, submitted: u64, fence: u64, domain: usize, ambiguous: bool) {
+        if config().is_some_and(|c| c.all) { return; }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: self.back_at, End: self.back_at + self.bytes };
         // SAFETY: Recording::land checked the latest submission's fence,
@@ -834,7 +920,7 @@ mod tests {
 
     fn limits() -> Config {
         Config { directory: PathBuf::new(), filters: (0..9).map(|i| format!("filter{i}")).collect(),
-            frames: 24, samples: 256, per_frame: 12, records: 2 }
+            frames: 24, samples: 256, per_frame: 12, records: 2, all: false, inputs: Vec::new() }
     }
 
     #[test]

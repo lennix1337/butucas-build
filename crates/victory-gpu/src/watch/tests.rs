@@ -1416,7 +1416,7 @@ fn a_block_just_written_rests() {
 #[test]
 fn what_the_title_puts_in_beside_a_guard_is_told() {
     let (section, one, two) = two_views(BLOCK);
-    crate::title_memory_section(section, BLOCK as u64, true);
+    crate::title_memory::title_memory_section(section, BLOCK as u64, true);
     let page = |view: usize| view / PAGE;
     for view in [one, two] {
         assert_eq!(guard(view, view + BLOCK), Some(vec![page(view)]));
@@ -1456,7 +1456,7 @@ fn what_the_title_puts_in_beside_a_guard_is_told() {
     assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
     assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
     drop_views(section, &[one, two], BLOCK);
-    crate::title_memory_section_gone(section);
+    crate::title_memory::title_memory_section_gone(section);
 }
 
 /// Stores that fault, and copies, as the title makes them: what is there
@@ -1471,7 +1471,7 @@ fn stores_and_copies_of_the_title_leave_the_guard() {
     }
     const SIZE: usize = 2 * BLOCK;
     let (section, one, two) = two_views(SIZE);
-    crate::title_memory_section(section, SIZE as u64, true);
+    crate::title_memory::title_memory_section(section, SIZE as u64, true);
     let pages = |view: usize| vec![view / PAGE, view / PAGE + 1];
     assert_eq!(guard(one, one + SIZE), Some(pages(one)));
     assert_eq!(guard(two, two + SIZE), Some(pages(two)));
@@ -1527,7 +1527,7 @@ fn stores_and_copies_of_the_title_leave_the_guard() {
     assert!(writable(one));
     crate::titlewrite::ON_IN_TEST.set(false);
     drop_views(section, &[one, two], SIZE);
-    crate::title_memory_section_gone(section);
+    crate::title_memory::title_memory_section_gone(section);
 }
 
 /// Of a page taken before, what is taken again is the kernel's pages

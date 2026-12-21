@@ -12,6 +12,19 @@
 //! 12 switches would take hours (`scripts/capture/abmany.py` reads it). The
 //! first 0.3 s of such a phase are left out. Phases with a world frame's draws
 //! only, so the load spends none of them.
+//!
+//! `VICTORY_AB_FRAMES=1` (off by default): after each phase's line, a line with
+//! every frame time the phase counted (`A/B frames <n> bits <b>: ..`), so that
+//! `scripts/lab/lab.py` can give p95 and p99 over all the frames of a side and
+//! an interval for them. One short string a phase, built at the present where
+//! the phase ends, whose next 0.3 s are left out anyway.
+//!
+//! The length of a phase matters more than the number of pairs. With the
+//! capture's camera turning, frame times of the runs of 19/12 had a period of
+//! 2.2 s (0.2 s bins: -0.28 at a lag of 1.1 s, +0.44 at 2.2 s), so two phases of
+//! 1.2 s side by side saw opposite halves of a turn: the difference of their
+//! medians spread 2.8 ms with nothing changed, against 1.3 ms at 2.2 s (444 and
+//! 241 pairs cut from 83 runs). Use a whole turn, `2.2r`.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -52,6 +65,12 @@ fn asked() -> Option<&'static Asked> {
         }
         parse(&text)
     }).as_ref()
+}
+
+/// `VICTORY_AB_FRAMES=1` (off by default, read once): each phase's frame times are logged too.
+fn frames_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AB_FRAMES").is_some_and(|v| v == "1"))
 }
 
 /// The switches that are on now, a bit each.
@@ -281,6 +300,11 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         p.frames.len(),
         p.draws as f64 / p.frames.len().max(1) as f64
     );
+    if frames_asked() {
+        // (Sorted by `summary`: the order inside a phase is not kept, and nothing reads it.)
+        let text = p.frames.iter().map(|ms| format!("{ms:.2}")).collect::<Vec<_>>().join(" ");
+        tracing::info!(target: "victory_gpu::frames", "A/B frames {} bits {was}: {text}", p.number);
+    }
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }

@@ -101,6 +101,21 @@ impl<'a> Work<'a> {
         self.list.hold(context);
     }
 
+    /// With a photo asked for (`crate::photo`, `VICTORY_PHOTO_EXR` / `VICTORY_PHOTO_TIFF`):
+    /// right after the upscaling wrote `output` (in unordered access, and left
+    /// there), the card copies it, the colour before tone mapping, into a
+    /// read-back buffer. Nothing is done, and nothing recorded, when no photo
+    /// wants it: one relaxed load. The photo takes the copy when this list
+    /// has run, and not if the recording is discarded.
+    pub fn photo_scene(&self, output: &Texture, pre_exposure: f32) {
+        if !crate::photo::scene_armed() || self.list.engine != crate::host::two_queues::Engine::Direct {
+            return;
+        }
+        if let Some(scene) = crate::photo::record_scene(self.list(), output, pre_exposure) {
+            self.list.keep_photo(scene);
+        }
+    }
+
     pub fn ordered_direct(&self) -> bool {
         crate::queue::line_on() && self.list.engine == crate::host::two_queues::Engine::Direct
             && !crate::host::async_compute::tracking()

@@ -360,7 +360,7 @@ fn normalize_pairs(mut got: Vec<Vec<u32>>, cap: u32, label: &str) -> Vec<Vec<u32
     assert!(got[1][0] <= cap, "{label}: count exceeds cap");
     let n = got[1][0] as usize;
     assert!(2*n <= got[2].len(), "{label}: short relocation buffer");
-    let mut pairs: Vec<[u32; 2]> = got[2][..2*n].chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+    let mut pairs: Vec<[u32; 2]> = got[2][..2*n].as_chunks::<2>().0.to_vec();
     pairs.sort_unstable();
     assert!(pairs.windows(2).all(|p| p[0][0] != p[1][0]), "{label}: duplicate relocation source");
     for (i, p) in pairs.iter().enumerate() { got[2][2*i..2*i+2].copy_from_slice(p); }
@@ -535,7 +535,7 @@ fn parse_capture(bytes: &[u8], digest: &[u8; 32]) -> Result<Captured, &'static s
     let mut at=CAPTURE_HEADER;
     let mut take=|n:u32| {
         let end=at+n as usize;
-        let out=bytes[at..end].chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+        let out=bytes[at..end].as_chunks::<4>().0.iter().map(|b|u32::from_le_bytes(*b)).collect::<Vec<_>>();
         at=end;
         out
     };

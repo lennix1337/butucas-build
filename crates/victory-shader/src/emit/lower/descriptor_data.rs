@@ -430,7 +430,7 @@ impl<'a> Lower<'a> {
                     1 => 2,
                     2 => 4,
                     4 => 6,
-                    5 => 7,
+                    5 => super::image::array_kind(un, ui.machine.offset).into(),
                     _ => return Err("an image dimension (cube or MSAA)"),
                 };
                 ((kind | u, 0x409), Some(kind))
@@ -499,6 +499,11 @@ impl<'a> Lower<'a> {
                     1 => (one, one),
                     2 => (field(self, 1), one),
                     6 => (one, field(self, 1)),
+                    // (a cube array: the host counts cubes, the descriptor their faces)
+                    9 => {
+                        let (cubes, faces) = (field(self, 2), self.s.m.i32(6));
+                        (field(self, 1), self.s.m.bin(c, Bin::Mul, cubes, faces))
+                    }
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
@@ -522,7 +527,7 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+                let ty = [0, 8, 9, 0, 10, 0, 12, 13, 0, 11][kind as usize];
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);

@@ -134,6 +134,8 @@ pub(super) struct Plan {
     guarded: bool,
     /// Uncommitted `SEC_RESERVE` alias-pool piece: every view is `MEM_RESERVE`.
     reserved: bool,
+    /// [`crate::watch::changes`] before any of it was looked at.
+    since: u64,
 }
 
 /// Whether `[at, at + n)` is one region of uncommitted `SEC_RESERVE` view memory.
@@ -175,6 +177,7 @@ pub(super) fn plan(at: usize, n: usize) -> Option<Plan> {
     if n == 0 || !at.is_multiple_of(KERNEL_PAGE) || !end.is_multiple_of(KERNEL_PAGE) {
         return None;
     }
+    let since = crate::watch::changes();
     // All blocks of the piece in every view are guarded, or none is.
     let guarded = crate::watch::guard_state(at, end)?;
     let state = if guarded { PAGE_READONLY } else { PAGE_READWRITE };
@@ -219,7 +222,7 @@ pub(super) fn plan(at: usize, n: usize) -> Option<Plan> {
     if soft(at, end) || views.iter().any(|&(a, b, _)| soft(a, b)) {
         return None;
     }
-    Some(Plan { views, guarded, reserved })
+    Some(Plan { views, guarded, reserved, since })
 }
 
 /// Notes piece `[from, to)` and its views, under the registry of pieces
@@ -426,6 +429,19 @@ pub(super) fn hold(at: usize, n: usize, side: *const u8, plan: &Plan) -> bool {
     let mut all: Vec<(usize, usize)> = Vec::with_capacity(1 + plan.views.len());
     all.push((at, n));
     all.extend(plan.views.iter().map(|&(a, b, _)| (a, b - a)));
+    // The piece is noted: what opens a guard, arms one or changes a mapping from here on finds it
+    // and lands it first (or keeps off). What did so since `plan` looked, or does now, is seen
+    // here, and the piece is not left: its pages would go back, when it lands, to a protection
+    // the guards' book no longer says. A page put back read-only with no guard is an access
+    // violation at the title's next write (run am-6); one put back read-write under a guard is a
+    // write no copy hears of.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if !plan.since.is_multiple_of(2)
+        || crate::watch::changes() != plan.since
+        || all.iter().any(|&(a, len)| crate::watch::opening(a, a + len) || crate::watch::guard_state(a, a + len) != Some(plan.guarded))
+    {
+        return false;
+    }
     if plan.reserved {
         // Every view is already uncommitted `MEM_RESERVE` (hardware-inaccessible
         // to the CPU until `xmem::touched` commits it and calls

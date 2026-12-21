@@ -183,7 +183,92 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
 /// aligned), textures their console layout (formats it does not know:
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
 /// rounded up to the alignment.
+///
+/// Answered from a table of the calling thread when the description was asked
+/// before (`VICTORY_FOOTPRINT_CACHE=0` turns that off, read once). The answer
+/// is a pure function of the fields of [`FootprintKey`], so a hit is exact.
+/// No bytes of the title or the card move here: this is arithmetic on the
+/// 56-byte description the title passes, which `placed_bytes` asks for every
+/// texture view the title writes into a slot (`HostHeap::note_buffer_inner`,
+/// on the title's thread). Each ask built the whole layout (two vectors, the
+/// swizzle pick, every mip) and dropped it for its size alone. Predicted from
+/// the code, not measured: about 1 us an ask against about 10 ns, times the
+/// placed texture views written a frame (`PLACED_TEXTURE_SLOTS`).
 pub(super) fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FOOTPRINT_CACHE").is_none_or(|v| v != "0")) {
+        return footprint_of(desc);
+    }
+    let key = FootprintKey::of(desc);
+    FOOTPRINTS.with(|table| {
+        let mut table = table.borrow_mut();
+        let slots = table.get_or_insert_with(|| vec![None; FOOTPRINT_SLOTS].into_boxed_slice());
+        let slot = &mut slots[key.slot()];
+        match slot {
+            Some((known, answer)) if *known == key => *answer,
+            _ => {
+                let answer = footprint_of(desc);
+                *slot = Some((key, answer));
+                answer
+            }
+        }
+    })
+}
+
+/// Places in a thread's table of [`footprint`] answers: direct-mapped, 128
+/// entries of about 80 bytes, made at the thread's first ask.
+const FOOTPRINT_SLOTS: usize = 128;
+
+type FootprintTable = std::cell::RefCell<Option<Box<[Option<(FootprintKey, Option<AllocationInfo>)>]>>>;
+
+thread_local! {
+    static FOOTPRINTS: FootprintTable = const { std::cell::RefCell::new(None) };
+}
+
+/// The fields [`footprint_of`] reads and nothing else: the description's
+/// padding holds whatever the title's stack had, and `sample_quality` is not
+/// read, so neither may tell two asks apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FootprintKey {
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    layout: u32,
+    flags: u32,
+}
+
+impl FootprintKey {
+    fn of(d: &ResourceDesc) -> Self {
+        Self {
+            dimension: d.dimension,
+            alignment: d.alignment,
+            width: d.width,
+            height: d.height,
+            depth_or_array_size: d.depth_or_array_size,
+            mip_levels: d.mip_levels,
+            format: d.format,
+            sample_count: d.sample_count,
+            layout: d.layout,
+            flags: d.flags,
+        }
+    }
+
+    fn slot(&self) -> usize {
+        let mut h = u64::from(self.format) | u64::from(self.dimension) << 32;
+        for part in [self.width, u64::from(self.height), u64::from(self.mip_levels), self.alignment, u64::from(self.flags) | u64::from(self.layout) << 32] {
+            h = (h ^ part).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+        }
+        h ^= u64::from(self.depth_or_array_size) | u64::from(self.sample_count) << 16;
+        (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - FOOTPRINT_SLOTS.trailing_zeros())) as usize
+    }
+}
+
+fn footprint_of(desc: &ResourceDesc) -> Option<AllocationInfo> {
     if texture_bounds_error(desc).is_some() {
         return None;
     }

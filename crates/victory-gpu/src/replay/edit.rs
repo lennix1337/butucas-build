@@ -84,8 +84,8 @@ pub fn narrow_compares(cmds: Vec<Cmd>, psos: &HashSet<u32>, flags: &[u32]) -> (V
                     let mut kept: Vec<u32> = values[..4].to_vec();
                     let mut groups = 0;
                     let mut runs = 0;
-                    let before: u32 = values[4..].chunks_exact(4).map(|r| r[1]).sum();
-                    for r in values[4..].chunks_exact(4) {
+                    let before: u32 = values[4..].as_chunks::<4>().0.iter().map(|r| r[1]).sum();
+                    for r in values[4..].as_chunks::<4>().0 {
                         let flagged = |p: u32| flags.get((r[2] / 4 + p) as usize).is_some_and(|f| f & 1 != 0);
                         let (Some(lo), Some(hi)) = ((0..r[1]).find(|&p| flagged(p)), (0..r[1]).rev().find(|&p| flagged(p))) else {
                             continue;

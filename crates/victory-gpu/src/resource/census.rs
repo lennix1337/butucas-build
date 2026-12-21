@@ -704,3 +704,102 @@ pub(crate) fn census() -> [u64; 10] {
     }
     count
 }
+
+/// What `victory-hle`, which maps the title's physical pages
+/// (`XMemMapPhysicalPages`), says is mapped in `[from, to)` now: for each
+/// 64 KiB page of title memory there that shows a physical page, its
+/// address and that page as two numbers (its section and its place there),
+/// the same for one physical page at every address it is mapped at.
+/// `false`, with nothing listed, where it cannot say now without waiting.
+/// From VODKA ce75e9b (`regions::MappedPages`), GPL-3.0-or-later.
+#[cfg(windows)]
+pub type MappedPages = fn(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool;
+
+#[cfg(windows)]
+static MAPPED_PAGES: std::sync::OnceLock<MappedPages> = std::sync::OnceLock::new();
+
+/// `victory-hle` gives the way to ask what physical pages are mapped where
+/// ([`MappedPages`]), for [`alias_census`]. Call before the title runs.
+#[cfg(windows)]
+pub fn alias_pages_from(pages: MappedPages) {
+    let _ = MAPPED_PAGES.set(pages);
+}
+
+/// `VICTORY_ALIAS_CENSUS=1` (off: a diagnostic, nothing changes when it is
+/// unset; read once): once per 10 s, from the sweep, one line that answers
+/// whether host copies of the title's render targets could share memory
+/// (the premise of VODKA's alias-pool sharing, `poolheap.rs`, GPL-3.0-or-later):
+/// how many textures the host renders to or writes have a host copy, the
+/// bytes of those copies (twins included), the 64 KiB pages of title memory
+/// under them that show a physical page now, the distinct physical pages
+/// among those, their bytes and the ratio of those bytes to the copies'.
+/// A ratio well under 1 is what sharing would win; near 1, nothing. The
+/// title maps one physical page under several resources whose passes do not
+/// overlap, so the same page is counted once however many textures show it.
+/// Runs on the thread of the sweep; per texture one query of the mapping
+/// table, which is never waited for (a busy table leaves that texture out,
+/// counted in `unknown`).
+#[cfg(windows)]
+pub(crate) fn alias_census() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_CENSUS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next || NEXT.compare_exchange(next, now.saturating_add(10_000), Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some(pages) = MAPPED_PAGES.get() else {
+        tracing::info!("alias census: victory-hle gave no way to ask which physical pages are mapped");
+        return;
+    };
+    const PAGE: u64 = 64 << 10;
+    let (mut count, mut bytes, mut unknown, mut shown) = (0u64, 0u64, 0u64, 0u64);
+    let mut distinct = std::collections::HashSet::<[usize; 2]>::new();
+    let mut found = Vec::new();
+    // The addresses and sizes are read under the table's lock and the
+    // mapping table asked after it, so the two locks are never held together.
+    let spans: Vec<(usize, u64, u64)> = {
+        let all = textures();
+        all.iter()
+            .filter_map(|&at| {
+                // SAFETY: as in `let_go_idle`.
+                let r = unsafe { &*(at as *const Resource) };
+                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let (host, twin) = made.as_ref()?;
+                if host.filled {
+                    return None;
+                }
+                let span = footprint(&r.desc).map_or(0, |f| f.size);
+                Some((r.data() as usize, span, host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes)))
+            })
+            .collect()
+    };
+    for (start, span, host_bytes) in spans {
+        count += 1;
+        bytes += host_bytes;
+        found.clear();
+        if span == 0 || !pages(start, start.saturating_add(span as usize), &mut found) {
+            unknown += 1;
+            continue;
+        }
+        shown += found.len() as u64;
+        distinct.extend(found.iter().map(|&(_, page)| page));
+    }
+    let physical = distinct.len() as u64 * PAGE;
+    tracing::info!(
+        textures = count,
+        unknown,
+        target_mb = bytes >> 20,
+        title_pages_shown = shown,
+        title_pages_mb = (shown * PAGE) >> 20,
+        distinct_physical_pages = distinct.len(),
+        distinct_physical_mb = physical >> 20,
+        ratio = format_args!("{:.3}", if bytes == 0 { 0.0 } else { physical as f64 / bytes as f64 }),
+        frame = crate::frame::current(),
+        "alias census: host copies of targets against the distinct physical title pages under them (VICTORY_ALIAS_CENSUS)"
+    );
+}

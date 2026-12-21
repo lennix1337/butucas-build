@@ -609,6 +609,8 @@ impl Recording {
     }
 
     fn run_with_verify(self: &Arc<Self>, verifying: bool) {
+        // (a resource the title lets go of now keeps its record until this ends)
+        let _reads = crate::resource::Reader::begin();
         loop {
             // A scheduled recording has one translator. The front and the
             // submitter can enqueue/mark submitted under inner, but neither

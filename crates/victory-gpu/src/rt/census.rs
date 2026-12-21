@@ -698,6 +698,23 @@ static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 #[cfg(feature = "diagnostics")]
 static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
 
+/// What our passes over the builds' inputs counted on the card since the start, read from the
+/// PC's side of the counts (it outlives a removed device).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn card_counts() -> String {
+    let Some(ready) = made() else { return String::new() };
+    let at = |k: usize| {
+        let p = ready.counts_data as *const u32;
+        // SAFETY: the counts buffer's mapping, COUNTS_DWORDS dwords, past the instance misses' block.
+        unsafe { p.add(victory_shader::emit::sites::RT_COUNTS as usize + k).read_volatile() }
+    };
+    format!(
+        "; on the card: instances that name no host structure {}, instances with a transform of no number {}, \
+         quantised vertices of no number {}, instances of a structure not built yet {}",
+        at(0), at(1), at(2), at(3)
+    )
+}
+
 /// Since the start: what the builder's calls made, in every build.
 pub(crate) fn line() -> String {
     super::instance_index::report();
@@ -714,6 +731,9 @@ pub(crate) fn line() -> String {
     }
     let refused: u64 = (0..Refusal::ALL.len()).map(|i| C[C_REFUSED + i].load(Ordering::Relaxed)).sum();
     let alive = map().as_ref().map_or(0, BTreeMap::len);
+    #[cfg(feature = "diagnostics")]
+    let staging = stage_status() + &card_counts();
+    #[cfg(not(feature = "diagnostics"))]
     let staging = stage_status();
     format!(
         "host ray tracing (VICTORY_RT_HOST): since the start {} builds, {} top-level builds, {} rehydrates, {} copies; \
@@ -926,7 +946,7 @@ pub(crate) fn report(frames: f64) {
              leased BLAS copies recorded {:.2}; immutable BLAS upload pairs reused {:.2}, CPU upload bytes avoided {:.0}; \
              of those across batch memo misses {:.2} pairs and {:.0} bytes; \
              duplicate position owners avoided {:.2}; \
-             stale backing routes refused {:.2}; scratch preflight failures {:.2}, most {:.1} MB; \
+             stale backing routes refused {:.2}; behind a later list's, recorded {:.2}, dropped {:.2}; scratch preflight failures {:.2}, most {:.1} MB; \
              address in no range the title handed out {:.2}; frees of an address neither a range of the arena nor \
              a block {:.2}; structure buffers kept aside for meeting streamed memory's range {:.2}, met it when it \
              was reserved {} (must be 0); the title's failed allocations {}",
@@ -944,6 +964,8 @@ pub(crate) fn report(frames: f64) {
             LIVE_LIST_UPLOAD_BYTES.swap(0, Ordering::Relaxed) as f64 / frames,
             RT_POSITION_HOLD_HIT.swap(0, Ordering::Relaxed) as f64 / frames,
             STALE_BACKING.swap(0, Ordering::Relaxed) as f64 / frames,
+            BUILT_BEHIND[0].swap(0, Ordering::Relaxed) as f64 / frames,
+            BUILT_BEHIND[1].swap(0, Ordering::Relaxed) as f64 / frames,
             SCRATCH_PREFLIGHT_FAILED.swap(0, Ordering::Relaxed) as f64 / frames,
             mb(SCRATCH_RESERVED_MOST.load(Ordering::Relaxed)),
             per(C_UNPLACED),

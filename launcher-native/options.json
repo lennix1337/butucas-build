@@ -3,17 +3,22 @@
     "id": "engine",
     "tab": 0,
     "label": "Motor",
+    "label_en": "Engine",
     "first": null,
     "values": [
       {
         "label": "VIctory",
+        "label_en": "VIctory",
         "key": "victory",
-        "note": "O motor padrão deste launcher."
+        "note": "O motor padrão deste launcher.",
+        "note_en": "This launcher's default engine."
       },
       {
         "label": "Larp",
+        "label_en": "Larp",
         "key": "larp",
-        "note": "Fork comunitário (CNF), instalado e atualizado pelo GitHub. Usa o console abaixo e o seu próprio options.ini."
+        "note": "Fork comunitário (CNF), instalado e atualizado pelo GitHub. Usa o console abaixo e o seu próprio options.ini.",
+        "note_en": "Community fork (CNF), installed and updated from GitHub. Uses the console below and its own options.ini."
       }
     ]
   },
@@ -21,17 +26,29 @@
     "id": "console",
     "tab": 0,
     "label": "Console",
+    "label_en": "Console",
     "first": null,
     "values": [
       {
         "label": "Series S",
+        "label_en": "Series S",
         "key": "series-s",
-        "note": "O perfil medido: o mais leve, cena em 1080p."
+        "note": "O perfil medido: o mais leve, cena em 1080p.",
+        "note_en": "The measured profile: the lightest, a 1080p picture."
       },
       {
         "label": "Series X",
+        "label_en": "Series X",
         "key": "series-x",
-        "note": "!Imagem maior e mais pesada. Pouco rodado nesta linha."
+        "note": "!Imagem maior e mais pesada. Pouco rodado nesta linha.",
+        "note_en": "!A bigger, heavier picture. Little run on this line."
+      },
+      {
+        "label": "PS5 Pro",
+        "label_en": "PS5 Pro",
+        "key": "ps5-pro",
+        "note": "!Series X com mais detalhe (sombras, reflexos, água, cabelo). Cerca de 1 GB a mais de VRAM e mais tempo de placa; para 12 GB ou mais.",
+        "note_en": "!Series X with more detail (shadows, reflections, water, hair). About 1 GB more VRAM and more GPU time; for 12 GB or more."
       }
     ]
   },
@@ -39,37 +56,50 @@
     "id": "res",
     "tab": 0,
     "label": "Resolução",
+    "label_en": "Resolution",
     "first": null,
     "values": [
       {
         "label": "1920×1080",
+        "label_en": "1920×1080",
         "key": "1080",
-        "note": "A saída do Series S, esticada até a janela."
+        "note": "A saída do Series S, esticada até a janela.",
+        "note_en": "The Series S output, stretched to the window."
       },
       {
         "label": "2560×1440",
+        "label_en": "2560×1440",
         "key": "1440",
-        "note": "!Saída 1440p do Series X."
+        "note": "!Saída 1440p do Series X.",
+        "note_en": "!Series X at 1440p."
       },
       {
         "label": "3440×1440",
+        "label_en": "3440×1440",
         "key": "3440x1440",
-        "note": "!Ultrawide 21:9; a interface fica em 16:9 no meio."
+        "note": "!Ultrawide 21:9; a interface fica em 16:9 no meio.",
+        "note_en": "!Ultrawide 21:9; the interface stays 16:9 in the middle."
       },
       {
         "label": "5120×1440",
+        "label_en": "5120×1440",
         "key": "5120x1440",
-        "note": "!Super ultrawide 32:9."
+        "note": "!Super ultrawide 32:9.",
+        "note_en": "!Super ultrawide 32:9."
       },
       {
         "label": "3840×2160",
+        "label_en": "3840×2160",
         "key": "4k",
-        "note": "!A saída original do Series X: muito pesada."
+        "note": "!A saída original do Series X: muito pesada.",
+        "note_en": "!The stock Series X output: very heavy."
       },
       {
         "label": "Monitor (1440p)",
+        "label_en": "Monitor (1440p)",
         "key": "monitor-native",
-        "note": "A resolução física do monitor escolhido; somente altura 1440 e largura múltipla de 8 entre 2560 e 7680."
+        "note": "A resolução física do monitor escolhido; somente altura 1440 e largura múltipla de 8 entre 2560 e 7680.",
+        "note_en": "Physical resolution of the chosen monitor; only height 1440 and widths divisible by 8 from 2560 to 7680."
       }
     ]
   },
@@ -77,17 +107,22 @@
     "id": "sr",
     "tab": 0,
     "label": "Reconstrução de imagem",
+    "label_en": "Super resolution",
     "first": null,
     "values": [
       {
         "label": "NVIDIA DLSS",
+        "label_en": "NVIDIA DLSS",
         "key": "dlss",
-        "note": "O caminho NVIDIA original."
+        "note": "O caminho NVIDIA original.",
+        "note_en": "The original NVIDIA path."
       },
       {
         "label": "Intel XeSS",
+        "label_en": "Intel XeSS",
         "key": "xess",
-        "note": "!XeSS SR independente da geração de quadros; requer libxess.dll oficial."
+        "note": "!XeSS SR independente da geração de quadros; requer libxess.dll oficial.",
+        "note_en": "!XeSS SR independent of frame generation; requires official libxess.dll."
       }
     ]
   },
@@ -95,37 +130,50 @@
     "id": "dlss",
     "tab": 0,
     "label": "Modo de reconstrução",
+    "label_en": "Super resolution mode",
     "first": null,
     "values": [
       {
         "label": "Performance",
+        "label_en": "Performance",
         "key": "performance",
-        "note": "Metade da resolução por eixo. O padrão medido."
+        "note": "Metade da resolução por eixo. O padrão medido.",
+        "note_en": "Half the size per axis. The measured default."
       },
       {
         "label": "Balanced",
+        "label_en": "Balanced",
         "key": "balanced",
-        "note": "59% da resolução por eixo."
+        "note": "59% da resolução por eixo.",
+        "note_en": "59% of the size per axis."
       },
       {
         "label": "Quality",
+        "label_en": "Quality",
         "key": "quality",
-        "note": "$Mais nítido (67% por eixo) e mais pesado para a placa."
+        "note": "$Mais nítido (67% por eixo) e mais pesado para a placa.",
+        "note_en": "$Sharper (67% per axis) and heavier for the card."
       },
       {
         "label": "Nativo (DLAA/XeSS)",
+        "label_en": "Native (DLAA/XeSS)",
         "key": "dlaa",
-        "note": "$Resolução cheia: o mais nítido e o mais pesado."
+        "note": "$Resolução cheia: o mais nítido e o mais pesado.",
+        "note_en": "$Full size: the sharpest and the heaviest."
       },
       {
         "label": "Ultra Perf",
+        "label_en": "Ultra Perf",
         "key": "ultra",
-        "note": "Um terço da resolução: o mais leve e o mais borrado."
+        "note": "Um terço da resolução: o mais leve e o mais borrado.",
+        "note_en": "A third of the size: the lightest and softest."
       },
       {
         "label": "Desligado",
+        "label_en": "Off",
         "key": "off",
-        "note": "$O FSR do próprio jogo: cerca de 7 ms por quadro mais lento."
+        "note": "$O FSR do próprio jogo: cerca de 7 ms por quadro mais lento.",
+        "note_en": "$The title's own FSR: some 7 ms a frame slower."
       }
     ]
   },
@@ -133,37 +181,50 @@
     "id": "model",
     "tab": 0,
     "label": "Modelo do DLSS",
+    "label_en": "DLSS model",
     "first": null,
     "values": [
       {
         "label": "Padrão",
+        "label_en": "Default",
         "key": "",
-        "note": "O do launcher: M, o Transformer de segunda geração."
+        "note": "O do launcher: M, o Transformer de segunda geração.",
+        "note_en": "The launcher's: M, the second generation transformer."
       },
       {
         "label": "E (CNN fast)",
+        "label_en": "E (CNN fast)",
         "key": "e",
-        "note": "!CNN, mais leve na placa em 4K. Sem comparação de imagem aqui."
+        "note": "!CNN, mais leve na placa em 4K. Sem comparação de imagem aqui.",
+        "note_en": "!CNN, lighter on the card at 4K. No picture comparison here yet."
       },
       {
         "label": "K",
+        "label_en": "K",
         "key": "k",
-        "note": "!Transformer. Ainda sem comparação de imagem aqui."
+        "note": "!Transformer. Ainda sem comparação de imagem aqui.",
+        "note_en": "!Transformer. No picture comparison here yet."
       },
       {
         "label": "J",
+        "label_en": "J",
         "key": "j",
-        "note": "!Transformer, mais estável e mais suave. Sem comparação aqui."
+        "note": "!Transformer, mais estável e mais suave. Sem comparação aqui.",
+        "note_en": "!Transformer, steadier and softer. No comparison here."
       },
       {
         "label": "M",
+        "label_en": "M",
         "key": "m",
-        "note": "!Segunda geração do Transformer. Sem comparação aqui."
+        "note": "!Segunda geração do Transformer. Sem comparação aqui.",
+        "note_en": "!Second generation transformer. No comparison here."
       },
       {
         "label": "L",
+        "label_en": "L",
         "key": "l",
-        "note": "!Segunda geração, para Ultra Performance. Sem comparação aqui."
+        "note": "!Segunda geração, para Ultra Performance. Sem comparação aqui.",
+        "note_en": "!Second generation, for Ultra Performance. No comparison here."
       }
     ]
   },
@@ -171,17 +232,22 @@
     "id": "mip",
     "tab": 0,
     "label": "Nitidez das texturas",
+    "label_en": "Texture sharpness",
     "first": null,
     "values": [
       {
         "label": "Do jogo",
+        "label_en": "The title's",
         "key": "",
-        "note": "As texturas leem no ajuste original do jogo."
+        "note": "As texturas leem no ajuste original do jogo.",
+        "note_en": "Textures are read as the title sets them."
       },
       {
         "label": "Pelo DLSS",
+        "label_en": "By DLSS",
         "key": "auto",
-        "note": "!Texturas mais nítidas que o DLSS refina, pela escala do modo. Ainda sem comparação de imagem."
+        "note": "!Texturas mais nítidas que o DLSS refina, pela escala do modo. Ainda sem comparação de imagem.",
+        "note_en": "!Sharper textures for DLSS to resolve, by the mode's scale. No picture comparison yet."
       }
     ]
   },
@@ -189,27 +255,36 @@
     "id": "aniso",
     "tab": 0,
     "label": "Filtro anisotrópico",
+    "label_en": "Anisotropic filtering",
     "first": null,
     "values": [
       {
         "label": "Do jogo",
+        "label_en": "The title's",
         "key": "",
-        "note": "Os filtros originais do jogo."
+        "note": "Os filtros originais do jogo.",
+        "note_en": "The title's own filters."
       },
       {
         "label": "4×",
+        "label_en": "4×",
         "key": "4",
-        "note": "!Texturas em ângulo (chão, paredes) mais nítidas. Sem prova e sem medida de custo."
+        "note": "!Texturas em ângulo (chão, paredes) mais nítidas. Sem prova e sem medida de custo.",
+        "note_en": "!Sharper textures at an angle (ground, walls). Unproven, cost not measured."
       },
       {
         "label": "8×",
+        "label_en": "8×",
         "key": "8",
-        "note": "!Como 4×, com mais amostras. Sem prova."
+        "note": "!Como 4×, com mais amostras. Sem prova.",
+        "note_en": "!Like 4×, with more samples. Unproven."
       },
       {
         "label": "16×",
+        "label_en": "16×",
         "key": "16",
-        "note": "!O máximo. Sem prova; pode custar placa."
+        "note": "!O máximo. Sem prova; pode custar placa.",
+        "note_en": "!The most. Unproven; may cost card time."
       }
     ]
   },
@@ -217,22 +292,29 @@
     "id": "light",
     "tab": 0,
     "label": "Luz indireta estimada",
+    "label_en": "Light estimate",
     "first": null,
     "values": [
       {
         "label": "Forte",
+        "label_en": "Strong",
         "key": "1.5",
-        "note": "Perto do console em interiores."
+        "note": "Perto do console em interiores.",
+        "note_en": "Near the console indoors."
       },
       {
         "label": "Média",
+        "label_en": "Medium",
         "key": "1",
-        "note": "Mais contraste."
+        "note": "Mais contraste.",
+        "note_en": "More contrast."
       },
       {
         "label": "Fraca",
+        "label_en": "Weak",
         "key": "0.8",
-        "note": "Interiores bem escuros."
+        "note": "Interiores bem escuros.",
+        "note_en": "Very dark indoors."
       }
     ]
   },
@@ -240,17 +322,22 @@
     "id": "water",
     "tab": 0,
     "label": "Água",
+    "label_en": "Water",
     "first": null,
     "values": [
       {
         "label": "Desempenho",
+        "label_en": "Performance",
         "key": "0",
-        "note": "Sem o passe de luz da água do jogo: mais FPS, água sem acabamento."
+        "note": "Sem o passe de luz da água do jogo: mais FPS, água sem acabamento.",
+        "note_en": "Without the title's water light pass: more FPS, unfinished water."
       },
       {
         "label": "Completa",
+        "label_en": "Full",
         "key": "1",
-        "note": "!Liga a luz da água. Cerca de 15 ms a mais por quadro com água na tela. Visual ainda não confirmado; a primeira abertura recompila os shaders."
+        "note": "!Liga a luz da água. Cerca de 15 ms a mais por quadro com água na tela. Visual ainda não confirmado; a primeira abertura recompila os shaders.",
+        "note_en": "!Turns the water light on. Some 15 ms more a frame with water on screen. Look not confirmed yet; the first start compiles the shaders again."
       }
     ]
   },
@@ -258,17 +345,22 @@
     "id": "hdr",
     "tab": 0,
     "label": "HDR10",
+    "label_en": "HDR10",
     "first": null,
     "values": [
       {
         "label": "Desligado",
+        "label_en": "Off",
         "key": "",
-        "note": "SDR."
+        "note": "SDR.",
+        "note_en": "SDR."
       },
       {
         "label": "Ligado",
+        "label_en": "On",
         "key": "1",
-        "note": "!O HDR do Windows precisa estar ligado."
+        "note": "!O HDR do Windows precisa estar ligado.",
+        "note_en": "!Windows HDR has to be on."
       }
     ]
   },
@@ -276,17 +368,22 @@
     "id": "screen",
     "tab": 0,
     "label": "Janela",
+    "label_en": "Window",
     "first": null,
     "values": [
       {
         "label": "Borderless",
+        "label_en": "Borderless",
         "key": "1",
-        "note": "Sem borda, do tamanho do monitor escolhido."
+        "note": "Sem borda, do tamanho do monitor escolhido.",
+        "note_en": "No border, the size of the selected monitor."
       },
       {
         "label": "Janela",
+        "label_en": "Windowed",
         "key": "0",
-        "note": "Janela normal."
+        "note": "Janela normal.",
+        "note_en": "A plain window."
       }
     ]
   },
@@ -294,12 +391,15 @@
     "id": "monitor",
     "tab": 0,
     "label": "Monitor",
+    "label_en": "Monitor",
     "first": null,
     "values": [
       {
         "label": "Principal",
+        "label_en": "Primary",
         "key": "",
-        "note": "O monitor principal do Windows."
+        "note": "O monitor principal do Windows.",
+        "note_en": "The Windows primary monitor."
       }
     ]
   },
@@ -307,17 +407,22 @@
     "id": "vsync",
     "tab": 0,
     "label": "V-Sync",
+    "label_en": "V-Sync",
     "first": null,
     "values": [
       {
         "label": "Desligado",
+        "label_en": "Off",
         "key": "0",
-        "note": "Apresentação como antes."
+        "note": "Apresentação como antes.",
+        "note_en": "Present as before."
       },
       {
         "label": "Ligado",
+        "label_en": "On",
         "key": "1",
-        "note": "Sincroniza com o monitor; pode aumentar a latência. Apenas sem geração de quadros."
+        "note": "Sincroniza com o monitor; pode aumentar a latência. Apenas sem geração de quadros.",
+        "note_en": "Synchronizes with the monitor; may increase latency. Only without frame generation."
       }
     ]
   },
@@ -325,17 +430,22 @@
     "id": "aspect",
     "tab": 0,
     "label": "Proporção",
+    "label_en": "Shape",
     "first": null,
     "values": [
       {
         "label": "Manter",
+        "label_en": "Keep",
         "key": "1",
-        "note": "Imagem sem distorção; barras pretas se o monitor for mais largo."
+        "note": "Imagem sem distorção; barras pretas se o monitor for mais largo.",
+        "note_en": "No distortion; black bars where the screen is wider."
       },
       {
         "label": "Esticar",
+        "label_en": "Stretch",
         "key": "0",
-        "note": "Enche a tela e distorce em monitor ultrawide."
+        "note": "Enche a tela e distorce em monitor ultrawide.",
+        "note_en": "Fills the screen and distorts on an ultrawide."
       }
     ]
   },
@@ -343,22 +453,29 @@
     "id": "cap",
     "tab": 1,
     "label": "Limite de FPS",
+    "label_en": "Frame rate cap",
     "first": null,
     "values": [
       {
         "label": "60",
+        "label_en": "60",
         "key": "16.667",
-        "note": "O ritmo medido."
+        "note": "O ritmo medido.",
+        "note_en": "The measured pace."
       },
       {
         "label": "30",
+        "label_en": "30",
         "key": "33.333",
-        "note": "O ritmo do jogo no console."
+        "note": "O ritmo do jogo no console.",
+        "note_en": "The title's own pace."
       },
       {
         "label": "120",
+        "label_en": "120",
         "key": "8.333",
-        "note": "!Sem ganho em cena pesada."
+        "note": "!Sem ganho em cena pesada.",
+        "note_en": "!No gain in a heavy scene."
       }
     ]
   },
@@ -366,37 +483,50 @@
     "id": "fg",
     "tab": 1,
     "label": "Geração de quadros",
+    "label_en": "Frame generation",
     "first": null,
     "values": [
       {
         "label": "Desligada",
+        "label_en": "Off",
         "key": "0",
-        "note": "Só quadros de verdade."
+        "note": "Só quadros de verdade.",
+        "note_en": "Rendered frames only."
       },
       {
         "label": "DLSS 2×",
+        "label_en": "DLSS 2×",
         "key": "2",
-        "note": "$Dobra os quadros mostrados com o jogo em foco; a resposta do controle não melhora."
+        "note": "$Dobra os quadros mostrados com o jogo em foco; a resposta do controle não melhora.",
+        "note_en": "$Shows twice the frames while the game has the focus; the response does not improve."
       },
       {
         "label": "DLSS 3×",
+        "label_en": "DLSS 3×",
         "key": "3",
-        "note": "!Precisa de RTX 50."
+        "note": "!Precisa de RTX 50.",
+        "note_en": "!Needs an RTX 50."
       },
       {
         "label": "DLSS 4×",
+        "label_en": "DLSS 4×",
         "key": "4",
-        "note": "!Precisa de RTX 50."
+        "note": "!Precisa de RTX 50.",
+        "note_en": "!Needs an RTX 50."
       },
       {
         "label": "XeSS 2×",
+        "label_en": "XeSS 2×",
         "key": "xess",
-        "note": "!Intel XeSS-FG 3.0.2. Use XeSS SR ou DLSS via NGX. O Reflex fica desligado."
+        "note": "!Intel XeSS-FG 3.0.2. Use XeSS SR ou DLSS via NGX. O Reflex fica desligado.",
+        "note_en": "!Intel XeSS-FG 3.0.2. Use XeSS SR or DLSS via NGX. Reflex is off."
       },
       {
         "label": "XeSS adaptativo",
+        "label_en": "XeSS adaptive",
         "key": "xess-adaptive",
-        "note": "!Modo adaptativo do SDK, experimental; mede os quadros efetivamente apresentados."
+        "note": "!Modo adaptativo do SDK, experimental; mede os quadros efetivamente apresentados.",
+        "note_en": "!Experimental SDK adaptive mode; counts frames actually presented."
       }
     ]
   },
@@ -404,17 +534,22 @@
     "id": "xessui",
     "tab": 1,
     "label": "HUD com XeSS-FG",
+    "label_en": "HUD with XeSS-FG",
     "first": null,
     "values": [
       {
         "label": "Automático",
+        "label_en": "Automatic",
         "key": "auto",
-        "note": "O caminho seguro do SDK."
+        "note": "O caminho seguro do SDK.",
+        "note_en": "The SDK safe path."
       },
       {
         "label": "Interpolar HUD",
+        "label_en": "Interpolate HUD",
         "key": "interpolate",
-        "note": "!Pode causar artefatos na interface."
+        "note": "!Pode causar artefatos na interface.",
+        "note_en": "!May cause HUD artifacts."
       }
     ]
   },
@@ -422,17 +557,22 @@
     "id": "xessdefer",
     "tab": 3,
     "label": "XeSS: marcação adiada",
+    "label_en": "XeSS: deferred tagging",
     "first": null,
     "values": [
       {
         "label": "Desligada",
+        "label_en": "Off",
         "key": "0",
-        "note": "Caminho padrão."
+        "note": "Caminho padrão.",
+        "note_en": "Default path."
       },
       {
         "label": "Ligada",
+        "label_en": "On",
         "key": "1",
-        "note": "!Experimental; somente com XeSS-FG."
+        "note": "!Experimental; somente com XeSS-FG.",
+        "note_en": "!Experimental; only with XeSS-FG."
       }
     ]
   },
@@ -440,17 +580,22 @@
     "id": "fgui",
     "tab": 1,
     "label": "Interface com geração de quadros",
+    "label_en": "Interface with frame generation",
     "first": null,
     "values": [
       {
         "label": "Tamanho da tela",
+        "label_en": "Screen size",
         "key": "1",
-        "note": "A interface é redesenhada no tamanho da tela: sem aviso de tamanho."
+        "note": "A interface é redesenhada no tamanho da tela: sem aviso de tamanho.",
+        "note_en": "The interface is drawn again at screen size: no size warning."
       },
       {
         "label": "Do jogo",
+        "label_en": "The title's",
         "key": "0",
-        "note": "!A interface fica no tamanho do jogo; o DLSS pode reclamar."
+        "note": "!A interface fica no tamanho do jogo; o DLSS pode reclamar.",
+        "note_en": "!The interface keeps the title's size; DLSS may complain."
       }
     ]
   },
@@ -458,27 +603,36 @@
     "id": "lod",
     "tab": 1,
     "label": "Detalhe ao longe",
+    "label_en": "Far detail",
     "first": null,
     "values": [
       {
         "label": "Cheio",
+        "label_en": "Full",
         "key": "1",
-        "note": "$A distância do próprio jogo: mais geometria ao longe, mais placa."
+        "note": "$A distância do próprio jogo: mais geometria ao longe, mais placa.",
+        "note_en": "$The title's own distance: more far geometry, more of the card."
       },
       {
         "label": "Curto",
+        "label_en": "Short",
         "key": "0.3",
-        "note": "Cerca de 1,6 ms a menos no p95 que Metade."
+        "note": "Cerca de 1,6 ms a menos no p95 que Metade.",
+        "note_en": "Some 1.6 ms less at p95 than Half."
       },
       {
         "label": "Metade",
+        "label_en": "Half",
         "key": "0.5",
-        "note": "Cerca de 3 ms a menos por quadro que o jogo cheio."
+        "note": "Cerca de 3 ms a menos por quadro que o jogo cheio.",
+        "note_en": "Some 3 ms a frame less than the full title."
       },
       {
         "label": "75%",
+        "label_en": "75%",
         "key": "0.75",
-        "note": "Entre os dois."
+        "note": "Entre os dois.",
+        "note_en": "In between."
       }
     ]
   },
@@ -486,12 +640,15 @@
     "id": "card",
     "tab": 1,
     "label": "Placa de vídeo",
+    "label_en": "Graphics card",
     "first": null,
     "values": [
       {
         "label": "Automática",
+        "label_en": "Automatic",
         "key": "",
-        "note": "A primeira que o Windows lista."
+        "note": "A primeira que o Windows lista.",
+        "note_en": "The first one Windows lists."
       }
     ]
   },
@@ -499,27 +656,36 @@
     "id": "prompts",
     "tab": 2,
     "label": "Botões nos avisos da tela",
+    "label_en": "Buttons in on-screen prompts",
     "first": null,
     "values": [
       {
         "label": "Automático",
+        "label_en": "Automatic",
         "key": "auto",
-        "note": "Os avisos mostram os botões do aparelho que você usou por último: teclado, Xbox ou PlayStation."
+        "note": "Os avisos mostram os botões do aparelho que você usou por último: teclado, Xbox ou PlayStation.",
+        "note_en": "The prompts show the buttons of the device you used last: keyboard, Xbox or PlayStation."
       },
       {
         "label": "Xbox",
+        "label_en": "Xbox",
         "key": "xbox",
-        "note": "Sempre A B X Y (os ícones do próprio jogo)."
+        "note": "Sempre A B X Y (os ícones do próprio jogo).",
+        "note_en": "Always A B X Y (the title's own icons)."
       },
       {
         "label": "PlayStation",
+        "label_en": "PlayStation",
         "key": "ps",
-        "note": "Sempre ✕ ○ □ △."
+        "note": "Sempre ✕ ○ □ △.",
+        "note_en": "Always ✕ ○ □ △."
       },
       {
         "label": "Teclado",
+        "label_en": "Keyboard",
         "key": "keys",
-        "note": "Sempre as teclas escolhidas abaixo e o mouse."
+        "note": "Sempre as teclas escolhidas abaixo e o mouse.",
+        "note_en": "Always the keys chosen below, and the mouse."
       }
     ]
   },
@@ -527,17 +693,22 @@
     "id": "mouse",
     "tab": 2,
     "label": "Mouse na câmera",
+    "label_en": "Mouse look",
     "first": null,
     "values": [
       {
         "label": "Ligado",
+        "label_en": "On",
         "key": "1",
-        "note": "O mouse vira a câmera. Botão esquerdo = RT, direito = LT, do meio = R3, roda = setas cima e baixo. Alt solta o cursor."
+        "note": "O mouse vira a câmera. Botão esquerdo = RT, direito = LT, do meio = R3, roda = setas cima e baixo. Alt solta o cursor.",
+        "note_en": "The mouse turns the camera. Left button = RT, right = LT, middle = R3, wheel = d-pad up and down. Alt frees the cursor."
       },
       {
         "label": "Desligado",
+        "label_en": "Off",
         "key": "0",
-        "note": "O mouse fica livre; a câmera só mexe pelas teclas ou pelo controle."
+        "note": "O mouse fica livre; a câmera só mexe pelas teclas ou pelo controle.",
+        "note_en": "The mouse stays free; the camera moves only by keys or the pad."
       }
     ]
   },
@@ -545,32 +716,43 @@
     "id": "sens",
     "tab": 2,
     "label": "Sensibilidade",
+    "label_en": "Sensitivity",
     "first": "3",
     "values": [
       {
         "label": "1",
+        "label_en": "1",
         "key": "1",
-        "note": "Lenta. No jogo, F1 muda na hora."
+        "note": "Lenta. No jogo, F1 muda na hora.",
+        "note_en": "Slow. In the game, F1 changes it at once."
       },
       {
         "label": "2",
+        "label_en": "2",
         "key": "2",
-        "note": "No jogo, F1 muda na hora."
+        "note": "No jogo, F1 muda na hora.",
+        "note_en": "In the game, F1 changes it at once."
       },
       {
         "label": "3",
+        "label_en": "3",
         "key": "3",
-        "note": "O padrão. No jogo, F1 muda na hora."
+        "note": "O padrão. No jogo, F1 muda na hora.",
+        "note_en": "The default. In the game, F1 changes it at once."
       },
       {
         "label": "4",
+        "label_en": "4",
         "key": "4",
-        "note": "No jogo, F1 muda na hora."
+        "note": "No jogo, F1 muda na hora.",
+        "note_en": "In the game, F1 changes it at once."
       },
       {
         "label": "5",
+        "label_en": "5",
         "key": "5",
-        "note": "Rápida. No jogo, F1 muda na hora."
+        "note": "Rápida. No jogo, F1 muda na hora.",
+        "note_en": "Fast. In the game, F1 changes it at once."
       }
     ]
   },
@@ -578,17 +760,22 @@
     "id": "inverty",
     "tab": 2,
     "label": "Inverter eixo Y do mouse",
+    "label_en": "Invert mouse Y",
     "first": null,
     "values": [
       {
         "label": "Não",
+        "label_en": "No",
         "key": "",
-        "note": "Mouse para cima olha para cima."
+        "note": "Mouse para cima olha para cima.",
+        "note_en": "Mouse up looks up."
       },
       {
         "label": "Sim",
+        "label_en": "Yes",
         "key": "1",
-        "note": "Mouse para cima olha para baixo."
+        "note": "Mouse para cima olha para baixo.",
+        "note_en": "Mouse up looks down."
       }
     ]
   },
@@ -596,22 +783,29 @@
     "id": "rt",
     "tab": 3,
     "label": "Ray tracing",
+    "label_en": "Ray tracing",
     "first": null,
     "values": [
       {
         "label": "Desligado",
+        "label_en": "Off",
         "key": "0",
-        "note": "Uma estimativa faz a luz indireta."
+        "note": "Uma estimativa faz a luz indireta.",
+        "note_en": "An estimate stands in for the indirect light."
       },
       {
         "label": "Do jogo",
+        "label_en": "The title's",
         "key": "1",
-        "note": "!Lento, e interiores saem escuros."
+        "note": "!Lento, e interiores saem escuros.",
+        "note_en": "!Slow, and interiors come out dark."
       },
       {
         "label": "Nativo",
+        "label_en": "Native",
         "key": "native",
-        "note": "!Nunca testado de ponta a ponta: pode fechar o jogo."
+        "note": "!Nunca testado de ponta a ponta: pode fechar o jogo.",
+        "note_en": "!Never run end to end: may end the game."
       }
     ]
   },
@@ -619,22 +813,29 @@
     "id": "reflex",
     "tab": 3,
     "label": "NVIDIA Reflex",
+    "label_en": "NVIDIA Reflex",
     "first": null,
     "values": [
       {
         "label": "Desligado",
+        "label_en": "Off",
         "key": "",
-        "note": ""
+        "note": "",
+        "note_en": ""
       },
       {
         "label": "Ligado",
+        "label_en": "On",
         "key": "on",
-        "note": "!Sem teste: precisa do DLSS pelo Streamline (Series X)."
+        "note": "!Sem teste: precisa do DLSS pelo Streamline (Series X).",
+        "note_en": "!Makes the frames uneven. Needs DLSS through Streamline (Series X)."
       },
       {
         "label": "Boost",
+        "label_en": "Boost",
         "key": "boost",
-        "note": "!Sem teste: o mesmo, mais o modo Boost."
+        "note": "!Sem teste: o mesmo, mais o modo Boost.",
+        "note_en": "!The same, plus Boost: measured, 1 frame in 20 comes 7 ms later."
       }
     ]
   },
@@ -642,17 +843,22 @@
     "id": "framewarp",
     "tab": 3,
     "label": "NVIDIA Frame Warp",
+    "label_en": "NVIDIA Frame Warp",
     "first": "off",
     "values": [
       {
         "label": "Desligado",
+        "label_en": "Off",
         "key": "off",
-        "note": "Sem admissão do runtime Frame Warp. As opções de FG e Reflex continuam independentes."
+        "note": "Sem admissão do runtime Frame Warp. As opções de FG e Reflex continuam independentes.",
+        "note_en": "No Frame Warp runtime admission. FG and Reflex options remain independent."
       },
       {
         "label": "Qualificação (experimental)",
+        "label_en": "Qualification (experimental)",
         "key": "qualify",
-        "note": "!Somente diagnóstico de câmera/UI e admissão NGX. Não aplica Warp ou Reflex à imagem do jogo. Requer Series X com DLSS ativo, FG e Reflex desligados, e runtime local validado."
+        "note": "!Somente diagnóstico de câmera/UI e admissão NGX. Não aplica Warp ou Reflex à imagem do jogo. Requer Series X com DLSS ativo, FG e Reflex desligados, e runtime local validado.",
+        "note_en": "!Camera/UI diagnostics and NGX admission only. Does not apply Warp or Reflex to the game image. Requires Series X with DLSS enabled, FG and Reflex off, and a validated local runtime."
       }
     ]
   },
@@ -660,17 +866,22 @@
     "id": "tudo",
     "tab": 3,
     "label": "Conjunto não rodado",
+    "label_en": "Not-yet-run set",
     "first": null,
     "values": [
       {
         "label": "Desligado",
+        "label_en": "Off",
         "key": "",
-        "note": "Só o que já foi medido."
+        "note": "Só o que já foi medido.",
+        "note_en": "Only what has been measured."
       },
       {
         "label": "Ligado",
+        "label_en": "On",
         "key": "1",
-        "note": "!Tudo o que foi compilado e ainda não rodou no jogo, junto. Se algo quebrar, não se sabe qual."
+        "note": "!Tudo o que foi compilado e ainda não rodou no jogo, junto. Se algo quebrar, não se sabe qual.",
+        "note_en": "!All that was compiled and not yet run in the game, together. If something breaks, which one is unknown."
       }
     ]
   },
@@ -678,22 +889,29 @@
     "id": "fps",
     "tab": 4,
     "label": "Contador de FPS",
+    "label_en": "FPS counter",
     "first": null,
     "values": [
       {
         "label": "Translúcido",
+        "label_en": "Clear",
         "key": "2",
-        "note": "Só o número, no canto superior direito."
+        "note": "Só o número, no canto superior direito.",
+        "note_en": "Only the number, in the top right corner."
       },
       {
         "label": "Caixa",
+        "label_en": "Box",
         "key": "1",
-        "note": "Caixa preta à esquerda, com o que está carregando."
+        "note": "Caixa preta à esquerda, com o que está carregando.",
+        "note_en": "A black box at the left, with what is loading."
       },
       {
         "label": "Desligado",
+        "label_en": "Off",
         "key": "0",
-        "note": "F3 ainda abre o painel completo."
+        "note": "F3 ainda abre o painel completo.",
+        "note_en": "F3 still opens the full panel."
       }
     ]
   },
@@ -701,17 +919,22 @@
     "id": "stats",
     "tab": 4,
     "label": "Painel de números",
+    "label_en": "Numbers panel",
     "first": null,
     "values": [
       {
         "label": "Escondido",
+        "label_en": "Hidden",
         "key": "",
-        "note": "F3 abre e fecha durante o jogo."
+        "note": "F3 abre e fecha durante o jogo.",
+        "note_en": "F3 opens and closes it in the game."
       },
       {
         "label": "Aberto",
+        "label_en": "Open",
         "key": "1",
-        "note": "Os números da corrida sobre a imagem desde o começo."
+        "note": "Os números da corrida sobre a imagem desde o começo.",
+        "note_en": "The run's numbers over the picture from the start."
       }
     ]
   },
@@ -719,17 +942,22 @@
     "id": "measure",
     "tab": 4,
     "label": "Medir",
+    "label_en": "Measure",
     "first": null,
     "values": [
       {
         "label": "Desligado",
+        "label_en": "Off",
         "key": "",
-        "note": "Nada é gravado."
+        "note": "Nada é gravado.",
+        "note_en": "Nothing is recorded."
       },
       {
         "label": "Gravar quadros",
+        "label_en": "Record frames",
         "key": "1",
-        "note": "O Windows pede permissão de administrador ao jogar. O PresentMon grava os quadros e, ao fechar o jogo, a pasta com o CSV e o resumo abre para você enviar."
+        "note": "O Windows pede permissão de administrador ao jogar. O PresentMon grava os quadros e, ao fechar o jogo, a pasta com o CSV e o resumo abre para você enviar.",
+        "note_en": "Windows asks for administrator rights when you play. PresentMon records the frames and, when the game closes, the folder with the CSV and the summary opens for you to send."
       }
     ]
   },
@@ -737,17 +965,22 @@
     "id": "log",
     "tab": 4,
     "label": "Janela de log",
+    "label_en": "Log window",
     "first": null,
     "values": [
       {
         "label": "Mostrar",
+        "label_en": "Show",
         "key": "1",
-        "note": "Terminal com cores: FPS e avisos ao vivo."
+        "note": "Terminal com cores: FPS e avisos ao vivo.",
+        "note_en": "A coloured terminal: frame rate and warnings."
       },
       {
         "label": "Minimizada",
+        "label_en": "Minimised",
         "key": "0",
-        "note": "O terminal abre minimizado."
+        "note": "O terminal abre minimizado.",
+        "note_en": "The terminal opens minimised."
       }
     ]
   }

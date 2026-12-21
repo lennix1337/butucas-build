@@ -424,7 +424,6 @@ VICTORY_PIPELINE_SLOW_WORKERS=8
 VICTORY_TEXTURE_LOOK_ONCE=1
 VICTORY_TEXTURE_READ_AHEAD=1
 VICTORY_STAGING_NO_ZERO=1
-VICTORY_SEND_COPIED_FIND=1
 VICTORY_FILES_BUFFERED=1
 VICTORY_MEMORY_FRESH=1
 VICTORY_MEMORY_ARENAS_AHEAD=1
@@ -607,6 +606,8 @@ VICTORY_DIRECT_COPY_BATCH=1
 # (rt-host-marks-check-1214-1214-1452: CHECK 0.00 misses, pieces_whole 59,336 -> ~455/frame,
 # p50 31.7 -> 29.8 ms, p95 46.1 -> 39.0 ms, p99 59.3 -> 48.2 ms, 0 world freezes, VRAM 9.4 -> 8.1 GB, RAM 14.4 -> 12.8 GB).
 VICTORY_RT_HOST=1
+# The local hand-written programs of the water group beside those of ray tracing, where their folder is there (see pipeline/replace.rs; without it nothing changes). Measured with one program, the water's tiled light with local lights, against its wave-wide translation: Series X with ray tracing, three rounds of short spinning runs of one executable, p50 32.4, 31.9, 32.2 against 33.6, 33.5, 34.3 ms; p95 not better (47.3, 43.6, 51.3 against 45.4, 41.3, 48.5). The compute and pixel groups showed no gain and stay out (docs/findings-rt60-2026-12-19.md).
+VICTORY_SHADER_REPLACE=water
 VICTORY_RT_HOST_ROOT_CBV=1
 VICTORY_RT_HOST_LEASE_FALLBACK=1
 # Offline durable store IDs treated as owned (`*` = all queried durables, or comma-separated IDs; code default empty).

@@ -347,18 +347,39 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
-    crate::heapfeed::memory_changed(at, len);
-    if crate::lazy::aliased::any() {
-        crate::lazy::aliased::land_range(at, at.saturating_add(len));
+    title_memory_remapped_batch(&[(at, len)]);
+}
+
+/// Batched [`title_memory_remapped`]: notifies each watcher subsystem once for
+/// all `(at, len)` ranges, acquiring and releasing each lock sequentially.
+pub fn title_memory_remapped_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
     }
-    victory_core::finals::end(at, len);
+    crate::heapfeed::memory_changed_batch(ranges);
+    if crate::lazy::aliased::any() {
+        for &(at, len) in ranges {
+            crate::lazy::aliased::land_range(at, at.saturating_add(len));
+        }
+    }
+    for &(at, len) in ranges {
+        victory_core::finals::end(at, len);
+    }
     // What was found readable there is not known to be ("VICTORY_MAPPED_CACHE").
-    crate::host::card_steps::invalidate_mapped_range(at, len);
-    crate::texback::remapped(at, len);
-    open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    crate::host::card_steps::invalidate_mapped_ranges(ranges);
+    crate::texback::remapped_batch(ranges);
+    {
+        let g = title_memory_changed_batch(ranges);
+        open_ranges(&g, ranges);
+    }
     // A mapping changed: what a copy took there is not what is there now.
-    crate::dirty::event_span(at, len);
-    crate::fresh::own(&[(at, at.saturating_add(len))], 0);
+    for &(at, len) in ranges {
+        crate::dirty::event_span(at, len);
+    }
+    if crate::fresh::armed() {
+        let fresh_ranges: Vec<(usize, usize)> = ranges.iter().map(|&(at, len)| (at, at.saturating_add(len))).collect();
+        crate::fresh::own(&fresh_ranges, 0);
+    }
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -367,32 +388,57 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
-    crate::heapfeed::memory_changed(at, len);
+    title_memory_unmapping_batch(&[(at, len)]);
+}
+
+/// Batched [`title_memory_unmapping`]: notifies each watcher subsystem once for
+/// all `(at, len)` ranges, acquiring and releasing each lock sequentially.
+pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    crate::heapfeed::memory_changed_batch(ranges);
     // A piece left on the card through views lands while its pages are still shown.
     if crate::lazy::aliased::any() {
-        crate::lazy::aliased::land_range(at, at.saturating_add(len));
-    }
-    victory_core::finals::end(at, len);
-    crate::host::card_steps::invalidate_mapped_range(at, len);
-    crate::texback::remapped(at, len);
-    forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let mut g = title_memory_changed(at, len);
-    if CHANGING.get().0 && len != 0 {
-        CHANGING.set((true, true));
-        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        match g.changing.last_mut() {
-            Some(before) if before.1 == first => before.1 = last,
-            _ => g.changing.push((first, last)),
+        for &(at, len) in ranges {
+            crate::lazy::aliased::land_range(at, at.saturating_add(len));
         }
     }
-    let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
-    for block in blocks {
-        g.protected.remove(block);
-        g.clean.remove(block);
-        unpublish(block);
-        PROTECTED.clear(block);
+    for &(at, len) in ranges {
+        victory_core::finals::end(at, len);
     }
-    crate::dirty::event_span(at, len);
+    crate::host::card_steps::invalidate_mapped_ranges(ranges);
+    crate::texback::remapped_batch(ranges);
+    for &(at, len) in ranges {
+        forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    }
+    let mut g = title_memory_changed_batch(ranges);
+    let changing = CHANGING.get().0;
+    let mut blocks: Vec<usize> = Vec::new();
+    for &(at, len) in ranges {
+        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        if changing && len != 0 {
+            CHANGING.set((true, true));
+            match g.changing.last_mut() {
+                Some(before) if before.1 == first => before.1 = last,
+                _ => g.changing.push((first, last)),
+            }
+        }
+        blocks.extend(g.protected.range(first..last));
+    }
+    if !blocks.is_empty() {
+        blocks.sort_unstable();
+        blocks.dedup();
+        for block in blocks {
+            g.protected.remove(block);
+            g.clean.remove(block);
+            unpublish(block);
+            PROTECTED.clear(block);
+        }
+    }
+    for &(at, len) in ranges {
+        crate::dirty::event_span(at, len);
+    }
 }
 
 /// The title is about to free or decommit memory of its own,
@@ -505,38 +551,55 @@ pub(super) fn forget_views(first: usize, last: usize) {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
+#[allow(dead_code)]
 pub(super) fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+    title_memory_changed_batch(&[(at, len)])
+}
+
+/// Batched [`title_memory_changed`]: notifies descriptor spans, in-place views,
+/// and `GUARDS` once each for all `(at, len)` ranges without nesting locks.
+pub(super) fn title_memory_changed_batch(ranges: &[(usize, usize)]) -> std::sync::RwLockWriteGuard<'static, Guards> {
     #[cfg(all(windows, feature = "diagnostics"))]
-    crate::announce::gone(at, len);
+    for &(at, len) in ranges {
+        crate::announce::gone(at, len);
+    }
     // Before anything is looked at again, and once more by the callers after
     // their change (a copy that certified the span between the two is told by
     // the second).
-    crate::dirty::event_span(at, len);
+    for &(at, len) in ranges {
+        crate::dirty::event_span(at, len);
+    }
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     carry_break();
-    writers::told(writers::Writer::Mapping, at, len);
-    crate::descriptor::host::remapped(at, len);
+    for &(at, len) in ranges {
+        writers::told(writers::Writer::Mapping, at, len);
+    }
+    crate::descriptor::host::remapped_batch(ranges);
     // The views the runtime told us of there are no longer what it shows.
-    crate::inplace::views_gone(at, len);
+    crate::inplace::views_gone_batch(ranges);
     // And nothing stays in place over it.
-    crate::inplace::title_memory_freeing(at, len);
+    for &(at, len) in ranges {
+        crate::inplace::title_memory_freeing(at, len);
+    }
     let mut g = guards();
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
-    let absent: Vec<usize> = g.absent.range(range.clone()).collect();
-    for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
-            unpublish(block);
+    for &(at, len) in ranges {
+        let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+        let absent: Vec<usize> = g.absent.range(range.clone()).collect();
+        for block in absent {
+            g.absent.remove(block);
+            if g.held.remove(block) {
+                unpublish(block);
+            }
         }
-    }
-    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
-    for block in foreign {
-        g.foreign.remove(&block);
-    }
-    let aliased: Vec<usize> = g.aliased.range(range).collect();
-    for block in aliased {
-        g.aliased.remove(block);
+        let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
+        for block in foreign {
+            g.foreign.remove(&block);
+        }
+        let aliased: Vec<usize> = g.aliased.range(range).collect();
+        for block in aliased {
+            g.aliased.remove(block);
+        }
     }
     g
 }

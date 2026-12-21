@@ -221,7 +221,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
+                    crate::translate::worker().spawn_scoped(s, || {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let Some(bytes) = job.bytes() else {
                                 continue;
@@ -245,7 +245,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             };
                             counts[which].fetch_add(1, Ordering::Relaxed);
                         }
-                    });
+                    }).expect("a translation worker thread");
                 }
             });
         }
@@ -319,6 +319,18 @@ fn files_with_shaders(files: &[(u64, PathBuf)]) -> Vec<Vec<u8>> {
         }
     });
     found.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The builder of the offline translate and warm threads: a deep shader
+/// lowering overflows the 1 MiB default stack of a Windows thread and ends the
+/// whole process. 12 MiB is only reserved (Rust's `stack_size` passes
+/// `STACK_SIZE_PARAM_IS_A_RESERVATION` to `CreateThread`); pages are committed
+/// as the stack grows. `VICTORY_WORKER_STACK_MB` changes it, 0 leaves the size
+/// to Rust.
+pub(crate) fn worker() -> std::thread::Builder {
+    let mb = std::env::var("VICTORY_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(12).min(1024);
+    let builder = std::thread::Builder::new();
+    if mb == 0 { builder } else { builder.stack_size(mb << 20) }
 }
 
 /// Use the requested offline translation target or the caller's defaults.
@@ -395,7 +407,7 @@ pub fn run(
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
+                    crate::translate::worker().spawn_scoped(s, || {
                         let mut t = Tally {
                             list,
                             ..Tally::default()
@@ -414,7 +426,7 @@ pub fn run(
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
                         }
                         lock(&total).merge(t);
-                    });
+                    }).expect("a translation worker thread");
                 }
             });
         }
@@ -566,7 +578,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..threads.min(jobs.len()) {
-                s.spawn(|| {
+                crate::translate::worker().spawn_scoped(s, || {
                     while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let Some(bytes) = job.bytes() else { continue };
                         let hash = blake3::hash(&bytes);
@@ -596,7 +608,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             }
                         }
                     }
-                });
+                }).expect("a translation worker thread");
             }
         });
     }

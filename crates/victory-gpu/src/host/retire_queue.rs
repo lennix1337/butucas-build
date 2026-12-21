@@ -125,8 +125,12 @@ pub(super) fn sweep_part(step: u32) {
             } else if crate::residency::limited_host_ram() {
                 crate::list::trim_idle();
             }
+            if !pressured {
+                trim_spare_calm();
+            }
             allocators::trim_idle(pressured);
             ram_audit::sample();
+            crate::resource::alias_census();
         }
         2 => {
             let _part = crate::timeline::span("sweep: the pools' room");
@@ -139,6 +143,8 @@ pub(super) fn sweep_part(step: u32) {
             crate::streamline::xess_trim_idle(pressure);
             crate::pool::room(memory);
             crate::mips::compact_sparse();
+            crate::rt::trim_live_tables();
+            crate::resource::free_ended(usize::MAX);
             retirement::report();
             resource_keep::report();
             #[cfg(feature = "diagnostics")]

@@ -480,7 +480,6 @@ fn water_restore(shaders: &[Arc<Shader>]) -> bool {
         let off = |name| std::env::var_os(name).is_none_or(|v| v.is_empty() || v == "0");
         if std::env::var_os("VICTORY_WATER_RESTORE").is_some_and(|v| v == "1")
             && !victory_shader::patch::on()
-            && off("VICTORY_SHADER_REPLACE")
             && off("VICTORY_NATIVE_PASSES")
         {
             victory_core::title::list("pipeline.water_restore")
@@ -573,7 +572,9 @@ fn left_out(shaders: &[Arc<Shader>], patched: bool) -> Option<&'static str> {
     if !patched && !leave_out().is_empty() && shaders.iter().any(|s| leave_out().iter().any(|h| s.is(h))) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
-    let restore_water = water_restore(shaders);
+    // (the two rules below are about the wave-wide translation: a program with a replacement written for
+    // 32 lanes, `replace.rs`, has none of its cost nor its dark blocks)
+    let restore_water = water_restore(shaders) || matches!(shaders, [s] if super::replace::installed(&s.hash, s.stage));
     if !restore_water && water_light_left_out(shaders) {
         return Some("the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out");
     }
@@ -989,7 +990,7 @@ pub(crate) fn release_idle() {
         if idle == 0 {
             return;
         }
-        if let Err(error) = std::thread::Builder::new().name("victory-idle-pipelines".into()).spawn(move || {
+        if let Err(error) = worker_builder().name("victory-idle-pipelines".into()).spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(10));
                 #[cfg(feature = "diagnostics")]
@@ -2766,13 +2767,25 @@ enum Role {
     Slow,
 }
 
+/// The builder of the pipeline worker threads: translating a shader and making
+/// its pipeline share the thread's stack, and a deep one overflows the 1 MiB
+/// default of a Windows thread, which ends the process. 8 MiB is only
+/// reserved (Rust's `stack_size` passes `STACK_SIZE_PARAM_IS_A_RESERVATION`);
+/// pages are committed as the stack grows. `VICTORY_WORKER_STACK_MB` changes
+/// it, 0 leaves the size to Rust.
+fn worker_builder() -> std::thread::Builder {
+    let mb = std::env::var("VICTORY_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8).min(1024);
+    let builder = std::thread::Builder::new();
+    if mb == 0 { builder } else { builder.stack_size(mb << 20) }
+}
+
 /// Starts pipeline thread `i` of `role` (also to replace one that ended, [`reap`]).
 fn spawn_role(i: usize, role: Role) -> std::io::Result<()> {
     let name = match role {
         Role::Kind(_) => format!("victory-pipelines-{i}"),
         Role::Slow => format!("victory-pipelines-slow-{i}"),
     };
-    std::thread::Builder::new().name(name).spawn(move || match role {
+    worker_builder().name(name).spawn(move || match role {
         Role::Kind(kind) => worker_loop(i, kind),
         Role::Slow => slow_loop(i),
     })?;

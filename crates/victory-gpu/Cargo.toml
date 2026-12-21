@@ -13,6 +13,7 @@ zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 victory-core.workspace = true
+victory-policy.workspace = true
 victory-formats.workspace = true
 victory-pipeline.workspace = true
 victory-shader.workspace = true
@@ -30,6 +31,8 @@ diagnostics = ["ab"]
 # otherwise the one players run: the diagnostics build doubles what translating
 # a list costs, so an A/B in it weighs the wrong thing.
 ab = []
+# NVIDIA's record of a fault of the card (`aftermath.rs`), for a hunt.
+aftermath = []
 
 [lints]
 workspace = true

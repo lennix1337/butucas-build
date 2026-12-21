@@ -502,6 +502,20 @@ impl<'a> Lower<'a> {
         self.s.m.bin(e, Bin::Add, base, lane)
     }
 
+    /// Whether console offset `offset` falls inside this program's `emit.local_wave_body` range, on a
+    /// host of 32-lane waves whose two halves of a console wave would otherwise exchange
+    /// (`exchange` set, not already `local`). In such code (a body whose lanes of each half work
+    /// on tiles of their own, and whose uniform values the title spilled into lane 0 and 1 of
+    /// the wave) the wave operations answer for the host wave alone: no group barrier, no LDS
+    /// exchange. The range names the body only: the reductions and atomics that join it are
+    /// outside it and still meet both halves. Set only for a program the title's facts name
+    /// (`title_rules`, `VICTORY_LOCAL_WAVE_BODY`); never otherwise.
+    pub(super) fn in_local_wave_body(&self, offset: usize) -> bool {
+        self.exchange.is_some()
+            && !self.local
+            && crate::emit::title_rules::current().local_wave_body.is_some_and(|(from, to)| (from..to).contains(&offset))
+    }
+
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
     /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
     pub(super) fn console_lane(&mut self) -> V {
@@ -527,7 +541,7 @@ impl<'a> Lower<'a> {
     /// the block it began in; made here, its code finds them made. What fails here fails
     /// again, and is told, where the instruction reads it.
     pub(super) fn exchange_first(&mut self, inst: &Inst) {
-        let needs = NEEDS.with_borrow(|n| n.clone());
+        let needs = snapshot_needs();
         let st = self.x.st;
         let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
         let ops: Vec<Operand> = match &inst.fields {
@@ -556,7 +570,7 @@ impl<'a> Lower<'a> {
         {
             self.vals.insert(v, Val::Bit(x));
         }
-        NEEDS.with_borrow_mut(|n| *n = needs);
+        restore_needs(needs);
     }
 
     /// The two host waves of this thread's console wave meet: what either wrote to LDS
@@ -920,7 +934,9 @@ impl<'a> Lower<'a> {
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
         let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
         self.s.flags |= flags::WAVE_OPS;
-        if !self.exchange.as_ref().is_some_and(|e| !e.1) {
+        if !self.exchange.as_ref().is_some_and(|e| !e.1)
+            || made.is_some_and(|b| self.in_local_wave_body(self.x.p.blocks[b].offset))
+        {
             return Ok(some);
         }
         if !made.is_none_or(|b| self.all_lanes(b)) {

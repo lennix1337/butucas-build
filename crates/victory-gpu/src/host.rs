@@ -288,6 +288,8 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!("device-removed data not there: a removal will name its reason only");
             }
         }
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::enable();
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
@@ -307,6 +309,8 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::initialize(&device);
         crate::pipeline::host::prime_static_samplers(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
@@ -700,7 +704,6 @@ pub(crate) fn switch_lines(frames: f64) {
 }
 use late_line::late_line;
 pub(crate) mod hot;
-mod late_poke;
 use card_join::{CARD_COMPARE_RUNS, CARD_DISPATCHES, card_passes, pass_join};
 use marks_plan::{Unmarked, unmarked_writes};
 #[cfg(feature = "diagnostics")]

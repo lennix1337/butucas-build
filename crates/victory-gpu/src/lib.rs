@@ -17,6 +17,8 @@
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod announce;
+#[cfg(feature = "aftermath")]
+mod aftermath;
 #[cfg(windows)]
 mod ambient;
 #[cfg(feature = "ab")]
@@ -47,10 +49,10 @@ mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod origin;
 pub mod native_r2;
-/// The census of title memory by origin (`VICTORY_ORIGIN_CENSUS`, [`origin`]): the
-/// runtime calls these from the entry of its memory calls.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use origin::{freed as origin_freed, image as origin_image, region as origin_region};
+#[cfg(windows)]
+pub mod present_backend;
+#[cfg(windows)]
+pub mod title_memory;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(windows)]
@@ -92,8 +94,6 @@ pub mod fg;
 pub mod xess;
 #[cfg(windows)]
 mod fg_cam;
-#[cfg(windows)]
-mod fg_sl;
 pub mod fence;
 pub mod frame;
 mod freeze;
@@ -152,6 +152,8 @@ mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
+pub mod photo;
+#[cfg(windows)]
 mod primitive;
 #[cfg(windows)]
 pub mod quality;
@@ -201,6 +203,8 @@ mod tiles;
 #[cfg(windows)]
 pub mod title_races;
 #[cfg(windows)]
+pub mod sunlight;
+#[cfg(windows)]
 pub mod capacities;
 #[cfg(windows)]
 pub mod copyback;
@@ -220,6 +224,8 @@ mod ab;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+#[cfg(windows)]
+mod texture_tables;
 pub mod timeline;
 #[cfg(windows)]
 pub mod flight;
@@ -273,40 +279,3 @@ pub fn fence_park() -> bool {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
-#[cfg(windows)]
-pub use inplace::{
-    title_memory_freeing, title_memory_pool_section, title_memory_section, title_memory_section_gone, title_memory_section_slot,
-    title_memory_section_window, title_memory_view,
-};
-#[cfg(windows)]
-pub use land::pool_commit::{
-    PoolCommit, begin_external_mutation as begin_pool_external_mutation, begin_mapping_mutation as begin_pool_mapping_mutation, invalidate_external_range as invalidate_pool_commit_range,
-    premark_fault as premark_pool_commit_fault, publish_view as publish_pool_commit_view,
-    unpublish_view as unpublish_pool_commit_view,
-    revoke_unknown_writer as revoke_pool_commit_audit,
-};
-/// Observational pool writer adapter, enabled before any title memory calls.
-#[cfg(windows)]
-pub fn pool_commit_audit_on() -> bool {
-    land::pool_commit::on()
-}
-#[cfg(windows)]
-pub fn pool_commit_audit_active() -> bool {
-    land::pool_commit::on() && !land::pool_commit::audit_revoked()
-}
-#[cfg(windows)]
-pub use memory::{structure_copied, structure_extent, structure_extent_from};
-#[cfg(windows)]
-#[cfg(windows)]
-pub use declare::title_memory_protection;
-#[cfg(windows)]
-pub use shadow::title_memory_write_combined;
-#[cfg(windows)]
-pub use lazy::aliased::{PagesWriting, is_reserved_at as lazy_is_reserved, land_range as lazy_pool_committed_range, pages_writing, wanted as pages_writing_wanted};
-#[cfg(windows)]
-pub use watch::{
-    SoftViews, free_span, map_stats, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, forget_readable,
-    title_memory_made_real,
-    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
-};

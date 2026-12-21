@@ -26,6 +26,8 @@ function Local-Clear([string]$name) {
     }
 }
 function Local-Set([string]$name, [string]$value) {
+    if ($name -notmatch '^[A-Za-z0-9_]+$') { throw "Invalid local.cmd variable name: $name" }
+    if ($value -match '["\r\n%]') { throw "Value for $name contains disallowed characters (quote, newline, or percent)." }
     Local-Clear $name
     $keep = @()
     if (Test-Path $script:LocalFile) { $keep = @(Get-Content $script:LocalFile) }

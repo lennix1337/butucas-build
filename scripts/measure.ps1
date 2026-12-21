@@ -184,7 +184,13 @@ try {
     $late = Get-LateSeconds $game.CreationDate.ToUniversalTime() (Get-Date).ToUniversalTime()
     $skip = Get-EffectiveSkip $SkipSeconds $late
     Note ("game pid $($game.ProcessId), $($game.Name); recording began {0:0} s after the game started; skipping {1} s of the CSV" -f $late, $skip)
-    if ($Settings -and (Test-Path -LiteralPath $Settings)) { Copy-Item -LiteralPath $Settings -Destination (Join-Path $OutDir 'panel.json') }
+    if ($Settings) {
+        try {
+            Copy-SafeSettings $Settings (Join-Path $OutDir 'panel.json')
+        } catch {
+            Note "warning: settings not copied: $($_.Exception.Message)"
+        }
+    }
     # A session of our own, never --stop_existing_session: it would end someone else's trace.
     $arguments = @('--process_id', "$($game.ProcessId)", '--v2_metrics', '--write_display_metadata', '--date_time',
         '--output_file', ('"' + $csv + '"'), '--no_console_stats', '--session_name', "VIctoryMeasure-$($game.ProcessId)", '--terminate_on_proc_exit')

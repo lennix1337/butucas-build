@@ -571,7 +571,9 @@ fn dump_unknown_pipeline(slot: usize, calls: u32, desc: *const u8) {
     }
     write(format!("{slot:03x}-{calls:03}-desc.bin"), &head[..there]);
     let words: Vec<u64> = head[..there]
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
         .collect();
     // Word 0 is the root signature; pairs of (address, length) follow for as

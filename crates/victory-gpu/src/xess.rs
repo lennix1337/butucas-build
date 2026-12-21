@@ -481,7 +481,7 @@ fn constants(camera: Camera, frame_ms: f32, reset: bool) -> Option<abi::FrameCon
     }
     let c = camera.planes_in_order();
     if !(c.near.is_finite() && c.near > 0.0 && c.far > c.near && c.fov_y > 0.0 && c.fov_y < std::f32::consts::PI) { return None; }
-    let (projection, inverse) = crate::fg::projection(c.fov_y, c.render[0] as f32 / c.render[1] as f32, c.near, c.far, true, c.flags & FFX_DEPTH_INFINITE != 0);
+    let (projection, inverse) = crate::fg_cam::projection(c.fov_y, c.render[0] as f32 / c.render[1] as f32, c.near, c.far, true, c.flags & FFX_DEPTH_INFINITE != 0);
     if !projection.iter().chain(&inverse).flatten().all(|v| v.is_finite()) { return None; }
     Some(abi::FrameConstants { view, projection, jitter: c.jitter, motion_scale: c.motion_scale, reset_history: u32::from(reset || c.reset), frame_ms: if frame_ms.is_finite() && frame_ms > 0.0 { frame_ms } else { 0.0 } })
 }

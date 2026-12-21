@@ -34,10 +34,8 @@ pub struct Session {
 impl Session {
     fn owner_conflict() -> bool {
         crate::streamline::native_ngx_owner_conflict()
-            || crate::streamline::framegen_live()
             || crate::streamline::reflex_marking()
-            || crate::fg::wanted()
-            || crate::xess::asked()
+            || crate::present_backend::has_sdk_owner()
     }
 
     fn quarantine(&mut self, why: String) {

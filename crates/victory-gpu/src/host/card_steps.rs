@@ -241,15 +241,15 @@ pub(super) fn views(runs: &[&HostList]) {
     join_ranges(&mut theirs, declared);
     let (air, writers) = {
         let line = line();
-        if line.written.is_empty() {
+        if line.written().is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            let mut all = writers(&line.line);
-            all.extend(line.landing.iter().map(|w| Writer {
+            let mut all = writers(line.items());
+            all.extend(line.landing().iter().map(|w| Writer {
                 shadow: w.shadow.clone(),
                 ..*w
             }));
-            (line.written.clone(), all)
+            (line.written().to_vec(), all)
         }
     };
     // What stands in the way of an in place constant buffer is counted by the same tests: a
@@ -351,13 +351,13 @@ pub(super) fn copies(line: &Line) -> Vec<Writer> {
     if stage() < 2 {
         return Vec::new();
     }
-    let flying = line.line.iter().flat_map(|l| -> &[Taken] {
+    let flying = line.items().iter().flat_map(|l| -> &[Taken] {
         match l {
             Late::Run(flight) => &flight.own,
             _ => &[],
         }
     });
-    let landing = line.landing.iter().filter(|w| w.copy).map(|w| Writer {
+    let landing = line.landing().iter().filter(|w| w.copy).map(|w| Writer {
         shadow: w.shadow.clone(),
         ..*w
     });
@@ -917,7 +917,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     if first + 1 == runs.len() {
         return None;
     }
-    let written = line().written.clone();
+    let written = line().written().to_vec();
     blocked_by(&written, runs, false)?;
     // `VICTORY_CUT_FOR_APART` (off by default; live with `VICTORY_AB`): the
     // refreshes of host copies (some 10,000 a frame) are put aside, as
@@ -1234,12 +1234,19 @@ fn mapped_kept(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// (`VICTORY_MAPPED_CACHE=1`); after that it runs whatever the switch reads,
 /// since the switch may be flipped while the title runs.
 pub(crate) fn invalidate_mapped_range(at: usize, len: usize) {
-    if len == 0 || !EVER_KEPT.load(Ordering::SeqCst) {
+    invalidate_mapped_ranges(&[(at, len)]);
+}
+
+/// Batched [`invalidate_mapped_range`]: acquires `KEPT` once for all non-empty `ranges`.
+pub(crate) fn invalidate_mapped_ranges(ranges: &[(usize, usize)]) {
+    if !EVER_KEPT.load(Ordering::SeqCst) || !ranges.iter().any(|&(_, len)| len != 0) {
         return;
     }
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    if kept.remove(at / PAGE_SIZE, at.saturating_add(len).div_ceil(PAGE_SIZE)) {
-        kept_count(2);
+    for &(at, len) in ranges {
+        if len != 0 && kept.remove(at / PAGE_SIZE, at.saturating_add(len).div_ceil(PAGE_SIZE)) {
+            kept_count(2);
+        }
     }
 }
 
@@ -1894,7 +1901,7 @@ impl Host {
             }
             let (mut written, copies) = {
                 let line = line();
-                (line.written.clone(), copies(&line))
+                (line.written().to_vec(), copies(&line))
             };
             if copied_read(&copies, part) {
                 return Err(cut("a copy done on the card is read through another host copy"));
@@ -1952,10 +1959,10 @@ impl Host {
         let clock = std::time::Instant::now();
         let (written, copies) = {
             let line = line();
-            if line.written.is_empty() {
+            if line.written().is_empty() {
                 return None;
             }
-            (line.written.clone(), copies(&line))
+            (line.written().to_vec(), copies(&line))
         };
         let blocked = blocked_by(&written, runs, false);
         let clock = card_part(super::CardPart::StepsInAir, clock);
@@ -2066,8 +2073,8 @@ impl Host {
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
-            let mut all = writers(&line.line);
-            all.extend(line.landing.iter().map(|w| Writer {
+            let mut all = writers(line.items());
+            all.extend(line.landing().iter().map(|w| Writer {
                 shadow: w.shadow.clone(),
                 ..*w
             }));

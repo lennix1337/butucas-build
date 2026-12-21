@@ -450,7 +450,7 @@ fn mixed_guard() -> bool {
         _ => 0,
     }) {
         2 => true,
-        1 => IDLE_LDS_READS.get(),
+        1 => is_idle_lds_reads(),
         _ => false,
     }
 }

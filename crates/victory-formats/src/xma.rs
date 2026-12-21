@@ -392,6 +392,25 @@ impl Vlc {
         self.read_slow(v, bits)
     }
 
+    /// A coefficient run code and, when it carries one, the sign bit that follows it (true: negative), from one
+    /// peek and one advance: a code over 1 is followed by an inline sign, the escape and the end of the block are
+    /// not. The same bits and the same position as [`Vlc::read`] then [`Bits::bit`] (the peek pads with zeros past
+    /// the data, as that bit does). Both coefficient alphabets are shorter than 32 bits, so the sign is in the word.
+    fn read_run(&self, bits: &mut Bits) -> (usize, bool) {
+        let word = bits.peek32();
+        let (len, symbol) = match self.fast[(word >> (32 - FAST_BITS)) as usize] {
+            (0, _) => {
+                let (_, len, symbol) = self.codes[self.codes.partition_point(|c| c.0 <= word) - 1];
+                (u32::from(len), symbol)
+            }
+            (len, symbol) => (u32::from(len), symbol),
+        };
+        debug_assert!(len < 32);
+        let signed = symbol > 1;
+        bits.pos += (len + u32::from(signed)) as usize;
+        (symbol as usize, signed && (word << len) >> 31 == 0)
+    }
+
     fn read_slow(&self, v: u32, bits: &mut Bits) -> i32 {
         let i = self.codes.partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
@@ -1039,11 +1058,10 @@ impl Decoder {
             let mask = subframe_len - 1;
             let mut offset = cur;
             while offset < subframe_len {
-                let code = codes.coef[table].read(b);
+                let (code, negative) = codes.coef[table].read_run(b);
                 if code > 1 {
-                    offset += run[code as usize] as usize;
-                    let negative = !b.bit();
-                    let v = level[code as usize];
+                    offset += run[code] as usize;
+                    let v = level[code];
                     ch.coeffs[offset & mask] = if negative { -v } else { v };
                 } else if code == 1 {
                     break;

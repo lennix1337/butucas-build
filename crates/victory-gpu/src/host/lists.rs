@@ -316,11 +316,10 @@ impl std::hash::Hasher for AddressHash {
         // changes with the hash; nothing here depends on it.
         static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *FAST.get_or_init(|| std::env::var_os("VICTORY_LT_FAST_HASH").is_some_and(|v| v == "1")) {
-            let mut chunks = bytes.chunks_exact(8);
-            for c in &mut chunks {
-                self.write_usize(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as usize);
+            let (chunks, rest) = bytes.as_chunks::<8>();
+            for c in chunks {
+                self.write_usize(u64::from_le_bytes(*c) as usize);
             }
-            let rest = chunks.remainder();
             if !rest.is_empty() {
                 let mut last = [0u8; 8];
                 last[..rest.len()].copy_from_slice(rest);

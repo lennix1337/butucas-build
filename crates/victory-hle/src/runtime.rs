@@ -12,7 +12,7 @@ pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
     victory_gpu::native_r2::image(base);
     #[cfg(feature = "diagnostics")]
-    victory_gpu::origin_image(base);
+    victory_gpu::title_memory::origin_image(base);
     crate::image_watch::start(base);
 }
 
@@ -263,19 +263,33 @@ pub fn use_console_timers() {
     } else {
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED
     };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution,
-        StateMask: 0,
+    // One call asks both opt-outs; a system that does not know one of the flags
+    // fails the whole call and loses the other too, so each is then asked on
+    // its own. `StateMask` 0 with the bit in `ControlMask` is the opt-out.
+    let ask = |mask: u32| {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0,
+        };
+        // SAFETY: plain process settings; `state` outlives the call.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of_val(&state) as u32,
+            ) != 0
+        }
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
+    let both = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution;
+    if !ask(both) {
+        let timer = ask(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+        let speed = execution == 0 || ask(execution);
+        tracing::info!(timer, speed, "the combined power-throttling opt-out failed: asked one by one");
+    }
+    // SAFETY: a plain process setting.
     unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
         timeBeginPeriod(1);
     }
     ahead_of_other_programs();

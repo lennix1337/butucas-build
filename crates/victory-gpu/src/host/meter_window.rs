@@ -672,9 +672,9 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
-        let text = if crate::xess::asked() {
+        let text = if crate::present_backend::active() == crate::present_backend::ActivePresentBackend::Xess {
             menu::xess_generated_rate().map_or_else(|| format!(" | {fps:.0} base FPS | SDK gen N/A | {ms:.1} ms"), |rate| format!(" | {fps:.0} base FPS | {rate:.0} SDK gen FPS | {ms:.1} ms"))
-        } else { match crate::streamline::shown_per_frame() {
+        } else { match crate::present_backend::active_backend().shown_multiplier() {
             1 => format!(" | {fps:.0} FPS | {ms:.1} ms{}", crate::fg::caption()),
             per => format!(" | {fps:.0} FPS | frame generation {:.0} FPS | {ms:.1} ms", fps * f64::from(per)),
         } };
@@ -705,31 +705,82 @@ impl Meter {
     }
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one.
+/// The window the swap chain is made over: the title's own, else a plausible
+/// one of this process.
+///
+/// Other code in the process (a native mod's menu or overlay, our own
+/// tool windows) may make top-level windows too. The title's carry the
+/// property `lifecycle::hook` leaves on them (`victory.wndproc`), so those win
+/// whatever their shape. A window without it is taken only if it is
+/// plausibly a game window (not a tool, no-activate or click-through window,
+/// not tiny), and only while the title has made no window at all: when its
+/// window exists but is not shown yet, none is taken and the presenter makes
+/// its own, as it does without such windows. Idea of hombx's port
+/// (skuza-oss/vodka PR 3996, VODKA 9d732b4). `VICTORY_TITLE_WINDOW_FIRST=0`
+/// returns to the first visible window that is not a tool window.
 pub(crate) fn title_window() -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetClientRect, GetPropW, GetWindowLongW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+    #[derive(Default)]
+    struct Found {
+        title: Option<HWND>,
+        other: Option<HWND>,
+        title_hidden: bool,
+        first: Option<HWND>,
+    }
+    /// The smallest client area a window not made by the title may have.
+    const MIN_FOREIGN: (i32, i32) = (320, 200);
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
-                // (the black window behind a full screen picture is one: `lifecycle::backdrop`)
-                && windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE) as u32
-                    & windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW.0
-                    == 0
-            {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
+            if process != windows::Win32::System::Threading::GetCurrentProcessId() {
+                return true.into();
+            }
+            let found = &mut *(found.0 as *mut Found);
+            let hooked = !GetPropW(hwnd, w!("victory.wndproc")).0.is_null();
+            if !IsWindowVisible(hwnd).as_bool() {
+                found.title_hidden |= hooked;
+                return true.into();
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            // (the black window behind a full screen picture is a tool window: `lifecycle::backdrop`)
+            if ex_style & WS_EX_TOOLWINDOW.0 == 0 && found.first.is_none() {
+                found.first = Some(hwnd);
+            }
+            if hooked {
+                found.title = Some(hwnd);
                 return false.into();
+            }
+            let mut client = windows::Win32::Foundation::RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let plain = ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) == 0
+                && client.right - client.left >= MIN_FOREIGN.0
+                && client.bottom - client.top >= MIN_FOREIGN.1;
+            if plain && found.other.is_none() {
+                found.other = Some(hwnd);
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
+    let mut found = Found::default();
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    static FIRST: OnceLock<bool> = OnceLock::new();
+    if !*FIRST.get_or_init(|| std::env::var_os("VICTORY_TITLE_WINDOW_FIRST").is_none_or(|v| v != "0")) {
+        return found.first;
+    }
+    let chosen = found.title.or(if found.title_hidden { None } else { found.other });
+    if found.title.is_none() && found.other.is_some() {
+        if chosen.is_some() {
+            tracing::info!("swap chain: the title made no window yet; using another window of this process");
+        } else {
+            tracing::info!("swap chain: the title's window is not shown yet; not using another window of this process");
+        }
+    }
+    chosen
 }
 
 /// A window of the given client size, owned by its own message thread.

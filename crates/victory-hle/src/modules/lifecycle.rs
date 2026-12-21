@@ -613,6 +613,8 @@ fn end() {
         // SAFETY: frees the cursor.
         unsafe { wm::ClipCursor(std::ptr::null()) };
     }
+    // A save still being written is finished first (it is the player's progress).
+    super::xgamesave::drain(std::time::Duration::from_secs(10));
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();

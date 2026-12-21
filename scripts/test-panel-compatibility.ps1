@@ -141,7 +141,12 @@ Write-Host 'PASS: XeSS SR, fixed/adaptive FG, HUD and deferred tagging; existing
 # The panel tells the player when the recorder will not run, and does not start it (it refuses an existing folder).
 $fn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Start-Recorder' }, $true)
 if (-not $fn) { throw 'Start-Recorder not found' }
-. ([scriptblock]::Create($fn.Extent.Text))
+# The function reads $PSScriptRoot, which is empty in a scriptblock made from text: name the scripts folder here. Whether a
+# script is trusted is decided on plain data in test-trusted-path.ps1; here the answer is $script:untrusted.
+. ([scriptblock]::Create($fn.Extent.Text.Replace('$PSScriptRoot', "'" + $PSScriptRoot.Replace("'", "''") + "'")))
+$script:untrusted = $null
+$script:checked = @()
+function Test-TrustedExecutable([string]$path) { $script:checked += (Split-Path -Leaf $path); $script:untrusted }
 $script:started = 0
 $script:denied = $false
 function Start-Process { [CmdletBinding()] param([string]$FilePath, [string]$Verb, [string]$WindowStyle, $ArgumentList) $script:started++; if ($script:denied) { throw 'denied' } }
@@ -153,6 +158,18 @@ try {
     if ($script:started -ne 0) { throw 'the recorder must not start when its folder already exists' }
     if ($null -ne (Start-Recorder (Join-Path $base 'new') @('x'))) { throw 'a free folder must start the recorder without a message' }
     if ($script:started -ne 1) { throw 'the recorder must start once' }
+    # The scripts run as administrator: when one of them can be changed by an ordinary user, nothing starts.
+    $script:checked = @()
+    $script:untrusted = 'it is writable by BUILTIN\Users'
+    $before = $script:started
+    $said = Start-Recorder (Join-Path $base 'untrusted') @('x')
+    if ($said -notmatch 'N\u00c3O gravada' -or $said -notmatch 'BUILTIN') { throw "an untrusted script must be told to the player, got: $said" }
+    if ($script:started -ne $before) { throw 'the recorder must not start when a script is untrusted' }
+    if ($script:checked.Count -ne 1) { throw "the check must stop at the first untrusted script, got: $($script:checked -join ',')" }
+    $script:untrusted = $null
+    $script:checked = @()
+    $null = Start-Recorder (Join-Path $base 'trusted') @('x')
+    if (($script:checked -join ',') -ne 'measure.ps1,trusted-path.ps1,measure-timing.ps1') { throw "the three scripts must be checked, got: $($script:checked -join ',')" }
     $script:denied = $true
     $said = Start-Recorder (Join-Path $base 'refused') @('x')
     if ($said -notmatch 'administrador') { throw "a refusal of Windows must be told to the player, got: $said" }

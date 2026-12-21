@@ -240,6 +240,12 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(mode.as_encoded_bytes());
             bytes.push(0);
         }
+        // The paired form's early-outs kept as wave-wide exits (`VICTORY_PAIRED_EARLY_EXIT`, on): only
+        // while it is off, so that the key of the default stays the one of ordinary translations.
+        if std::env::var_os("VICTORY_PAIRED_EARLY_EXIT").is_some_and(|v| v == "0") {
+            bytes.extend_from_slice(b"VICTORY_PAIRED_EARLY_EXIT=0");
+            bytes.push(0);
+        }
         // Whether a mesh program of several host waves runs as one wave of 32
         // (`VICTORY_MESH_WAVE32`, on): only while it is off, so that the key
         // of the default stays the one of ordinary translations.
@@ -812,11 +818,12 @@ fn decode_native_prefix(bytes: &[u8]) -> Option<(NativeMeta, &[u8])> {
     if blake3::hash(body).as_bytes() != &header[8..40] {
         return None;
     }
-    let mut words = body.chunks_exact(4);
-    if !words.remainder().is_empty() {
+    let (words, rest) = body.as_chunks::<4>();
+    if !rest.is_empty() {
         return None;
     }
-    let mut word = || Some(u32::from_le_bytes(words.next()?.try_into().ok()?));
+    let mut words = words.iter();
+    let mut word = || Some(u32::from_le_bytes(*words.next()?));
     let flags = word()?;
     if !matches!(flags, 0 | 1 | 3) {
         return None;

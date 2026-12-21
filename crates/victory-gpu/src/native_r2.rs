@@ -64,6 +64,10 @@ pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
         let level = match std::env::var("VICTORY_NATIVE_R2").as_deref() {
+            // A frame recorder cannot save this memory: the buffer over it is reserved, so it has no heap properties
+            // to be taken in with, and a replay then ran the title's culling on zeros (19/12). Recorded without it
+            // the same frame replays to the same picture bytes.
+            _ if std::env::var_os("VICTORY_RECORD").is_some() => 0,
             Ok("1") => 1,
             Ok("2") => 2,
             _ => 0,

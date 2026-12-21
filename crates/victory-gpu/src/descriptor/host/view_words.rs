@@ -197,6 +197,13 @@ pub(super) fn entered_address(view: &View) -> u64 {
     }
 }
 
+/// The [`victory_shader::emit::SLOT_STRIDES`] word of a slot that shows a host ray-tracing structure,
+/// and of no other (larger than any element). A replacement that picks a structure from the view heap
+/// by a slot it reads from memory (a light record's) traces only such a slot: any other descriptor
+/// read as a structure is undefined, and the walk takes its bytes for an address. Written down in
+/// `scripts/compile-replace-shaders.py`. After VODKA's `SHIFT_STRUCTURE` (GPL-3.0-or-later).
+pub(super) const STRUCTURE_WORD: u32 = 1 << 29;
+
 /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
 pub(super) fn view_stride_word(view: &View) -> u32 {
     let (stride, kind) = view_stride_and_kind(view);
@@ -329,6 +336,12 @@ pub(crate) fn describe_slots(words: &[u32]) -> Vec<(usize, u32, String)> {
             .collect()
     })
     .unwrap_or_default()
+}
+
+/// The title's bytes the buffer view at `slot` of the view heap names: address and length.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn slot_range(slot: u32) -> Option<(u64, u64)> {
+    super::super::with_view_heap(|host| host.slot_range(slot))?
 }
 
 /// For `crate::book`: the bytes of up to `n` descriptors of the view heap from

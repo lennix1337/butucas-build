@@ -51,6 +51,7 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: Hosted {
+            ended: std::sync::atomic::AtomicBool::new(false),
             made: crate::light::Light::new(None),
             state,
             // SAFETY: the title passes a whole clear value (the format,
@@ -63,6 +64,7 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             moved: std::sync::atomic::AtomicU64::new(0),
+            tracked: std::sync::atomic::AtomicU8::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -102,6 +104,19 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
+impl Resource {
+    /// The record's end, once: out of every table of ours, its host copy retired and none made any
+    /// more. On the title's thread that made the last Release; threads of ours that read its
+    /// address before may still look at it ([`super::ended`]).
+    pub(super) fn let_go(&self) {
+        #[cfg(windows)]
+        if self.host.ended.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
         if self.desc.dimension == BUFFER {
             crate::rt::retire_buffer(std::ptr::from_ref::<Resource>(self) as usize);
         }
@@ -123,7 +138,7 @@ impl Drop for Resource {
         let made = self
             .host
             .made
-            .get_mut()
+            .guard()
             .take();
         #[cfg(feature = "diagnostics")]
         if made
@@ -150,7 +165,12 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        if self.desc.dimension != BUFFER {
+            let tracked = self.host.tracked.load(std::sync::atomic::Ordering::Acquire);
+            if tracked != 0 {
+                crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize, tracked);
+            }
+        }
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER && !crate::pieces::holds(self.data() as u64, self.desc.width) {
             crate::shadow::unregister(
@@ -382,6 +402,7 @@ fn at_handle(
         heap_flags: 0,
         backing: Backing::Handle(handle),
         host: Hosted {
+            ended: std::sync::atomic::AtomicBool::new(false),
             made: crate::light::Light::new(Some((host, None))),
             state: rest,
             // SAFETY: the title passes a whole clear value (5 words) or null.
@@ -393,6 +414,7 @@ fn at_handle(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             moved: std::sync::atomic::AtomicU64::new(0),
+            tracked: std::sync::atomic::AtomicU8::new(0),
         },
     });
     // (Refused, the object is dropped here, and names the handle no more.)

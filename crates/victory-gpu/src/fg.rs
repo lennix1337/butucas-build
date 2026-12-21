@@ -33,8 +33,8 @@
 //! for a present only when the frame's upscale was tagged (not in a menu, a video or a load, where
 //! there is nothing to interpolate) and no resize is under way.
 
-use std::ffi::CString;
-use std::path::PathBuf;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use crate::fg_cam;
 use std::sync::{Mutex, OnceLock};
@@ -44,7 +44,233 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandLi
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
-use crate::fg_sl as sl;
+use crate::streamline::{abi, runtime};
+
+/// The functions of a loaded `sl.interposer.dll`, and, after
+/// [`Sl::resolve_features`], those of its features.
+struct Sl {
+    _library: runtime::Library,
+    init: abi::SlInit,
+    set_d3d_device: abi::SlSetD3DDevice,
+    is_feature_supported: abi::SlIsFeatureSupported,
+    get_feature_function: abi::SlGetFeatureFunction,
+    get_new_frame_token: abi::SlGetNewFrameToken,
+    set_tag_for_frame: abi::SlSetTagForFrame,
+    set_constants: abi::SlSetConstants,
+    upgrade_interface: abi::SlUpgradeInterface,
+    features: Option<SlFeatures>,
+}
+
+struct SlFeatures {
+    dlssg_get_state: abi::SlDlssgGetState,
+    dlssg_set_options: abi::SlDlssgSetOptions,
+    reflex_set_options: abi::SlReflexSetOptions,
+    reflex_sleep: abi::SlReflexSleep,
+    pcl_set_marker: abi::SlPclSetMarker,
+}
+
+// SAFETY: function pointers into a DLL retained for the process's life.
+unsafe impl Send for Sl {}
+// SAFETY: as above; the calls that Streamline says are not thread safe are
+// made by `fg.rs` under its lock.
+unsafe impl Sync for Sl {}
+
+impl Sl {
+    /// Loads `sl.interposer.dll` from `dir` after checking its Authenticode signature
+    /// with a read-shared handle held across `LoadLibraryExW`, using constrained search paths,
+    /// and retains the module for the lifetime of the process.
+    ///
+    /// # Safety
+    /// `dir` must hold NVIDIA's signed Streamline DLLs of the version the headers are
+    /// of (`scripts/streamline/fetch.sh` checks their signatures); loading
+    /// runs the DLL's start code.
+    unsafe fn load(dir: &Path) -> Result<Sl, String> {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
+        let dll = dir.join("sl.interposer.dll");
+        let _pinned = crate::streamline::verify_signature(&dll)?;
+        // SAFETY: `_pinned` prevents swapping `dll` between verification and load;
+        // `unload_on_drop = false` preserves process-lifetime module retention.
+        let library = unsafe {
+            runtime::Library::load(&dll, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32, false)
+        }
+        .map_err(|e| format!("{} did not load (error {e})", dll.display()))?;
+        // SAFETY: each export has the signature declared in `crate::streamline::abi`.
+        unsafe {
+            Ok(Sl {
+                init: library.symbol(c"slInit")?,
+                set_d3d_device: library.symbol(c"slSetD3DDevice")?,
+                is_feature_supported: library.symbol(c"slIsFeatureSupported")?,
+                get_feature_function: library.symbol(c"slGetFeatureFunction")?,
+                get_new_frame_token: library.symbol(c"slGetNewFrameToken")?,
+                set_tag_for_frame: library.symbol(c"slSetTagForFrame")?,
+                set_constants: library.symbol(c"slSetConstants")?,
+                upgrade_interface: library.symbol(c"slUpgradeInterface")?,
+                _library: library,
+                features: None,
+            })
+        }
+    }
+
+    /// `slInit`.
+    ///
+    /// # Safety
+    /// Every pointer in `pref` must stay valid for the process's life (Streamline may keep them).
+    unsafe fn init(&self, pref: &abi::Preferences) -> abi::SlResult {
+        // SAFETY: as the caller promises; not thread safe, called once.
+        abi::SlResult(unsafe { (self.init)(pref, abi::SDK_VERSION) })
+    }
+
+    /// `slSetD3DDevice`.
+    ///
+    /// # Safety
+    /// `device` is a live `ID3D12Device*`.
+    unsafe fn set_d3d_device(&self, device: *mut c_void) -> abi::SlResult {
+        // SAFETY: as the caller promises.
+        abi::SlResult(unsafe { (self.set_d3d_device)(device) })
+    }
+
+    /// `slIsFeatureSupported` for the adapter with `luid`.
+    fn is_feature_supported(&self, feature: u32, luid: &[u8; 8]) -> abi::SlResult {
+        let info = abi::AdapterInfo {
+            base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
+            device_luid: luid.as_ptr(),
+            device_luid_size: 8,
+            vk_physical_device: std::ptr::null_mut(),
+        };
+        // SAFETY: a structure of the header's layout, alive through the call.
+        abi::SlResult(unsafe { (self.is_feature_supported)(feature, &info) })
+    }
+
+    /// Finds the functions of DLSS-G, Reflex and PC latency (after the device is set).
+    fn resolve_features(&mut self) -> Result<(), String> {
+        macro_rules! feature {
+            ($feature:expr, $name:literal) => {{
+                let mut f: *mut c_void = std::ptr::null_mut();
+                // SAFETY: a NUL-terminated name and a slot for the pointer.
+                let r = abi::SlResult(unsafe { (self.get_feature_function)($feature, concat!($name, "\0").as_ptr().cast(), &mut f) });
+                if !r.is_ok() || f.is_null() {
+                    return Err(format!("{} not found: {r}", $name));
+                }
+                // SAFETY: the function Streamline hands out has the signature of the header.
+                unsafe { runtime::function_from_ptr(f.cast_const()) }
+            }};
+        }
+        self.features = Some(SlFeatures {
+            dlssg_get_state: feature!(abi::FEATURE_DLSS_G, "slDLSSGGetState"),
+            dlssg_set_options: feature!(abi::FEATURE_DLSS_G, "slDLSSGSetOptions"),
+            reflex_set_options: feature!(abi::FEATURE_REFLEX, "slReflexSetOptions"),
+            reflex_sleep: feature!(abi::FEATURE_REFLEX, "slReflexSleep"),
+            pcl_set_marker: feature!(abi::FEATURE_PCL, "slPCLSetMarker"),
+        });
+        Ok(())
+    }
+
+    fn features(&self) -> Result<&SlFeatures, abi::SlResult> {
+        // eErrorFeatureMissing
+        self.features.as_ref().ok_or(abi::SlResult(31))
+    }
+
+    /// `slUpgradeInterface`: `*interface` becomes Streamline's proxy of the
+    /// interface it was.
+    ///
+    /// # Safety
+    /// `*interface` is a live COM interface pointer of a kind Streamline proxies, upgraded
+    /// right after it was made.
+    unsafe fn upgrade_interface(&self, interface: &mut *mut c_void) -> abi::SlResult {
+        // SAFETY: as the caller promises.
+        abi::SlResult(unsafe { (self.upgrade_interface)(interface) })
+    }
+
+    /// `slGetNewFrameToken` for frame `index`, with `streamline::runtime::TOKENS` held.
+    fn new_frame_token(&self, index: u32) -> Result<runtime::Token, abi::SlResult> {
+        runtime::acquire_frame_token(self.get_new_frame_token, index, None)
+    }
+
+    /// `slSetTagForFrame`.
+    ///
+    /// # Safety
+    /// The resources the tags point at are live `ID3D12Resource`s in the states given; `list` is the open
+    /// `ID3D12GraphicsCommandList*` that tags with `ONLY_VALID_NOW` are copied in (null if none is).
+    unsafe fn set_tags(&self, token: *mut abi::FrameToken, tags: &[abi::ResourceTag], list: *mut c_void) -> abi::SlResult {
+        let viewport = abi::ViewportHandle::new(0);
+        // SAFETY: as the caller promises; the viewport lives through the call.
+        abi::SlResult(unsafe { (self.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list) })
+    }
+
+    /// `slSetConstants`.
+    fn set_constants(&self, constants: &abi::Constants, token: *mut abi::FrameToken) -> abi::SlResult {
+        let viewport = abi::ViewportHandle::new(0);
+        // SAFETY: structures of the header's layout, alive through the call.
+        abi::SlResult(unsafe { (self.set_constants)(constants, token, &viewport) })
+    }
+
+    /// `slDLSSGGetState`, without a request for the memory estimate.
+    fn dlssg_state(&self) -> Result<abi::DlssgState, abi::SlResult> {
+        let f = self.features()?;
+        let mut state = abi::DlssgState::default();
+        let viewport = abi::ViewportHandle::new(0);
+        // SAFETY: structures of the header's layout; no options.
+        let r = abi::SlResult(unsafe { (f.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) });
+        if r.is_ok() { Ok(state) } else { Err(r) }
+    }
+
+    /// `slDLSSGSetOptions`.
+    fn dlssg_set_options(&self, options: &abi::DlssgOptions) -> abi::SlResult {
+        match self.features() {
+            Ok(f) => {
+                let viewport = abi::ViewportHandle::new(0);
+                // SAFETY: structures of the header's layout, alive through the call.
+                abi::SlResult(unsafe { (f.dlssg_set_options)(&viewport, options) })
+            }
+            Err(r) => r,
+        }
+    }
+
+    /// `slReflexSetOptions`.
+    fn reflex_set_options(&self, options: &abi::ReflexOptions) -> abi::SlResult {
+        match self.features() {
+            // SAFETY: a structure of the header's layout, alive through the call.
+            Ok(f) => abi::SlResult(unsafe { (f.reflex_set_options)(options) }),
+            Err(r) => r,
+        }
+    }
+
+    /// `slReflexSleep`.
+    fn reflex_sleep(&self, token: *mut abi::FrameToken) -> abi::SlResult {
+        match self.features() {
+            // SAFETY: a token of Streamline's.
+            Ok(f) => abi::SlResult(unsafe { (f.reflex_sleep)(token) }),
+            Err(r) => r,
+        }
+    }
+
+    /// `slPCLSetMarker`.
+    fn pcl_marker(&self, marker: u32, token: *mut abi::FrameToken) -> abi::SlResult {
+        match self.features() {
+            // SAFETY: a token of Streamline's.
+            Ok(f) => abi::SlResult(unsafe { (f.pcl_set_marker)(marker, token) }),
+            Err(r) => r,
+        }
+    }
+}
+
+/// Streamline's log lines in our log: its errors as errors, its warnings as
+/// warnings (those of no fault, in `runtime::told`, and the rest for debugging).
+unsafe extern "C" fn log_to_tracing(kind: u32, message: *const c_char) {
+    if message.is_null() {
+        return;
+    }
+    // SAFETY: Streamline passes a NUL-terminated line, valid for the call.
+    let line = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+    let line = line.trim_end();
+    match runtime::told(kind, line) {
+        runtime::Told::Error => tracing::error!(id = "E-GPU-FG-SL-STREAMLINE", "Streamline: {line}"),
+        runtime::Told::Warn => tracing::warn!(id = "E-GPU-FG-SL-STREAMLINE", "Streamline: {line}"),
+        runtime::Told::Debug => tracing::debug!("Streamline: {line}"),
+    }
+}
 
 /// `VICTORY_FRAME_GEN=1`: frame generation on. Read once.
 pub fn wanted() -> bool {
@@ -104,7 +330,7 @@ pub(crate) fn ngx_folder() -> Option<PathBuf> {
 
 /// Streamline, started: its functions, and the lock for the calls it says are not thread safe.
 struct Ready {
-    sl: sl::Sl,
+    sl: Sl,
     control: Mutex<Control>,
 }
 
@@ -148,26 +374,23 @@ fn init(device: &ID3D12Device) -> Result<Ready, String> {
         return Err(format!("{} has no Streamline (scripts/streamline/fetch.sh puts it there)", bin.display()));
     }
     // SAFETY: NVIDIA's signed DLLs from the SDK folder (the fetch script checks their signatures).
-    let mut sl = unsafe { sl::Sl::load(&bin) }?;
+    let mut sl = unsafe { Sl::load(&bin) }?;
     // Streamline may keep what the preferences point at: it is given to the process for good.
-    let wide = |p: &std::path::Path| -> &'static [u16] {
-        use std::os::windows::ffi::OsStrExt;
-        Box::leak(p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>().into_boxed_slice())
-    };
+    let wide = |p: &Path| -> &'static [u16] { Box::leak(runtime::wide(p).into_boxed_slice()) };
     let plugins: &'static [*const u16; 1] = Box::leak(Box::new([wide(&bin).as_ptr()]));
     let logs = std::env::temp_dir().join("victory-sl");
     let _ = std::fs::create_dir_all(&logs);
-    let features: &'static [u32; 3] = Box::leak(Box::new([sl::FEATURE_DLSS_G, sl::FEATURE_REFLEX, sl::FEATURE_PCL]));
+    let features: &'static [u32; 3] = Box::leak(Box::new([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]));
     let version: &'static CString = Box::leak(Box::new(CString::new("1.0").map_err(|e| e.to_string())?));
     let project: &'static CString = Box::leak(Box::new(
         CString::new("5e2f9a3c-1b7d-4c8e-9a6f-0d3b2c1e4f57").map_err(|e| e.to_string())?,
     ));
-    let mut pref = sl::Preferences::new();
+    let mut pref = abi::Preferences::new();
     pref.paths_to_plugins = plugins.as_ptr();
     pref.num_paths_to_plugins = 1;
     pref.path_to_logs_and_data = wide(&logs).as_ptr();
-    pref.log_message_callback = Some(sl::log_to_tracing);
-    pref.flags = sl::FLAG_USE_MANUAL_HOOKING | sl::FLAG_USE_FRAME_BASED_RESOURCE_TAGGING;
+    pref.log_message_callback = Some(log_to_tracing);
+    pref.flags = abi::USE_MANUAL_HOOKING | abi::USE_FRAME_BASED_RESOURCE_TAGGING;
     pref.features_to_load = features.as_ptr();
     pref.num_features_to_load = features.len() as u32;
     pref.project_id = project.as_ptr();
@@ -187,12 +410,12 @@ fn init(device: &ID3D12Device) -> Result<Ready, String> {
     let mut bytes = [0u8; 8];
     bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
     bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
-    let r = sl.is_feature_supported(sl::FEATURE_DLSS_G, &mut bytes);
+    let r = sl.is_feature_supported(abi::FEATURE_DLSS_G, &bytes);
     if !r.is_ok() {
         return Err(format!("DLSS-G is not supported here: {r} (needs Windows 10 20H1+, an RTX card, a recent driver and hardware accelerated GPU scheduling on)"));
     }
     sl.resolve_features()?;
-    let r = sl.reflex_set_options(&sl::ReflexOptions::new(sl::REFLEX_LOW_LATENCY));
+    let r = sl.reflex_set_options(&abi::ReflexOptions::new(abi::REFLEX_LOW_LATENCY));
     if !r.is_ok() {
         tracing::warn!(result = %r, id = "E-GPU-FG-FRAME-GENERATION-REFLEX-LOW", "frame generation: Reflex low latency was not set; DLSS-G will not run without it");
     }
@@ -293,40 +516,21 @@ pub struct Camera {
 /// The field of view used when the title gives none.
 const DEFAULT_FOV: f32 = std::f32::consts::FRAC_PI_3;
 
-/// The projection a camera of `fov` (vertical, radians) over a picture of `aspect` makes, as rows of
-/// `sl::Constants` (row-major, a view point as a row, depth to clip z = z c + d, clip w = z) and its
-/// inverse. Depth is 1 at the near plane and 0 at the far one when `inverted`; a far plane that is
-/// `infinite` (or not a distance) makes depth go to 0 (inverted) or 1 at infinity.
-pub(crate) fn projection(fov: f32, aspect: f32, near: f32, far: f32, inverted: bool, infinite: bool) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
-    let (n, f) = (near.min(far).max(1e-4), near.max(far));
-    let infinite = infinite || !f.is_finite() || f <= n;
-    let ys = 1.0 / (fov / 2.0).tan();
-    let xs = ys / aspect;
-    let (c, d) = match (inverted, infinite) {
-        (false, false) => (f / (f - n), -n * f / (f - n)),
-        (false, true) => (1.0, -n),
-        (true, false) => (n / (n - f), -n * f / (n - f)),
-        (true, true) => (0.0, n),
-    };
-    (
-        [[xs, 0.0, 0.0, 0.0], [0.0, ys, 0.0, 0.0], [0.0, 0.0, c, 1.0], [0.0, 0.0, d, 0.0]],
-        [[1.0 / xs, 0.0, 0.0, 0.0], [0.0, 1.0 / ys, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / d], [0.0, 0.0, 1.0, -c / d]],
-    )
-}
+pub(crate) use crate::fg_cam::projection;
 
 /// The constants Streamline is given for a frame, from the title's own numbers: its camera's field of
 /// view, planes, aspect, jitter, motion scale and cut, and how depth and motion vectors are made. The
 /// upscale dispatch carries no matrices: the camera's views come from the title's memory
 /// ([`sample_view`]); without them the previous frame's clip space is taken to be this one's (the motion
 /// vectors still hold the camera's motion).
-pub(crate) fn constants(c: &Camera) -> sl::Constants {
+pub(crate) fn constants(c: &Camera) -> abi::Constants {
     let (w, h) = (c.render[0].max(1) as f32, c.render[1].max(1) as f32);
     let fov = if c.fov.is_finite() && c.fov > 0.01 && c.fov < 3.1 { c.fov } else { DEFAULT_FOV };
     let (view_to_clip, clip_to_view) = projection(fov, w / h, c.near, c.far, c.depth_inverted, c.depth_infinite);
     let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
     let scale = |v: f32| if v == 0.0 || !v.is_finite() { 1.0 } else { v };
-    let mut k = sl::Constants::unset();
+    let mut k = abi::Constants::unset();
     k.camera_view_to_clip = view_to_clip;
     k.clip_to_camera_view = clip_to_view;
     k.clip_to_prev_clip = identity;
@@ -354,8 +558,8 @@ pub(crate) fn constants(c: &Camera) -> sl::Constants {
     k.camera_fov = fov;
     k.camera_aspect_ratio = w / h;
     k.depth_inverted = u8::from(c.depth_inverted);
-    k.camera_motion_included = sl::TRUE;
-    k.motion_vectors_3d = sl::FALSE;
+    k.camera_motion_included = abi::TRUE;
+    k.motion_vectors_3d = abi::FALSE;
     k.reset = u8::from(c.reset);
     k.motion_vectors_jittered = u8::from(c.jittered);
     k
@@ -594,9 +798,9 @@ fn record_accepted_tag(
 
 /// The constants Streamline is given, in one info line: at the first frame and whenever a number
 /// that is not the camera's jitter or the cut flag changes, so that one run shows what DLSS-G got.
-fn say_constants(k: &sl::Constants) {
+fn say_constants(k: &abi::Constants) {
     static LAST: Mutex<String> = Mutex::new(String::new());
-    let m = |a: &sl::Matrix| format!("[{:.4} {:.4} {:.4} {:.4}]", a[0][0], a[1][1], a[2][2], a[3][2]);
+    let m = |a: &abi::Float4x4| format!("[{:.4} {:.4} {:.4} {:.4}]", a[0][0], a[1][1], a[2][2], a[3][2]);
     let stable = format!(
         "view_to_clip(diag, z) {} clip_to_prev_clip {} mvec_scale {:?} near {} far {} fov {:.4} aspect {:.4} depth_inverted {} camera_motion_included {} mvec_3d {} mvec_jittered {} mvec_dilated {} ortho {}",
         m(&k.camera_view_to_clip),
@@ -652,18 +856,18 @@ pub fn tag_upscale(at: u64, camera: &Camera, list: &ID3D12GraphicsCommandList, d
     let accepted = record_accepted_tag(frame, camera.render, &LAST_TAGGED, &EVER_TAGGED, &RENDER, |cut| {
         let camera = &Camera { reset: camera.reset || cut, ..*camera };
         let constants = constants(camera);
-        let mut depth_res = sl::Resource::texture(depth.as_raw(), NON_PIXEL_SHADER_RESOURCE);
-        let mut motion_res = sl::Resource::texture(motion.as_raw(), NON_PIXEL_SHADER_RESOURCE);
-        let extent = sl::Extent { top: 0, left: 0, width: camera.render[0], height: camera.render[1] };
+        let mut depth_res = abi::Resource::texture(depth.as_raw(), NON_PIXEL_SHADER_RESOURCE);
+        let mut motion_res = abi::Resource::texture(motion.as_raw(), NON_PIXEL_SHADER_RESOURCE);
+        let extent = abi::Extent { top: 0, left: 0, width: camera.render[0], height: camera.render[1] };
         let tags = [
-            sl::ResourceTag::new(&mut depth_res, sl::BUFFER_DEPTH, sl::Lifecycle::OnlyValidNow, extent),
-            sl::ResourceTag::new(&mut motion_res, sl::BUFFER_MOTION_VECTORS, sl::Lifecycle::OnlyValidNow, extent),
+            abi::ResourceTag::new(&raw mut depth_res, abi::BUFFER_DEPTH, abi::ONLY_VALID_NOW, extent),
+            abi::ResourceTag::new(&raw mut motion_res, abi::BUFFER_MOTION_VECTORS, abi::ONLY_VALID_NOW, extent),
         ];
-        // The token is made and used here and nowhere else (one at a time, see `fg_sl::TOKENS`).
+        // The token is made and used here and nowhere else (one at a time, see `streamline::runtime::TOKENS`).
         let Ok(token) = r.sl.new_frame_token(frame) else { return None };
-        let set = r.sl.set_constants(&constants, *token);
+        let set = r.sl.set_constants(&constants, token.as_ptr());
         // SAFETY: two live textures in their declared states, and the recording list is open.
-        let tag = unsafe { r.sl.set_tags(*token, &tags, list.as_raw()) };
+        let tag = unsafe { r.sl.set_tags(token.as_ptr(), &tags, list.as_raw()) };
         drop(token);
         if set.is_ok() && tag.is_ok() {
             say_constants(&constants);
@@ -717,15 +921,15 @@ pub(crate) fn tag_planes(frame: u64, list: &ID3D12GraphicsCommandList, size: [u3
         Ok(t) => t,
         Err(_) => return,
     };
-    let mut scene_res = sl::Resource::texture(scene.as_raw(), PIXEL_SHADER_RESOURCE);
-    let mut ui_res = sl::Resource::texture(interface.as_raw(), PIXEL_SHADER_RESOURCE);
-    let extent = sl::Extent { top: 0, left: 0, width: size[0], height: size[1] };
+    let mut scene_res = abi::Resource::texture(scene.as_raw(), PIXEL_SHADER_RESOURCE);
+    let mut ui_res = abi::Resource::texture(interface.as_raw(), PIXEL_SHADER_RESOURCE);
+    let extent = abi::Extent { top: 0, left: 0, width: size[0], height: size[1] };
     let tags = [
-        sl::ResourceTag::new(&mut scene_res, sl::BUFFER_HUDLESS_COLOR, sl::Lifecycle::OnlyValidNow, extent),
-        sl::ResourceTag::new(&mut ui_res, sl::BUFFER_UI_COLOR_AND_ALPHA, sl::Lifecycle::OnlyValidNow, extent),
+        abi::ResourceTag::new(&raw mut scene_res, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, extent),
+        abi::ResourceTag::new(&raw mut ui_res, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::ONLY_VALID_NOW, extent),
     ];
     // SAFETY: two live textures in the state said, and the open list that reads them.
-    let tag = unsafe { r.sl.set_tags(*token, &tags, list.as_raw()) };
+    let tag = unsafe { r.sl.set_tags(token.as_ptr(), &tags, list.as_raw()) };
     drop(token);
     if !tag.is_ok() {
         static TOLD: AtomicU32 = AtomicU32::new(0);
@@ -765,9 +969,9 @@ pub(crate) fn resizing() -> bool {
     let mut c = r.control.lock().unwrap_or_else(|e| e.into_inner());
     c.cooldown = 3;
     if c.on {
-        let mut o = sl::DlssgOptions::new();
-        o.flags = sl::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        let mut result = sl::SlResult::OK;
+        let mut o = abi::DlssgOptions::new(abi::DLSSG_OFF);
+        o.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let mut result = abi::SlResult::OK;
         if !crate::streamline::disable_for_resize(&mut c.on, || {
             result = r.sl.dlssg_set_options(&o);
             result.0
@@ -812,16 +1016,15 @@ pub(crate) fn present_start(frame: u64, size: [u32; 2], buffers: u32) {
     let render = RENDER.load(Ordering::Relaxed);
     let render = [(render >> 32) as u32, render as u32];
     if on != c.on || (on && (c.told != size || c.told_render != render)) {
-        let mut o = sl::DlssgOptions::new();
+        let mut o = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         o.mvec_depth_width = render[0];
         o.mvec_depth_height = render[1];
-        o.mode = if on { sl::DLSSG_ON } else { sl::DLSSG_OFF };
         o.num_frames_to_generate = c.generated;
-        o.flags = sl::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        o.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         o.num_back_buffers = buffers;
         o.color_width = size[0];
         o.color_height = size[1];
-        o.enable_user_interface_recomposition = sl::TRUE;
+        o.enable_user_interface_recomposition = abi::TRUE;
         let result = r.sl.dlssg_set_options(&o);
         if !result.is_ok() || c.presents < 4 || frame.is_multiple_of(600) {
             tracing::info!(target: "victory_gpu::frames", %result, on, frame, "frame generation: mode set");
@@ -833,20 +1036,20 @@ pub(crate) fn present_start(frame: u64, size: [u32; 2], buffers: u32) {
     }
     if let Ok(token) = r.sl.new_frame_token(frame) {
         if c.started != Some(frame) {
-            start_markers(&r.sl, *token);
+            start_markers(&r.sl, token.as_ptr());
             c.started = Some(frame);
         }
-        let _ = r.sl.pcl_marker(sl::Marker::RenderSubmitEnd, *token);
-        let _ = r.sl.pcl_marker(sl::Marker::PresentStart, *token);
+        let _ = r.sl.pcl_marker(abi::RENDER_SUBMIT_END, token.as_ptr());
+        let _ = r.sl.pcl_marker(abi::PRESENT_START, token.as_ptr());
     }
 }
 
 /// The markers of the start of a frame: the title's simulation and recording are one stretch of work
 /// to us, so the whole of it is "render submit".
-fn start_markers(sl: &sl::Sl, token: sl::FrameToken) {
-    let _ = sl.pcl_marker(sl::Marker::SimulationStart, token);
-    let _ = sl.pcl_marker(sl::Marker::SimulationEnd, token);
-    let _ = sl.pcl_marker(sl::Marker::RenderSubmitStart, token);
+fn start_markers(sl: &Sl, token: *mut abi::FrameToken) {
+    let _ = sl.pcl_marker(abi::SIMULATION_START, token);
+    let _ = sl.pcl_marker(abi::SIMULATION_END, token);
+    let _ = sl.pcl_marker(abi::RENDER_SUBMIT_START, token);
 }
 
 /// Right after the proxy's `Present`: the frame's end marker, what DLSS-G says of itself, and then
@@ -856,7 +1059,7 @@ pub(crate) fn present_end(frame: u64) {
     let frame = frame as u32;
     let mut c = r.control.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(token) = r.sl.new_frame_token(frame) {
-        let _ = r.sl.pcl_marker(sl::Marker::PresentEnd, *token);
+        let _ = r.sl.pcl_marker(abi::PRESENT_END, token.as_ptr());
     }
     if c.on {
         match r.sl.dlssg_state() {
@@ -899,7 +1102,7 @@ pub(crate) fn present_end(frame: u64) {
         let _ = r.sl.reflex_sleep(token.let_go());
     }
     if let Ok(token) = r.sl.new_frame_token(next) {
-        start_markers(&r.sl, *token);
+        start_markers(&r.sl, token.as_ptr());
         c.started = Some(next);
     }
 }
@@ -995,11 +1198,11 @@ mod tests {
         assert_eq!((k.camera_near, k.camera_far), (0.15, 10000.0));
         assert_eq!(k.camera_fov, 0.582_913_6);
         assert!((k.camera_aspect_ratio - 16.0 / 9.0).abs() < 1e-5);
-        assert_eq!(k.depth_inverted, sl::TRUE);
-        assert_eq!(k.camera_motion_included, sl::TRUE);
-        assert_eq!(k.motion_vectors_3d, sl::FALSE);
-        assert_eq!(k.reset, sl::FALSE);
-        assert_eq!(k.motion_vectors_jittered, sl::TRUE);
+        assert_eq!(k.depth_inverted, abi::TRUE);
+        assert_eq!(k.camera_motion_included, abi::TRUE);
+        assert_eq!(k.motion_vectors_3d, abi::FALSE);
+        assert_eq!(k.reset, abi::FALSE);
+        assert_eq!(k.motion_vectors_jittered, abi::TRUE);
         assert_eq!(k.jitter_offset, [0.25, -0.125]);
         // Motion vectors in render pixels: one render width is 1 in Streamline's units.
         assert_eq!(k.mvec_scale, [1.0 / 960.0, 1.0 / 540.0]);
@@ -1008,7 +1211,7 @@ mod tests {
         cut.depth_inverted = false;
         cut.motion_scale = [-960.0, 540.0];
         let k = constants(&cut);
-        assert_eq!((k.reset, k.depth_inverted), (sl::TRUE, sl::FALSE));
+        assert_eq!((k.reset, k.depth_inverted), (abi::TRUE, abi::FALSE));
         assert_eq!(k.mvec_scale, [-1.0, 1.0]);
         // The projection in the constants is the one of the camera's field of view.
         let (p, q) = projection(0.582_913_6, 16.0 / 9.0, 0.15, 10000.0, false, false);

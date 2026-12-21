@@ -26,7 +26,7 @@ Five things live here, each with its own entry point, and they share one frame:
 - **A. The clock and the present.** `frame.rs`, `queue.rs`, `host/meter_window.rs`, `host/present.rs` (the presenter), `compose.rs`, `hdr.rs`,
   `host/send_thread.rs`, `frames.rs`.
 - **B. Upscaling and frame generation.** NVIDIA DLSS in place of the title's FidelityFX upscale (`dlss.rs`,
-  `streamline.rs`), DLSS Frame Generation (`fg.rs`, `fg_sl.rs`), Reflex.
+  `streamline.rs`), DLSS Frame Generation (`fg.rs`, `streamline/abi.rs`, `streamline/runtime.rs`), Reflex.
 - **C. The argument clamp** for `ExecuteIndirect` (`indirect.rs`, `indirect/*`). "Indirect" here means indirect
   execution, not indirect light.
 - **D. The stand-in for the title's indirect light** (`ambient.rs`), and the other compute passes of ours that are
@@ -622,6 +622,21 @@ Ray tracing and memory by address:
 
 ### Ray tracing
 
+- **Host structures (`VICTORY_RT_HOST`), what a top level may name.** A prebuilt bottom level lies in a range of a slab
+  (`rt/blocks.rs`, `Lease`), held by the top levels built while it stood and by the lists that built or bound them. Built
+  again, it goes to a new range (`VICTORY_RT_REHYDRATE_ASIDE=0`: in place). Each build writes a stamp after it runs
+  (`rt/marks.rs`); the instance pass compares it and gives an instance whose bottom level has none the structure that stood
+  before (`Before`, 8 frames), else no structure: lists are translated side by side, so the table of bottom levels can name
+  one whose build has not been sent.
+- **Every build of a list that is sent is recorded, in the list's own turn.** Lists are translated side by side, so a later
+  list's structure can stand in the map before an earlier list's build at the same address is reached. The map keeps the
+  later one; the earlier is recorded all the same where it stands (`behind_takes`, `VICTORY_RT_BUILD_BEHIND=0` drops it).
+  Dropped, the rays of the earlier frame trace a top level long past and the device is lost
+  ([how it was found](../findings-rt60-2026-12-19.md)).
+- **An update keeps the compacted size of the build** (`plain_update`, `VICTORY_RT_UPDATE_PLAIN`, NVIDIA): no query and no
+  `ALLOW_COMPACTION`.
+- **Bit 29 of a slot's stride word says the view is a structure** (`STRUCTURE_WORD`). Replacement programs mask the kinds out
+  of the stride: a new executable and a set compiled by the script of the same commit go together.
 - BLAS geometry-range reuse requires the exact native resource and address, sufficient capacity and a non-array BLAS range. `VICTORY_RT_COMPACT_PAYLOAD=1` (off) can limit compaction's auxiliary geometry copy/new allocation to the source generation's checked 16-byte-rounded logical payload, rather than older allocation capacity; TLAS arrays and unknown payloads retain the old extent. The source range cannot be shared indefinitely because later builds may overwrite it.
 - **The builder is all or none.** A half-working builder wrote garbage bounds into title memory and crashed the title.
 - **Structures and scratch stay on the card.** Only what the builder stores in title buffers of at most 256 KiB comes
@@ -828,3 +843,8 @@ layout, stale source generation, different backing/address or insufficient
 ticket extent. This is not proof of unchanged index contents or guest
 allocation ownership. Overlapping same-batch AS destinations are ordered
 with a UAV barrier; no new cross-queue assumption is made.
+
+The cached table of bottom levels (`rt/structures.rs` `LIVE`) is retired by the
+1 s sweep when a bottom level changed since it was made and no top-level build
+asked for it for 600 frames; the next build makes it anew. Lists and top levels
+hold their own reference. `VICTORY_RT_TRIM_STALE_LIVE=0` keeps the table.

@@ -16,6 +16,10 @@ pub(super) fn read_backs(list: &HostList) {
     if (crate::indirect::trace::enabled() || crate::draw::decal_capture::enabled()) && let Some(host) = host() {
         list.deferred().indirect_trace.land(&host.fence);
     }
+    // The photo's copy of the upscaler's output: the card has finished it.
+    if let Some(scene) = list.deferred().photo.take() {
+        crate::photo::landed(scene);
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {

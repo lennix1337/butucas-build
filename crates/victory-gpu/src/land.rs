@@ -792,10 +792,159 @@ pub(crate) struct Notes {
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    /// Pieces of the run in hand that go through the title's own address,
+    /// looked at before the first of them is put ([`open_ahead`]).
+    ahead: Vec<Ahead>,
+    /// Title memory the guards of which [`open_ahead`] opened for this run.
+    opened: Vec<(usize, usize)>,
+    /// The counters of [`stat`] this job added, and the bytes put, added to
+    /// the shared ones once, at the end of the job (`VICTORY_LAND_TALLY`).
+    tally: [u64; 32],
+    put: [u64; 2],
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
 unsafe impl Send for Notes {}
+
+/// `VICTORY_LAND_TALLY=0` adds each count of a piece to the shared counters
+/// as it is made, as before. On (read once), a job keeps them in its notes
+/// and adds them once: every piece made a dozen read-modify-writes of the
+/// same few cache lines that all the landing threads write.
+fn tally_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TALLY").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_LAND_OPEN_AHEAD=0` opens the guards of each piece as it is put,
+/// as before. On (read once), the pieces of a run of one copy that go
+/// through the title's own address are looked at first, and the guards of
+/// pieces whose pages touch are opened with one call ([`open_ahead`]).
+fn open_ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_OPEN_AHEAD").is_none_or(|v| v != "0"))
+}
+
+/// Whether [`open_ahead`] is to be asked.
+pub(crate) fn open_ahead_wanted() -> bool {
+    open_ahead_on() && beside_on()
+}
+
+/// What [`direct_plan`] found for a piece, kept for [`piece_at`].
+struct Ahead {
+    /// The piece's title address and end, and whether its edges are bounded:
+    /// the plan is used only by the same call that asked for it.
+    key: (usize, usize, bool),
+    plan: Option<Plan>,
+}
+
+/// The pages of a piece put through the title's address that differ from
+/// the CPU's side, and where the guards have to be open for them.
+#[derive(Clone, Copy)]
+struct Plan {
+    differing: [bool; BLOCK / PAGE + 1],
+    edges: [(usize, usize); BLOCK / PAGE + 1],
+    /// The address range the guards are opened for.
+    from: usize,
+    to: usize,
+}
+
+/// Which pages of the piece differ, before any is written (a direct piece).
+/// `None`: none does. Reads `now` and `held` only, which nothing else
+/// writes during the landing (the merge lock, and the pieces of a copy do
+/// not overlap), never title memory.
+///
+/// # Safety
+/// `now` and `held` are readable from 0 to the last part's end.
+unsafe fn direct_plan(title: usize, now: *const u8, held: *mut u8, parts: &[(usize, usize)], end: usize, bound_edges: bool) -> Option<Plan> {
+    let mut differing = [false; BLOCK / PAGE + 1];
+    let mut edges = [(0usize, PAGE); BLOCK / PAGE + 1];
+    let base = title / PAGE;
+    for_pages(title, parts, |from, n| {
+        let page = (title + from) / PAGE - base;
+        // SAFETY: both inputs cover the page and are stable for this
+        // direct immutable merge. A full page cannot share a disjoint
+        // slice with any other part.
+        if bound_edges && n == PAGE {
+            if let Some(bounds) = unsafe { crate::safecopy::immutable_page_edges(now.add(from), held.add(from)) } {
+                edges[page] = bounds;
+                differing[page] = true;
+            }
+        } else if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+            differing[page] = true;
+        }
+    });
+    let first = differing.iter().position(|&d| d)?;
+    let last = differing.iter().rposition(|&d| d).unwrap_or(first);
+    let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
+    Some(Plan { differing, edges, from, to })
+}
+
+/// Whether the edges of a direct piece's full pages are bounded
+/// (`VICTORY_LAND_IMMUTABLE_EDGES`), for a fetched piece with these parts.
+fn fetched_bound_edges(parts: &[(usize, usize)]) -> bool {
+    crate::toggled_off!("VICTORY_LAND_IMMUTABLE_EDGES") && parts.windows(2).all(|w| w[0].1 <= w[1].0)
+}
+
+/// Before the pieces of one run of a copy are put: each that will go
+/// through the title's own address is looked at (what [`piece_at`] would do
+/// first), and the guards of runs of such pieces whose pages touch are
+/// opened with one call to [`crate::watch::landing`], not one for each.
+/// The pages told are the same ones, as the plans are the same: a call
+/// takes the guards' lock, a protection call and the lists of views for the
+/// range it is given, whatever it covers, so n pieces side by side cost n.
+///
+/// Races. The compares read the card's bytes and the CPU's side, which this
+/// run owns under the copy's merge lock, and not title memory: nothing the
+/// title writes changes a plan. The guards are open a little earlier than
+/// each piece's turn (by the pieces of the run before it: a job is some
+/// 256 KiB); a refresh that guards a block in that time makes the piece's
+/// store fault as it did between the opening and the store before, and the
+/// merge handles it as it did (retry after the change, or take it). A piece
+/// that finds a view of ours when it comes (a mapping changed meanwhile) is
+/// put through it and the opening was only early; one that was thought to
+/// have a view and has none opens its own guards. The notes ([`piece_at`])
+/// say what was opened.
+///
+/// # Safety
+/// `now` and `held` of each item are readable to the end of its last part,
+/// and the pieces are the ones the caller puts next, in this order.
+pub(crate) unsafe fn open_ahead<'a>(notes: &mut Notes, items: impl Iterator<Item = (usize, *const u8, *mut u8, &'a [(usize, usize)])>) {
+    if !open_ahead_on() || !beside_on() {
+        return;
+    }
+    let mut group: Option<(usize, usize)> = None;
+    for (title, now, held, parts) in items {
+        let Some(end) = parts.last().map(|p| p.1) else {
+            continue;
+        };
+        // The choice [`piece_at`] makes, without keeping the lock.
+        let reading = crate::watch::title_memory_reading_now();
+        let through_ours = if reading.is_some() || anytime() { crate::inplace::beside(title, end).is_some() } else { false };
+        drop(reading);
+        if through_ours {
+            continue;
+        }
+        let bound = fetched_bound_edges(parts);
+        // SAFETY: the caller's.
+        let plan = unsafe { direct_plan(title, now, held, parts, end, bound) };
+        let hull = plan.map(|p| (p.from, p.to));
+        notes.ahead.push(Ahead { key: (title, end, bound), plan });
+        let Some((from, to)) = hull else {
+            continue;
+        };
+        group = match group {
+            Some((a, b)) if from >= a && from <= b => Some((a, b.max(to))),
+            Some(done) => {
+                notes.open(done);
+                Some((from, to))
+            }
+            None => Some((from, to)),
+        };
+    }
+    if let Some(done) = group {
+        notes.open(done);
+    }
+}
 
 /// Whether a copy a landing went through is noted as up to date with it
 /// (`VICTORY_LAND_TAKEN=0`: it is not, and the next refresh copies the 64
@@ -823,8 +972,72 @@ fn taken() -> bool {
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Notes {
+    /// Counts `n` more of `which` ([`stat`], below 32): in the notes, added
+    /// at the end of the job, or at once with `VICTORY_LAND_TALLY=0`.
+    fn add(&mut self, which: usize, n: u64) {
+        if tally_on() {
+            self.tally[which] += n;
+        } else {
+            count(which, n);
+        }
+    }
+
+    /// Bytes put as dwords: the counters of the copies' puts.
+    fn put_dwords(&mut self, dwords: u64) {
+        if tally_on() {
+            self.put[0] += u64::from(dwords > 0);
+            self.put[1] += dwords * 4;
+        } else {
+            crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
+            crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+        }
+    }
+
+    /// Opens the guards of `[from, to)` for the run: once, and noted.
+    fn open(&mut self, (from, to): (usize, usize)) {
+        let opening = std::time::Instant::now();
+        crate::watch::landing(from, to - from);
+        spent(stat::NOTES, opening);
+        self.opened.push((from, to));
+    }
+
+    /// Whether [`open_ahead`] opened all of `[from, to)`.
+    fn covers(&self, from: usize, to: usize) -> bool {
+        self.opened.iter().any(|&(a, b)| a <= from && to <= b)
+    }
+
+    /// What [`open_ahead`] found for the piece with this key, if it did.
+    fn take_ahead(&mut self, key: (usize, usize, bool)) -> Option<Option<Plan>> {
+        let at = self.ahead.iter().position(|a| a.key == key)?;
+        Some(self.ahead.swap_remove(at).plan)
+    }
+
+    /// The run of one copy is done: what was opened or looked at for it is
+    /// of no use to the next (another copy may show the same memory, and
+    /// tells it again).
+    pub(crate) fn end_run(&mut self) {
+        self.ahead.clear();
+        self.opened.clear();
+    }
+
+    /// Adds the job's counts to the shared ones.
+    fn pay(&mut self) {
+        for (which, n) in self.tally.iter_mut().enumerate() {
+            if *n != 0 {
+                count(which, std::mem::take(n));
+            }
+        }
+        if self.put != [0, 0] {
+            crate::shadow::PUT[0].fetch_add(self.put[0], Ordering::Relaxed);
+            crate::shadow::PUT[2].fetch_add(self.put[1], Ordering::Relaxed);
+            self.put = [0, 0];
+        }
+    }
+
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
+        self.pay();
+        self.end_run();
         if self.pages.is_empty() {
             return;
         }
@@ -848,6 +1061,13 @@ impl Notes {
         self.spans.clear();
         self.landed.clear();
         spent(stat::NOTES, noting);
+    }
+}
+
+impl Drop for Notes {
+    fn drop(&mut self) {
+        // (A job that did not flush loses no count.)
+        self.pay();
     }
 }
 
@@ -1027,39 +1247,32 @@ unsafe fn piece_at(
     // original per-page plan and full merge.
     let bound_edges = matches!(source, Source::Fetched { bound_edges: true, .. })
         && beside.is_none() && parts.windows(2).all(|w| w[0].1 <= w[1].0);
-    count(stat::PIECES, 1);
-    count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
+    notes.add(stat::PIECES, 1);
+    notes.add(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
-    // stays; else it is opened once for the piece.
+    // stays; else it is opened once for the piece (or was, with its
+    // neighbours', by [`open_ahead`]).
     let mut differing = [true; BLOCK / PAGE + 1];
     let mut edges = [(0usize, PAGE); BLOCK / PAGE + 1];
     let base = title / PAGE;
     if beside.is_none() {
         drop(reading);
-        differing.fill(false);
-        for_pages(title, parts, |from, n| {
-            let page = (title + from) / PAGE - base;
-            // SAFETY: both inputs cover the page and are stable for this
-            // direct immutable merge. A full page cannot share a disjoint
-            // slice with any other part.
-            if bound_edges && n == PAGE {
-                if let Some(bounds) = unsafe { crate::safecopy::immutable_page_edges(now.add(from), held.add(from)) } {
-                    edges[page] = bounds;
-                    differing[page] = true;
-                }
-            } else if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[page] = true;
-            }
-        });
-        let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+        let key = (title, end, bound_edges);
+        // SAFETY: the caller's; `parts` are the ones [`open_ahead`] was given for this key.
+        let plan = match notes.take_ahead(key) {
+            Some(plan) => plan,
+            None => unsafe { direct_plan(title, now, held, parts, end, bound_edges) },
+        };
+        let Some(plan) = plan else {
+            for_pages(title, parts, |_, _| notes.add(stat::PAGES, 1));
             return 0;
         };
-        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
-        let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
-        let opening = std::time::Instant::now();
-        crate::watch::landing(from, to - from);
-        spent(stat::NOTES, opening);
+        (differing, edges) = (plan.differing, plan.edges);
+        if !notes.covers(plan.from, plan.to) {
+            let opening = std::time::Instant::now();
+            crate::watch::landing(plan.from, plan.to - plan.from);
+            spent(stat::NOTES, opening);
+        }
     }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
@@ -1228,33 +1441,32 @@ unsafe fn piece_at(
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
     }
-    count(stat::NEW_PIECES, u64::from(new_pages > 0));
-    count(stat::PAGES, pages);
-    count(stat::NEW_PAGES, new_pages);
-    count(stat::NEW_BLOCKS, blocks);
-    count(stat::DWORDS, dwords);
-    count(stat::MISSING, missing);
+    notes.add(stat::NEW_PIECES, u64::from(new_pages > 0));
+    notes.add(stat::PAGES, pages);
+    notes.add(stat::NEW_PAGES, new_pages);
+    notes.add(stat::NEW_BLOCKS, blocks);
+    notes.add(stat::DWORDS, dwords);
+    notes.add(stat::MISSING, missing);
     if edge_pages != 0 {
-        count(stat::EDGE_PAGES, edge_pages);
-        count(stat::EDGE_BYTES, edge_bytes);
+        notes.add(stat::EDGE_PAGES, edge_pages);
+        notes.add(stat::EDGE_BYTES, edge_bytes);
     }
     if borrowed_patch_bytes != 0 {
-        count(stat::BORROWED_PATCH_BYTES, borrowed_patch_bytes);
+        notes.add(stat::BORROWED_PATCH_BYTES, borrowed_patch_bytes);
     }
     if retry_prefix_bytes != 0 {
-        count(stat::RETRY_PREFIX_BYTES, retry_prefix_bytes);
+        notes.add(stat::RETRY_PREFIX_BYTES, retry_prefix_bytes);
     }
     if omitted != 0 {
-        count(stat::EQUAL_BESIDE, omitted);
-        count(stat::EQUAL_BESIDE_BYTES, omitted_bytes);
+        notes.add(stat::EQUAL_BESIDE, omitted);
+        notes.add(stat::EQUAL_BESIDE_BYTES, omitted_bytes);
         #[cfg(test)]
         TEST_EQUAL_BESIDE.with(|c| {
             let (slices, bytes) = c.get();
             c.set((slices + omitted, bytes + omitted_bytes));
         });
     }
-    crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
-    crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    notes.put_dwords(dwords);
     dwords * 4
 }
 

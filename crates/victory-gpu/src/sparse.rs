@@ -308,6 +308,14 @@ impl Sparse {
         Some(Arc::new(Sparse { id, resource, width, chunk, class }))
     }
 
+    /// The heaps its chunks are cut from: small ones for the ray tracing classes, whose chunks are let go in no order.
+    fn kind(&self) -> crate::heaps::Kind {
+        match self.class {
+            Class::Positions | Class::Structures => crate::heaps::rt_kind(self.chunk),
+            Class::Geometry => crate::heaps::Kind::Card,
+        }
+    }
+
     /// The buffer (its width the size asked for, on its chunk).
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.resource
@@ -329,7 +337,7 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            match crate::heaps::tiles(&host.device, self.kind(), self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));

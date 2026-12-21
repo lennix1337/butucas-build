@@ -27,13 +27,12 @@ pub(super) fn late_helper() {
         let target = {
             let mut line = line();
             loop {
-                if line.poke {
-                    line.poke = false;
+                if line.take_poke() {
                     break None;
                 }
                 // (With the relay the flights are another thread's.)
-                if !relay() && !line.line.is_empty() && !line.settling {
-                    break Some(line.target);
+                if !relay() && !line.is_empty() && !line.is_settling() {
+                    break Some(line.target());
                 }
                 line = LINE_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
@@ -61,7 +60,7 @@ pub(super) fn late_helper() {
             let mut submitted = host.hold(HOLD_CARD_DONE);
             // Something newer went up meanwhile: the card is waited for
             // again, the submitting thread is not held up for it.
-            if line().target != target {
+            if line().target() != target {
                 continue;
             }
             host.settle(&mut submitted, WHY_CARD_DONE);
@@ -121,9 +120,9 @@ pub(super) fn relay_wait_as(why: usize, holder: bool, done: impl Fn(&Line) -> bo
     // fence read are the ones this wait is about.
     let split = (why == WHY_READ || why == WHY_STALE) && wait_split();
     let (flights, ran) = if split {
-        let flights = line.line.iter().filter(|l| matches!(l, Late::Run(_))).count() as u64;
+        let flights = line.flying_run_count() as u64;
         // SAFETY: a plain query of our own fence.
-        let ran = host().is_some_and(|h| unsafe { h.fence.GetCompletedValue() } >= line.target);
+        let ran = host().is_some_and(|h| unsafe { h.fence.GetCompletedValue() } >= line.target());
         (flights, ran)
     } else {
         (0, false)

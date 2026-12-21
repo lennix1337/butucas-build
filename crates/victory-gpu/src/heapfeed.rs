@@ -470,13 +470,20 @@ pub(crate) fn layer_will_write(at: usize, len: usize) {
 
 /// The title mapped, unmapped, remapped or freed memory `[at, at + len)`: the regions it touches start over.
 pub(crate) fn memory_changed(at: usize, len: usize) {
-    if !HOOKED.load(Relaxed) {
+    memory_changed_batch(&[(at, len)]);
+}
+
+/// Batched [`memory_changed`]: takes the region table read lock once for all `ranges`.
+pub(crate) fn memory_changed_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || !HOOKED.load(Relaxed) {
         return;
     }
-    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let table = TABLE.read().unwrap_or_else(|e| e.into_inner());
-    for region in table.overlapping(first, last) {
-        region.reset();
+    for &(at, len) in ranges {
+        let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+        for region in table.overlapping(first, last) {
+            region.reset();
+        }
     }
 }
 

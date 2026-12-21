@@ -109,9 +109,22 @@ pub(crate) fn replaced(at: usize) {
     invalidate(|ticket| ticket.at == at);
 }
 
+#[allow(dead_code)]
 pub(crate) fn remapped(at: usize, len: usize) {
-    let end = at.saturating_add(len);
-    invalidate(|ticket| at < ticket.end && ticket.at < end);
+    remapped_batch(&[(at, len)]);
+}
+
+/// Batched [`remapped`]: acquires `TICKETS` once for all `ranges`.
+pub(crate) fn remapped_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    invalidate(|ticket| {
+        ranges.iter().any(|&(at, len)| {
+            let end = at.saturating_add(len);
+            at < ticket.end && ticket.at < end
+        })
+    });
 }
 
 pub(crate) struct Target {

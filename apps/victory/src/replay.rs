@@ -148,6 +148,10 @@ pub(crate) struct Replay {
     /// shaders wrote that was not declared as written.
     #[arg(long)]
     upcopies: bool,
+    /// Run the frame once with a copy of each indirect execution's count and first records taken
+    /// just before it, and say how many of them run nothing (zero groups, vertices or instances).
+    #[arg(long)]
+    args_census: bool,
     /// Name what the heap slots hold that a command's constants name:
     /// `<list>:<command>`.
     #[arg(long)]
@@ -173,6 +177,9 @@ pub(crate) struct Replay {
     /// Inspect adjacent direct dispatches and binding/hazard refusals; no GPU.
     #[arg(long)]
     dispatch_census: bool,
+    /// Count runs of ExecuteIndirect calls one call could stand for, by what may differ between neighbours; no GPU.
+    #[arg(long)]
+    ei_census: bool,
     /// With --flow: heap slots shown from each place named.
     #[arg(long, default_value_t = 40)]
     flow_slots: u32,
@@ -280,7 +287,7 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn run(r: Replay) -> Result<()> {
-    anyhow::ensure!(r.require_shader.is_empty() || (r.dump.is_none() && r.listing.is_none() && !r.hazards && !r.dispatch_census && r.flow.is_none() && r.retranslate.is_none()),
+    anyhow::ensure!(r.require_shader.is_empty() || (r.dump.is_none() && r.listing.is_none() && !r.hazards && !r.dispatch_census && !r.ei_census && r.flow.is_none() && r.retranslate.is_none()),
         "--require-shader applies to an actual replay, not capture inspection or retranslation");
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
@@ -294,6 +301,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     }
     if r.dispatch_census {
         return play::dispatch_census::run(&r.folder, &mut |line| println!("{line}"));
+    }
+    if r.ei_census {
+        return play::ei_census::run(&r.folder, &mut |line| println!("{line}"));
     }
     if r.hazards {
         return play::look::hazards(&r.folder, r.flow_slots, &mut |line| println!("{line}"));
@@ -343,7 +353,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         compare_oracle: match &r.compare_oracle {
             Some(file) => {
                 let bytes = std::fs::read(file)?;
-                Some(std::sync::Arc::new(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()))
+                Some(std::sync::Arc::new(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect()))
             }
             None => None,
         },
@@ -434,6 +444,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if r.check_written {
         let mut player = play::Player::load(&r.folder, &options)?;
         return player.check_written(&mut |line| println!("{line}"));
+    }
+    if r.args_census {
+        let mut player = play::Player::load(&r.folder, &options)?;
+        return player.args_census(&options, &mut |line| println!("{line}"));
     }
     if r.upcopies {
         let mut player = play::Player::load(&r.folder, &options)?;

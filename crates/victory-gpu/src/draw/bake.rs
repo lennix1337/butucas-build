@@ -359,7 +359,7 @@ impl State {
         let read = |address: u64, len: u64, words: &mut Vec<u32>| {
             let mut bytes = vec![0u8; (len.min(MOST_BYTES) as usize) & !3];
             if !bytes.is_empty() && crate::host::read_into(address as *const u8, &mut bytes) {
-                words.extend(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+                words.extend(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)));
             }
         };
         let roots = self.roots_ref(false);

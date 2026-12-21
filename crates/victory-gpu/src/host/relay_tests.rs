@@ -59,26 +59,25 @@ fn relay_predictions_leave_before_publication_and_label_reuse() {
         assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), crate::object::S_OK);
         let owned = crate::fence::OwnedFence::retain(fence);
         assert_eq!(crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(fence, 0x10)(fence), 1);
-        let pending = Mutex::new(Line {
-            in_hand: VecDeque::from([(at, Written::Value(1), bytes), (after, Written::Value(1), bytes)]),
-            line: vec![Late::Signal(owned, 7), Late::Write(in_line, Written::Value(1), bytes)],
-            settling: true,
-            landing_n: 2,
-            ..Line::default()
-        });
+        let pending = Mutex::new(Line::new_for_test(
+            VecDeque::from([(at, Written::Value(1), bytes), (after, Written::Value(1), bytes)]),
+            vec![Late::Signal(owned, 7), Late::Write(in_line, Written::Value(1), bytes)],
+            true,
+            2,
+        ));
         assert!(!wait.met());
         assert_eq!(late_met_in(&pending.lock().unwrap(), &wait), Some(true));
 
         publish_relay_write(&pending, || {
             {
                 let line = pending.try_lock().unwrap_or_else(|_| panic!("publication must release the line's lock"));
-                assert_eq!(line.in_hand.len(), 1);
+                assert_eq!(line.in_hand().len(), 1);
                 assert_eq!(late_met_in(&line, &wait), Some(false), "retirement precedes the physical write");
                 assert_eq!(late_met_in(&line, &later_wait), Some(true));
                 assert_eq!(late_met_in(&line, &queued_wait), Some(true));
-                assert!(matches!(line.line.first(), Some(Late::Signal(f, 7)) if f.addr() == fence as usize));
-                assert!(line.settling, "the rest of the landing is still in progress");
-                assert_eq!(line.landing_n, 2);
+                assert!(matches!(line.items().first(), Some(Late::Signal(f, 7)) if f.addr() == fence as usize));
+                assert!(line.is_settling(), "the rest of the landing is still in progress");
+                assert_eq!(line.landing_n(), 2);
             }
             // These constructed bytes have no other reader or writer.
             Written::Value(1).write(label.as_ptr().cast(), bytes);
@@ -101,10 +100,12 @@ fn relay_predictions_keep_later_writes_until_their_publication() {
             let label = AtomicU64::new(0);
             let at = label.as_ptr() as usize;
             let wait = ValueWait::test_equal(at as u64, 1, wide);
-            let pending = Mutex::new(Line {
-                in_hand: VecDeque::from([(at, Written::Value(1), bytes), (at, future, bytes)]),
-                ..Line::default()
-            });
+            let pending = Mutex::new(Line::new_for_test(
+                VecDeque::from([(at, Written::Value(1), bytes), (at, future, bytes)]),
+                Vec::new(),
+                false,
+                0,
+            ));
             let expected = if matches!(future, Written::Value(_)) { Some(true) } else { None };
             assert_eq!(late_met_in(&pending.lock().unwrap(), &wait), Some(true));
 
@@ -113,14 +114,14 @@ fn relay_predictions_keep_later_writes_until_their_publication() {
                 assert!(wait.met());
                 label.store(0, Relaxed);
                 let line = pending.try_lock().unwrap_or_else(|_| panic!("publication must release the line's lock"));
-                assert_eq!(line.in_hand.len(), 1, "retire only the write being published");
+                assert_eq!(line.in_hand().len(), 1, "retire only the write being published");
                 assert_eq!(late_met_in(&line, &wait), expected, "a later known or unknown writer remains pending");
             });
 
             publish_relay_write(&pending, || {
                 {
                     let line = pending.try_lock().unwrap_or_else(|_| panic!("publication must release the line's lock"));
-                    assert!(line.in_hand.is_empty());
+                    assert!(line.in_hand().is_empty());
                     assert_eq!(late_met_in(&line, &wait), Some(false));
                 }
                 future.write(label.as_ptr().cast(), bytes);

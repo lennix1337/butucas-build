@@ -1060,7 +1060,9 @@ extern "system" fn present(
     // thread, when the title has begun its next frame): by the frame token
     // of the first plane if the title gives one, else by order.
     #[cfg(windows)]
-    let token = if crate::streamline::reflex_marking() || crate::xess::asked() || crate::fg_cam::warp_dispatch_receipts_enabled() || crate::native_reflex::admitted() {
+    let marks_reflex = crate::present_backend::active_backend().marks_reflex();
+    #[cfg(windows)]
+    let token = if marks_reflex || crate::fg_cam::warp_dispatch_receipts_enabled() || crate::native_reflex::admitted() {
         if planes > 0 {
             // SAFETY: the title passes `planes` plane descriptions (null is
             // tolerated).
@@ -1070,7 +1072,7 @@ extern "system" fn present(
         }
     } else { 0 };
     #[cfg(windows)]
-    if crate::streamline::reflex_marking() || crate::xess::asked() {
+    if marks_reflex {
         crate::streamline::title_presents(frame, token);
         crate::frame::xess_title_presents(frame, token);
     }

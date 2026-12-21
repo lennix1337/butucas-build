@@ -372,6 +372,43 @@ struct Name {
 /// brought it.
 type Hashes = BTreeMap<(u32, u32), (u64, Kind, bool)>;
 
+/// The pieces done of a change as one bit mask of levels per slice (a layout
+/// has at most 16 levels, `texture::MAX_MIPS`): a completion is one OR, not a
+/// tree node, and a test is one AND. A level of 16 or more is never recorded
+/// (it cannot be a piece of a layout) and a slice is only counted as far as it
+/// has been written. Same answers as the set of pairs it replaces.
+#[derive(Default, Clone)]
+struct PieceMasks(Vec<u16>);
+
+impl PieceMasks {
+    #[cfg(test)]
+    fn from_pieces(pieces: impl IntoIterator<Item = (u32, u32)>) -> Self {
+        let mut m = Self::default();
+        m.extend(pieces);
+        m
+    }
+    fn contains(&self, &(level, slice): &(u32, u32)) -> bool {
+        level < 16 && self.0.get(slice as usize).is_some_and(|bits| bits >> level & 1 != 0)
+    }
+    fn extend(&mut self, pieces: impl IntoIterator<Item = (u32, u32)>) {
+        for (level, slice) in pieces {
+            if level >= 16 {
+                continue;
+            }
+            let slice = slice as usize;
+            // A slice index is a layout's (at most a few thousand); a wild one
+            // is refused instead of resizing the mask list to it.
+            if slice >= 1 << 16 {
+                continue;
+            }
+            if slice >= self.0.len() {
+                self.0.resize(slice + 1, 0);
+            }
+            self.0[slice] |= 1 << level;
+        }
+    }
+}
+
 /// A change of a handle's level set ([`hand_out`], [`set_levels`]).
 struct Change {
     /// Its number in the handle's changes.
@@ -389,7 +426,7 @@ struct Change {
     open: u32,
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    done: PieceMasks,
     failures: PieceFailures,
     read_failed: bool,
     /// The name of its texture, if the handle's content has one.
@@ -632,7 +669,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: PieceMasks::default(),
         failures: PieceFailures::default(),
         read_failed: false,
         name,
@@ -1194,7 +1231,7 @@ pub fn landed(into: Destination, ok: bool) {
         // one was detiling. Recheck under the same generation lock.
         accept_cpu_slices(r, &shape, d.cpu);
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        c.done.extend(d.done.iter().copied());
         c.failures.upload.extend(d.failures.upload);
         c.failures.detile.extend(d.failures.detile);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
@@ -1886,7 +1923,8 @@ pub(crate) fn compact_sparse() {
         || crate::host::async_compute::tracking() || crate::residency::pressured()
     { return; }
     let [capacity, taken] = crate::pool::texture_bytes();
-    if capacity.saturating_sub(taken) < 192 << 20 { return; }
+    // Three blocks of slack (192 MiB of 64 MiB blocks, 96 MiB of 32 MiB ones).
+    if capacity.saturating_sub(taken) < 3 * crate::pool::texture_block_bytes() { return; }
     const LIMIT: u64 = 8 << 20;
     static PROGRESS: Mutex<(usize, Option<std::sync::Weak<Hosted>>)> = Mutex::new((0, None));
     let Ok(mut progress) = PROGRESS.try_lock() else { return; };
@@ -4059,7 +4097,7 @@ mod missing_piece_tests {
             cpu_slices: BTreeMap::new(), cpu_image: None, loaded: None,
         };
         let change = || Change { id: 0, first: 0, new: (0, 3), shape: Some(shape.clone()), hosted: Some(hosted.clone()),
-            open: 0, issued: true, done: BTreeSet::from([(2, 0)]), failures: PieceFailures::default(),
+            open: 0, issued: true, done: PieceMasks::from_pieces([(2, 0)]), failures: PieceFailures::default(),
             read_failed: true, name: None, found: false, found_hashes: None, hashes: Hashes::new() };
         let mut store = Store::default();
         complete(&mut store, HANDLE, &mut record, change());

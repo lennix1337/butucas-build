@@ -275,6 +275,33 @@ pub(super) struct CardFill {
     /// in one epoch reads the same bytes: one copy answers them all.
     seen: std::collections::HashMap<(u64, u64), (ID3D12Resource, u64, u64), std::hash::BuildHasherDefault<AddressHash>>,
     seen_epoch: u64,
+    /// `VICTORY_CARD_FILL_MERGE`: the copy of the last fill, not recorded yet (see [`FillRun`]).
+    run: Option<FillRun>,
+}
+
+/// A copy into the last chunk that the next fill may still extend. Recorded into the copies' list by
+/// [`CardFill::flush`]: before a fill that does not continue it, before a new chunk, and when the list closes
+/// ([`HostList::card_fill_common`]), that is before any barrier on its chunk and before the list can be run. Holds
+/// the source buffer by its own reference until then (the title's memory keeps it for the copy as before; this
+/// only makes the wait for the recording safe).
+struct FillRun {
+    from: ID3D12Resource,
+    from_at: u64,
+    to_at: u64,
+    len: u64,
+}
+
+/// `VICTORY_CARD_FILL_MERGE=0` turns off the joining of fills: on, a fill whose source follows the last fill's with
+/// the same stride as its place in the chunk (they stood one after the other in the title's heap, each rounded up
+/// to 256 bytes as the chunk rounds them) is one `CopyBufferRegion` with the last, not another. Read once.
+/// Where the bytes are: the same buffer of the card, the same chunk; one copy where there were two. What is added:
+/// the padding between the two fills (under 256 bytes a fill, inside the buffer: it lies between two ranges the
+/// fills were checked against) is copied too, into the chunk's own padding; a view that reads there reads the
+/// title's bytes of that place, where it read what the chunk held before. Order: the copies are only ever written into the copies' list, in the order of the fills; a
+/// run is recorded before anything that follows it, and no copy overlaps another's destination.
+fn card_fill_merge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_FILL_MERGE").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_CARD_FILL_ONCE=1` (off by default, read live with `VICTORY_AB`): a list fills the same card bytes
@@ -314,6 +341,18 @@ pub(super) fn card_spare_bytes() -> Option<u64> {
 }
 
 impl CardFill {
+    /// Records the pending copy of [`FillRun`], if there is one, into the copies' list: the run belongs to the last
+    /// chunk (a new chunk flushes first).
+    fn flush(&mut self) {
+        let Some(run) = self.run.take() else { return };
+        let (Some(copies), Some(chunk)) = (self.copies.as_ref(), self.chunks.last()) else { return };
+        // SAFETY: the copies' list is open (it closes after this flush, in `card_fill_common`); live buffers (the
+        // run holds the source, the list keeps the chunk), ranges inside them as checked when each fill was made.
+        unsafe {
+            copies.begin().CopyBufferRegion(&chunk.0, run.to_at, &run.from, run.from_at, run.len);
+        }
+    }
+
     /// At the list's reset: chunks that the recording left common go back for the next list; others (a list never
     /// closed) are let go.
     pub(super) fn reset(&mut self, engine: two_queues::Engine) {
@@ -326,6 +365,7 @@ impl CardFill {
             }
         }
         self.shut = false;
+        self.run = None;
         self.seen.clear();
         let mut spare = CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (buffer, _, state, cap, _) in self.chunks.drain(..) {
@@ -370,11 +410,11 @@ impl HostList {
     /// list, and back to common at the end of this list ([`HostList::card_fill_common`]). The bytes are read from the
     /// heap when the copies run, after the title submitted (it writes them until then and not after). Recorded on the
     /// thread that records the list.
-    fn card_fill_based(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    fn card_fill_based(&self, from: &Shadow, address: u64, len: u64, answer_at: Option<u64>) -> Option<(ID3D12Resource, u64, u64)> {
         if !from.arena_backed() {
             return None;
         }
-        self.card_fill_from(from, address, len)
+        self.card_fill_from(from, address, len, answer_at)
     }
 
     /// Like [`Self::card_fill`], accepting any host `Shadow` buffer (including
@@ -382,11 +422,20 @@ impl HostList {
     /// copy on the GPU instead of stalling `victory-submit` on a CPU readback.
     pub(crate) fn card_fill_any(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         self.keep(&from.buffer);
-        self.card_fill_from(from, address, len).map(|(b, gpu, _)| (b, gpu))
+        self.card_fill_from(from, address, len, None).map(|(b, gpu, _)| (b, gpu))
     }
 
-    fn card_fill_from(&self, from: &Shadow, address: u64, len: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    /// `answer_at`: the list's epoch when the ask was made, with `VICTORY_CARD_FILL_ONCE`: the answer is kept for the
+    /// repeats of the ask in the same lock that makes the fill (one lock a fill, not two).
+    fn card_fill_from(
+        &self,
+        from: &Shadow,
+        address: u64,
+        len: u64,
+        answer_at: Option<u64>,
+    ) -> Option<(ID3D12Resource, u64, u64)> {
         let host = host()?;
+        let asked = len;
         let len = len.max(1);
         let size = len.next_multiple_of(256);
         if size > CARD_CHUNK || from.offset_in(address).is_none() || from.left(address) < len {
@@ -400,7 +449,11 @@ impl HostList {
             let taken = lock(prelude_pool_of(self.engine)).pop().or_else(|| host.make_state_prelude(self.engine));
             card.copies = Some(taken?);
         }
-        let CardFill { chunks, copies, .. } = &mut *card;
+        if card.chunks.last().is_none_or(|c| c.1 + size > c.3) {
+            // (A run belongs to the chunk it was made in.)
+            card.flush();
+        }
+        let CardFill { chunks, copies, run, .. } = &mut *card;
         let copies = copies.as_ref()?;
         if chunks.last().is_none_or(|c| c.1 + size > c.3) {
             // The first chunk of a list is small unless what it asks for does not fit.
@@ -428,18 +481,48 @@ impl HostList {
         // The read states of a compute list are fewer than a direct list's (no pixel shader read): GENERIC_READ is
         // not a state its queue may record, so the chunk is left in the compute bits of it.
         let read = D3D12_RESOURCE_STATES(self.for_engine(D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32) as i32);
-        // SAFETY: the copies' list is open (it closes with this list, and a fill after that is refused above); live
-        // buffers (the list keeps the chunk, the title's memory keeps the heap's), ranges inside them. The chunk is
-        // common until the copies' list ends, and a copy into a common buffer promotes it to copy destination.
-        unsafe {
-            copies.begin().CopyBufferRegion(&*buffer, at, &from.buffer, from.offset(address), len);
+        let source = from.offset(address);
+        // `VICTORY_CARD_FILL_MERGE`: this fill continues the pending copy if it reads the same buffer at the same
+        // stride as it writes the chunk (the earlier fill's place and size, 256-rounded, lead to this one's in both),
+        // so one copy brings both: the bytes of each fill are the same ones, in the same place; the copies' list
+        // holds the copies in the order of the fills and a run is recorded before the next thing is.
+        let joined = match run {
+            Some(r) if card_fill_merge() && r.from.as_raw() == from.buffer.as_raw() && source >= r.from_at && at >= r.to_at && source - r.from_at == at - r.to_at => {
+                r.len = (at - r.to_at) + len;
+                true
+            }
+            _ => false,
+        };
+        if !joined {
+            // SAFETY: the copies' list is open (it closes with this list, and a fill after that is refused above); live
+            // buffers (the list keeps the chunk, the title's memory keeps the heap's, a run holds its source), ranges
+            // inside them. The chunk is common until the copies' list ends, and a copy into a common buffer promotes
+            // it to copy destination. A pending run is of this chunk (a new chunk flushed it above).
+            unsafe {
+                if let Some(r) = run.take() {
+                    copies.begin().CopyBufferRegion(&*buffer, r.to_at, &r.from, r.from_at, r.len);
+                }
+                if card_fill_merge() {
+                    *run = Some(FillRun { from: from.buffer.clone(), from_at: source, to_at: at, len });
+                } else {
+                    copies.begin().CopyBufferRegion(&*buffer, at, &from.buffer, source, len);
+                }
+            }
         }
         let base = *base_gpu;
         let gpu = base + at;
         *state = read;
         *used += size;
         crate::native_r2::card_filled(len);
-        Some((buffer.clone(), gpu, base))
+        let made = (buffer.clone(), gpu, base);
+        if let Some(epoch) = answer_at
+            && card.seen_epoch == epoch
+            && card.seen.len() < 4096
+        {
+            // (The epoch may have moved under a title call on another thread: then the answer is not kept.)
+            card.seen.insert((address, asked), made.clone());
+        }
+        Some(made)
     }
 
     /// Before the list closes: the chunks of [`HostList::card_fill`] go back to the common state, where the next
@@ -447,6 +530,8 @@ impl HostList {
     pub(super) fn card_fill_common(&self) {
         let mut card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
         card.shut = true;
+        // The last copy, still pending, goes into the copies' list before the barrier that ends it.
+        card.flush();
         // The end of the copies' list: every chunk that was written goes to the read states its draws use, in one
         // barrier, and the list closes. (Its chunks are not read by anything in it.)
         if let Some(copies) = &card.copies {
@@ -514,15 +599,7 @@ impl HostList {
             }
         }
         let shadow = crate::shadow::find(address, len)?;
-        let made = self.card_fill_based(&shadow, address, len)?;
-        if once {
-            let mut card = self.card_fill.lock().unwrap_or_else(|e| e.into_inner());
-            // (The epoch may have moved under a title call on another thread: then the answer is not kept.)
-            if card.seen_epoch == epoch && card.seen.len() < 4096 {
-                card.seen.insert((address, len), made.clone());
-            }
-        }
-        Some(made)
+        self.card_fill_based(&shadow, address, len, once.then_some(epoch))
     }
 
     /// A copy of the title's to or from a piece's address (`crate::pieces`): neither side is memory, so it is made on

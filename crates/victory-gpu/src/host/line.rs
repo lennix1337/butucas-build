@@ -87,36 +87,207 @@ pub(super) enum Late {
 
 #[derive(Default)]
 pub(super) struct Line {
-    pub(super) line: Vec<Late>,
+    line: Vec<Late>,
     /// The title memory the flights' shaders and all read-backs may write
     /// (address, end), in order and joined.
-    pub(super) written: Vec<(usize, usize)>,
+    written: Vec<(usize, usize)>,
     /// Host lists in the flights.
-    pub(super) lists: usize,
+    lists: usize,
     /// The value signalled on the host's fence behind the last flight.
-    pub(super) target: u64,
+    target: u64,
     /// A settle has taken the line and is not done: a signal still goes
     /// behind it.
-    pub(super) settling: bool,
+    settling: bool,
     /// Something was settled away from a queue's own calls: the helper
     /// thread looks at what queues hold.
-    pub(super) poke: bool,
+    poke: bool,
     /// Host lists of settled flights, reset and given back outside the
     /// submission lock ([`land`]: a settle may run under a caller's own
     /// locks).
-    pub(super) landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     /// With [`relay`]: the unpublished bottom-of-pipe writes taken out of
     /// `line`, for [`late_met`]. Each leaves before its value becomes visible.
-    pub(super) in_hand: std::collections::VecDeque<(usize, crate::queue::Written, usize)>,
+    in_hand: std::collections::VecDeque<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
-    pub(super) landing: Vec<card_steps::Writer>,
+    landing: Vec<card_steps::Writer>,
     /// With [`relay`]: things (flights, writes, signals) landed so far, and
     /// the number taken out of `line` that are being landed now. Together
     /// with `line.len()` they say how many things were ever put in the line
     /// up to now, so that a settle can wait for exactly those
     /// ([`settle_now`] with [`settle_unlocked`]).
-    pub(super) landed_total: u64,
-    pub(super) landing_n: usize,
+    landed_total: u64,
+    landing_n: usize,
+}
+
+impl Line {
+    pub(super) fn items(&self) -> &[Late] {
+        &self.line
+    }
+
+    pub(super) fn in_hand(&self) -> &std::collections::VecDeque<(usize, crate::queue::Written, usize)> {
+        &self.in_hand
+    }
+
+    pub(super) fn landing(&self) -> &[card_steps::Writer] {
+        &self.landing
+    }
+
+    pub(super) fn written(&self) -> &[(usize, usize)] {
+        &self.written
+    }
+
+    pub(super) fn lists(&self) -> usize {
+        self.lists
+    }
+
+    pub(super) fn target(&self) -> u64 {
+        self.target
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.line.is_empty()
+    }
+
+    pub(super) fn is_settling(&self) -> bool {
+        self.settling
+    }
+
+    pub(super) fn has_flying_runs(&self) -> bool {
+        self.settling || self.line.iter().any(|l| matches!(l, Late::Run(_)))
+    }
+
+    pub(super) fn flying_run_count(&self) -> usize {
+        self.line.iter().filter(|l| matches!(l, Late::Run(_))).count()
+    }
+
+    pub(super) fn has_pending_signal(&self, fence: usize, value: u64) -> bool {
+        self.line.iter().any(|l| matches!(l, Late::Signal(f, v) if f.addr() == fence && *v >= value))
+    }
+
+    pub(super) fn landed_total(&self) -> u64 {
+        self.landed_total
+    }
+
+    #[cfg(test)]
+    pub(super) fn landing_n(&self) -> usize {
+        self.landing_n
+    }
+
+    pub(super) fn total_enqueued(&self) -> u64 {
+        put_in_line(self.landed_total, self.landing_n, self.line.len())
+    }
+
+    pub(super) fn enqueue_flight(
+        &mut self,
+        flight: Flight,
+        lists_added: usize,
+        writes: Vec<(usize, crate::queue::Written, usize)>,
+    ) -> bool {
+        join_ranges(
+            &mut self.written,
+            pending_write_ranges(&flight.back, &flight.readback_ranges),
+        );
+        self.lists += lists_added;
+        self.target = flight.fence;
+        self.line.push(Late::Run(Box::new(flight)));
+        tell_writes(&mut self.line, writes);
+        self.lists >= late_most()
+    }
+
+    pub(super) fn enqueue_signal(&mut self, fence: usize, value: u64) -> bool {
+        if self.line.is_empty() && !self.settling {
+            return false;
+        }
+        self.line.push(Late::Signal(crate::fence::OwnedFence::retain(fence as crate::object::This), value));
+        true
+    }
+
+    pub(super) fn take_poke(&mut self) -> bool {
+        std::mem::take(&mut self.poke)
+    }
+
+    pub(super) fn set_poke(&mut self, poke: bool) {
+        self.poke = poke;
+    }
+
+    pub(super) fn try_batch_poke(&mut self, min_landed: u64) -> bool {
+        if self.poke || (self.landed.len() as u64) < min_landed {
+            return false;
+        }
+        self.poke = true;
+        true
+    }
+
+    pub(super) fn take_landed_to_recycle(&mut self, keep: usize) -> Vec<(Vec<crate::list::Detached>, Vec<usize>)> {
+        let n = self.landed.len().saturating_sub(keep);
+        self.landed.drain(..n).collect()
+    }
+
+    pub(super) fn extend_landed(&mut self, landed: impl IntoIterator<Item = (Vec<crate::list::Detached>, Vec<usize>)>) {
+        self.landed.extend(landed);
+    }
+
+    pub(super) fn take_all_for_settle(&mut self) -> Option<Vec<Late>> {
+        if self.line.is_empty() {
+            self.settling = false;
+            return None;
+        }
+        self.settling = true;
+        self.written.clear();
+        self.lists = 0;
+        Some(std::mem::take(&mut self.line))
+    }
+
+    pub(super) fn take_ready_for_relay(&mut self, n: usize, track_card_steps: bool) -> Vec<Late> {
+        self.settling = true;
+        self.landing_n = n;
+        let items: Vec<Late> = self.line.drain(..n).collect();
+        self.in_hand = items
+            .iter()
+            .filter_map(|l| match l {
+                Late::Write(at, what, bytes) => Some((*at, *what, *bytes)),
+                _ => None,
+            })
+            .collect();
+        if track_card_steps {
+            self.landing = card_steps::writers(&items);
+        }
+        items
+    }
+
+    pub(super) fn pop_in_hand(&mut self) -> Option<(usize, crate::queue::Written, usize)> {
+        self.in_hand.pop_front()
+    }
+
+    pub(super) fn publish_land_early(&mut self, owed: Vec<(usize, usize)>) {
+        // (As at the end of the landing, from what is in the line now.)
+        rebuild_written(&mut self.written, &self.line, owed);
+        LAND_EARLY_OUT.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn finish_relay_landing(&mut self, landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>) {
+        self.landed_total += self.landing_n as u64;
+        self.landing_n = 0;
+        self.landed.extend(landed);
+        self.in_hand.clear();
+        self.landing.clear();
+        // What is still in the air, from the flights that are.
+        self.lists = rebuild_written(&mut self.written, &self.line, Vec::new());
+        self.settling = false;
+        // The landed lists are reset, and what queues hold looked at,
+        // by the helper thread (they take locks a waiter may hold).
+        self.poke = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        in_hand: std::collections::VecDeque<(usize, crate::queue::Written, usize)>,
+        line: Vec<Late>,
+        settling: bool,
+        landing_n: usize,
+    ) -> Self {
+        Self { in_hand, line, settling, landing_n, ..Self::default() }
+    }
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -139,6 +310,33 @@ pub(super) static LINE: Mutex<Line> = Mutex::new(Line {
 /// Told when a flight joins [`LINE`] or it is poked.
 pub(super) static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
+/// Flights of landed lists the helper lets pile up above [`bury_lag`]
+/// before a send wakes it.
+const POKE_SLACK: u64 = 4;
+
+/// `VICTORY_LATE_POKE_BATCH=1` (off by default, read once, live with
+/// `VICTORY_AB`; only with the relay): the wake that follows each send is
+/// for the helper's list resets, and one flight's lists are recycled as
+/// well with five as with one. With the switch a send pokes only when the
+/// landed flights above the lag are [`POKE_SLACK`] or more, and not at all
+/// when a poke is already waiting for the helper.
+pub(super) fn poke_batch_on() -> bool {
+    relay() && crate::toggled_off!("VICTORY_LATE_POKE_BATCH")
+}
+
+/// After a send: pokes the helper, as the switch says.
+pub(super) fn poke_after_send() {
+    if poke_batch_on() {
+        let should_notify = line().try_batch_poke(bury_lag() + POKE_SLACK);
+        if should_notify {
+            LINE_MOVED.notify_one();
+        }
+        return;
+    }
+    line().set_poke(true);
+    LINE_MOVED.notify_all();
+}
+
 /// Wakes [`late_helper`] for a line that moved (a flight or a signal put in).
 /// With the relay on, the helper leaves its wait only for a poke (what
 /// [`late_helper`] checks first; flights are the relay's then), so a wake
@@ -147,7 +345,7 @@ pub(super) static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 /// (off by default, read once, live with `VICTORY_AB`) leaves those out; the
 /// wakes that follow a poke are still sent where it is set.
 pub(super) fn wake_late_helper() {
-    if !(relay() && (crate::toggled_off!("VICTORY_LATE_QUIET_WAKE") || late_poke::on())) {
+    if !(relay() && (crate::toggled_off!("VICTORY_LATE_QUIET_WAKE") || poke_batch_on())) {
         LINE_MOVED.notify_one();
     }
 }
@@ -161,7 +359,7 @@ pub(super) fn line() -> std::sync::MutexGuard<'static, Line> {
 pub(super) fn publish_relay_write(pending: &Mutex<Line>, publish: impl FnOnce()) {
     {
         let mut line = pending.lock().unwrap_or_else(|e| e.into_inner());
-        let retired = line.in_hand.pop_front();
+        let retired = line.pop_in_hand();
         debug_assert!(retired.is_some(), "each relay write has an unpublished prediction");
     }
     publish();
@@ -361,5 +559,72 @@ mod readback_hazard_tests {
         assert_eq!(written, vec![compact_qword]);
         rebuild_written(&mut written, &[], Vec::new());
         assert!(written.is_empty());
+    }
+
+    #[test]
+    fn flight_line_lifecycle_and_poke_batching_in_process() {
+        let mut line = Line::default();
+        assert!(line.is_empty());
+        assert!(!line.is_settling());
+        assert!(!line.has_flying_runs());
+        assert_eq!(line.total_enqueued(), 0);
+
+        let f1 = Flight {
+            number: 1,
+            fence: 10,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            card_late: None,
+            back: Vec::new(),
+            own: Vec::new(),
+            _xess_snapshots: Vec::new(),
+            readback_ranges: vec![(0x1000, 0x1020)],
+        };
+        let f2 = Flight {
+            number: 2,
+            fence: 20,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            card_late: None,
+            back: Vec::new(),
+            own: Vec::new(),
+            _xess_snapshots: Vec::new(),
+            readback_ranges: vec![(0x2000, 0x2040)],
+        };
+        line.enqueue_flight(f1, 1, vec![(0x4000, crate::queue::Written::Value(7), 8)]);
+        line.enqueue_flight(f2, 2, Vec::new());
+        assert_eq!(line.target(), 20);
+        assert_eq!(line.lists(), 3);
+        assert_eq!(line.total_enqueued(), 3);
+        assert_eq!(line.written(), &[(0x1000, 0x1020), (0x2000, 0x2040)]);
+
+        // Take flight 1 + its trailing write for relay landing.
+        let taken = line.take_ready_for_relay(2, false);
+        assert_eq!(taken.len(), 2);
+        assert!(line.is_settling());
+        assert_eq!(line.landing_n(), 2);
+        assert_eq!(line.in_hand().len(), 1);
+        assert_eq!(line.total_enqueued(), 3);
+
+        // Retire the unpublished write prediction, then finish landing.
+        assert!(line.pop_in_hand().is_some());
+        assert!(line.in_hand().is_empty());
+        line.finish_relay_landing(vec![(Vec::new(), Vec::new())]);
+        assert!(!line.is_settling());
+        assert_eq!(line.landed_total(), 2);
+        assert_eq!(line.landing_n(), 0);
+        assert_eq!(line.lists(), 1);
+        assert_eq!(line.written(), &[(0x2000, 0x2040)]);
+        assert!(line.take_poke());
+        assert!(!line.take_poke());
+
+        // Poke batching waits until min_landed is reached.
+        assert!(!line.try_batch_poke(3));
+        line.extend_landed([(Vec::new(), Vec::new()), (Vec::new(), Vec::new())]);
+        assert!(line.try_batch_poke(3));
+        assert!(!line.try_batch_poke(3));
+        assert!(line.take_poke());
     }
 }

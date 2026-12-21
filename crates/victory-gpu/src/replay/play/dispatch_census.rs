@@ -10,20 +10,20 @@ enum Arg {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Param {
+pub(super) enum Param {
     Constants(u32),
     View(u8),
     Table,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Layout {
-    params: Vec<Param>,
-    direct_resource: bool,
-    direct_sampler: bool,
+pub(super) struct Layout {
+    pub(super) params: Vec<Param>,
+    pub(super) direct_resource: bool,
+    pub(super) direct_sampler: bool,
 }
 
-fn layout(blob: &[u8]) -> Option<Layout> {
+pub(super) fn layout(blob: &[u8]) -> Option<Layout> {
     // SAFETY: the deserializer reads the supplied blob and owns its returned
     // description and parameter array until it is dropped. No device is made.
     unsafe {

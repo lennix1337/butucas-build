@@ -1466,15 +1466,14 @@ fn page_hash(bytes: &[u8]) -> u64 {
     ];
     let seed = bytes.len() as u64 ^ 0x243F_6A88_85A3_08D3;
     let mut h = [seed, seed.rotate_left(16), seed.rotate_left(32), seed.rotate_left(48)];
-    let mut blocks = bytes.chunks_exact(32);
-    for b in &mut blocks {
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    for b in blocks {
         for j in 0..4 {
             let mut word = [0u8; 8];
             word.copy_from_slice(&b[j * 8..j * 8 + 8]);
             h[j] = ((h[j] ^ u64::from_le_bytes(word)).wrapping_mul(K[j])).rotate_left(29);
         }
     }
-    let rest = blocks.remainder();
     if !rest.is_empty() {
         let mut tail = [0u8; 32];
         tail[..rest.len()].copy_from_slice(rest);

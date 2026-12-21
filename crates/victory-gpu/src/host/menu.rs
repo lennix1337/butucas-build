@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_F12, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -66,7 +66,7 @@ const UPLOADS: usize = 4;
 /// The value of `VICTORY_LEAVE_OUT` that is the item's first: the shaders of `menu.leave_out` of the
 /// title's facts ([`victory_core::title`]), which the menu shows and keeps under this name, so that
 /// no shader hash is written here. Without the facts it stands for the empty value.
-const LEFT_OUT: &str = "@title";
+const LEFT_OUT: &str = victory_policy::LEFT_OUT;
 
 /// The text a setting holds in the environment and the settings file, for the value the menu shows.
 fn real_value(var: &str, value: &str) -> String {
@@ -78,26 +78,16 @@ fn real_value(var: &str, value: &str) -> String {
 
 /// The value the menu shows for the text a setting holds.
 fn shown_value(var: &str, value: String) -> String {
-    if var == "VICTORY_MENU_FRAMEGEN" && crate::switch::on("VICTORY_XESS_FG") {
-        return if crate::switch::on("VICTORY_XESS_ADAPTIVE") { "xess-adaptive" } else { "xess" }.to_owned();
-    }
-    if var == "VICTORY_MENU_SR" && value.is_empty() { return if crate::switch::on("VICTORY_XESS_SR") { "xess" } else { "dlss" }.to_owned(); }
-    // The panel starts `run` directly, without the `play` menu variables.
-    if var == "VICTORY_MENU_DLSS" && value.is_empty() {
-        if crate::switch::on("VICTORY_DLSS") || crate::dlss::ngx_asked() || crate::switch::on("VICTORY_XESS_SR") {
-            return std::env::var("VICTORY_DLSS_MODE").unwrap_or_else(|_| "quality".to_owned());
-        }
-        return "off".to_owned();
-    }
-    if var == "VICTORY_XESS_UI" && value.is_empty() { return "auto".to_owned(); }
-    if var == "VICTORY_XESS_DEFER_TAG" && value.is_empty() { return "0".to_owned(); }
-    if var == "VICTORY_REFLEX" && value == "0" {
-        return String::new();
-    }
-    if var == "VICTORY_LEAVE_OUT" && !value.is_empty() && victory_core::title::text("menu.leave_out") == Some(value.as_str()) {
-        return LEFT_OUT.to_owned();
-    }
-    value
+    let dlss_mode = std::env::var("VICTORY_DLSS_MODE").ok();
+    let flags = victory_policy::MenuEnvFlags {
+        xess_fg: crate::switch::on("VICTORY_XESS_FG"),
+        xess_adaptive: crate::switch::on("VICTORY_XESS_ADAPTIVE"),
+        xess_sr: crate::switch::on("VICTORY_XESS_SR"),
+        dlss_active: crate::switch::on("VICTORY_DLSS") || crate::dlss::ngx_asked() || crate::switch::on("VICTORY_XESS_SR"),
+        dlss_mode: dlss_mode.as_deref(),
+        title_leave_out: victory_core::title::text("menu.leave_out"),
+    };
+    victory_policy::project_menu_value(var, value, flags)
 }
 
 /// A setting: the variable, its name in the menu, the values it takes
@@ -125,6 +115,10 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "BOX, LEFT"), ("2", "CLEAR, RIGHT"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    // Photos (`photo.rs`: F12, the action below, or the title's photo mode): the PNG is always saved; these add the colour
+    // before tone mapping, as a float EXR and an auto-metered 16-bit TIFF (large files; needs DLSS on). Read at each photo.
+    Item { var: "VICTORY_PHOTO_EXR", label: "PHOTO: HDR EXR (BIG)", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_PHOTO_TIFF", label: "PHOTO: 16-BIT TIFF (BIG)", values: UNSET_ON, live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     // The controls: kept in the controls file (`keybinds::SETTINGS`) the moment they change, never in the settings file.
     Item { var: "VICTORY_PROMPTS", label: "BUTTON ICONS", values: &[("auto", "AUTO (PLAYSTATION AT START)"), ("xbox", "XBOX"), ("ps", "PLAYSTATION"), ("keys", "KEYBOARD")], live: false },
@@ -132,7 +126,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MOUSE_SENS", label: "MOUSE SENSITIVITY", values: &[("1", "1 SLOW"), ("2", "2"), ("3", "3 (DEFAULT)"), ("4", "4"), ("5", "5 FAST")], live: true },
     Item { var: "VICTORY_MOUSE_INVERT_Y", label: "MOUSE INVERT Y", values: &[("", "NO"), ("1", "YES")], live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
+    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)"), ("ps5-pro", "PS5 PRO (+1 GB VRAM)")], live: false },
     Item { var: "VICTORY_MENU_RES", label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160"), ("wide", "5120X1440 (32:9)"), ("ultrawide", "3440X1440 (21:9)")], live: false },
     // The layer's switches.
     // Both HDR items apply at the next start: the title is asked about HDR once at start and the swap chain's
@@ -155,12 +149,16 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
+    // The sun's colour and the picture's colour temperature taken towards white (`sunlight`): a choice of taste, off by
+    // default. Live when this run placed its hooks (they go in only when the variable is set at the start), else the
+    // choice is kept for the next start. Not offered when the title folder has no places for it.
+    Item { var: "VICTORY_WHITER_SUNLIGHT", label: "WHITER SUNLIGHT", values: &[("", "OFF"), ("25", "25 %"), ("50", "50 %"), ("75", "75 %"), ("100", "100 %")], live: false },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
     // The same builder, with the title's calls of it through `victory_hle::modules::bvh_builder`.
     Item { var: "VICTORY_RT_NATIVE", label: "RAY TRACING NATIVE (UNTESTED)", values: UNSET_ON, live: false },
     // Reflex by itself (`streamline::reflex`): its sleep and the frame's own markers. Needs DLSS or frame
     // generation on, which load Streamline.
-    Item { var: "VICTORY_REFLEX", label: "REFLEX (UNTESTED)", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },
+    Item { var: "VICTORY_REFLEX", label: "REFLEX (LESS EVEN)", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "OFF (NO DARK BLOCKS)"), ("1", "ON (GREEN, DARK BLOCKS)")], live: false },
     Item { var: "VICTORY_LEAVE_OUT", label: "HEAT HAZE AND DECAL DEFRAG", values: &[(LEFT_OUT, "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
@@ -174,12 +172,13 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
 ];
 /// The lines after the settings.
-const ACTIONS: [&str; 6] = [
+const ACTIONS: [&str; 7] = [
     "SAVE AND RESTART NOW",
     "SAVE FOR NEXT START",
     "PRELOAD SHADERS (RESTARTS THE GAME)",
     "RESET ALL TO PLAY DEFAULTS",
     "RESET THE KEYS TO DEFAULT",
+    "TAKE A PHOTO (F12)",
     "CLOSE",
 ];
 
@@ -198,7 +197,7 @@ fn is_control(var: &str) -> bool {
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
 /// it ready (the launcher asks for that whenever Streamline is there).
 fn live(item: &Item, value: &str) -> bool {
-    item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && !value.starts_with("xess") && !crate::switch::on("VICTORY_XESS_FG") && !crate::switch::on("VICTORY_XESS_SR") && crate::streamline::framegen_live())
+    item.live || (item.var == "VICTORY_WHITER_SUNLIGHT" && crate::sunlight::hooked()) || (item.var == "VICTORY_MENU_FRAMEGEN" && !value.starts_with("xess") && !crate::switch::on("VICTORY_XESS_FG") && !crate::switch::on("VICTORY_XESS_SR") && crate::streamline::framegen_live())
 }
 
 /// How the frame-rate line is shown at the top while the menu is closed (`VICTORY_FPS_LINE`; the
@@ -254,7 +253,7 @@ fn clear_line() -> Option<String> {
         1 => crate::fg::shown_rate().filter(|shown| *shown > fps * 1.2),
         per => Some(fps * f64::from(per)),
     };
-    let mut line = if crate::xess::asked() {
+    let mut line = if crate::present_backend::active() == crate::present_backend::ActivePresentBackend::Xess {
         xess_generated_rate().map_or_else(|| format!("{fps:.0} BASE FPS / GEN N/A"), |rate| format!("{fps:.0} BASE / {rate:.0} GEN FPS"))
     } else {
         generated.map_or_else(|| format!("{fps:.0} FPS"), |shown| format!("{fps:.0} / {shown:.0} FPS"))
@@ -280,9 +279,9 @@ fn fps_line() -> Option<String> {
     if fps <= 0.0 {
         return None;
     }
-    let mut line = if crate::xess::asked() {
+    let mut line = if crate::present_backend::active() == crate::present_backend::ActivePresentBackend::Xess {
         xess_generated_rate().map_or_else(|| format!("BASE FPS: {fps:.1}\nSDK GEN FPS: N/A"), |rate| format!("BASE FPS: {fps:.1}\nSDK GEN FPS: {rate:.1}"))
-    } else { match crate::streamline::shown_per_frame() {
+    } else { match crate::present_backend::active_backend().shown_multiplier() {
         1 => format!("FPS: {fps:.1}"),
         per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
     }};
@@ -322,7 +321,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 9] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_NEXT, VK_PRIOR];
+            const WATCHED: [u16; 10] = [VK_F1, VK_F12, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_NEXT, VK_PRIOR];
             let mut was = [false; WATCHED.len()];
             // while capturing, every key the input module reports; the
             // first scan only takes the keys' state, so that the Enter that
@@ -548,6 +547,14 @@ impl Menu {
         let n = item.values.len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+        // The PS5 Pro profile is the Series X with detail fields of the title folder: without them it is not offered.
+        if item.var == "VICTORY_MENU_CONSOLE" && !victory_core::title::has("profile.ps5pro.detail") && item.values[next as usize].0 == "ps5-pro" {
+            next = (next + step).rem_euclid(n);
+        }
+        if item.var == "VICTORY_WHITER_SUNLIGHT" && !victory_core::title::has("sunlight.frame") {
+            self.note = "NOT AVAILABLE: THE TITLE FOLDER HAS NO PLACES FOR IT".to_owned();
+            return;
+        }
         let selected = |var| ITEMS.iter().position(|item| item.var == var).map(|j| self.values[j].as_str());
         if (item.var == "VICTORY_MENU_SR" || item.var.starts_with("VICTORY_XESS_") || (item.var == "VICTORY_MENU_FRAMEGEN"
             && (self.values[i].starts_with("xess") || item.values[next as usize].0.starts_with("xess"))))
@@ -665,17 +672,25 @@ impl Menu {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_as().store(fps_mode(value), Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            "VICTORY_WHITER_SUNLIGHT" => crate::sunlight::set_percent(value.parse().unwrap_or(0.0)),
             _ => {}
         }
     }
 
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
-        let Some(path) = std::env::var_os("VICTORY_MENU_FILE") else {
+        let path = std::env::var_os("VICTORY_MENU_FILE")
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from);
+        self.save_to(path.as_deref())
+    }
+
+    fn save_to(&mut self, path: Option<&std::path::Path>) -> bool {
+        let Some(path) = path else {
             self.note = "NOT SAVED: THIS START KEEPS NO SETTINGS FILE. USE THE LAUNCHER".to_owned();
             return false;
         };
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
+        let mut kept: Vec<(String, String)> = std::fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
@@ -697,9 +712,12 @@ impl Menu {
         for (k, v) in &kept {
             text.push_str(&format!("{k}={v}\r\n"));
         }
-        match std::fs::write(&path, text) {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(path, text) {
             Ok(()) => {
-                tracing::info!(path = %std::path::Path::new(&path).display(), "settings menu: saved");
+                tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
                 self.note = "SAVED. APPLIES AT THE NEXT START".to_owned();
                 true
@@ -721,17 +739,23 @@ impl Menu {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
         };
-        let play = play.to_string_lossy().replace('\'', "''");
+        let play = play.to_string_lossy().into_owned();
         let args = get("VICTORY_MENU_ARGS");
-        let command = format!("Start-Sleep 3; {}& '{play}' {args}", if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" });
+        // Pass play path and args via env vars instead of interpolating into -Command code.
+        // Only simple whitespace-separated flags/tokens are forwarded (no shell evaluation).
+        let script = "Start-Sleep 3; $p = $env:VICTORY_RESTART_PLAY; $a = @(); if ($env:VICTORY_RESTART_ARGS) { $a = @($env:VICTORY_RESTART_ARGS -split '\\s+' | Where-Object { $_ }) }; & $p @a";
         const CREATE_NEW_CONSOLE: u32 = 0x10;
-        match std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command])
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-        {
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("VICTORY_RESTART_PLAY", &play)
+            .env("VICTORY_RESTART_ARGS", &args)
+            .creation_flags(CREATE_NEW_CONSOLE);
+        if preload {
+            cmd.env("VICTORY_PRELOAD", "1");
+        }
+        match cmd.spawn() {
             Ok(_) => {
-                tracing::info!(command, preload, "settings menu: restarting");
+                tracing::info!(play, args, preload, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.
@@ -750,10 +774,39 @@ impl Menu {
 
     /// Removes the settings file: the launcher's own settings at the next start.
     fn reset(&mut self) {
-        if let Some(path) = std::env::var_os("VICTORY_MENU_FILE") {
-            let _ = std::fs::remove_file(path);
+        let path = std::env::var_os("VICTORY_MENU_FILE")
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from);
+        self.reset_at(path.as_deref());
+    }
+
+    fn reset_at(&mut self, path: Option<&std::path::Path>) {
+        let Some(path) = path else {
+            self.note = "NOT RESET: NO SETTINGS FILE. USE THE LAUNCHER".to_owned();
+            return;
+        };
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "settings menu: reset");
+                self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "settings menu: not reset");
+                self.note = "COULD NOT REMOVE THE SETTINGS FILE".to_owned();
+            }
         }
-        self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
+    }
+
+    /// Asks for a photo of the next frame (the menu is drawn after the copy, so it is not in it).
+    fn photo(&mut self) {
+        self.note = match crate::photo::request() {
+            Ok(stem) => format!("PHOTO ASKED: {stem}").to_ascii_uppercase(),
+            Err(why) => why.to_ascii_uppercase(),
+        };
+        self.changed = true;
     }
 
     /// A frame was presented: the keys pressed since the last one.
@@ -785,6 +838,11 @@ impl Menu {
                 crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
                 self.note.clear();
                 self.changed = true;
+                continue;
+            }
+            // F12 takes a photo, with the menu open or closed (saved by the photo thread, `photo.rs`).
+            if vk == VK_F12 {
+                self.photo();
                 continue;
             }
             if !open {
@@ -830,6 +888,7 @@ impl Menu {
                         keybinds::reset_all();
                         self.note = if keybinds::save() { "ALL KEYS BACK TO DEFAULT".to_owned() } else { "COULD NOT SAVE THE CONTROLS FILE".to_owned() };
                     }
+                    5 => self.photo(),
                     _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
                 },
                 _ => {}
@@ -1035,5 +1094,65 @@ mod tests {
             let kept = keybinds::SETTINGS.iter().find(|s| s.0 == var).unwrap().1;
             assert!(item.values.iter().all(|(v, _)| kept.contains(v)), "{var}");
         }
+    }
+
+    #[test]
+    fn reset_and_save_report_honest_status_and_fit_glyph_columns() {
+        let mut menu = Menu {
+            values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(),
+            started: Vec::new(),
+            at: 0,
+            note: String::new(),
+            changed: false,
+            painted: None,
+            buffers: None,
+            clear: None,
+            failed: false,
+            capturing: None,
+        };
+        menu.started = menu.values.clone();
+        let assert_note_fits = |note: &str| {
+            assert!(note.len() <= COLUMNS as usize, "{note}");
+            for c in note.bytes() {
+                assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{note}: {}", c as char);
+            }
+        };
+
+        // Unset VICTORY_MENU_FILE must not claim a reset succeeded.
+        menu.reset_at(None);
+        assert_eq!(menu.note, "NOT RESET: NO SETTINGS FILE. USE THE LAUNCHER");
+        assert_note_fits(&menu.note);
+
+        let dir = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("nested").join("victory-settings.txt");
+
+        // Saving creates parent folders, writes the changed value, and clears the dirty marker.
+        let dlss_idx = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").unwrap();
+        menu.values[dlss_idx] = "performance".to_owned();
+        assert!(menu.save_to(Some(&nested)));
+        assert_eq!(menu.started[dlss_idx], "performance");
+        assert_note_fits(&menu.note);
+        let written = std::fs::read_to_string(&nested).unwrap();
+        assert!(written.contains("VICTORY_MENU_DLSS=performance"), "{written}");
+
+        // Reset deletes an existing file and confirms success.
+        menu.reset_at(Some(&nested));
+        assert!(!nested.exists());
+        assert_eq!(menu.note, "RESET. PLAY DEFAULTS AT THE NEXT START");
+        assert_note_fits(&menu.note);
+
+        // Reset on an already-absent file still succeeds.
+        menu.reset_at(Some(&nested));
+        assert_eq!(menu.note, "RESET. PLAY DEFAULTS AT THE NEXT START");
+
+        // Reset on a directory fails honestly instead of confirming success.
+        let blocker = dir.join("not-a-file");
+        std::fs::create_dir_all(&blocker).unwrap();
+        menu.reset_at(Some(&blocker));
+        assert_eq!(menu.note, "COULD NOT REMOVE THE SETTINGS FILE");
+        assert_note_fits(&menu.note);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

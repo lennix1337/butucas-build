@@ -1,7 +1,11 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod config;
+mod i18n;
+mod keybinds;
+mod keybinds_dialog;
 mod theme;
 mod ui;
+mod update;
 
 fn main() {
     if let Err(e) = run() {
@@ -18,6 +22,7 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let lang = i18n::current();
     let root = config::root()?;
     let home = config::home()?;
     let mut defs = config::schema()?;
@@ -29,18 +34,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return ui::run(root, home, defs, s, true);
         }
         if arg != "--print" {
-            return Err("Argumento desconhecido.".into());
+            return Err(lang
+                .t("Argumento desconhecido.", "Unknown argument.")
+                .into());
         }
         // A file makes dry runs verifiable even in a GUI-subsystem executable.
-        let dest = args.next().ok_or("--print requer um arquivo de saída")?;
+        let dest = args.next().ok_or(lang.t(
+            "--print requer um arquivo de saída",
+            "--print requires an output file",
+        ))?;
         for item in args {
-            let (id, value) = item.split_once('=').ok_or("Use id=valor")?;
+            let (id, value) = item
+                .split_once('=')
+                .ok_or(lang.t("Use id=valor", "Use id=value"))?;
             let o = defs
                 .iter()
                 .find(|o| o.id == id)
-                .ok_or("Opção desconhecida")?;
+                .ok_or(lang.t("Opção desconhecida", "Unknown option"))?;
             if !o.values.iter().any(|c| c.key == value) {
-                return Err("Valor desconhecido".into());
+                return Err(lang.t("Valor desconhecido", "Unknown value").into());
             }
             config::set(&mut s, id, value);
         }

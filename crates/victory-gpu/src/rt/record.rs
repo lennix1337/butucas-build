@@ -340,6 +340,10 @@ fn record_prepared(
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
+                    l.list.SetComputeRootUnorderedAccessView(
+                        3,
+                        ready.counts.GetGPUVirtualAddress() + u64::from(victory_shader::emit::sites::RT_COUNTS) * 4,
+                    );
                     l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
@@ -463,7 +467,7 @@ fn record_prepared(
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
     // (one taken by a structure skipped below stays unused).
     let post = {
-        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
+        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0 && !plain_update(j.flags)).count() as u64;
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
     let mut slots = 0u32;
@@ -471,6 +475,10 @@ fn record_prepared(
     // Immutable producer occurrences, attached only after the native build
     // commands have been recorded. No dependency promotion at recording.
     let mut tops: Vec<Arc<TopBuild>> = Vec::new();
+    // The bottom levels' marks. Our instance passes run before every build of this call, so what
+    // stands ahead of the first top level here is marked before them (its build is in front of the
+    // top level's, on this list), the rest behind the builds.
+    let (mut marks, mut marks_after) = (Vec::new(), Vec::new());
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
@@ -495,16 +503,24 @@ fn record_prepared(
             let flags = job.flags;
             let layout = UpdateLayout::capture(job.top, flags, job.count, &job.geometries).map(Arc::new);
             let instance_descs = instances.map_or(0, |t| t.out_gpu);
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
-            let info = job.info;
             let updating = flags & 0x20 != 0;
+            // (with the query and the flag left off, what the build said of the structure stands)
+            let plain = plain_update(flags);
+            let built_flags = if plain { flags & !ALLOW_COMPACTION } else { flags };
+            let inputs = host_inputs(job.top, built_flags, job.count, &job.geometries, instance_descs);
+            let info = job.info;
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
-            // structure, [`Lease`]): into the mapped one's range where that is one and large
-            // enough (the console's rehydrate is in place too, at the same address), else into
-            // a new range, and the mapped one's goes back when the new one replaces it.
+            // structure, [`Lease`]): a bottom level's into a new range even where one stands, and
+            // the standing one's goes back with the last top level and list that hold it. The
+            // title rehydrates a blob again while a top level built over it is still traced (1 to
+            // 15 a frame, the most as the world loads). On the console that writes the same bytes;
+            // here it is a new build, and D3D12 has a top level invalid once a bottom level it
+            // names is built again. (A rule kept, not a fault cured: the card still faulted in the
+            // reflections' program with it in.)
+            // `VICTORY_RT_REHYDRATE_ASIDE=0`: into the standing one's range where it is large enough.
             let fallback = !rehydrate && !job.top && lease_fallback_enabled();
             let mapped_generation = mapped.as_ref().map(|s| s.6);
             let route = fallback.then(|| blas_backing(
@@ -521,7 +537,10 @@ fn record_prepared(
                 Some(BlasBacking::New | BlasBacking::Refuse) => None,
                 _ => match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.as_ref().filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.as_ref().filter(|s| {
+                    s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()
+                        && (job.top || !crate::toggled!("VICTORY_RT_REHYDRATE_ASIDE"))
+                }) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3.clone(), s.4, s.5.clone()))
@@ -535,7 +554,19 @@ fn record_prepared(
             let m = m.get_or_insert_with(BTreeMap::new);
             // (asked under the map's lock: an end after this finds the record)
             let Some(ticket) = job.ticket.as_ref() else { continue };
-            if ticket.ended() || m.get(&job.dest).is_some_and(|s| s.generation > ticket.epoch) {
+            if ticket.ended() {
+                continue;
+            }
+            // Lists are translated beside each other, so a later one of the title's may have mapped
+            // its structure here already while this one still goes to the card first and is traced
+            // before it ([`behind_takes`]).
+            let behind = m.get(&job.dest).is_some_and(|s| s.generation > ticket.epoch);
+            if behind && !placed.as_ref().is_some_and(|(resource, gpu, lease)| m.get(&job.dest).is_some_and(|s| {
+                let range = job.top || copy_len(&job.geometries).1 == 0
+                    || s.reusable_geometry(resource, *gpu, copy_len(&job.geometries).0).is_some();
+                range && behind_takes(s, job.top, resource, *gpu, lease)
+            })) {
+                BUILT_BEHIND[1].fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let current = m.get(&job.dest);
@@ -548,22 +579,22 @@ fn record_prepared(
                 // Refuse the requested generation rather than let an older
                 // structure masquerade as its successful result.
                 STALE_BACKING.fetch_add(1, Ordering::Relaxed);
-                gone(m, job.dest);
+                if !behind { gone(m, job.dest); }
                 continue;
             }
             let Some((resource, gpu, lease)) = placed else {
-                gone(m, job.dest);
+                if !behind { gone(m, job.dest); }
                 continue;
             };
             if updating && !m.get(&job.dest).is_some_and(|s| {
-                s.updatable && s.generation < ticket.epoch && s.gpu == gpu
+                s.updatable && (behind || s.generation < ticket.epoch) && s.gpu == gpu
                     && s.resource.as_raw() == resource.as_raw() && s.size <= ticket.size
                     && UpdateLayout::compatible(s.layout.as_deref(), layout.as_deref())
             }) {
                 // Incompatible or missing source: do not silently turn an
                 // update into a full build in a possibly compact allocation.
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
-                gone(m, job.dest);
+                if !behind { gone(m, job.dest); }
                 continue;
             }
             // In a reserved block the build writes only bytes its span was taken for at the call
@@ -575,7 +606,7 @@ fn record_prepared(
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
+                    if !behind { gone(m, job.dest); }
                     continue;
                 }
             }
@@ -588,7 +619,7 @@ fn record_prepared(
             };
             let Some(end) = gpu.checked_add(size).filter(|&end| end > gpu) else {
                 C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                gone(m, job.dest);
+                if !behind { gone(m, job.dest); }
                 continue;
             };
             // Every admitted job was included in the checked preflight;
@@ -639,7 +670,7 @@ fn record_prepared(
                 range
             };
             // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            let slot = post.as_ref().filter(|_| compactable && !plain && !behind).map(|p| {
                 slots += 1;
                 PostSlot::new(p.clone(), job.dest, ticket.epoch, slots - 1)
             });
@@ -649,35 +680,69 @@ fn record_prepared(
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
-            put(
-                m,
-                job.dest,
-                Structure {
-                    generation: ticket.epoch,
-                    incarnation: ticket.epoch,
-                    resource,
-                    gpu,
-                    size,
-                    lease,
-                    span,
-                    top: job.top,
-                    updatable: flags & 0x1 != 0,
-                    layout,
-                    holds,
-                    top_backing: None,
-                    range,
-                    geometry_payload,
-                    ranges,
-                    compactable,
-                    compacted,
-                    updated,
-                    last_update: updating,
-                },
-            );
-            if job.top && let Some(s) = m.get(&job.dest) {
-                tops.push(TopBuild::new(job.dest, s, None));
+            let (compacted, updated, last_update, sized) = match m.get(&job.dest) {
+                Some(s) if plain => (s.compacted.clone(), s.updated.clone(), s.last_update, s.sized),
+                Some(s) if updating => (s.compacted.clone(), slot, true, ticket.epoch),
+                _ => (slot, None, updating, ticket.epoch),
+            };
+            // The same backing keeps its mark: a structure stood there already.
+            let mark = if job.top {
+                None
+            } else {
+                m.get(&job.dest)
+                    .filter(|s| !s.top && s.gpu == gpu && s.resource.as_raw() == resource.as_raw())
+                    .and_then(|s| s.mark.clone())
+                    .or_else(super::marks::Mark::take)
+            };
+            if tops.is_empty() { &mut marks } else { &mut marks_after }.extend(mark.clone());
+            // (a build in the standing one's own range leaves nothing of it)
+            let before = m.get(&job.dest)
+                .filter(|s| rehydrate && !job.top && !s.top && s.gpu != gpu)
+                .and_then(Before::of);
+            #[cfg(feature = "aftermath")]
+            crate::aftermath::note(format_args!(
+                "build list={:x} dest={:x} gpu={gpu:x} size={size:x} host={:x} top={} flags={flags:x} rehydrate={rehydrate} epoch={} lease={} count={} triangles={} behind={behind}",
+                l.list.as_raw() as usize, job.dest, info.ResultDataMaxSizeInBytes, job.top, ticket.epoch,
+                lease.is_some(), job.count, copy_len(&job.geometries).1,
+            ));
+            let mut made = Structure {
+                generation: ticket.epoch,
+                incarnation: ticket.epoch,
+                resource,
+                gpu,
+                size,
+                lease,
+                span,
+                top: job.top,
+                updatable: flags & 0x1 != 0,
+                layout,
+                holds,
+                top_backing: None,
+                range,
+                geometry_payload,
+                ranges,
+                compactable,
+                compacted,
+                updated,
+                last_update,
+                sized,
+                mark,
+                before,
+            };
+            if behind {
+                // Built in the list's own turn; the map keeps the later one.
+                BUILT_BEHIND[0].fetch_add(1, Ordering::Relaxed);
+                if job.top && let Some(s) = m.get(&job.dest) {
+                    #[cfg(feature = "aftermath")]
+                    tracing::info!(epoch = ticket.epoch, later = s.generation, count = job.count, "a top level built behind a later list's");
+                    made.stand_behind(s);
+                    tops.push(TopBuild::new(job.dest, &made, None));
+                }
+            } else {
+                put(m, job.dest, made);
+                if job.top && let Some(s) = m.get(&job.dest) {
+                    tops.push(TopBuild::new(job.dest, s, None));
+                }
             }
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -751,6 +816,7 @@ fn record_prepared(
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
     let before = vec![uav_barrier()];
+    super::marks::write(l, &ready.marks, &marks);
     // A refused build or failed scratch allocation must not modify the
     // shared array of a standing TLAS. Only accepted descriptors get here.
     let mut cursor = 0;
@@ -801,6 +867,7 @@ fn record_prepared(
         }
         l4.ResourceBarrier(&[uav_barrier()]);
     }
+    super::marks::write(l, &ready.marks, &marks_after);
     for top in tops {
         l.keep_rt_top(top);
     }
@@ -813,15 +880,18 @@ fn record_prepared(
 
 /// Both ranges are immutable list scratch, retained until reset.
 fn upload_live(l: &HostList, live: &Live) -> Option<(u64, u64)> {
-    let (table, offsets) = (&live.table, &live.offsets);
+    let (table, offsets, marks) = (&live.table, &live.offsets, &live.marks);
     let bytes = (table.len() as u64 * 8).max(16);
     let (table_gpu, data) = l.scratch(bytes)?;
     // SAFETY: list-owned upload memory; the table fits.
     unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-    let bytes = (offsets.len() as u64 * 4).max(16);
+    let bytes = (offsets.len() as u64 * 36).max(16);
     let (offsets_gpu, data) = l.scratch(bytes)?;
-    // SAFETY: list-owned upload memory; the offsets fit.
-    unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+    // SAFETY: list-owned upload memory; the offsets and the marks after them fit (an entry of each a structure).
+    unsafe {
+        std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4);
+        std::ptr::copy_nonoverlapping(marks.as_ptr().cast::<u8>(), data.add(offsets.len() * 4), marks.len() * 32);
+    }
     Some((table_gpu, offsets_gpu))
 }
 
@@ -973,15 +1043,22 @@ impl InstanceWork<'_> {
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, self.table_gpu);
             l.list.SetComputeRootShaderResourceView(3, self.offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, self.out_gpu);
+            l.list.SetComputeRootShaderResourceView(4, ready.marks.GetGPUVirtualAddress());
+            l.list.SetComputeRootUnorderedAccessView(5, self.out_gpu);
             l.list.SetComputeRootUnorderedAccessView(
-                5,
+                6,
                 ready.counts.GetGPUVirtualAddress() + u64::from(victory_shader::emit::sites::RT_COUNTS) * 4,
             );
-            l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+            l.list.SetComputeRootUnorderedAccessView(7, array_gpu);
             // Preserve ordering against any earlier reader of this array.
             l.list.ResourceBarrier(&[uav_barrier()]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+            // Common again, for a later list of the same submission that writes it.
+            l.list.ResourceBarrier(&[transition(
+                &ready.marks,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
         }
         let legacy_bytes = (self.live.table.len() * 8 + self.live.offsets.len() * 4) as u64;
         super::instance_index::dispatched(index_mask != 0, job.count, legacy_bytes);

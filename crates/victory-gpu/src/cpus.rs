@@ -162,7 +162,7 @@ fn sample() {
         return;
     }
     let (mut idle, mut total) = (0u64, 0u64);
-    for (i, e) in buffer.chunks_exact(6).take(returned as usize / 48).enumerate() {
+    for (i, e) in buffer.as_chunks::<6>().0.iter().take(returned as usize / 48).enumerate() {
         if i < usize::BITS as usize && mask >> i & 1 != 0 {
             idle += e[0];
             total += e[1] + e[2];

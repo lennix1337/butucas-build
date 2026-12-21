@@ -112,6 +112,13 @@ impl HostList {
         }
     }
 
+    /// The photo's copy of the upscaler's output, recorded in this list: given
+    /// to the photo when the list has run ([`super::read_backs`]), dropped at
+    /// the reset if it never does.
+    pub(crate) fn keep_photo(&self, scene: crate::photo::Scene) {
+        self.deferred().photo = Some(scene);
+    }
+
     /// Keeps `thing` until the list is reset (after it has run, or without running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);

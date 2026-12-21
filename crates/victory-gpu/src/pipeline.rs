@@ -379,8 +379,16 @@ impl Shader {
                         t.marked = false;
                     }
                     // `VICTORY_SHADER_REPLACE`: hand-written code, which marks nothing either.
-                    if replace::accept(&self.hash, self.stage, &mut t.host) {
+                    if replace::accept(&self.hash, self.stage, &mut t.host, || self.programs()) {
                         t.marked = false;
+                        // (the plan made with the translation leaves out the constant buffers it
+                        // promoted to root views, which this code reads through the view heap)
+                        t.tables = crate::draw::TablePlan::new_with_root_cbvs(
+                            &t.used,
+                            &t.host.root_indexed_views,
+                            &t.host.table_reads,
+                            &t.host.table_cbvs,
+                        );
                     }
                 }
                 match &done {
@@ -571,10 +579,13 @@ fn pressure_code_sweep() -> Option<usize> {
 #[cfg(windows)]
 fn sweep_code() {
     use std::time::{Duration, Instant};
-    // VICTORY_CODE_STARTUP_PRESSURE_TRIM=1 (off): one extra bounded sweep
-    // in the first minute, below 3 GiB physical RAM and with a warm cache.
+    // One extra bounded sweep in the first minute, below 3 GiB physical RAM
+    // and with a warm cache; on unless VICTORY_CODE_STARTUP_PRESSURE_TRIM=0.
+    // It lets go only of idle code the disk cache holds again (the regular
+    // sweep below does the same, later), so it costs a reload where the
+    // regular one would, and below 3 GiB the PC pages instead.
     // Never repeat early reclamation or reclaim reloaded generations early.
-    let mut early = crate::asked_for!("VICTORY_CODE_STARTUP_PRESSURE_TRIM") && crate::shader_cache::meta_enabled();
+    let mut early = crate::toggled!("VICTORY_CODE_STARTUP_PRESSURE_TRIM") && crate::shader_cache::meta_enabled();
     let started = Instant::now();
     loop {
         if early {

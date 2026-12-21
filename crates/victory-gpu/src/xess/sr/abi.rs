@@ -123,7 +123,7 @@ impl Api {
         let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, bytes.as_ptr(), bytes.len() as u32, hash.as_mut_ptr(), 32) };
         if status != 0 || hash != HASH { return Err("libxess.dll does not match SDK 3.0.2 (SHA256)".into()); }
         drop(bytes);
-        crate::streamline::verify_signature(&path)?;
+        let _pinned = crate::streamline::verify_signature(&path)?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: verified absolute path, constrained dependency search.
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };

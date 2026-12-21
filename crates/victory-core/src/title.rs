@@ -6,6 +6,9 @@
 //!
 //! `title.toml` there is one flat table of quoted keys (`"draw.bake_pixel" = [".."]`): strings, lists of strings, whole
 //! numbers, and bytes as hex in a string. It is read once.
+//!
+//! `more.toml` in the folder, of the same form, adds keys the facts do not have (a feature whose places are not among
+//! the approved ones); a key they have keeps their value. It needs no complete pair beside it.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -47,10 +50,19 @@ fn table() -> &'static toml::Table {
     static TABLE: OnceLock<toml::Table> = OnceLock::new();
     TABLE.get_or_init(|| {
         let Ok(text) = std::str::from_utf8(&inputs().facts) else { return toml::Table::new() };
-        text.parse().unwrap_or_else(|e| {
+        let mut table: toml::Table = text.parse().unwrap_or_else(|e| {
             eprintln!("Title facts could not be parsed ({e}); nothing is known of the title");
             toml::Table::new()
-        })
+        });
+        if let Some(more) = folder().and_then(|f| std::fs::read_to_string(f.join("more.toml")).ok()) {
+            match more.parse::<toml::Table>() {
+                Ok(more) => more.into_iter().for_each(|(key, value)| {
+                    table.entry(key).or_insert(value);
+                }),
+                Err(e) => eprintln!("more.toml of the title folder could not be parsed ({e}); left out"),
+            }
+        }
+        table
     })
 }
 

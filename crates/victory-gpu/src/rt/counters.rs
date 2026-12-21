@@ -152,6 +152,9 @@ pub(super) static SCRATCH_RESERVED_MOST: AtomicU64 = AtomicU64::new(0);
 pub(super) static SCRATCH_PREFLIGHT_FAILED: AtomicU64 = AtomicU64::new(0);
 /// Backing decisions invalidated by a competing recording before admission.
 pub(super) static STALE_BACKING: AtomicU64 = AtomicU64::new(0);
+/// Builds and copies whose place a later list's had already taken in the map: recorded in their own
+/// turn all the same, and dropped ([`behind_takes`]).
+pub(super) static BUILT_BEHIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Exact list-local duplicate position-owner boxes/Arc clones avoided.
 pub(super) static RT_POSITION_HOLD_HIT: AtomicU64 = AtomicU64::new(0);
 /// Subset of existing upload reuse counters that hit outside the batch memo.

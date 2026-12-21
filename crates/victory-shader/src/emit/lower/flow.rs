@@ -88,6 +88,38 @@ impl<'a> Lower<'a> {
         self.boolean(back, self.cur).map_err(|_| "the lane bit is not a value here")
     }
 
+    /// With [`with_early_exits`]: for block `b`, whose early-out to the end of the program was
+    /// left out and which goes on to `t`, whether some lane of the console wave is live at `t`
+    /// (a wave operation: the wave is the same one for all its lanes). `None` where it cannot
+    /// be said exactly: then the wave goes on, as without the exit.
+    fn early_exit(&mut self, b: usize, t: usize) -> Option<V> {
+        if !super::switches::early_exit_contains(b) || self.s.pixel || self.s.mesh.is_some() {
+            return None;
+        }
+        let (p, st) = (self.x.p, self.x.st);
+        // Everything every lane of the wave runs from here: no lane branch has taken lanes
+        // away, and no group barrier is left for the waves that leave to be missed at.
+        if st.reach[t] != Bool::TRUE || p.blocks.iter().any(|k| k.insts.iter().any(|i| i.name() == "s_barrier")) {
+            return None;
+        }
+        // The lane's EXEC bit at the successor's entry is the guard of its first vector
+        // instruction, unless EXEC is written first.
+        let mut guard = None;
+        for (i, inst) in p.blocks[t].insts.iter().enumerate() {
+            if let Some(g) = st.guards[t][i] {
+                guard = Some(g);
+                break;
+            }
+            if inst.write(Reg::S(EXEC)).is_some() || inst.write(Reg::S(EXEC + 1)).is_some() {
+                return None;
+            }
+        }
+        let live = self.boolean(guard?, self.cur).ok()?;
+        self.s.flags |= flags::WAVE_OPS;
+        let i1t = self.s.t.i1;
+        Some(self.s.op(self.cur, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[live]))
+    }
+
     pub(super) fn exit(&mut self, b: usize) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
             .insts
@@ -107,8 +139,16 @@ impl<'a> Lower<'a> {
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
             }
             LaneExit::Jump(t) => {
+                let leave = self.early_exit(b, t);
                 self.enter_loop(b, t, self.cur);
-                Term::Br(self.block[t].expect("reachable"))
+                match leave {
+                    Some(live) => {
+                        let gone = self.s.m.new_block();
+                        self.s.m.terminate(gone, Term::Ret);
+                        Term::CondBr(live, self.block[t].expect("reachable"), gone)
+                    }
+                    None => Term::Br(self.block[t].expect("reachable")),
+                }
             }
             LaneExit::Branch {
                 when,

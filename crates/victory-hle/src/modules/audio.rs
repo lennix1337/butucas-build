@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::E_INVALIDARG;
@@ -38,10 +38,53 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // The APU heap.
 
+struct HeapBlock {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+// SAFETY: the backing allocation is shared between the title and the audio
+// decoder thread, matching console APU memory; `Drop` only runs after the last
+// `Arc<HeapBlock>` reference (both `HEAP` and any live `HeapSlice`) is gone.
+unsafe impl Send for HeapBlock {}
+unsafe impl Sync for HeapBlock {}
+
+impl Drop for HeapBlock {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `heap_alloc` with `self.layout`, and no handle remains.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+struct HeapSlice {
+    _block: Arc<HeapBlock>,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl HeapSlice {
+    /// Reads the shared APU range into a local copy so parsers never hold a
+    /// `&[u8]` over memory the title may mutate concurrently.
+    fn snapshot(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.len];
+        // SAFETY: `_block` keeps `[ptr, ptr + len)` allocated for the lifetime of `self`.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr, out.as_mut_ptr(), self.len) };
+        out
+    }
+
+    /// Writes `bytes` into `[0..bytes.len()]` without fabricating `&mut [u8]`
+    /// to title-shared memory.
+    fn write_bytes(&self, bytes: &[u8]) {
+        let n = bytes.len().min(self.len);
+        // SAFETY: `_block` keeps `[ptr, ptr + len)` allocated for the lifetime of `self`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr, n) };
+    }
+}
+
 struct Block {
     size: usize,
     apu: u32,
-    layout: Layout,
+    mem: Arc<HeapBlock>,
 }
 
 struct Heap {
@@ -111,8 +154,9 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
+    let mem = Arc::new(HeapBlock { ptr, layout });
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, mem });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -128,10 +172,11 @@ fn heap_free(ptr: *mut u8) {
         return;
     };
     heap.by_apu.remove(&block.apu);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    heap.give_back(block.apu, block.apu + block.mem.layout.size() as u32);
+    // Drop `block` outside `HEAP`; backing memory frees only once any active
+    // decoder `HeapSlice` also drops its `Arc<HeapBlock>`.
     drop(heap);
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    drop(block);
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -184,14 +229,17 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
     offset.checked_add(len).is_some_and(|end| end <= size)
 }
 
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+fn heap_bytes(apu: u32, len: usize) -> Option<HeapSlice> {
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    let block = &heap.blocks[&host];
     let offset = (apu - start) as usize;
-    heap_range_fits(heap.blocks[&host].size, offset, len)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    heap_range_fits(block.size, offset, len).then(|| HeapSlice {
+        _block: block.mem.clone(),
+        // SAFETY: `heap_range_fits` proved `[offset, offset + len)` lies inside `block.size`.
+        ptr: unsafe { block.mem.ptr.add(offset) },
+        len,
+    })
 }
 
 pub extern "system" fn ApuAlloc(
@@ -667,11 +715,13 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, split: bool) -
         let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
             return false;
         };
-        for pair in out.as_chunks_mut::<2>().0 {
+        let mut buf = [0u8; BLOCK_BYTES];
+        for pair in buf.as_chunks_mut::<2>().0 {
             let sample = voice.pcm.pop_front().unwrap_or(0);
             voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
             pair.copy_from_slice(&sample.to_le_bytes());
         }
+        out.write_bytes(&buf);
         voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
         publish(context, size, (write + 1) % size, ring);
     true
@@ -738,15 +788,16 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let data = data.snapshot();
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         voice.packet_cursor.reset();
-        at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        at = 32 + xma::packet(&data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
     let Some(frame) = (if xma_packet_cursor() {
-        voice.packet_cursor.read(data, at, &mut voice.frame_buf)
+        voice.packet_cursor.read(&data, at, &mut voice.frame_buf)
     } else {
-        xma::read_frame_into(data, at, &mut voice.frame_buf)
+        xma::read_frame_into(&data, at, &mut voice.frame_buf)
     }) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
@@ -833,7 +884,7 @@ fn dump_input(index: u32, context: ContextWords) {
     );
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.ctx")), words);
-    let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
+    let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.map_or_else(Vec::new, |s| s.snapshot()));
 }
 
 /// `VICTORY_XMA_IDLE_WAIT=<ms>` (off by default, read once): how long the
@@ -1760,5 +1811,18 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn heap_slice_outlives_concurrent_free() {
+        let (ptr, apu) = heap_alloc(64, 16).expect("alloc");
+        let slice = heap_bytes(apu, 64).expect("slice");
+        slice.write_bytes(&[0x5a; 64]);
+        let weak = Arc::downgrade(&slice._block);
+        heap_free(ptr);
+        assert!(weak.upgrade().is_some(), "block must stay alive while HeapSlice is held");
+        assert_eq!(slice.snapshot(), vec![0x5a; 64]);
+        drop(slice);
+        assert!(weak.upgrade().is_none(), "block must free once last HeapSlice drops");
     }
 }

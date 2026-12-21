@@ -18,6 +18,8 @@
 //! ending with the report, and `crash-<run>.dmp`, a small minidump (threads,
 //! stacks, module list) that a debugger opens with our symbols.
 
+mod heap;
+
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
@@ -91,6 +93,11 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
             .ok()
             .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf)),
     );
+    // Handles for the heap-corruption report, which cannot open files then.
+    if let Some(Some(run_log)) = RUN_LOG.get() {
+        heap::keep_log(1, run_log);
+    }
+    heap::keep_log(0, &file);
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -655,6 +662,11 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // A damaged heap first: nothing below may allocate when it is one.
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { heap::report(info) } {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
@@ -682,6 +694,12 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // A damaged heap is reported without allocating (once; `heap::report`
+    // says whether it was one), and the ordinary report, which allocates, is skipped.
+    // SAFETY: forwarded from the caller.
+    if unsafe { heap::report(info) } {
+        return;
+    }
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
 }
@@ -1038,8 +1056,8 @@ fn register_words(address: usize) -> Option<String> {
     if !crash_bytes(start, &mut bytes, true) {
         return None;
     }
-    let words: Vec<_> = bytes.chunks_exact(8)
-        .map(|word| format!("{:x}", u64::from_le_bytes(word.try_into().unwrap())))
+    let words: Vec<_> = bytes.as_chunks::<8>().0.iter()
+        .map(|word| format!("{:x}", u64::from_le_bytes(*word)))
         .collect();
     Some(format!("{start:#x}: {}", words.join(" ")))
 }

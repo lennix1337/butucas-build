@@ -16,11 +16,21 @@
 //! Only the code is replaced: the program is translated as ever and its [`HostShader`] makes the root signature,
 //! fills the user data and binds the views. So a file is taken only if
 //! - the view heap is the one the sources are written for (null slot 999,999, no raw twins, tables not through
-//!   the index buffer, no root or raw constant buffers): their literals say so;
+//!   the index buffer, no raw constant buffers): their literals say so;
 //! - every register it binds (`PSV0`) is one the translation declares;
 //! - the translation's user data holds only the title's constants and tables, and covers the file's block.
 //!
+//! - the immediate samplers it declares (`.samplers` beside it, `samplers_agree`) are the translation's at the same
+//!   registers: comparison or not, the console words or the kind of filter where the source says (a file of the `rt`
+//!   group carries its own, `.interface`).
+//!
 //! Otherwise the translation stays, said once. A replaced program makes no store marks.
+//!
+//! With `VICTORY_ROOT_CBV=1` the translation reads constant buffers of tables through root views; the sources
+//! read them through the view heap. So the file's program takes the title's whole user data
+//! (`title_user_data`: the translation leaves out the tables it no longer reads), has no promoted buffers, and
+//! the caller makes its table plan again. Until 19/12 every file but the `rt` ones was refused there, and the
+//! `rt` ones ran with a plan that still left the promoted slots out.
 //!
 //! The counter line is `shader replacements (VICTORY_SHADER_REPLACE)` ([`line`]).
 
@@ -242,6 +252,56 @@ fn rt_interface(host: &mut HostShader, path: &std::path::Path, bound: &[Binding]
     Ok(heap)
 }
 
+/// Whether the immediate samplers a file declares are the ones the translation has at the same registers, from the
+/// `.samplers` file the compile script writes beside the container (not for the `rt` group, whose `.interface` gives
+/// the samplers and replaces the translation's). A line is `<n> compare|plain [words <w0> <w1> <w2> <w3>]
+/// [point|linear|trilinear]`: the register, whether the file samples it with a comparison, and, where its source says
+/// so, the console words (hex) or what kind of filter it is. The files bind by register and `declared` only counts
+/// them, so a translation that numbers its samplers in another order (or compares at another one) would sample
+/// the wrong filter, address mode or a non-comparison sampler as a comparison one. A file that binds a sampler
+/// register with no such line is refused. The reason, or none.
+fn samplers_agree(host: &HostShader, path: &std::path::Path, bound: &[Binding]) -> Option<String> {
+    let text = std::fs::read_to_string(path.with_extension("samplers")).ok();
+    let samplers = bound.iter().any(|b| b.kind == 1);
+    let Some(text) = text else {
+        return samplers.then(|| "it binds samplers and has no .samplers file beside it".to_owned());
+    };
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let Some(n) = w.first().and_then(|n| n.parse::<usize>().ok()) else { return Some(format!("a .samplers line '{line}'")) };
+        let Some(own) = host.static_samplers.get(n) else {
+            return Some(format!("sampler s{n}: the translation has {}", host.static_samplers.len()));
+        };
+        let compare = w.get(1) == Some(&"compare");
+        if (own.filter & 0x80 != 0) != compare {
+            return Some(format!(
+                "sampler s{n}: the file samples it {} comparison, the translation's is {}",
+                if compare { "with a" } else { "without a" },
+                if compare { "a plain one" } else { "a comparison one" }
+            ));
+        }
+        if let Some(at) = w.iter().position(|x| *x == "words") {
+            let words: Vec<u32> = w[at + 1..].iter().take(4).filter_map(|x| u32::from_str_radix(x, 16).ok()).collect();
+            let Ok(words) = <[u32; 4]>::try_from(words) else { return Some(format!("a .samplers line '{line}'")) };
+            let mut want = StaticSampler::from_words(words);
+            if compare {
+                want.filter |= 0x80;
+            }
+            if want != *own {
+                return Some(format!("sampler s{n}: the file's console words are not the translation's sampler there"));
+            }
+        }
+        let f = own.filter;
+        let wrong = (w.contains(&"point") && f & 0x14 != 0)
+            || (w.contains(&"linear") && f & 0x14 != 0x14)
+            || (w.contains(&"trilinear") && f & 0x15 != 0x15);
+        if wrong {
+            return Some(format!("sampler s{n}: the filter is not the kind the file says ({line})"));
+        }
+    }
+    None
+}
+
 fn declared(host: &HostShader, b: &Binding) -> bool {
     if b.upper < b.lower || b.upper - b.lower >= 256 {
         return false;
@@ -259,12 +319,11 @@ fn declared(host: &HostShader, b: &Binding) -> bool {
 }
 
 /// Why `bytes` cannot stand for the translation `host`.
-fn unfit(host: &HostShader, bytes: &[u8], dwords: u32, rt: bool) -> Option<String> {
+fn unfit(host: &HostShader, path: &std::path::Path, bytes: &[u8], dwords: u32, rt: bool) -> Option<String> {
     let (null, raw) = (victory_shader::emit::view_heap_limit(), victory_shader::emit::raw_views());
     if null != NULL_SLOT
         || raw != 0
         || victory_shader::emit::index_tables() != 0
-        || (!rt && victory_shader::emit::root_cbv())
         || victory_shader::emit::constants_raw()
     {
         return Some(format!("the view heap is not the one the sources are written for (null slot {null}, raw twins at {raw})"));
@@ -278,21 +337,37 @@ fn unfit(host: &HostShader, bytes: &[u8], dwords: u32, rt: bool) -> Option<Strin
         return Some(format!("it reads {dwords} user data dwords, the translation declares {}", host.user_data_dwords()));
     }
     let Some(bound) = bindings(bytes) else { return Some("its bindings cannot be read".into()) };
-    bound
-        .iter()
-        .find(|b| !declared(host, b))
-        .map(|b| format!("it binds type {} register {} space {}, which the translation does not declare", b.kind, b.lower, b.space))
+    if let Some(b) = bound.iter().find(|b| !declared(host, b)) {
+        return Some(format!("it binds type {} register {} space {}, which the translation does not declare", b.kind, b.lower, b.space));
+    }
+    if rt { None } else { samplers_agree(host, path, &bound) }
 }
 
 /// Takes the replacement of shader `hash`, translated as `host`, if the folder has one that fits it.
-/// Whether it did; `host` is then what the replacement binds. On the thread that translates, once per shader.
-pub(crate) fn accept(hash: &str, stage: &str, host: &mut HostShader) -> bool {
+/// Whether it did; `host` is then what the replacement binds, and the table plan is to be made again.
+/// `programs` gives the console programs of the container. On the thread that translates, once per shader.
+pub(crate) fn accept(
+    hash: &str,
+    stage: &str,
+    host: &mut HostShader,
+    programs: impl FnOnce() -> Option<Vec<victory_shader::NativeProgram>>,
+) -> bool {
     let Some(path) = files().and_then(|f| f.get(&(hash.to_owned(), stage.to_owned()))) else { return false };
     let rt = path.parent().and_then(|p| p.file_name()).is_some_and(|g| g == RT_GROUP);
     // The user data block the file declares, in dwords: the compile script writes it beside the container.
     let dwords = std::fs::read_to_string(path.with_extension("dwords")).ok().and_then(|t| t.trim().parse().ok());
     let read = std::fs::read(path);
     let mut with = host.clone();
+    if !rt && victory_shader::emit::root_cbv() {
+        use victory_shader::HwStage;
+        let main = |p: &victory_shader::NativeProgram| {
+            matches!(p.stage, HwStage::Vs | HwStage::Gs | HwStage::Ps | HwStage::Ms | HwStage::Cs)
+        };
+        if let Some(program) = programs().and_then(|all| all.into_iter().find(main)) {
+            with.user_data = victory_shader::emit::title_user_data(&program);
+            with.table_cbvs.clear();
+        }
+    }
     let mut heap = false;
     let why = match (&read, dwords) {
         (Err(e), _) => Some(format!("unreadable: {e}")),
@@ -304,7 +379,7 @@ pub(crate) fn accept(hash: &str, stage: &str, host: &mut HostShader) -> bool {
             Err(why) => Some(why),
             Ok(picks) => {
                 heap = picks == Some(true);
-                unfit(&with, bytes, dwords, rt)
+                unfit(&with, path, bytes, dwords, rt)
             }
         },
     };
@@ -325,6 +400,11 @@ pub(crate) fn accept(hash: &str, stage: &str, host: &mut HostShader) -> bool {
         .get_or_insert_with(HashMap::new)
         .insert(hash.to_owned(), Arc::new(bytes));
     true
+}
+
+/// Whether the folder has a replacement for shader `hash` of `stage`, accepted or not yet looked at.
+pub(super) fn installed(hash: &str, stage: &str) -> bool {
+    files().is_some_and(|f| f.contains_key(&(hash.to_owned(), stage.to_owned())))
 }
 
 /// Whether the replacement in use for shader `hash` picks structures from the view heap.

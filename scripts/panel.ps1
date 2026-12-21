@@ -45,6 +45,12 @@ $sdk = Find-Sdk
 # then runs unmeasured). The recorder refuses a folder that already exists, and it runs hidden and elevated, so the panel
 # checks first and says so itself; a refusal of Windows' question is written to measure-status.txt for the launcher's sake.
 function Start-Recorder([string]$folder, [string[]]$arg) {
+    foreach ($name in 'measure.ps1', 'trusted-path.ps1', 'measure-timing.ps1') {
+        $why = Test-TrustedExecutable (Join-Path $PSScriptRoot $name)
+        if ($why) {
+            return (T "Medição NÃO gravada: os scripts de medição rodam como administrador e não podem ficar onde um usuário comum os altere ($why). Instale o launcher numa pasta protegida (como C:\Program Files) ou restrinja as permissões da pasta scripts a administradores. O jogo abre sem medir." "Measurement NOT recorded: the measure scripts run as administrator and cannot sit where an ordinary user can modify them ($why). Install the launcher in an admin-protected folder (such as C:\Program Files) or restrict the scripts folder to administrators. The game opens unmeasured.")
+        }
+    }
     if (Test-Path -LiteralPath $folder) {
         return (T "Medição NÃO gravada: a pasta de resultados já existe ($folder). O jogo abre sem medir; tente de novo." "Measurement NOT recorded: the results folder already exists ($folder). The game opens unmeasured; try again.")
     }
@@ -212,8 +218,8 @@ $options = @(
         @('1', (T 'Do jogo' 'The title''s'), (T '!Lento, e interiores saem escuros.' '!Slow, and interiors come out dark.')),
         @('native', (T 'Nativo' 'Native'), (T '!Nunca testado de ponta a ponta: pode fechar o jogo.' '!Never run end to end: may end the game.'))) }
     @{ id = 'reflex'; tab = 3; label = 'NVIDIA Reflex'; values = @(
-        @('', (T 'Desligado' 'Off'), ''), @('on', (T 'Ligado' 'On'), (T '!Sem teste: precisa do DLSS pelo Streamline (Series X).' '!Untested: needs DLSS through Streamline (Series X).')),
-        @('boost', 'Boost', (T '!Sem teste: o mesmo, mais o modo Boost.' '!Untested: the same, plus Boost.'))) }
+        @('', (T 'Desligado' 'Off'), ''), @('on', (T 'Ligado' 'On'), (T '!Deixa os quadros irregulares. Precisa do DLSS pelo Streamline (Series X).' '!Makes the frames uneven. Needs DLSS through Streamline (Series X).')),
+        @('boost', 'Boost', (T '!O mesmo, mais o modo Boost: medido, 1 em cada 20 quadros sai 7 ms mais lento.' '!The same, plus Boost: measured, 1 frame in 20 comes 7 ms later.'))) }
     @{ id = 'tudo'; tab = 3; label = (T 'Conjunto não rodado' 'Not-yet-run set'); values = @(
         @('', (T 'Desligado' 'Off'), (T 'Só o que já foi medido.' 'Only what has been measured.')),
         @('1', (T 'Ligado' 'On'), (T '!Tudo o que foi compilado e ainda não rodou no jogo, junto. Se algo quebrar, não se sabe qual.' '!All that was compiled and not yet run in the game, together. If something breaks, which one is unknown.'))) }
@@ -263,7 +269,7 @@ $tips = @{
     inverty = (T 'Inverte cima e baixo na câmera.' 'Swaps up and down on the camera.')
     rt = (T 'Ray tracing do jogo. Ainda não funciona direito: deixe desligado.' 'The game''s ray tracing. It does not work properly yet: leave it off.')
     lsfg = (T 'Abre o Lossless Scaling com o jogo. No app, escolha o modo e aperte Ctrl+Alt+S com o jogo em foco.' 'Starts Lossless Scaling with the game. In the app, pick the mode and press Ctrl+Alt+S with the game in focus.')
-    reflex = (T 'Reduz o atraso entre o controle e a tela. Sem teste ainda.' 'Cuts the delay between the controller and the screen. Untested.')
+    reflex = (T 'Reduz o atraso entre o controle e a tela, mas deixa os quadros irregulares. Desligado é mais fluido.' 'Cuts the delay between the controller and the screen, but makes the frames uneven. Off is smoother.')
     tudo = (T 'Liga de uma vez tudo o que ainda não foi testado. Só para quem quer ajudar a testar.' 'Turns on everything not yet tested, together. Only for those who want to help test.')
     fps = (T 'Mostra quantos quadros por segundo o jogo faz.' 'Shows how many frames a second the game makes.')
     measure = (T 'Grava o tempo de cada quadro com o PresentMon e guarda um CSV para você enviar.' 'Records the time of each frame with PresentMon and keeps a CSV for you to send.')
@@ -295,7 +301,7 @@ if (-not $fresh -and (Test-Path $file)) {
         $saved = Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($o in $options) { $v = $saved.($o.id); if ($null -ne $v -and @($o.values | ForEach-Object { $_[0] }) -contains "$v") { $now[$o.id] = "$v" } }
         if ($saved._zoom -ge 1 -and $saved._zoom -le 3) { $now._zoom = [double]$saved._zoom }
-        if ($saved._larpVersion -and "$($saved._larpVersion)".Trim() -match '^[A-Za-z0-9._-]+$') { $script:larpVersion = "$($saved._larpVersion)".Trim() }
+        if ($saved._larpVersion -and (Test-LarpSafeTag ("$($saved._larpVersion)".Trim()))) { $script:larpVersion = "$($saved._larpVersion)".Trim() }
     } catch { }
 }
 if ($Preset) {
@@ -946,7 +952,7 @@ $script:larpReleases = @()
 if (Test-Path -LiteralPath $script:larpCacheFile -PathType Leaf) {
     try {
         $cachedLarp = Get-Content -LiteralPath $script:larpCacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        $script:larpReleases = @($cachedLarp | Where-Object { $_ -and $_.tag } | ForEach-Object {
+        $script:larpReleases = @($cachedLarp | Where-Object { $_ -and $_.tag -and (Test-LarpSafeTag ([string]$_.tag)) } | ForEach-Object {
             @{ tag = [string]$_.tag; date = [string]$_.date; prerelease = [bool]$_.prerelease }
         })
     } catch { }
@@ -1180,7 +1186,7 @@ function Change-Folder($f) {
 }
 function Open-Path([string]$path) { if ($path) { Start-Process explorer.exe -ArgumentList ('"' + $path + '"') } }
 function Start-NvidiaDownload {
-    $s = "$root\scripts\get-nvidia-sdks.ps1"
+    $s = "$root\scripts\get-nvidia-sdks.ps1" -replace "'", "''"
     [void](Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "& '$s'; Read-Host 'Enter'")
     Notice (T 'Baixando os arquivos da NVIDIA numa janela. Quando ela terminar, volte aqui.' 'Downloading NVIDIA''s files in a window. When it ends, come back here.')
 }
@@ -1452,7 +1458,7 @@ $AskLarp = { param($larpScript)
 $script:askLarp = if (-not $Shot) { $script:larpFetching = $true; Start-Job -ScriptBlock $AskLarp -ArgumentList (Join-Path $PSScriptRoot 'larp.ps1') } else { $null }
 if ($script:larpFetching -and -not $script:larpLatest) { Refresh-LarpVersions }
 function Start-LarpInstall([string]$tag) {
-    if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid Larp tag: $tag" }
+    if (-not (Test-LarpSafeTag $tag)) { throw "Invalid Larp tag: $tag" }
     if (Running) { $script:notice = @{ text = (T 'O jogo está aberto. Feche o jogo antes de instalar.' 'The game is running. Close it before installing.'); until = (Get-Date).AddSeconds(8) }; State; return }
     $s = (Join-Path $PSScriptRoot 'larp.ps1') -replace "'", "''"
     $doneMsg = (T 'Enter para fechar' 'Press Enter to close') -replace "'", "''"
@@ -1462,10 +1468,14 @@ function Start-LarpInstall([string]$tag) {
 }
 function Start-ReleaseUpdate {
     if (Running) { $script:notice = @{ text = (T 'O jogo está aberto. Feche o jogo antes de atualizar.' 'The game is running. Close it before updating.'); until = (Get-Date).AddSeconds(8) }; State; return }
-    # The updater runs from a copy in %TEMP%: it replaces this panel's own files, so it waits for the panel to close and reopens it.
-    $copy = Join-Path ([IO.Path]::GetTempPath()) 'butucas-self-update.ps1'
+    $tag = [string]$script:rel.tag
+    if ($tag -notmatch '^[A-Za-z0-9._-]+$' -or $tag.Contains('..')) { throw "Invalid release tag: $tag" }
+    # The updater runs from a unique folder under %TEMP%: it replaces this panel's own files, so it waits for the panel to close and reopens it.
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('butucas-update-' + [guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Force -Path $dir)
+    $copy = Join-Path $dir 'self-update.ps1'
     Copy-Item (Join-Path $PSScriptRoot 'self-update.ps1') $copy -Force
-    [void](Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $copy + '"'), '-Root', ('"' + $root + '"'), '-Tag', $script:rel.tag, '-WaitPid', $PID -PassThru)
+    [void](Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $copy + '"'), '-Root', ('"' + $root + '"'), '-Tag', $tag, '-WaitPid', $PID -PassThru)
     $script:rel = $null
     $win.Close()
 }

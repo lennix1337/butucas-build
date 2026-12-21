@@ -86,12 +86,21 @@ pub(super) fn decode(report: &[u8]) -> Option<PadState> {
     }
 }
 
+/// A stick byte (0 to 255, the hardware's centre 128) as -1 to 1 with the
+/// centre exactly 0: 128 steps below it, 127 above, so both ends reach 1 and
+/// a stick at rest reads 0 on USB and Bluetooth alike. No calibration and no
+/// dead zone: the gameplay response (`super::sticks`) is unchanged.
+fn stick_axis(v: u8) -> f32 {
+    let from_centre = f32::from(v) - 128.0;
+    (from_centre / if v < 128 { 128.0 } else { 127.0 }).clamp(-1.0, 1.0)
+}
+
 /// A USB-layout report (its id, or the two bytes standing in its place).
 fn decode_body(report: &[u8]) -> Option<PadState> {
     if report.len() < 10 {
         return None;
     }
-    let axis = |v: u8| ((f32::from(v) - 128.0) / 127.0).clamp(-1.0, 1.0);
+    let axis = stick_axis;
     let hat = HAT.get(usize::from(report[5] & 0x0F)).copied().unwrap_or(0);
     let buttons = BUTTONS
         .iter()
@@ -141,6 +150,24 @@ fn is_sony_pad(path: &str) -> bool {
     is_ds4(path) || is_dualsense(path)
 }
 
+/// Whether Windows has a connected DualShock 4 (not a DualSense): the pad
+/// whose body motors stand in for the impulse triggers it lacks.
+pub(super) fn dualshock4_present() -> bool {
+    windows::find(is_ds4).is_some()
+}
+
+/// Impulse trigger levels folded onto a DualShock 4's two body motors, which
+/// has no trigger actuators: 55% of the stronger trigger onto the small
+/// (high frequency) motor and 20% onto the big one, saturating. A DualSense
+/// is not blended (its triggers are its own).
+fn blend_triggers((low, high): (u16, u16), (left, right): (u16, u16)) -> (u16, u16) {
+    let peak = u32::from(left.max(right));
+    (
+        low.saturating_add((peak * 20 / 100) as u16),
+        high.saturating_add((peak * 55 / 100) as u16),
+    )
+}
+
 /// Whether Windows has a connected Sony gamepad. Only enumerates interfaces:
 /// no pad is opened and no second input polling thread is started.
 pub(super) fn present() -> bool {
@@ -178,7 +205,7 @@ pub(super) fn decode_dualsense(report: &[u8], bluetooth: bool) -> Option<PadStat
     if body.len() < 10 {
         return None;
     }
-    let axis = |v: u8| ((f32::from(v) - 128.0) / 127.0).clamp(-1.0, 1.0);
+    let axis = stick_axis;
     let hat = HAT.get(usize::from(body[7] & 0x0F)).copied().unwrap_or(0);
     let buttons = BUTTONS
         .iter()
@@ -264,9 +291,10 @@ struct Output {
 /// The latest state of a connected DualShock 4, kept by its thread.
 pub(super) struct Reader {
     latest: Arc<Mutex<Option<PadState>>>,
-    /// The last motor levels sent to the writer thread (8 bits each).
-    last: Mutex<(u8, u8)>,
-    motors: std::sync::mpsc::Sender<(u16, u16)>,
+    /// The last motor levels sent to the writer thread (8 bits each; low,
+    /// high, left trigger, right trigger).
+    last: Mutex<(u8, u8, u8, u8)>,
+    motors: std::sync::mpsc::Sender<(u16, u16, u16, u16)>,
 }
 
 impl Reader {
@@ -314,7 +342,7 @@ impl Reader {
         if let Err(error) = spawned {
             tracing::warn!(%error, id = "E-HLE-GAMEINPUT-DS4-DUALSHOCK-4-THREAD", "no DualShock 4 thread");
         }
-        let (motors, levels) = std::sync::mpsc::channel::<(u16, u16)>();
+        let (motors, levels) = std::sync::mpsc::channel::<(u16, u16, u16, u16)>();
         let writer = std::thread::Builder::new()
             .name("victory dualshock 4 motors".into())
             .spawn(move || {
@@ -325,9 +353,14 @@ impl Reader {
                     }
                     let out = lock(&output).clone();
                     if let Some(out) = out {
+                        let (low, high) = if out.dualsense {
+                            (levels_now.0, levels_now.1)
+                        } else {
+                            blend_triggers((levels_now.0, levels_now.1), (levels_now.2, levels_now.3))
+                        };
                         windows::write(
                             &out.path,
-                            &output_report(out.dualsense, out.bluetooth, out.length, levels_now.0, levels_now.1),
+                            &output_report(out.dualsense, out.bluetooth, out.length, low, high),
                         );
                     }
                     // At most about a hundred reports a second to the pad.
@@ -337,7 +370,7 @@ impl Reader {
         if let Err(error) = writer {
             tracing::warn!(%error, id = "E-HLE-GAMEINPUT-DS4-DUALSHOCK-4-THREAD", "no DualShock 4 thread");
         }
-        Reader { latest, last: Mutex::new((0, 0)), motors }
+        Reader { latest, last: Mutex::new((0, 0, 0, 0)), motors }
     }
 
     /// The pad as it was last read; `None` while none is connected.
@@ -348,13 +381,14 @@ impl Reader {
     /// Sets the motors of a connected DualShock 4 or DualSense:
     /// `low` the big one, `high` the small one. Sent only when a level
     /// changed at the pad's 8 bits; the pad keeps it until the next report.
-    pub(super) fn rumble(&self, low: u16, high: u16) {
-        let now = ((low >> 8) as u8, (high >> 8) as u8);
+    /// A DualShock 4 also gets the trigger levels, blended in by the writer.
+    pub(super) fn rumble(&self, low: u16, high: u16, left: u16, right: u16) {
+        let now = ((low >> 8) as u8, (high >> 8) as u8, (left >> 8) as u8, (right >> 8) as u8);
         let mut last = lock(&self.last);
         if *last != now {
             *last = now;
             // A closed channel means the writer thread never started.
-            let _ = self.motors.send((low, high));
+            let _ = self.motors.send((low, high, left, right));
         }
     }
 }

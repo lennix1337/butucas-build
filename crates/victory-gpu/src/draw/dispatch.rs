@@ -18,7 +18,7 @@ pub(super) fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
-pub(super) static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+pub(super) static DISPATCHED: crate::sharded::Counter = crate::sharded::Counter::new();
 
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)

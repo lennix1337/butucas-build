@@ -431,8 +431,8 @@ fn dwords(bytes: &[u8]) -> String {
     let mut text = String::new();
     for (line, row) in bytes.chunks(32).enumerate() {
         text.push_str(&format!("\n    +{:#05x}:", line * 32));
-        for word in row.chunks_exact(4) {
-            let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        for word in row.as_chunks::<4>().0 {
+            let word = u32::from_le_bytes(*word);
             text.push_str(&format!(" {word:08x}"));
         }
     }
@@ -491,7 +491,9 @@ extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u3
             .map(|d| {
                 let bytes = peek(d.postbuild as *const u8, (d.postbuild_count as usize).min(4) * size_of::<PostbuildDesc>());
                 bytes
-                    .chunks_exact(size_of::<PostbuildDesc>())
+                    .as_chunks::<{ size_of::<PostbuildDesc>() }>()
+                    .0
+                    .iter()
                     // SAFETY: sixteen readable bytes, read unaligned as plain integers.
                     .map(|c| unsafe { c.as_ptr().cast::<PostbuildDesc>().read_unaligned() })
                     .collect()
@@ -613,7 +615,7 @@ fn size_slot(desc: &BatchedDesc, read: impl FnOnce(u64, &mut [u8]) -> bool) -> R
 
 /// Tells the GPU side how long each structure and each scratch memory of a
 /// batch is, before the builder's dispatches for it are recorded
-/// (`victory_gpu::structure_extent`): the dispatches name both by their
+/// (`victory_gpu::title_memory::structure_extent`): the dispatches name both by their
 /// start alone. The lengths are the builder's own, from the calculation the
 /// title used to allocate them (asked again here: it runs on the CPU and
 /// records nothing).
@@ -648,10 +650,10 @@ fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) {
         // SAFETY: the title's own function, as the title calls it (no stream
         // description in any call seen), on a copy of the title's inputs.
         unsafe { std::mem::transmute::<*const (), Prebuild>(sizes)(this, &raw const build.inputs, std::ptr::null(), &raw mut needs) };
-        victory_gpu::structure_extent(build.dest, needs.result);
+        victory_gpu::title_memory::structure_extent(build.dest, needs.result);
         if build.scratch != 0 {
             // (An update has a scratch size of its own; the larger covers both.)
-            victory_gpu::structure_extent(build.scratch, needs.scratch.max(needs.update_scratch));
+            victory_gpu::title_memory::structure_extent(build.scratch, needs.scratch.max(needs.update_scratch));
         }
     }
     if incomplete {
@@ -680,13 +682,13 @@ extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, dest: u6
         None
     };
     // (Only the builder's programs are sized by it.)
-    let sized = slot.and_then(|slot| victory_gpu::structure_copied(dest, source, slot));
+    let sized = slot.and_then(|slot| victory_gpu::title_memory::structure_copied(dest, source, slot));
     if traced() && COUNTS.ever[COPY].load(Relaxed) <= 64 {
         tracing::info!(
             dest = format_args!("{dest:#x}"),
             source = format_args!("{source:#x}"),
             slot = format_args!("{:#x}", slot.unwrap_or(0)),
-            whole = ?victory_gpu::structure_extent_from(source),
+            whole = ?victory_gpu::title_memory::structure_extent_from(source),
             compacted = ?sized,
             "ray tracing trace: a copy's length, from the size the title read (none: what its slot held was not a size of this structure)"
         );

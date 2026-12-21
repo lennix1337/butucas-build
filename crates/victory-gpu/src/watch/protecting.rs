@@ -428,6 +428,12 @@ pub(super) fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims
         PROTECTED.clear(block);
         return false;
     }
+    // Again, now that the bit is set: a piece noted since the look above is
+    // seen here, or who notes it sees the bit (`crate::lazy::aliased::hold`).
+    if crate::lazy::overlaps(block * BLOCK, (block + 1) * BLOCK) {
+        PROTECTED.clear(block);
+        return false;
+    }
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -621,6 +627,54 @@ pub(super) fn open(g: &Guards, start: usize, end: usize) -> usize {
     open_given(g, start, end, None)
 }
 
+/// Batched [`open`] for a slice of `(at, len)` ranges under one held `GUARDS`
+/// lock: gathers all guarded (and aliased) blocks across `ranges` and calls
+/// [`unguard`] once.
+pub(super) fn open_ranges(g: &Guards, ranges: &[(usize, usize)]) -> usize {
+    let mut blocks: Vec<usize> = Vec::new();
+    let mut aliased_blocks: Vec<usize> = Vec::new();
+    for &(at, len) in ranges {
+        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        if first >= last {
+            continue;
+        }
+        blocks.extend(g.protected.range(first..last));
+        aliased_blocks.extend(g.aliased.range(first..last));
+    }
+    blocks.sort_unstable();
+    blocks.dedup();
+    let here = blocks.len();
+    if !aliased_blocks.is_empty() {
+        aliased_blocks.sort_unstable();
+        aliased_blocks.dedup();
+        let one = open_one_view();
+        for block in aliased_blocks {
+            g.aliased.remove(block);
+            let others: Vec<usize> = crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect();
+            for other in others {
+                if one {
+                    // Before the first can be written.
+                    g.clean.remove(other);
+                    unpublish(other);
+                    continue;
+                }
+                g.aliased.remove(other);
+                if g.protected.contains(other) {
+                    blocks.push(other);
+                }
+            }
+        }
+        blocks.sort_unstable();
+        blocks.dedup();
+        #[cfg(feature = "diagnostics")]
+        ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    if !blocks.is_empty() {
+        unguard(g, &blocks);
+    }
+    here
+}
+
 /// [`open`]; `given`: the blocks of the page's views, for a fault opening one
 /// block with the lock shared, which holds their claims ([`open_faulted`]).
 pub(super) fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> usize {
@@ -659,6 +713,18 @@ pub(super) fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[u
     here
 }
 
+/// The blocks [`unguard`] gives their write access back to now: set before it
+/// looks for pieces left on the card there, cleared when they are open. Who
+/// is about to leave a piece there (`crate::lazy::aliased::hold`) notes the
+/// piece first and looks here after, so one of the two sees the other: the
+/// piece lands before the block opens, or is not left.
+static OPENING: Bits = Bits::new();
+
+/// Whether any block of title memory `[from, to)` is being opened ([`OPENING`]).
+pub(crate) fn opening(from: usize, to: usize) -> bool {
+    OPENING.any(from / BLOCK, to.div_ceil(BLOCK))
+}
+
 /// Gives write access back to `blocks`, guarded ones.
 pub(super) fn unguard(g: &Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
@@ -666,7 +732,11 @@ pub(super) fn unguard(g: &Guards, blocks: &[usize]) {
     let started = std::time::Instant::now();
     let _phase = crate::freeze::enter(PROTECTING);
     // Blocks whose bytes a flight's shaders wrote stay on the card, behind no access (`crate::lazy::aliased`):
-    // they land first, or this would make them readable with the older bytes.
+    // they land first, or this would make them readable with the older bytes. None is left there from here
+    // to the end ([`OPENING`]): one noted read-only and left between the two would have its pages put back
+    // read-only when it landed, with no guard in the books to open them at the title's next write.
+    let opening = blocks;
+    opening.iter().for_each(|&block| OPENING.set(block));
     if crate::lazy::aliased::any() {
         for &block in blocks {
             crate::lazy::aliased::land_range(block * BLOCK, (block + 1) * BLOCK);
@@ -723,6 +793,7 @@ pub(super) fn unguard(g: &Guards, blocks: &[usize]) {
     } else {
         blocks.iter().copied().for_each(one);
     }
+    opening.iter().for_each(|&block| OPENING.clear(block));
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
         tally(8, started.elapsed().as_nanos() as u64);

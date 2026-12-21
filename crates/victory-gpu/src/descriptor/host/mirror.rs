@@ -661,6 +661,9 @@ impl HostHeap {
                     // ordinary null_for/null_like fallback is this same null.
                     if !made { null_view(self.at(index)); }
                     self.put_rt(index);
+                    // (after the descriptor: no slot has the mark before it shows one; whatever
+                    // the slot shows next takes its own word before its descriptor is written)
+                    if made { self.write_stride(index, STRUCTURE_WORD, 0); }
                 }).map(Some)
             } else {
                 crate::slowmake::timed(crate::slowmake::MAKE, || make_twinned(&view, self.at(index), self.twin(index), false, self.sampler))
@@ -730,6 +733,13 @@ impl HostHeap {
                 w.checked.2 != 0
             ),
         }
+    }
+
+    /// The title's bytes the buffer view at host slot `index` names: address and length.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn slot_range(&self, index: u32) -> Option<(u64, u64)> {
+        let key = self.made.get(index).filter(|&key| key != 0)?;
+        buffer_range(&view_at(key as u32, (key >> 32) as u32)?)
     }
 
     /// The view host slot `index` was made from, in a few words, with the

@@ -61,13 +61,35 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    // One reporter at a time. The report ends the process, so a second thread
+    // that fails while the first is still walking the removal data (DRED) must
+    // not get to it first: it waits here for the process to end, and its
+    // failure is only logged. The same thread failing again inside its own
+    // report (a query that fails while reporting) goes on without the walk.
+    // `VICTORY_FAIL_ONCE=0` gives every thread its own report as before.
+    static REPORTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    thread_local!(static MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let once = *ONCE.get_or_init(|| !std::env::var("VICTORY_FAIL_ONCE").is_ok_and(|v| v.trim() == "0"));
+    let reentered = once && MINE.get();
+    if once && !reentered {
+        if REPORTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            tracing::error!(id = "E-GPU-HOST-EVENT", "another host GPU failure, reported by the thread that failed first: {what}");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        MINE.set(true);
+    }
     let mut text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
-            log_removal_context();
-            text.push_str(&host.removal_data(&[]));
+            if !reentered {
+                log_removal_context();
+                text.push_str(&host.removal_data(&[]));
+            }
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -78,6 +100,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!(id = "E-GPU-HOST-EVENT", "{text}");
+    // The driver's own dump, written by a thread of its that the end of the process would cut off.
+    #[cfg(feature = "aftermath")]
+    if text.contains("; device removed") {
+        crate::aftermath::wait_dump();
+    }
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");

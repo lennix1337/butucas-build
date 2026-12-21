@@ -787,7 +787,9 @@ impl Case {
     fn output(&self) -> (Vec<u8>, u32) {
         let rows = mapped_bytes(&self.image, PITCH * HEIGHT as usize);
         let pixels = rows
-            .chunks_exact(PITCH)
+            .as_chunks::<PITCH>()
+            .0
+            .iter()
             .flat_map(|row| row[..WIDTH as usize * 4].iter().copied())
             .collect();
         let counter = mapped_bytes(&self.counter_back, 64);
@@ -942,8 +944,10 @@ fn native_mesh_statistics_cover_outputs_physical_runs_and_replay() {
         } else {
             assert!(
                 pixels
-                    .chunks_exact(4)
-                    .all(|pixel| pixel == [255, 0, 0, 255]),
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|&pixel| pixel == [255, 0, 0, 255]),
                 "{name} visible triangle"
             );
         }

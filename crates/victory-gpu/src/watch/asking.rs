@@ -659,7 +659,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 }
 
 /// Whether [`ask_once`] makes its asking in one pass over the union of the
-/// ranges (`VICTORY_ASK_UNION=1`; off by default; live-toggleable with
+/// ranges (on by default; `VICTORY_ASK_UNION=0` asks as before; live-toggleable with
 /// `VICTORY_AB=<s>,VICTORY_ASK_UNION`, read when a submission asks).
 ///
 /// Without it the ranges are filtered and sorted three times (in
@@ -688,7 +688,11 @@ pub(super) fn union_on() -> bool {
     if let Some(on) = UNION_IN_TEST.get() {
         return on;
     }
-    crate::asked_for!("VICTORY_ASK_UNION")
+    // On unless `VICTORY_ASK_UNION=0`: the kernel is asked the same runs
+    // either way (the 29/11 A/B of the union, -0.03 ms p50, was noise), and
+    // the three filters and sorts of ranges, with the quadratic search among
+    // the lone ones, are done once.
+    crate::toggled!("VICTORY_ASK_UNION")
 }
 
 #[cfg(test)]

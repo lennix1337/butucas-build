@@ -131,6 +131,7 @@ mod record;
 mod passes;
 mod census;
 mod instance_index;
+mod marks;
 mod prebuild_cache;
 pub(crate) use pool::*;
 use counters::*;

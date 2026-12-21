@@ -244,7 +244,7 @@ fn warm_one(sum: &summary::Summary, room: &mut Room) {
     WARMED[0].fetch_add(1, Ordering::Relaxed);
     written.clear();
     let mut all = Vec::new();
-    join_ranges(&mut all, super::line().written.iter().copied());
+    join_ranges(&mut all, super::line().written().iter().copied());
     written.append(&mut all);
     at.clear();
     for (i, (key, _)) in sum.front.shadows().iter().enumerate() {
@@ -474,7 +474,7 @@ fn bring_up(mine: &Facts, before: &[Facts], room: &mut Room) {
     // then is in title memory).
     written.clear();
     let mut all = Vec::new();
-    join_ranges(&mut all, before.iter().flat_map(|f| f.0.written.iter().copied()).chain(super::line().written.iter().copied()));
+    join_ranges(&mut all, before.iter().flat_map(|f| f.0.written.iter().copied()).chain(super::line().written().iter().copied()));
     written.append(&mut all);
     at.clear();
     for (i, (key, _)) in sum.front.shadows().iter().enumerate() {
@@ -565,7 +565,7 @@ pub(crate) fn joint(groups: &[(Vec<Facts>, bool)]) {
     let began = std::time::Instant::now();
     let _span = crate::timeline::span("refreshes in front: of all that stand in the line");
     let mut written = Vec::new();
-    join_ranges(&mut written, super::line().written.iter().copied());
+    join_ranges(&mut written, super::line().written().iter().copied());
     /// A copy, the span of its refreshes, and what may be done of it.
     struct Place<'a> {
         shadow: &'a crate::shadow::Shadow,

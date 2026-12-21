@@ -35,6 +35,10 @@ pub(super) struct Deferred {
     /// submits the list.
     pub(super) kept: Vec<windows::core::IUnknown>,
     pub(super) resource_kept: Option<Box<resource_keep::Cache>>,
+    /// The photo's copy of the upscaler's output, if this list holds the
+    /// upscaling and a photo asked for it ([`crate::photo`]); published once
+    /// the list has run, in `read_backs`.
+    pub(super) photo: Option<crate::photo::Scene>,
     /// Records of ours the list's commands name (ray tracing's structures), let go at its reset.
     pub(super) held: Vec<Box<dyn std::any::Any + Send>>,
     /// Bounded, separate namespace for exact position owners pinned in `held`.

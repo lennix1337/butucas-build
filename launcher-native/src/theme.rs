@@ -20,16 +20,21 @@ pub const SIDE: i32 = 288;
 pub const PRESET: u32 = 300;
 pub const TAB: u32 = 200;
 pub const PLAY: u32 = 100;
-const BG: u32 = 0x0a0714;
+pub const UPDATE_APPLY: u32 = 114;
+pub const STATUS_OK_BASE: i32 = 600;
+pub const STATUS_WARN_BASE: i32 = 620;
+pub const LOG_STATUS: i32 = 640;
+pub(crate) const BG: u32 = 0x0a0714;
 const SIDEBG: u32 = 0x100b1d;
-const CARD: u32 = 0x1b1432;
-const BORDER: u32 = 0x392a56;
-const WHITE: u32 = 0xf6f1fa;
-const MUTED: u32 = 0xaba2bd;
-const PINK: u32 = 0xff5a9a;
-const TEAL: u32 = 0x55e7d1;
-const ORANGE: u32 = 0xff9d64;
-const fn rgb(c: u32) -> COLORREF {
+pub(crate) const CARD: u32 = 0x1b1432;
+pub(crate) const BORDER: u32 = 0x392a56;
+pub(crate) const WHITE: u32 = 0xf6f1fa;
+pub(crate) const MUTED: u32 = 0xaba2bd;
+pub(crate) const PINK: u32 = 0xff5a9a;
+pub(crate) const TEAL: u32 = 0x55e7d1;
+const GREEN: u32 = 0x5feab4;
+pub(crate) const ORANGE: u32 = 0xff9d64;
+pub(crate) const fn rgb(c: u32) -> COLORREF {
     ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff)
 }
 fn w(s: &str) -> Vec<u16> {
@@ -39,6 +44,7 @@ thread_local! {
     static SCALE: Cell<f64> = const { Cell::new(1.0) };
     static PAGE: Cell<usize> = const { Cell::new(0) };
     static LOG: Cell<bool> = const { Cell::new(false) };
+    static CRASH: Cell<Option<Option<i32>>> = const { Cell::new(None) };
     static ACTIVE_PRESET: Cell<Option<usize>> = const { Cell::new(None) };
     static STYLE: RefCell<Option<Style>> = const { RefCell::new(None) };
 }
@@ -63,7 +69,7 @@ impl Drop for Style {
 pub fn px(n: i32) -> i32 {
     SCALE.with(|s| (f64::from(n) * s.get()).round() as i32)
 }
-fn rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
+pub(crate) fn rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
     RECT {
         left: px(x),
         top: px(y),
@@ -121,6 +127,7 @@ pub fn init() -> RECT {
         });
         PAGE.with(|p| p.set(0));
         LOG.with(|p| p.set(false));
+        CRASH.with(|c| c.set(None));
         area
     }
 }
@@ -131,6 +138,9 @@ pub fn font(index: usize) -> HFONT {
             .map(|s| s.fonts[index])
             .unwrap_or(null_mut())
     })
+}
+pub(crate) fn bg_brush() -> HBRUSH {
+    STYLE.with(|s| s.borrow().as_ref().map(|s| s.bg).unwrap_or(null_mut()))
 }
 pub fn release() {
     STYLE.with(|s| {
@@ -177,6 +187,14 @@ pub fn set_preset(hwnd: HWND, p: Option<usize>) {
 }
 pub fn log_mode(hwnd: HWND) {
     LOG.with(|l| l.set(true));
+    CRASH.with(|c| c.set(None));
+    unsafe {
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+pub fn crash_mode(hwnd: HWND, exit_code: Option<i32>) {
+    LOG.with(|l| l.set(true));
+    CRASH.with(|c| c.set(Some(exit_code)));
     unsafe {
         InvalidateRect(hwnd, null(), 0);
     }
@@ -343,21 +361,21 @@ unsafe extern "system" fn hover_proc(
         DefSubclassProc(hwnd, msg, wp, lp)
     }
 }
-fn hovered(hwnd: HWND) -> bool {
+pub(crate) fn hovered(hwnd: HWND) -> bool {
     unsafe {
         let mut p = POINT::default();
         let mut r = RECT::default();
         GetCursorPos(&mut p) != 0 && GetWindowRect(hwnd, &mut r) != 0 && PtInRect(&r, p) != 0
     }
 }
-fn fill(dc: HDC, r: RECT, color: u32) {
+pub(crate) fn fill(dc: HDC, r: RECT, color: u32) {
     unsafe {
         let b = CreateSolidBrush(rgb(color));
         FillRect(dc, &r, b);
         DeleteObject(b);
     }
 }
-fn round(dc: HDC, r: RECT, color: u32, stroke: u32, radius: i32) {
+pub(crate) fn round(dc: HDC, r: RECT, color: u32, stroke: u32, radius: i32) {
     unsafe {
         let b = CreateSolidBrush(rgb(color));
         let p = CreatePen(PS_SOLID, px(1).max(1), rgb(stroke));
@@ -399,7 +417,7 @@ fn gradient(dc: HDC, r: RECT, a: u32, b: u32, vertical: bool) {
         );
     }
 }
-fn pill_gradient(dc: HDC, r: RECT, a: u32, b: u32) {
+pub(crate) fn pill_gradient(dc: HDC, r: RECT, a: u32, b: u32) {
     unsafe {
         let saved = SaveDC(dc);
         let region = CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, px(12), px(12));
@@ -409,7 +427,7 @@ fn pill_gradient(dc: HDC, r: RECT, a: u32, b: u32) {
         DeleteObject(region);
     }
 }
-fn label(dc: HDC, r: RECT, s: &str, color: u32, f: usize, flags: u32) {
+pub(crate) fn label(dc: HDC, r: RECT, s: &str, color: u32, f: usize, flags: u32) {
     let mut r = r;
     let words = w(s);
     unsafe {
@@ -524,28 +542,61 @@ fn hero(dc: HDC) {
     );
 }
 pub fn paint(hwnd: HWND, dc: HDC) {
+    let lang = crate::i18n::current();
     let mut r = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut r);
     }
     fill(dc, r, BG);
     if LOG.with(Cell::get) {
-        label(
-            dc,
-            rect(24, 18, 700, 30),
-            "Log da partida",
-            WHITE,
-            2,
-            DT_SINGLELINE | DT_VCENTER,
-        );
-        label(
-            dc,
-            rect(25, 48, 700, 24),
-            "Registro em tempo real  ·  O log completo é preservado em arquivo",
-            MUTED,
-            1,
-            DT_SINGLELINE,
-        );
+        if let Some(code) = CRASH.with(Cell::get) {
+            let title = match (code, lang) {
+                (Some(c), crate::i18n::Lang::Pt) => format!("O jogo fechou com erro (código {c})"),
+                (Some(c), crate::i18n::Lang::En) => format!("The game closed with an error (code {c})"),
+                (None, _) => lang
+                    .t("O jogo fechou com erro", "The game closed with an error")
+                    .to_owned(),
+            };
+            label(
+                dc,
+                rect(24, 18, 1052, 30),
+                &title,
+                ORANGE,
+                2,
+                DT_SINGLELINE | DT_VCENTER,
+            );
+            label(
+                dc,
+                rect(25, 48, 1052, 24),
+                lang.t(
+                    "O launcher permaneceu aberto para você revisar o log e copiar o diagnóstico.",
+                    "The launcher stayed open so you can review the log and copy the diagnostic.",
+                ),
+                MUTED,
+                1,
+                DT_SINGLELINE,
+            );
+        } else {
+            label(
+                dc,
+                rect(24, 18, 1052, 30),
+                lang.t("Log da partida", "Session log"),
+                WHITE,
+                2,
+                DT_SINGLELINE | DT_VCENTER,
+            );
+            label(
+                dc,
+                rect(25, 48, 1052, 24),
+                lang.t(
+                    "Registro em tempo real  ·  O log completo é preservado em arquivo",
+                    "Live output  ·  The full log is saved to disk",
+                ),
+                MUTED,
+                1,
+                DT_SINGLELINE,
+            );
+        }
         return;
     }
     fill(dc, rect(0, 0, SIDE, HEIGHT), SIDEBG);
@@ -562,7 +613,7 @@ pub fn paint(hwnd: HWND, dc: HDC) {
     label(
         dc,
         rect(22, 502, 244, 20),
-        "SEU PERFIL",
+        lang.t("SEU PERFIL", "YOUR PROFILE"),
         MUTED,
         1,
         DT_SINGLELINE,
@@ -570,16 +621,19 @@ pub fn paint(hwnd: HWND, dc: HDC) {
     fill(dc, rect(22, 492, 244, 1), BORDER);
     label(
         dc,
-        rect(312, 23, 580, 32),
-        "Configurações",
+        rect(312, 23, 240, 32),
+        lang.t("Configurações", "Settings"),
         WHITE,
         3,
         DT_SINGLELINE,
     );
     label(
         dc,
-        rect(312, 59, 580, 19),
-        "Personalize sua experiência antes de jogar.",
+        rect(312, 59, 240, 19),
+        lang.t(
+            "Personalize sua experiência antes de jogar.",
+            "Customize your experience before playing.",
+        ),
         MUTED,
         1,
         DT_SINGLELINE,
@@ -587,26 +641,47 @@ pub fn paint(hwnd: HWND, dc: HDC) {
     fill(dc, rect(312, 130, 764, 1), BORDER);
     let page = PAGE.with(Cell::get);
     let (title, subtitle) = [
-        ("Imagem", "Console, resolução, reconstrução e apresentação."),
         (
-            "Desempenho",
-            "Controle o ritmo, a geração de quadros e a distância de desenho.",
+            lang.t("Imagem", "Picture"),
+            lang.t(
+                "Console, resolução, reconstrução e apresentação.",
+                "Console, resolution, upscaling, and presentation.",
+            ),
         ),
         (
-            "Controles",
-            "Configurações compartilhadas com o menu F1 dentro do jogo.",
+            lang.t("Desempenho", "Performance"),
+            lang.t(
+                "Controle o ritmo, a geração de quadros e a distância de desenho.",
+                "Control pacing, frame generation, and draw distance.",
+            ),
         ),
         (
-            "Experimental",
-            "Recursos em validação: podem afetar estabilidade, desempenho ou imagem.",
+            lang.t("Controles", "Controls"),
+            lang.t(
+                "Configurações compartilhadas com o menu F1 dentro do jogo.",
+                "Settings shared with the in-game F1 menu.",
+            ),
         ),
         (
-            "Diagnóstico",
-            "Indicadores e registro da execução. Não alteram a qualidade visual.",
+            lang.t("Experimental", "Experimental"),
+            lang.t(
+                "Recursos em validação: podem afetar estabilidade, desempenho ou imagem.",
+                "Features under validation: may affect stability, performance, or visuals.",
+            ),
         ),
         (
-            "Pastas",
-            "Caminhos em uso. Os dados do jogo permanecem fora do launcher.",
+            lang.t("Diagnóstico", "Diagnostics"),
+            lang.t(
+                "Indicadores e registro da execução. Não alteram a qualidade visual.",
+                "Indicators and run logging. Do not change visual quality.",
+            ),
+        ),
+        (
+            lang.t("Pastas", "Folders"),
+            lang.t(
+                "Caminhos em uso. Os dados do jogo permanecem fora do launcher.",
+                "Paths in use. Game data stays outside the launcher.",
+            ),
         ),
     ][page];
     label(dc, rect(312, 145, 760, 26), title, WHITE, 2, DT_SINGLELINE);
@@ -626,16 +701,28 @@ pub fn color_control(parent: HWND, dc: HDC, child: HWND, msg: u32) -> LRESULT {
     unsafe {
         GetWindowRect(child, &mut r);
         ClientToScreen(parent, &mut origin);
+        let ctl_id = GetDlgCtrlID(child);
+        let static_color = if (STATUS_OK_BASE..STATUS_OK_BASE + 16).contains(&ctl_id) {
+            GREEN
+        } else if (STATUS_WARN_BASE..STATUS_WARN_BASE + 16).contains(&ctl_id)
+            || (ctl_id == LOG_STATUS && CRASH.with(Cell::get).is_some())
+        {
+            ORANGE
+        } else {
+            MUTED
+        };
         SetTextColor(
             dc,
             rgb(if msg == WM_CTLCOLORSTATIC {
-                MUTED
+                static_color
             } else {
                 WHITE
             }),
         );
         let side = r.left - origin.x < px(SIDE) && !LOG.with(Cell::get);
-        let edit = msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX || LOG.with(Cell::get);
+        let edit = msg == WM_CTLCOLOREDIT
+            || msg == WM_CTLCOLORLISTBOX
+            || (LOG.with(Cell::get) && ctl_id != LOG_STATUS);
         SetBkColor(
             dc,
             rgb(if edit {
@@ -682,7 +769,7 @@ pub fn measure(l: LPARAM) -> LRESULT {
         0
     }
 }
-fn caption(hwnd: HWND) -> String {
+pub(crate) fn caption(hwnd: HWND) -> String {
     unsafe {
         let n = GetWindowTextLengthW(hwnd);
         let mut b = vec![0u16; (n + 1) as usize];
@@ -753,10 +840,13 @@ pub fn draw(l: LPARAM) -> LRESULT {
     let hot = hovered(d.hwndItem);
     let disabled = d.itemState & ODS_DISABLED != 0;
     let accent = id == PLAY && !disabled;
+    let update_card = id == UPDATE_APPLY;
     let bg = if preset || id == PLAY { SIDEBG } else { BG };
     fill(dc, r, bg);
     let outline = if focused {
         TEAL
+    } else if update_card {
+        if hot { TEAL } else { PINK }
     } else if hot || active {
         PINK
     } else {
@@ -768,6 +858,20 @@ pub fn draw(l: LPARAM) -> LRESULT {
             r,
             if selected { 0xe04a81 } else { 0xff3d8b },
             if selected { 0xd77843 } else { 0xff9860 },
+        );
+    } else if update_card {
+        round(
+            dc,
+            r,
+            if selected {
+                0x3f1e4c
+            } else if hot {
+                0x301b47
+            } else {
+                0x241538
+            },
+            outline,
+            12,
         );
     } else {
         round(
@@ -787,22 +891,36 @@ pub fn draw(l: LPARAM) -> LRESULT {
         );
     }
     let s = caption(d.hwndItem);
-    if preset {
+    if preset || update_card {
         let (title, desc) = s.split_once('\n').unwrap_or((&s, ""));
         let a = RECT {
             left: r.left + px(13),
             top: r.top + px(7),
             right: r.right - px(10),
-            bottom: r.top + px(28),
+            bottom: r.top + px(if update_card { 30 } else { 28 }),
         };
         let b = RECT {
             left: a.left,
-            top: r.top + px(29),
+            top: r.top + px(if update_card { 32 } else { 29 }),
             right: a.right,
-            bottom: r.bottom - px(4),
+            bottom: r.bottom - px(if update_card { 6 } else { 4 }),
         };
-        label(dc, a, title, WHITE, 0, DT_SINGLELINE | DT_VCENTER);
-        label(dc, b, desc, MUTED, 1, DT_SINGLELINE | DT_END_ELLIPSIS);
+        label(
+            dc,
+            a,
+            title,
+            if update_card { TEAL } else { WHITE },
+            0,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        label(
+            dc,
+            b,
+            desc,
+            if update_card { WHITE } else { MUTED },
+            1,
+            DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
     } else {
         let mut a = r;
         a.left += px(6);

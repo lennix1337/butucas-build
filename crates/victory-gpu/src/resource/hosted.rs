@@ -19,6 +19,9 @@ type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 /// copy is the card's.
 #[cfg(windows)]
 pub(super) struct Hosted {
+    /// Set at the title's last Release, before the lock of `made` is taken for what it holds
+    /// ([`super::ended`]): from then on no host copy is made.
+    pub(super) ended: std::sync::atomic::AtomicBool,
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     pub(super) made: crate::light::Light<Option<Made>>,
@@ -42,6 +45,24 @@ pub(super) struct Hosted {
     /// When its host copy was last made again to leave a sparse block
     /// ([`relocate_from_sparse_blocks`]; `crate::host::moment`; 0: never).
     pub(super) moved: std::sync::atomic::AtomicU64,
+    /// Texture-table membership bitmask (`crate::texture_tables::TRACKED_*`):
+    /// set with `Release` before inserting into `STAGING`, `HOST_WRITTEN`, or
+    /// `THROUGH` so `Resource::drop` skips tables this resource never entered.
+    pub(super) tracked: std::sync::atomic::AtomicU8,
+}
+
+/// Records that `this` is about to be inserted into one of `crate::texture`'s
+/// global tables (`crate::texture_tables::TRACKED_*`). Uses `Release` ordering
+/// to pair with `Resource::drop`'s `Acquire` load.
+#[cfg(windows)]
+pub(crate) fn mark_texture_tracked(this: This, bit: u8) {
+    if this.is_null() {
+        return;
+    }
+    resource(this)
+        .host
+        .tracked
+        .fetch_or(bit, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -412,7 +433,8 @@ pub(super) fn hosted_as(this: This, make: bool, twin: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        // (an ended record makes none: nobody would let go of it, `super::ended`)
+        if !make || r.host.refused.load(Relaxed) || r.host.ended.load(Relaxed) {
             return None;
         }
         let clear = r

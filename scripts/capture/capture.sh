@@ -14,9 +14,14 @@
 # 85 s). FRAME_DIAGNOSE=1: QPC boundaries per release frame, analyzed offline.
 # LIVE_LADDER=1: acquire focus once after the first rendered sample, wait
 # for world draws, verify focus and camera acknowledgement, then settle
-# for 30s of rotating gameplay. Observed focus loss rejects the run.
+# for CAMERA_SETTLE (30) seconds of rotating gameplay. Observed focus loss
+# rejects the run. A quick check: CAMERA_SETTLE=5 MEASURE=12.
 # STRICT_PRELOAD=1: require a fresh certified pipeline receipt before gameplay.
 # Only for LIVE_LADDER; never infer readiness from the player's exit code.
+# LAB=ab (with LIVE_LADDER=1; set by scripts/lab/lab.py, not by hand): the run is
+# an in-run A/B (`VICTORY_AB`), whose two sides share every second of the window.
+# A build beside it slows both alike, so it is marked and not stopped, and the
+# window may be long: GAME_MAX_S up to 600.
 # ETW_HARDFAULT=1|CpuGpu: short, opt-in, elevated hard-fault/CPU/DXGI trace in the
 # end of the measured window; ETW_SECONDS=20 bounds duration and memory pressure.
 # MIN_FPS (5): a run whose world stays under it is stopped.
@@ -86,9 +91,15 @@ if [ "${LIVE_LADDER:-0}" = 1 ]; then
     KEYS_UNTIL=${WORLD_TIMEOUT:-270}
     GAME_MAX_S=${GAME_MAX_S:-200}
 fi
+case "${LAB:-}" in
+    '') game_max_most=200 ;;
+    ab) [ "${LIVE_LADDER:-0}" = 1 ] || { echo "$name: NOT RUN, LAB=ab is a world-gated run (LIVE_LADDER=1)"; exit 2; }
+        game_max_most=600 ;;
+    *) echo "$name: NOT RUN, invalid LAB"; exit 2 ;;
+esac
 if [ -n "${GAME_MAX_S:-}" ]; then
-    [[ "$GAME_MAX_S" =~ ^[0-9]+$ ]] && [ "$GAME_MAX_S" -ge 20 ] && [ "$GAME_MAX_S" -le 200 ] ||
-        { echo "$name: NOT RUN, GAME_MAX_S must be between 20 and 200 seconds"; exit 2; }
+    [[ "$GAME_MAX_S" =~ ^[0-9]+$ ]] && [ "$GAME_MAX_S" -ge 20 ] && [ "$GAME_MAX_S" -le "$game_max_most" ] ||
+        { echo "$name: NOT RUN, GAME_MAX_S must be between 20 and $game_max_most seconds"; exit 2; }
 fi
 if [ "${ETW_HARDFAULT:-0}" != 0 ] && [ "${PROFILE:-0}" = 1 ]; then
     echo "$name: NOT RUN, use either PROFILE=1 or ETW_HARDFAULT, not both (one global WPR session)"
@@ -131,6 +142,8 @@ fi
 # a screenshot alone cannot prove that the same camera motion was requested.
 printf '%s\n' "$KEYS" > "$D/scripted-keys.txt"
 printf '%s\n' "$@" > "$D/requested-settings.txt"
+# Whether the game may be opened at all: a reason, the day's budget, nobody at the PC, the player's settings.
+python -B -I "$(cygpath -w "$HERE/../lab/gate.py")" "$name" "$@" || exit 2
 # One game at a time on this PC: wait for another run (another
 # session's or worktree's) to end rather than closing it. The lock keeps
 # two waiting runs from starting together.
@@ -282,7 +295,7 @@ fi
 for _ in $(seq 12); do tasklist | grep -qiE "^(rustc|cargo|link)\.exe" || break; sleep 5; done
 if tasklist | grep -qiE "^(rustc|cargo|link)\.exe"; then
     echo "$name: a build was running during the run"
-    [ "${LIVE_LADDER:-0}" != 1 ] || exit 2
+    [ "${LIVE_LADDER:-0}" != 1 ] || [ "${LAB:-}" = ab ] || exit 2
 fi
 # The game runs from one path for every run (the copy made when the run was asked
 # for, copied there now, under the lock): the driver keeps its compiled shaders per
@@ -360,6 +373,8 @@ fi
 # The flight recorder's rings are written in the middle of the measure window (the game is ended without a
 # normal exit, which would write them): seconds of the run, FLIGHT_DUMP_AT=<s>[,<s>] to change, 0 for none.
 fda="${FLIGHT_DUMP_AT:-$(( ${AT:-0} + MEASURE / 2 ))}"
+# A live ladder's camera turns from second 63 to 115 of the run: the rings hold 20 s, so two dumps cover it.
+[ "${LIVE_LADDER:-0}" = 1 ] && fda="${FLIGHT_DUMP_AT:-88,106}"
 [ "$fda" != 0 ] && extra+=(VICTORY_FLIGHT_DUMP_AT="$fda")
 run=".\Play-VIctory.cmd diag"
 if [ $BUILD = release ] || [ $BUILD = quick ]; then
@@ -700,15 +715,15 @@ if [ "${LIVE_LADDER:-0}" = 1 ]; then
     ladder_focus_verify camera_ack
     camera_at=$(date +%s)
     printf '%s\n' "$camera_at" > "$D/camera-start-unix"
-    echo "$name: world verified, camera activated; settling rotating gameplay for 30s"
-    while [ "$(date +%s)" -lt "$((camera_at + 30))" ]; do
+    echo "$name: world verified, camera activated; settling rotating gameplay for ${CAMERA_SETTLE:-30}s"
+    while [ "$(date +%s)" -lt "$((camera_at + ${CAMERA_SETTLE:-30}))" ]; do
         within_game_deadline
         alive || stop "game exited during rotating-gameplay settle"
         ladder_focus_history
         [ "$(worlds | gameplay_retained)" = world ] || stop "world lost during camera settle"
         sleep 2
     done
-    note=" (world verified; camera acknowledged; 30s rotating settle)"
+    note=" (world verified; camera acknowledged; ${CAMERA_SETTLE:-30}s rotating settle)"
 fi
 # AT=<s>: the measure starts no earlier than that many seconds after the game
 # started (the runs at ~240 s were 4-5 ms faster than those at ~120 s, the same
@@ -838,7 +853,7 @@ while [ $(date +%s) -lt $((from + MEASURE + 1)) ]; do
     fi
     [ "$etw_requested" = 1 ] && [ "$(date +%s)" -ge "$((from + etw_after))" ] && etw_start
     [ -z "$built" ] && tasklist | grep -qiE "^(rustc|link)\.exe" && built=" (a build ran during the measure)"
-    if [ "${LIVE_LADDER:-0}" = 1 ] && [ -n "$built" ]; then
+    if [ "${LIVE_LADDER:-0}" = 1 ] && [ "${LAB:-}" != ab ] && [ -n "$built" ]; then
         stop "a build ran during the ladder window; refusing comparison"
     fi
     sleep 2

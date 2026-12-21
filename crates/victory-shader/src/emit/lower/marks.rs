@@ -333,7 +333,7 @@ impl Lower<'_> {
             && !self.x.native.wave64
             && super::host_nvidia()
             && super::host_max_wave() == 32
-            && !super::PAIRED.get()
+            && !super::is_paired()
             && self.mark_binding(src).is_some()
             && offset.is_none_or(|v| self.s.m.defined_mark_offset(v))
     }

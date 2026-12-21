@@ -167,12 +167,16 @@ emptiest-first sweeping), `HELD`, `RECENT` (textures made in the last second,
 
 `pool/allocator.rs`: `Pool<B>` of `Block<B>` (`free: Ranges`, `held`, `used_to`,
 `made`). `BLOCK` = 64 MiB; pieces over half a block are not pooled (a whole
-block with blocks made ahead). `REST` = 2500 ms: by default a piece given
-back is free after 2.5 s or once its submission boundary is buried
-(`after <= buried`). With `VICTORY_POOL_FENCE_STRICT=1` (off by default),
-pieces tied to a submission instead wait for burial even after 2.5 s; staging
-and failed creations tagged `ONLY_REST` still wait only for time. The opt-in
-may retain extra memory if submissions stop and has no in-game verification.
+block with blocks made ahead). Host textures use blocks of 32 MiB when the
+card's budget is under 10 GiB (`pool::texture_block_bytes`,
+`VICTORY_TEXTURE_BLOCK_MB=32|64`); counts of texture blocks are in 64 MiB units
+and scaled. A piece given back is free once its submission boundary is buried
+(`after <= buried`); age alone (`REST` = 2500 ms) frees it only for staging and
+failed creations tagged `ONLY_REST`, or while submissions have stalled: none
+begun for 5 s (2.5 s under pressure), none running or queued
+(`pool::fence_floor`). `VICTORY_POOL_FENCE_STRICT=0` is the rule before 19/12,
+where 2.5 s freed any piece: at under about 26 submissions a second that came
+before the bury lag, the only cover of lists recorded and not yet sent.
 Best fit: the ripe block whose smallest fitting range is smallest, then the
 fullest. `again` says the byte range was used before.
 `pool/reclaim.rs`: a fake COM object attached as private data to a placed
@@ -417,7 +421,7 @@ With it off the code in `upload_from` (`on_demand`, `waiting`), `card_writes` an
    Eligibility and host fence retirement are unchanged. Both switches are
    on by default at the owner's request; set either to 0 to restore its
    previous path. Neither has a gameplay measurement yet.
-5. The piece goes back via `reclaim`: rests 2.5 s or until buried. Empty blocks
+5. The piece goes back via `reclaim`: rests until buried (staging: 2.5 s). Empty blocks
    beyond `SPARES` (2, or 64 while the card is under its eviction line,
    `pool::room`) are let go. At a known local or shared video-memory budget
    limit, or critical host commit pressure, all empty blocks are released
@@ -563,7 +567,7 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
    `resource.rs::let_go_idle`).
 7. **Objects let go wait for the card.** `host::retire` holds an object until the
    submissions running or queued have finished, plus `bury_lag` (about two
-   frames). Pool pieces rest 2.5 s or until `buried`. The device losses of
+   frames). Pool pieces rest until `buried` (staging: 2.5 s). The device losses of
    2026-11-25 were reads in memory given back seconds before
    (`host/keep_policy.rs::keep_freed`).
 8. **Staging and host copies belong to one serial.** A new host copy (grown, or
@@ -779,3 +783,10 @@ No new heap, CPU reupload, partial mip set, separate compute tracking or
 replay recording is allowed. One move of at most 8 MiB can be outstanding.
 Reclaiming a whole heap still requires all its pieces to retire. See
 `docs/larp-pr-ports-2026-12-08.md` for the limits and qualification status.
+
+Levels of 16 MiB or more are detiled in row bands on up to three helper threads
+for the whole process (`victory-formats` `Layout::walk_with`); the XOR swizzles,
+the mip tails and `tile` stay serial. `VICTORY_DETILE_THREADS=0` turns it off.
+The two colour-without-interface textures of frame generation (about 30 MB at
+1440p, 66 MB at 4K) are retired after 30 s in which neither frame generation nor
+XeSS asks for them; `VICTORY_HUDLESS_IDLE_RELEASE=0` keeps them.

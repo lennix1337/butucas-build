@@ -132,6 +132,11 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_to::<T>(this, drop)
+}
+
+/// [`release_boxed`], the object of the last reference given to `last`.
+pub(crate) fn release_to<T>(this: This, last: impl FnOnce(Box<T>)) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
@@ -147,7 +152,7 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
                 }
             }
             // SAFETY: that was the last reference to a `Box<T>`.
-            drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+            last(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             0
         }
         Ok(n) => n - 1,

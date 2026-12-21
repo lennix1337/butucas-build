@@ -678,7 +678,7 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
+    let writing = victory_gpu::title_memory::kernel_writing(buffer as usize, len as usize);
     // (Timed only with `VICTORY_FILES_BUFFERED`.)
     let started = buffered().map(|_| std::time::Instant::now());
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
@@ -766,11 +766,11 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
                 let at = buffer as usize + done;
                 // No guard is held across the CRT read: only bytes the CRT
                 // actually returned are opened and copied from user mode.
-                victory_gpu::kernel_will_write(at, n);
+                victory_gpu::title_memory::kernel_will_write(at, n);
                 // SAFETY: the caller provides total bytes; done+n <= total,
                 // and the temporary scratch never aliases the destination.
                 unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
-                victory_gpu::title_memory_written(at, n, false);
+                victory_gpu::title_memory::title_memory_written(at, n, false);
                 done += n;
             }
             if n < want {

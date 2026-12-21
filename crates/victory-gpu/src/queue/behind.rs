@@ -504,6 +504,18 @@ impl<W: Work> Lane<W> {
         did
     }
 
+    /// Inserts the already-unfolded `parts` of `entry`'s metadata at `entry.number`.
+    /// Callers run `entry.what.unfold()` outside `self.lock()` so other threads are
+    /// not stalled while lists detach and recordings drop.
+    fn insert_unfolded(state: &mut State<W>, number: u64, queue: usize, runs: usize, mark: u64, stamp: u64, parts: Vec<W>) {
+        let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
+        state.runs -= runs;
+        state.runs += parts.iter().filter(|p| p.runs()).count();
+        for (i, what) in parts.into_iter().enumerate() {
+            state.items.insert(at + i, Entry { number, queue, what, mark, stamp });
+        }
+    }
+
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
         let began = Instant::now();
@@ -618,14 +630,18 @@ impl<W: Work> Lane<W> {
             self.lock().raise(entry.queue, later);
         }
         if entry.what.folded() {
-            // Its parts take its place: behind everything before it, before
-            // everything after it (they share its number; the first of them
-            // is found first).
+            // Unfold outside `LANE`'s lock so title submit/signal/wait threads
+            // are not blocked while lists detach and recordings drop; reinsert
+            // at `entry.number` once ready.
+            let began = Instant::now();
+            let (number, queue, runs) = (entry.number, entry.queue, usize::from(entry.what.runs()));
+            let (mark, stamp) = (entry.mark, entry.stamp);
+            let parts = entry.what.unfold();
+            STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut state = self.lock();
             state.running.clear();
             state.doing = Some(Vec::new());
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
+            Self::insert_unfolded(&mut state, number, queue, runs, mark, stamp, parts);
             drop(state);
             self.moved.notify_all();
             return true;
@@ -667,11 +683,17 @@ impl<W: Work> Lane<W> {
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::ready(&ask).0);
-                let mut state = self.lock();
                 if free {
-                    Self::unfold(&mut state, at, next);
+                    let began = Instant::now();
+                    let (number, queue, runs) = (next.number, next.queue, usize::from(next.what.runs()));
+                    let (mark, stamp) = (next.mark, next.stamp);
+                    let parts = next.what.unfold();
+                    STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                    let mut state = self.lock();
+                    Self::insert_unfolded(&mut state, number, queue, runs, mark, stamp, parts);
                     continue;
                 }
+                let mut state = self.lock();
                 let queue = next.queue;
                 state.items.insert(at, next);
                 NOT_JOINED[NJ_UNTRANSLATED].fetch_add(1, Relaxed);

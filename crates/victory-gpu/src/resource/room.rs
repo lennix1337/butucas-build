@@ -82,7 +82,7 @@ pub(super) fn kept(budget: u64) -> u64 {
 }
 
 pub(crate) fn blocks_room_for(budget: u64, used: u64, kept: u64, percent: u64) -> bool {
-    used + kept + crate::pool::BLOCK <= budget / 100 * percent
+    used + kept + crate::pool::texture_block_bytes() <= budget / 100 * percent
 }
 
 /// The bytes of the card's memory the texture queue leaves free for

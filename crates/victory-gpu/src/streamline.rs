@@ -56,6 +56,7 @@ pub(crate) mod abi;
 mod hudless;
 pub mod plan;
 pub(crate) mod reflex;
+pub(crate) mod runtime;
 mod xess_inputs;
 pub(crate) mod targets;
 
@@ -212,23 +213,9 @@ macro_rules! once {
     }};
 }
 
-struct Library(windows_sys::Win32::Foundation::HMODULE);
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        // SAFETY: this owns the reference LoadLibraryExW took.
-        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
-    }
-}
-
-// SAFETY: a module handle.
-unsafe impl Send for Library {}
-// SAFETY: as above.
-unsafe impl Sync for Library {}
-
 /// The library's exported functions.
 struct Sl {
-    _library: Library,
+    _library: runtime::Library,
     init: abi::SlInit,
     is_feature_supported: abi::SlIsFeatureSupported,
     evaluate_feature: abi::SlEvaluateFeature,
@@ -294,15 +281,6 @@ static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 /// held across the sleep, and never while waiting for [`CALLS`] (the
 /// present takes that one first).
 static REFLEX_FRAMES: Mutex<reflex::Frames> = Mutex::new(reflex::Frames::new());
-/// One frame token's index is in use at a time, with or without Reflex
-/// ([`Token`] holds this from where the token is made until the call that
-/// reads its index has returned). The sleep does not read that index (see
-/// [`reflex_sleep`]). Taken last, with [`CALLS`] or [`REFLEX_FRAMES`]
-/// held or neither, and nothing else is taken while it is held. The
-/// upscaling holds it for as long as DLSS takes to record, so a marker of
-/// another thread may wait that long ([`REFLEX_TOKEN_WAITS`] says how long
-/// it was).
-static TOKENS: Mutex<()> = Mutex::new(());
 /// Since the last Reflex line, by where the sleep was made ([`AT_READING`],
 /// [`AT_ORIGIN`]): the sleeps, the microseconds they took in all, and the
 /// longest of them.
@@ -443,12 +421,12 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in that folder (VICTORY_STREAMLINE_DIR)"));
     }
-    verify_signature(&path)?;
+    let _pinned = verify_signature(&path)?;
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
-    let dir_wide: Vec<u16> = wide(&asked.dir);
+    let dir_wide: Vec<u16> = runtime::wide(&asked.dir);
     let paths = [dir_wide.as_ptr()];
-    let log_wide = asked.log_dir.as_deref().map(wide);
+    let log_wide = asked.log_dir.as_deref().map(runtime::wide);
     // Frame generation presents from the line's thread, in order with the
     // submissions: without the line it is not loaded at all.
     let framegen_asked = asked.framegen && (!require_line || line_asked());
@@ -683,9 +661,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // The one list of what Streamline says that is no fault (the plugin not asked for, its own
     // reset of a timer, a backbuffer extent it fills in, the alignment of a clone), shared with
     // the other frame generation path: what is not on it stays a warning.
-    match crate::fg_sl::told(kind, text) {
-        crate::fg_sl::Told::Error => tracing::error!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
-        crate::fg_sl::Told::Warn if fg_trace_skip(text) && fg_trace_on() => tracing::warn!(
+    match runtime::told(kind, text) {
+        runtime::Told::Error => tracing::error!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
+        runtime::Told::Warn if fg_trace_skip(text) && fg_trace_on() => tracing::warn!(
             target: "streamline",
             id = "E-GPU-STREAMLINE-EVENT",
             callback_tid = crate::host::thread_id(),
@@ -696,14 +674,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
             last_return_index_tid = ?fg_trace_observation(FG_TRACE_RETURN.load(Relaxed)),
             "{text} (last host observations, not SDK frame attribution)"
         ),
-        crate::fg_sl::Told::Warn => tracing::warn!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
-        crate::fg_sl::Told::Debug => tracing::debug!(target: "streamline", "{text}"),
+        runtime::Told::Warn => tracing::warn!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
+        runtime::Told::Debug => tracing::debug!(target: "streamline", "{text}"),
     }
-}
-
-fn wide(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().chain([0]).collect()
 }
 
 /// The adapter the device is on (`VICTORY_ADAPTER`'s, else the first), its
@@ -722,14 +695,22 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
 }
 
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
-/// without going online.
-pub(crate) fn verify_signature(path: &Path) -> Result<(), String> {
+/// without going online. Keeps a read-shared handle open and passes it to
+/// `WinVerifyTrust` so the caller can hold it across `LoadLibraryExW` (no TOCTOU swap).
+pub(crate) fn verify_signature(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Security::WinTrust::*;
-    let file = wide(path);
+    let pinned = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ
+        .open(path)
+        .map_err(|e| format!("{} could not be opened for signature check ({e})", path.display()))?;
+    let file = runtime::wide(path);
     let mut info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: file.as_ptr(),
-        hFile: std::ptr::null_mut(),
+        hFile: pinned.as_raw_handle(),
         pgKnownSubject: std::ptr::null_mut(),
     };
     let mut data = WINTRUST_DATA {
@@ -743,13 +724,13 @@ pub(crate) fn verify_signature(path: &Path) -> Result<(), String> {
         ..Default::default()
     };
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    // SAFETY: filled structures that live through both calls.
+    // SAFETY: filled structures and `pinned` handle live through both calls.
     let code = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: as above; closes the state the first call opened.
     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
     if code == 0 {
-        Ok(())
+        Ok(pinned)
     } else {
         Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32))
     }
@@ -757,46 +738,34 @@ pub(crate) fn verify_signature(path: &Path) -> Result<(), String> {
 
 fn load(path: &Path) -> Result<Sl, String> {
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
-    let file = wide(path);
     // Its own folder and System32 only, never the current folder.
-    // SAFETY: a NUL-terminated full path.
-    let module =
-        unsafe { LoadLibraryExW(file.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    if module.is_null() {
-        return Err(format!("{INTERPOSER} did not load ({})", std::io::Error::last_os_error()));
+    // SAFETY: `path` was verified by `verify_signature` before loading.
+    let library = unsafe {
+        runtime::Library::load(path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32, true)
     }
-    let library = Library(module);
-    let find = |name: &CStr| {
-        // SAFETY: a loaded module and a NUL-terminated name.
-        unsafe { GetProcAddress(module, name.as_ptr().cast()) }
-            .map(|f| f as *const c_void)
-            .ok_or_else(|| format!("{INTERPOSER} has no {}", name.to_string_lossy()))
-    };
-    macro_rules! get {
-        ($name:literal, $t:ty) => {
-            // SAFETY: the export of that name has the header's signature.
-            unsafe { std::mem::transmute::<*const c_void, $t>(find($name)?) }
-        };
+    .map_err(|e| format!("{INTERPOSER} did not load ({e})"))?;
+    // SAFETY: each export has the signature declared in `abi`.
+    unsafe {
+        Ok(Sl {
+            init: library.symbol(c"slInit")?,
+            is_feature_supported: library.symbol(c"slIsFeatureSupported")?,
+            evaluate_feature: library.symbol(c"slEvaluateFeature")?,
+            free_resources: library.symbol(c"slFreeResources")?,
+            set_tag_for_frame: library.symbol(c"slSetTagForFrame")?,
+            get_feature_requirements: library.symbol(c"slGetFeatureRequirements")?,
+            get_feature_version: library.symbol(c"slGetFeatureVersion")?,
+            upgrade_interface: library.symbol(c"slUpgradeInterface")?,
+            set_constants: library.symbol(c"slSetConstants")?,
+            get_native_interface: library.symbol(c"slGetNativeInterface")?,
+            get_feature_function: library.symbol(c"slGetFeatureFunction")?,
+            get_new_frame_token: library.symbol(c"slGetNewFrameToken")?,
+            set_d3d_device: library.symbol(c"slSetD3DDevice")?,
+            shutdown: library.symbol(c"slShutdown")?,
+            _library: library,
+        })
     }
-    Ok(Sl {
-        init: get!(c"slInit", abi::SlInit),
-        is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
-        evaluate_feature: get!(c"slEvaluateFeature", abi::SlEvaluateFeature),
-        free_resources: get!(c"slFreeResources", abi::SlFreeResources),
-        set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
-        get_feature_requirements: get!(c"slGetFeatureRequirements", abi::SlGetFeatureRequirements),
-        get_feature_version: get!(c"slGetFeatureVersion", abi::SlGetFeatureVersion),
-        upgrade_interface: get!(c"slUpgradeInterface", abi::SlUpgradeInterface),
-        set_constants: get!(c"slSetConstants", abi::SlSetConstants),
-        get_native_interface: get!(c"slGetNativeInterface", abi::SlGetNativeInterface),
-        get_feature_function: get!(c"slGetFeatureFunction", abi::SlGetFeatureFunction),
-        get_new_frame_token: get!(c"slGetNewFrameToken", abi::SlGetNewFrameToken),
-        set_d3d_device: get!(c"slSetD3DDevice", abi::SlSetD3DDevice),
-        shutdown: get!(c"slShutdown", abi::SlShutdown),
-        _library: library,
-    })
 }
 
 /// Whether the title's FidelityFX calls are to be served (DLSS or frame
@@ -1086,53 +1055,15 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     unsafe { IDXGISwapChain3::from_raw(raw) }
 }
 
-/// A frame token and the lock that keeps the next one from being made while
-/// this one is in use.
-///
-/// Streamline 2.14.16's `sl.cpp::slGetNewFrameToken` returns a slot in a
-/// fixed ring and advances it for each different index requested. Its own
-/// mutex protects that request, not a caller still reading a returned
-/// slot. Here a token is made at each use on several threads, so a token
-/// made before a wait could name another frame afterwards. Keep the ring
-/// still until the last call that reads the index returns. Upscaling and
-/// presenting use different threads even without the optional Reflex
-/// markers, so this holds with that switch off too.
-struct Token {
-    token: *mut abi::FrameToken,
-    /// [`TOKENS`], until the last call using the token has returned.
-    _in_use: std::sync::MutexGuard<'static, ()>,
-}
-
-impl Token {
-    /// For `slReflexSleep` only, which does not read the slot's mutable
-    /// frame index in SDK 2.14.16 (see [`reflex_sleep`]).
-    fn let_go(self) -> *mut abi::FrameToken {
-        self.token
-    }
-}
-
 /// The frame token of frame `index`. A token is made where it is used, from
 /// the frame's index: with Reflex by itself the index is the one the frame
 /// got at its begin ([`reflex::Frames`]), the same for its sleep and every
 /// marker, on whichever thread they happen. The caller keeps what this
 /// returns until the last Streamline call that reads the token has returned
-/// ([`Token`]), and takes no lock of ours meanwhile.
-fn frame_token(get_new_frame_token: abi::SlGetNewFrameToken, index: u32) -> Option<Token> {
-    // The SDK's lock ends when this function returns, so it cannot protect
-    // our later reads of the ring slot. Take ours even without Reflex: the
-    // present used to make its token before waiting for CALLS then, while
-    // an upscaling could still make another one.
-    let asked = std::time::Instant::now();
-    let in_use = lock(&TOKENS);
-    if reflex_marking() {
-        let waited = asked.elapsed().as_micros() as u64;
-        REFLEX_TOKEN_WAITS[0].fetch_add(waited, Relaxed);
-        REFLEX_TOKEN_WAITS[1].fetch_max(waited, Relaxed);
-    }
-    let mut token = std::ptr::null_mut();
-    // SAFETY: an out pointer and an index.
-    let code = unsafe { get_new_frame_token(&mut token, &index) };
-    (code == 0 && !token.is_null()).then_some(Token { token, _in_use: in_use })
+/// ([`runtime::Token`]), and takes no lock of ours meanwhile.
+fn frame_token(get_new_frame_token: abi::SlGetNewFrameToken, index: u32) -> Option<runtime::Token> {
+    let waits = reflex_marking().then_some(&REFLEX_TOKEN_WAITS);
+    runtime::acquire_frame_token(get_new_frame_token, index, waits).ok()
 }
 
 /// Whether Reflex by itself runs (`VICTORY_REFLEX`, with Streamline loaded
@@ -1174,7 +1105,7 @@ fn send_markers(
         // SAFETY: a marker of the header's for a token of ours, made just
         // above and still in our keeping.
         fg_trace_marker(which, index);
-        let code = unsafe { marker(which, token.token) };
+        let code = unsafe { marker(which, token.as_ptr()) };
         if code != 0 {
             once!(warn, marker = which, "Reflex: slPCLSetMarker failed: {} ({code})", abi::result_name(code));
         }
@@ -1204,7 +1135,7 @@ fn reflex_sleep(sl: &Sl, sleep: abi::SlReflexSleep, index: u32, at: usize) {
     // its frame index. The ring only changes that index, so the token may
     // be let go here. Keeping TOKENS across the sleep would block the
     // preceding frame's markers on the presenting thread for its duration.
-    let Some(token) = frame_token(sl.get_new_frame_token, index).map(Token::let_go) else {
+    let Some(token) = frame_token(sl.get_new_frame_token, index).map(runtime::Token::let_go) else {
         once!(warn, index, "Reflex: no frame token for a sleep; no sleep");
         return;
     };
@@ -1828,6 +1759,7 @@ pub(crate) fn xess_snapshot_teardown() {
 
 /// The existing host sweep already queried local VRAM/host pressure.
 pub(crate) fn xess_trim_idle(pressure: bool) {
+    hudless_release_idle();
     if crate::xess::asked() {
         xess_inputs::trim(pressure, !crate::xess::latency_ready());
     } else if framegen_live() {
@@ -2048,7 +1980,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // takes to record (the Reflex line has the wait).
     let token = frame_token(sl.get_new_frame_token, id as u32).ok_or("no frame token")?;
     // SAFETY: constants for this frame and viewport.
-    let code = unsafe { (sl.set_constants)(&constants, token.token, &viewport) };
+    let code = unsafe { (sl.set_constants)(&constants, token.as_ptr(), &viewport) };
     if code != 0 {
         return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)));
     }
@@ -2073,7 +2005,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token.token, inputs.as_ptr(), inputs.len() as u32, list) };
+    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token.as_ptr(), inputs.as_ptr(), inputs.len() as u32, list) };
     // The last call that reads the token has returned.
     drop(token);
     evaluation_result(code)?;
@@ -2348,6 +2280,52 @@ fn reusable_hudless(slots: &mut [Option<HudlessSlot>; 2], completed: u64) -> Opt
     Some(&mut slots[i])
 }
 
+/// Seconds (sweeps) the colour-without-interface textures have gone unasked for.
+static HUD_IDLE: AtomicU32 = AtomicU32::new(0);
+
+/// Seconds without a request before the two textures go.
+const HUD_IDLE_SECONDS: u32 = 30;
+
+/// Gives back the two colour-without-interface textures (2 x width x height x 4 bytes, double in half
+/// float: about 30 MB at 1440p, 66 MB at 4K) once neither frame generation nor XeSS has asked for them
+/// for [`HUD_IDLE_SECONDS`]. Idea from VODKA (`trim_copies`/`clean_idle_inputs` of its frame generation),
+/// own code. `VICTORY_HUDLESS_IDLE_RELEASE` (on; `=0` is the kill switch, read once). Once a second, from
+/// the retire sweep.
+/// Why it is safe: only a slot with no recording that can still execute, no pending tag and a finished
+/// copy and a finished SDK read ([`Use::reusable`]) is taken; a busy one waits for the next sweep. The
+/// texture and the target it held go through [`crate::host::retire`], so submissions running now finish
+/// first, and they drop outside the lock. The next toggle finds a `None` slot in [`hudless_texture`],
+/// which makes the texture anew; nothing else keeps an address of the old one (the tag path runs only
+/// under [`hudless_wanted`], and any asking resets the count here).
+fn hudless_release_idle() {
+    if !crate::toggled!("VICTORY_HUDLESS_IDLE_RELEASE") {
+        return;
+    }
+    if hudless_wanted() || framegen_live() || crate::xess::asked() {
+        HUD_IDLE.store(0, Relaxed);
+        return;
+    }
+    if HUD_IDLE.fetch_add(1, Relaxed) + 1 < HUD_IDLE_SECONDS {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let completed = host.hudless_copy_completed();
+    let mut freed = Vec::new();
+    {
+        let mut textures = lock(&HUD_TEXTURES);
+        for slot in textures.iter_mut() {
+            // SAFETY: the slot owns the D3D12 fence returned by Streamline.
+            let idle = slot.as_ref().is_some_and(|s| s.usage.reusable(completed, |fence| unsafe { fence.GetCompletedValue() }));
+            if idle && let Some(slot) = slot.take() {
+                freed.push((slot.texture, slot.target_hold));
+            }
+        }
+    }
+    for (texture, hold) in freed {
+        crate::host::retire((texture, hold));
+    }
+}
+
 /// A host list that recorded copy `id` is submitted. `fence` is the host
 /// queue signal after its copy, not the fence covering Streamline's reads.
 pub(crate) fn hudless_submitted(id: u64, fence: u64, order: usize) {
@@ -2561,7 +2539,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
             }
             drop(calls);
             if marking { let _ = lock(&REFLEX_FRAMES).presented(frame); }
-            once!(warn, frame, title_present, off, "DLSS Frame Generation: repeated or regressed present token; generation skipped");
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            let n = LOGGED.fetch_add(1, Relaxed);
+            if n < 8 || n.is_multiple_of(64) {
+                tracing::warn!(frame, title_present, off, count = n + 1, "DLSS Frame Generation: repeated or regressed present token; generation skipped");
+            }
             return if off { Ok(None) } else { Err(()) };
         }
     }
@@ -2601,10 +2583,16 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
         }
         if !off {
             once!(warn, "DLSS Frame Generation: token unavailable and SDK refused OFF; present cancelled");
+        } else {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            let n = LOGGED.fetch_add(1, Relaxed);
+            if n < 8 || n.is_multiple_of(64) {
+                tracing::info!(frame, title_present, count = n + 1, "DLSS Frame Generation: frame token unavailable; switched off for this frame");
+            }
         }
         return if off { Ok(None) } else { Err(()) };
     };
-    let token = kept.token;
+    let token = kept.as_ptr();
     if !marking {
         if calls.simulating != Some(frame) {
             mark(abi::SIMULATION_START, token);
@@ -2620,21 +2608,37 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
     let mut tagged_sizes = None;
     let mut tagged_view = None;
     let mut inputs = None;
-    let fresh = fresh.filter(|_| wanted != 0).and_then(|Noted { depth, motion, camera }| {
-        let plan = PLAN.get()?;
-        if !depth.covers(camera.render) || !motion.covers(camera.motion_size()) || planes.size.contains(&0) {
-            return None;
+    let mut off_reason = "on";
+    let fresh = if wanted == 0 {
+        off_reason = "wanted_off";
+        None
+    } else if let Some(Noted { depth, motion, camera }) = fresh {
+        if let Some(plan) = PLAN.get() {
+            if !depth.covers(camera.render) || !motion.covers(camera.motion_size()) || planes.size.contains(&0) {
+                off_reason = "bad_cover";
+                None
+            } else if let Some(mut constants) = camera.fg_constants(plan.asked.jitter, plan.asked.mvec) {
+                let sizes = [camera.render, camera.motion_size(), camera.output, planes.size];
+                let view = plan::fg_camera(&mut constants, camera.view, camera.dispatch_view, previous_view, plan::fg_reset(previous_sizes, sizes, camera.reset), title_present, slfg_dispatch_camera_certified());
+                Some((depth, motion, camera, constants, sizes, view))
+            } else {
+                off_reason = "no_constants";
+                None
+            }
+        } else {
+            off_reason = "no_plan";
+            None
         }
-        let sizes = [camera.render, camera.motion_size(), camera.output, planes.size];
-        let mut constants = camera.fg_constants(plan.asked.jitter, plan.asked.mvec)?;
-        let view = plan::fg_camera(&mut constants, camera.view, camera.dispatch_view, previous_view, plan::fg_reset(previous_sizes, sizes, camera.reset), title_present, slfg_dispatch_camera_certified());
-        Some((depth, motion, camera, constants, sizes, view))
-    });
+    } else {
+        off_reason = "no_note";
+        None
+    };
     let on = if let Some((depth, motion, camera, constants, sizes, view)) = fresh {
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         let constants_ready = code == 0;
         if code != 0 {
+            off_reason = "set_constants_err";
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
         let hudless = hudless_for(planes.base.0, copy_wanted && constants_ready && wanted != 0, planes.size);
@@ -2687,6 +2691,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
         } else { code };
         hudless_slot = hudless.as_ref().map(|(slot, _)| *slot);
         if constants_ready && code != 0 {
+            off_reason = "set_tag_err";
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
         } else if code == 0 {
             tagged_sizes = Some(sizes);
@@ -2762,7 +2767,15 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        let prev_on = calls.framegen_on;
+        tracing::info!(frame, prev_on, on, reason = off_reason, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        if on && !fg_options_applied(code) {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            let n = LOGGED.fetch_add(1, Relaxed);
+            if n < 8 || n.is_multiple_of(64) {
+                tracing::warn!(frame, times = generated + 1, code, result = abi::result_name(code), count = n + 1, "DLSS Frame Generation: SDK refused ON");
+            }
+        }
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
         // past its budget. Taken as set: asked again at every present (1,828 times in one
         // run, after the menu's 3X on a full 12 GB card) it showed no generated frame at all.
@@ -2777,6 +2790,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
                 FG_PER.store(1, Relaxed);
             }
         } else if !on && calls.framegen_on {
+            if let Some(i) = hudless_slot.take() {
+                hudless_release_presenting(i);
+            }
             once!(warn, code, "DLSS Frame Generation: invalid inputs and SDK refused OFF; present cancelled");
             drop(calls);
             if marking {
@@ -2795,11 +2811,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
     } else if let Some(i) = hudless_slot.take() {
         // No generated present will read this selected copy (OFF accepted
         // or ON refused while already OFF). Retain its write ownership.
-        if let Some(slot) = &mut lock(&HUD_TEXTURES)[i]
-            && matches!(slot.usage.tag, Tag::Presenting)
-        {
-            slot.usage.tag = Tag::Available;
-        }
+        hudless_release_presenting(i);
     }
     if calls.framegen_on {
         FG_ON.fetch_add(1, Relaxed);
@@ -2824,7 +2836,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
         reflex_reach(frame, reflex::Stage::PresentStart);
     } else {
         let token = frame_token(sl.get_new_frame_token, frame).ok_or(())?;
-        mark(abi::PRESENT_START, token.token);
+        mark(abi::PRESENT_START, token.as_ptr());
     }
     spent(T_BEFORE, began);
     Ok(Some(Presenting { frame, title_present, hudless: hudless_slot, history, _inputs: inputs }))
@@ -2965,7 +2977,7 @@ pub fn sample_fg_view(camera: &mut plan::Camera, image_base: usize, stream: u64,
                 || !(sample.fov.is_finite() && sample.fov > 0.01 && sample.fov < 3.1) { return None; }
             let rva = usize::try_from(victory_core::title::number("camera.window.rva")?).ok()?;
             let len = usize::try_from(victory_core::title::number("camera.window.len")?).ok()?.clamp(64, 0x4000);
-            let (p, _) = crate::fg::projection(sample.fov, sample.render[0] as f32 / sample.render[1] as f32, sample.near, sample.far, true, false);
+            let (p, _) = crate::fg_cam::projection(sample.fov, sample.render[0] as f32 / sample.render[1] as f32, sample.near, sample.far, true, false);
             let evidence = crate::fg_cam::DispatchEvidence { image_base, dispatch, presents: 0, flags, tls_index,
                 parameters: [sample.near, sample.far, sample.fov], reset: sample.reset };
             let current = crate::fg_cam::sl_certified_dispatch_view(&evidence, &p, sample.jitter, sample.render, image_base.checked_add(rva)?, len)?;
@@ -3085,12 +3097,12 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
         if let Some(token) = frame_token(sl.get_new_frame_token, frame) {
             // SAFETY: this frame's token, kept until the marker returns.
             fg_trace_marker(abi::PRESENT_END, frame);
-            unsafe { marker(abi::PRESENT_END, token.token) };
+            unsafe { marker(abi::PRESENT_END, token.as_ptr()) };
         }
         let mut calls = calls();
         if let Some(next) = frame_token(sl.get_new_frame_token, frame.wrapping_add(1)) {
             // SAFETY: as above, for the next frame.
-            unsafe { marker(abi::SIMULATION_START, next.token) };
+            unsafe { marker(abi::SIMULATION_START, next.as_ptr()) };
             calls.simulating = Some(frame.wrapping_add(1));
         }
         spent(T_MARKERS, began);
@@ -3125,6 +3137,12 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
                 // for this present. The receipt retains its own reference.
                 let fence = unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }.cloned();
                 snapshot.fg_completed(fence, state.last_present_inputs_processing_completion_fence_value);
+            } else if matches!(_inputs, Some((Source::Snapshot(..), _))) {
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                let n = LOGGED.fetch_add(1, Relaxed);
+                if n < 4 || n.is_multiple_of(64) {
+                    tracing::warn!(frame, present_ok, code, status = format_args!("{:#x}", state.status), count = n + 1, "DLSS Frame Generation: snapshot completion skipped; pool slot stays Pending");
+                }
             }
             hudless_presented(hudless, present_ok, &state);
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
@@ -3136,6 +3154,18 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
                     "DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
                 );
             }
+        } else if matches!(_inputs, Some((Source::Snapshot(..), _))) {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            let n = LOGGED.fetch_add(1, Relaxed);
+            if n < 4 || n.is_multiple_of(64) {
+                tracing::warn!(frame, present_ok, code, result = abi::result_name(code), count = n + 1, "DLSS Frame Generation: GetState failed; pool slot stays Pending");
+            }
+        }
+    } else if calls.framegen_on && matches!(_inputs, Some((Source::Snapshot(..), _))) {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let n = LOGGED.fetch_add(1, Relaxed);
+        if n < 4 || n.is_multiple_of(64) {
+            tracing::warn!(frame, present_ok, count = n + 1, "DLSS Frame Generation: GetState missing; pool slot stays Pending");
         }
     }
     spent(T_AFTER, began);
@@ -3143,6 +3173,14 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
 
 fn fg_history_after_present<T>(history: Option<T>, present_ok: bool, sdk_status: Option<u32>) -> Option<T> {
     history.filter(|_| present_ok && sdk_status == Some(0))
+}
+
+fn hudless_release_presenting(i: usize) {
+    if let Some(slot) = &mut lock(&HUD_TEXTURES)[i]
+        && matches!(slot.usage.tag, Tag::Presenting)
+    {
+        slot.usage.tag = Tag::Available;
+    }
 }
 
 /// Use the SDK's completion fence for the inputs to the just-presented
@@ -3539,12 +3577,21 @@ pub(crate) fn line(frames: f64) {
             let (snapshot_allocation_bytes, snapshot_logical_bytes) = xess_inputs::memory_bytes();
             let snapshots_recorded = FG_SNAPSHOT_OK.swap(0, Relaxed);
             let snapshots_refused = FG_SNAPSHOT_REFUSED.swap(0, Relaxed);
+            let refused = xess_inputs::take_fg_refused();
+            let (pool_pending, pool_direct_queue, pool_reading, pool_free) = xess_inputs::fg_pool_summary();
             tracing::info!(
                 target: "victory_gpu::streamline::fg_stats",
                 foreground_at_line_end, base_fg_on_attempts = on, base_fg_off_attempts = off,
                 sdk_frames_reported = shown,
                 queries_ok, queries_failed,
-                snapshots_recorded, snapshots_refused, snapshot_allocation_bytes, snapshot_logical_bytes,
+                snapshots_recorded, snapshots_refused,
+                refused_not_ordered = refused[0], refused_motion_size = refused[1],
+                refused_no_copy = refused[2], refused_no_state = refused[3],
+                refused_not_read = refused[4], refused_same_res = refused[5],
+                refused_bad_desc = refused[6], refused_pool_busy = refused[7],
+                refused_alloc_failed = refused[8],
+                pool_pending, pool_direct_queue, pool_reading, pool_free,
+                snapshot_allocation_bytes, snapshot_logical_bytes,
                 "FG frame-rate interval (SDK reported, not display scanout)"
             );
         }

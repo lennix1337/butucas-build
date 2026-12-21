@@ -73,7 +73,7 @@ fn build(table: &[u64]) -> Option<Vec<u32>> {
     let mask = slots.len() - 1;
     let mut previous = None;
     let mut placed = 0;
-    for (index, row) in table.chunks_exact(2).enumerate() {
+    for (index, row) in table.as_chunks::<2>().0.iter().enumerate() {
         let key = row[0];
         if previous.is_some_and(|prev| prev >= key) {
             return None;
@@ -214,7 +214,8 @@ pub(super) fn get(live: &Live) -> Option<Arc<Upload>> {
     let table_bytes = live.table.len() * 8;
     let index_bytes = index.len() * size_of::<u32>();
     let offsets_at = (table_bytes + index_bytes).next_multiple_of(16);
-    let total = offsets_at + live.offsets.len() * 4;
+    let marks_at = offsets_at + live.offsets.len() * 4;
+    let total = marks_at + live.marks.len() * 32;
     // Charge committed-resource granularity. In-flight lists and snapshots share the budget.
     let Some(permit) = Permit::take((total as u64).next_multiple_of(64 << 10), &IN_USE, LIMIT) else {
         *saved = Cached::Seen(Some(pending));
@@ -237,6 +238,7 @@ pub(super) fn get(live: &Live) -> Option<Arc<Upload>> {
                 data.add(offsets_at),
                 live.offsets.len() * 4,
             );
+            std::ptr::copy_nonoverlapping(live.marks.as_ptr().cast::<u8>(), data.add(marks_at), live.marks.len() * 32);
             resource.GetGPUVirtualAddress()
         };
         Some(Upload {
@@ -383,7 +385,7 @@ mod tests {
             .flat_map(|i| [0xabcdef00_00000000 + i * 256, 0x300000 + i * 1792])
             .collect();
         let slots = build(&table).expect("bounded index for a typical aligned table");
-        for (i, row) in table.chunks_exact(2).enumerate() {
+        for (i, row) in table.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(find(&table, &slots, row[0]).0, Some(i));
             assert_eq!(find(&table, &slots, row[0] + 1).0, None);
         }

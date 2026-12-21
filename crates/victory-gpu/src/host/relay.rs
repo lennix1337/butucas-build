@@ -128,7 +128,7 @@ pub(super) fn relay_worker() {
         let next = {
             let mut line = line();
             loop {
-                if line.line.is_empty() {
+                if line.is_empty() {
                     if let Some(timeout) = fetch_cache::relay_timeout(&fetch) {
                         let (held, _) = RELAY_MOVED.wait_timeout(line, timeout).unwrap_or_else(|e| e.into_inner());
                         drop(held);
@@ -140,7 +140,7 @@ pub(super) fn relay_worker() {
                     continue;
                 }
                 let fences: Vec<Option<u64>> = line
-                    .line
+                    .items()
                     .iter()
                     .map(|l| match l {
                         Late::Run(flight) => Some(flight.fence),
@@ -159,20 +159,7 @@ pub(super) fn relay_worker() {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
                 }
-                line.settling = true;
-                line.landing_n = n;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                if card_steps::stage() > 0 {
-                    line.landing = card_steps::writers(&items);
-                }
-                break Ok(items);
+                break Ok(line.take_ready_for_relay(n, card_steps::stage() > 0));
             }
         };
         match next {
@@ -215,7 +202,7 @@ fn log_pending_relay_failure() {
         let mut flights = 0;
         let mut total = 0;
         let mut sampled = 0;
-        for item in &line.line {
+        for item in line.items() {
             let Late::Run(flight) = item else { continue };
             flights += 1;
             total += flight.order.len();
@@ -482,11 +469,13 @@ impl Host {
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
                     });
-                // VICTORY_RELAY_FLAG_KEYS=1 (off, read once): retain only
+                // VICTORY_RELAY_FLAG_KEYS (on, `=0` off, read once): retain only
                 // positive keys instead of allocating a vector of every range's
-                // flags first. Keep the union across ranges: a later partial
+                // flags first (a flag for every 64 KiB piece of every declared
+                // range, a few thousand a frame, of which a few hundred are
+                // wanted). Keep the union across ranges: a later partial
                 // range can have an unflagged compare of the same piece.
-                let fetched = if crate::asked_for!("VICTORY_RELAY_FLAG_KEYS") {
+                let fetched = if crate::toggled!("VICTORY_RELAY_FLAG_KEYS") {
                     flagged_pieces(flags)
                 } else {
                     flagged_pieces(flags.collect::<Vec<_>>())
@@ -649,7 +638,7 @@ impl Host {
         let ahead = match copy_queue {
             Some(_) => 0,
             None => {
-                let target = line().target;
+                let target = line().target();
                 send_thread::wait_idle();
                 target
             }
@@ -664,8 +653,34 @@ impl Host {
                 if let Some(stamps) = &stamps {
                     stamps.begin(&list, 0);
                 }
+                // VICTORY_FETCH_JOIN (on, `=0` off, read once): pieces of one copy
+                // that touch in the copy and in the fetch buffer (`land::ordered`
+                // numbers `at` as the running total, so pieces that touch in
+                // title memory do) are one `CopyBufferRegion`: the same bytes
+                // to the same places, a command and its recording less for each
+                // piece that follows another.
+                let join = crate::toggled!("VICTORY_FETCH_JOIN");
+                let mut open: Option<(&std::sync::Arc<crate::shadow::Shadow>, u64, usize, usize)> = None;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    if join {
+                        if let Some((was, to, from, n)) = &mut open
+                            && std::sync::Arc::ptr_eq(was, shadow)
+                            && *from + *n == *lo
+                            && *to + *n as u64 == *at
+                        {
+                            *n += *hi - *lo;
+                            continue;
+                        }
+                        if let Some((was, to, from, n)) = open.take() {
+                            list.CopyBufferRegion(&buffer, to, &was.buffer, from as u64, n as u64);
+                        }
+                        open = Some((shadow, *at, *lo, *hi - *lo));
+                    } else {
+                        list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    }
+                }
+                if let Some((was, to, from, n)) = open.take() {
+                    list.CopyBufferRegion(&buffer, to, &was.buffer, from as u64, n as u64);
                 }
                 if let Some(stamps) = &stamps {
                     stamps.end(&list, 0);
@@ -998,35 +1013,12 @@ impl Host {
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         {
             let mut line = line();
-            let Line {
-                line: items,
-                written,
-                lists,
-                settling,
-                poke,
-                landed: kept,
-                in_hand,
-                landing,
-                landed_total,
-                landing_n,
-                ..
-            } = &mut *line;
-            *landed_total += *landing_n as u64;
-            *landing_n = 0;
             if let Some(at) = early_at {
                 LAND_EARLY_OUT.store(false, Ordering::Relaxed);
                 let waiters = LAND_EARLY[3].swap(0, Ordering::Relaxed);
                 LAND_EARLY[2].fetch_add(waiters * at.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-            kept.extend(landed);
-            in_hand.clear();
-            landing.clear();
-            // What is still in the air, from the flights that are.
-            *lists = rebuild_written(written, items, Vec::new());
-            *settling = false;
-            // The landed lists are reset, and what queues hold looked at,
-            // by the helper thread (they take locks a waiter may hold).
-            *poke = true;
+            line.finish_relay_landing(landed);
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();

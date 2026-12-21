@@ -673,6 +673,7 @@ dependencies = [
  "victory-hle",
  "victory-loader",
  "victory-pe",
+ "victory-policy",
  "victory-shader",
  "walkdir",
 ]
@@ -722,6 +723,7 @@ dependencies = [
  "victory-core",
  "victory-formats",
  "victory-pipeline",
+ "victory-policy",
  "victory-shader",
  "windows",
  "windows-sys",
@@ -780,6 +782,10 @@ dependencies = [
  "tracing",
  "victory-core",
 ]
+
+[[package]]
+name = "victory-policy"
+version = "0.1.0"
 
 [[package]]
 name = "victory-shader"

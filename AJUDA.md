@@ -38,7 +38,7 @@ Variáveis `VICTORY_*` que importam a um jogador (o painel já escolhe todas; s�
 
 | Variável | O que faz |
 |---|---|
-| `VICTORY_CONSOLE` | `series-s` (padrão, mais leve) ou `series-x` |
+| `VICTORY_CONSOLE` | `series-s` (padrão, mais leve), `series-x` ou `ps5-pro` (Series X com mais detalhe; mais pesado) |
 | `VICTORY_DLSS`, `VICTORY_DLSS_MODE` | liga o DLSS e escolhe o modo (`performance`, `balanced`, `quality`, `dlaa`) |
 | `VICTORY_XESS_SR=1`, `VICTORY_DLSS=0` | XeSS SR independente de FG; requer `libxess.dll` assinada pela Intel. `VICTORY_DLSS_MODE` define a resolução interna; o SDK escolhe a qualidade compatível |
 | `VICTORY_XESS_FG=1`, `VICTORY_XESS_DIR` | XeSS-FG 2× com XeSS SR ou DLSS SR via NGX; requer `libxess_fg.dll` e `libxell.dll`. FG NVIDIA, Reflex e proxy Streamline desligados. SDK 3.0.2 em `third_party\xess\bin` ou na pasta indicada; o launcher oferece o download oficial |
