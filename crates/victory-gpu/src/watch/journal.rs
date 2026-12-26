@@ -39,6 +39,7 @@ pub(crate) struct Tracked {
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
 /// `views` is true. Other process memory is not tracked.
+#[track_caller]
 pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     let end = start.checked_add(len)?;
     if len == 0 || writes(start, end, views).is_none() {
@@ -228,6 +229,7 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
+    #[track_caller]
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {

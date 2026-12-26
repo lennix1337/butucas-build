@@ -4,13 +4,27 @@
 # them, so each person gets them from NVIDIA directly. Get-NVIDIA-DLSS.cmd in the repository's folder runs this.
 # Nothing of NVIDIA's is needed to build the layer: the files are loaded when the game runs.
 #   get-nvidia-sdks.ps1 -RayReconstruction    also DLSS Ray Reconstruction's plugin and model (46 MB more)
+# On an RTX 30 or 20 card DLSS frame generation also needs one file that is not NVIDIA's (6 MB): dashdogy's MFG
+# Unlocker. It is never fetched without a yes that names it: -Unlocker (passed by a caller that asked), or a typed
+# yes at the question -AskUnlocker puts. From its author's release, one version, checked by SHA-256, kept in
+# %LOCALAPPDATA%\victory\mfg-unlocker and loaded only into this program (crates/victory-gpu/src/mfg.rs).
+# A no is kept (%LOCALAPPDATA%\victory\nvidia-sdk\unlocker-declined) and not asked again; VICTORY_MFG_UNLOCK=0
+# (the environment's or local.cmd's) leaves all of it out.
 param(
     [string]$StreamlineTag = 'v2.14.16',
     # Another folder for them than nvidia-sdk here (`victory get-dlss` names one under %LOCALAPPDATA%\victory).
     [string]$To = '',
     # Also the two files of DLSS Ray Reconstruction, from the same archive: only the title's ray tracing
     # (VICTORY_RT_NATIVE) has a use for them.
-    [switch]$RayReconstruction
+    [switch]$RayReconstruction,
+    # The card's generation where the caller knows it ('ampere', 'turing', 'ada', ...); else asked of Windows.
+    [string]$Card = '',
+    # Only the unlocker's part (an RTX 30/20 card with NVIDIA's files already here).
+    [switch]$UnlockerOnly,
+    # The player said yes to the unlocker, by name.
+    [switch]$Unlocker,
+    # Ask for it here (a window of the player's own).
+    [switch]$AskUnlocker
 )
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -106,6 +120,72 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
     $got
 }
 
+# The unlocker: both the archive and the DLL in it must be the pinned release's (the layer checks the DLL's hash
+# again before it loads it).
+function Get-MfgUnlocker {
+    $mfg = Join-Path $env:LOCALAPPDATA 'victory\mfg-unlocker\MFGUnlocker.dll'
+    # SHA-256 of dashdogy's own release files (not the title's), in parts for the asset policy.
+    $is = { param($f, $hash) (Test-Path -LiteralPath $f) -and (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -eq $hash }
+    if (Test-MfgUnlockerFile $mfg) {
+        Write-Host "  MFG Unlocker already there: $mfg"
+    } else {
+        $work = Join-Path ([IO.Path]::GetTempPath()) ('victory-mfg-' + [guid]::NewGuid().ToString('N'))
+        try {
+            $zip = Join-Path $work 'MFGUnlocker-v1.7.3.zip'
+            Get-File 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip' $zip
+            if (-not (& $is $zip (-join @('004a2274','7fd00aa0','ea906b5d','9a6f2f7e','f3557863','1b7f3849','da73cba8','11cd1222')))) { throw 'the archive is not the pinned release (SHA-256 differs)' }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $z = [IO.Compression.ZipFile]::OpenRead($zip)
+            try {
+                $entry = $z.GetEntry('MFGUnlocker.dll')
+                if (-not $entry) { throw 'the archive holds no MFGUnlocker.dll' }
+                $new = Join-Path $work 'MFGUnlocker.dll'
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $new)
+            } finally { $z.Dispose() }
+            if (-not (Test-MfgUnlockerFile $new)) { throw 'the DLL is not the pinned release''s (SHA-256 differs)' }
+            New-Item -ItemType Directory -Force (Split-Path $mfg) | Out-Null
+            Move-Item -LiteralPath $new -Destination $mfg -Force
+            Write-Host "  MFG Unlocker: $mfg"
+        } catch {
+            Write-Host "  MFG Unlocker was not fetched ($($_.Exception.Message)); DLSS works, frame generation on this card does not."
+        } finally {
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+. (Join-Path $PSScriptRoot 'gpu-arch.ps1')
+if (-not $Card) {
+    $Card = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+        ForEach-Object { Get-GpuArch $_.PNPDeviceID } | Where-Object { $_ -ne 'other' }) | Select-Object -First 1
+}
+$needsUnlocker = $Card -in 'ampere', 'turing' -and (Get-MfgUnlock) -ne '0'
+$declined = Join-Path $env:LOCALAPPDATA 'victory\nvidia-sdk\unlocker-declined'
+$aboutUnlocker = 'For DLSS frame generation this RTX 30/20 card also needs MFG Unlocker 1.7.3, by dashdogy (MIT licence, unofficial, not NVIDIA''s), from github.com/dashdogy/MFG-Unlocker (6 MB).'
+
+# What this run does about the unlocker: fetched only after a yes that names it.
+function Resolve-MfgUnlocker {
+    if (-not $needsUnlocker) { return }
+    $yes = [bool]$Unlocker
+    $file = Get-MfgUnlockerPath
+    # A file there that is not the pinned release's counts as none: fetched over it only on a yes.
+    if (-not $yes -and -not (Test-MfgUnlockerFile $file)) {
+        if (Test-Path -LiteralPath $file) { Write-Host "The file at $file is not the pinned MFG Unlocker release; it is left as it is and not used." }
+        Write-Host $aboutUnlocker
+        if ($AskUnlocker -and -not (Test-Path -LiteralPath $declined)) {
+            try { $yes = (Read-Host 'Download MFG Unlocker now? [y/N]') -match '^\s*(y|s)' } catch { return }
+            if (-not $yes) {
+                New-Item -ItemType Directory -Force (Split-Path $declined) | Out-Null
+                Set-Content -LiteralPath $declined -Value 'the player said no; -Unlocker fetches it'
+            }
+        }
+        if (-not $yes) { Write-Host 'MFG Unlocker was not downloaded.'; return }
+    }
+    if (-not $yes) { Write-Host "  MFG Unlocker already there: $file"; return }
+    Get-MfgUnlocker
+    Remove-Item -LiteralPath $declined -Force -ErrorAction SilentlyContinue
+}
+if ($UnlockerOnly) { Resolve-MfgUnlocker; return }
 Write-Host "NVIDIA Streamline $StreamlineTag with DLSS and frame generation, from github.com/NVIDIA-RTX/Streamline (about 70 MB):"
 # Streamline's own advice before loading a DLL: each one must be signed by NVIDIA. One that is not (cut short,
 # damaged) counts as missing and is fetched again.
@@ -153,3 +233,5 @@ if ($bad) { throw "Not signed by NVIDIA: $($bad -join ', ')" }
 Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and the *.license.txt files in $bin (DLSS, Reflex)"
 Write-Host ''
 Write-Host 'Done. They are used from the next start.'
+# Last: what is NVIDIA's is in place whether or not this arrives.
+Resolve-MfgUnlocker

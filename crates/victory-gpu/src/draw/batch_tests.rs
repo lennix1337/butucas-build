@@ -85,13 +85,14 @@ float4 main(uint id : SV_VertexID) : SV_Position {
         (root, pso)
     };
     crate::pipeline::host::HostPipeline {
-        compute: false, mesh: false, pso, root, loaded: false, _pso_lease: None, workload_identity: None,
+        compute: false, mesh: false, mesh_compute: None, writes_buffers: false, stores_textures: false, pso, root, loaded: false, _pso_lease: None, workload_identity: None,
         // This synthetic VS has no resource accesses or buffer stores.
         stages: Vec::new(), slots: 0, inputs: Vec::new(), rects: false, over: false,
         packed_vertex: false,
         packed_proof: None,
         recovered_proof: 0,
         rect_inputs: Default::default(),
+        recorded: Default::default(),
         name: "batch draw boundary".into(), state: "no targets or depth".into(),
         bake_shader: Default::default(), stamp: None,
     }
@@ -150,7 +151,7 @@ fn after_dispatch_write(boundary: Boundary) {
     // Refresh requests use the production path; this fixture initialized
     // the host copy explicitly and submits its GPU commands directly.
     let mut state = State::default();
-    let consume = |selected: &(ID3D12Resource, u64, u32, bool), max: u32, count: bool, slot: u32| {
+    let consume = |selected: &(Option<super::indirect::Lent>, u64, u32, bool), max: u32, count: bool, slot: u32| {
         let signature = host_signature(2, selected.2).unwrap();
         // SAFETY: the signature matches the returned record stride; every
         // resource and the worker pipeline live through the submission.
@@ -160,7 +161,7 @@ fn after_dispatch_write(boundary: Boundary) {
             list.list.SetComputeRoot32BitConstant(0, slot * 4, 0);
             list.list.SetComputeRootUnorderedAccessView(1, hits.GetGPUVirtualAddress());
             list.list.ExecuteIndirect(
-                signature.as_ref(), max, &selected.0, selected.1,
+                signature.as_ref(), max, selected.0.as_deref().unwrap_or(&source.buffer), selected.1,
                 count.then_some(&source.buffer), if count { 96 } else { 0 },
             );
         }

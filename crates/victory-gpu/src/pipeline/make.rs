@@ -25,7 +25,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -395,6 +395,13 @@ pub(crate) struct Pending {
     dispatch_drop_seen: AtomicU8,
     /// Zero unless the optional exact-target live request census selected it.
     pub(super) packed_provenance: u64,
+    /// Its second PSO when shader sets are compared (`VICTORY_AB_SHADERS`).
+    #[cfg(feature = "ab")]
+    pub(super) ab: super::ab_shaders::Slot,
+    /// Threads the title waits for that stand on it now, and the pipeline thread
+    /// making it (its id; 0: none): see [`Standing`].
+    waiters: AtomicU32,
+    maker: AtomicU32,
 }
 
 /// Whether a compute shader of the pipeline carries `name`, a pipeline from
@@ -657,6 +664,14 @@ impl Pending {
         }
     }
 
+    /// The list bench's host pipeline, given as a worker would have made it; `reloadable` as the
+    /// player's triangle pipelines are (`VICTORY_PIPELINE_IDLE_S`).
+    #[cfg(test)]
+    pub(super) fn bench_made(&mut self, host: HostPipeline, reloadable: bool) {
+        self.made = Made::new(reloadable);
+        assert!(self.made.set(Some(host)).is_ok(), "a new pending pipeline");
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let mut key = blake3::Hasher::new();
         for s in &shaders {
@@ -711,11 +726,27 @@ impl Pending {
             noted_ms: AtomicU64::new(0),
             dispatch_drop_seen: AtomicU8::new(0),
             packed_provenance: 0,
+            #[cfg(feature = "ab")]
+            ab: Default::default(),
+            waiters: AtomicU32::new(0),
+            maker: AtomicU32::new(0),
         }
     }
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// What the host pipeline is made from.
+    #[cfg(feature = "ab")]
+    pub(super) fn parts(&self) -> (&[Arc<Shader>], Option<&GraphicsState>) {
+        (&self.shaders, self.graphics.as_deref())
+    }
+
+    /// The host pipeline, if it is made; asks for nothing.
+    #[cfg(feature = "ab")]
+    pub(super) fn made_now(&self) -> Option<Lease<'_, HostPipeline>> {
+        self.made.get().flatten()
     }
 
     fn make(&self) {
@@ -760,7 +791,9 @@ impl Pending {
                 }
             };
             super::packed_provenance::build(self.packed_provenance, &self.key, made.as_ref(), "live-build-result");
+            count_made(made.as_ref());
             let _ = self.made.set(made);
+            crate::title_races::pipeline_finished();
             // `now` and `made_here` can finish a requested pipeline before a
             // worker takes its queued entry. The old head is not backlog for
             // another draw: refresh the age hint while holding the queue lock,
@@ -797,6 +830,53 @@ impl Pending {
                 asked = Instant::now();
                 held = lock.lock().unwrap_or_else(|e| e.into_inner());
             }
+        }
+    }
+}
+
+/// A thread the title waits for stands on `p` (a list thread at a draw or
+/// dispatch, the title's thread at the structure builder). While it does,
+/// finished pipelines feed the title's watchdog ([`crate::title_races::Held`]),
+/// and the worker making `p` runs at the normal priority: the workers are at
+/// the lowest or below normal so as not to take the title's time, and a thread
+/// of normal priority standing on one of them waited for a thread the system
+/// puts behind every other (the boost of a starved draw, [`boosted`], comes
+/// after 100 ms and reaches the pipelines taken after it).
+struct Standing<'a> {
+    p: &'a Pending,
+    _held: crate::title_races::Held,
+}
+
+impl<'a> Standing<'a> {
+    fn new(p: &'a Pending) -> Self {
+        // `SeqCst` on both sides ([`make_noted`]): either the maker sees this
+        // waiter or this waiter sees the maker.
+        p.waiters.fetch_add(1, Ordering::SeqCst);
+        let maker = p.maker.load(Ordering::SeqCst);
+        if maker != 0 {
+            raise(maker);
+        }
+        Standing { p, _held: crate::title_races::Held::new() }
+    }
+}
+
+impl Drop for Standing<'_> {
+    fn drop(&mut self) {
+        self.p.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Sets pipeline thread `id` to the normal priority; it goes back to its own at
+/// the next pipeline it takes ([`worker_loop`]).
+fn raise(id: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION};
+    // SAFETY: OpenThread takes plain values; the handle is used and closed here.
+    unsafe {
+        let handle = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, id);
+        if !handle.is_null() {
+            SetThreadPriority(handle, THREAD_PRIORITY_NORMAL);
+            CloseHandle(handle);
         }
     }
 }
@@ -910,6 +990,22 @@ impl Drop for InMake<'_> {
 }
 
 static WATCHED: Mutex<Vec<Weak<Pending>>> = Mutex::new(Vec::new());
+
+/// Host pipelines the workers and rescues have made since the start (one made
+/// by both counts twice) and those let go idle (`VICTORY_PIPELINE_IDLE_S`),
+/// for the memory owners line: the driver keeps memory for each alive.
+static HOST_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn count_made(made: Option<&HostPipeline>) {
+    if made.is_some() {
+        HOST_MADE[0].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// [`HOST_MADE`].
+pub(crate) fn host_made_count() -> [u64; 2] {
+    HOST_MADE.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
 
 /// `VICTORY_PIPELINE_IDLE_S=<seconds>` (0/off by default, read once):
 /// release a previously drawn, cheap graphics pipeline after this much
@@ -1028,6 +1124,7 @@ pub(crate) fn release_idle() {
                 }
                 if !taken.is_empty() {
                     let released = taken.len();
+                    HOST_MADE[1].fetch_add(released as u64, Ordering::Relaxed);
                     drop(taken);
                     tracing::info!(released, "idle graphics pipelines released");
                 }
@@ -1527,7 +1624,13 @@ fn ready_with_scene_wait(p: &Arc<Pending>, scene_wait: impl Fn() -> bool) -> Opt
     // on the next launch, even if this run never got to use it.
     let watch = p.made.reloadable();
     if watch {
-        p.last_used.fetch_max(stamp(), Ordering::Release);
+        // (The system's tick, a few nanoseconds where the performance counter is 25: each
+        // draw of each list thread asks, and the idle time it is compared with is seconds.
+        // Read before it is written: the word moves once a tick.)
+        let now = crate::host::coarse_ms().max(1);
+        if p.last_used.load(Ordering::Relaxed) < now {
+            p.last_used.fetch_max(now, Ordering::Release);
+        }
     }
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
@@ -1613,6 +1716,7 @@ fn made_here(p: &Pending) {
     {
         return;
     }
+    let _standing = Standing::new(p);
     p.make();
 }
 
@@ -1742,13 +1846,14 @@ fn scene_deadline_from(first: &mut SceneFrameDeadlines, frame: u64, now: Instant
 fn wait_for_worker(p: &Pending, deadline: Instant, scene: bool) {
     let state0 = p.queue_state.load(Ordering::Relaxed);
     let reload = p.evicted.load(Ordering::Acquire);
-    let _phase = crate::freeze::enter(if reload {
+    let _span = crate::timeline::span(if reload {
         "waiting for an idle graphics pipeline reload (up to 10 s)"
     } else if scene {
         "waiting for a host scene pipeline (up to 10 s)"
     } else {
         "waiting for a host compute pipeline (up to 10 s)"
     });
+    let _standing = Standing::new(p);
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1909,7 +2014,11 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     if p.left_out.is_some() {
         return false;
     }
-    p.make();
+    if !p.made.is_set() {
+        let _span = crate::timeline::span("a pipeline made or waited for by a thread of the title's");
+        let _standing = Standing::new(p);
+        p.make();
+    }
     p.made.get().is_some_and(|made| made.is_some())
 }
 
@@ -2156,14 +2265,16 @@ fn wait(p: &Pending, frame: u64, first: bool) {
         note_starved(p);
         return;
     }
-    // (Named for the freeze watchdog: a list thread that stands here is waiting for a worker.)
-    let _phase = crate::freeze::enter(if compute {
+    // (Named for the freeze watchdog and the flight recorder: a list thread that stands here is
+    // waiting for a worker.)
+    let _span = crate::timeline::span(if compute {
         "waiting for a host compute pipeline (the frame's budget)"
     } else if screen {
         "waiting for a host pipeline of a pass over the screen (its own budget)"
     } else {
         "waiting for a host pipeline (the frame's budget)"
     });
+    let _standing = Standing::new(p);
     // A deadline also counts scheduling and phase setup before the condvar wait.
     let started = timed_from.unwrap_or_else(Instant::now);
     let (lock, done) = &DONE;
@@ -2800,12 +2911,9 @@ fn worker_loop(i: usize, kind: Kind) {
     // ([`boosted`]).
     worker_power();
     let lowest_asked = std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-    let mut low = None;
-    let mut set_priority = |lowest: bool| {
-        if low == Some(lowest) {
-            return;
-        }
-        low = Some(lowest);
+    // (Asked of the system for every pipeline: a waiter raises the priority of
+    // the thread making its pipeline from outside, [`raise`].)
+    let set_priority = |lowest: bool| {
         // SAFETY: a plain call on our own thread.
         unsafe {
             use windows::Win32::System::Threading::*;
@@ -2837,14 +2945,14 @@ fn worker_loop(i: usize, kind: Kind) {
 fn slow_loop(i: usize) {
     worker_power();
     let lowest = std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-    // SAFETY: a plain call on our own thread.
-    unsafe {
-        use windows::Win32::System::Threading::*;
-        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-        let _ = SetThreadPriority(GetCurrentThread(), priority);
-    }
     loop {
         let p = next_slow();
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+            let _ = SetThreadPriority(GetCurrentThread(), priority);
+        }
         make_noted(&p, i, Role::Slow);
         finish_compile(&p);
         // As the workers do: "(N being made)" comes back to zero
@@ -2899,12 +3007,22 @@ static RESCUING: Mutex<Vec<Making>> = Mutex::new(Vec::new());
 /// while it is made, so that [`reap`] finds the pipeline if this thread ends
 /// inside the build (the entry is left behind then, on purpose).
 fn make_noted(p: &Arc<Pending>, index: usize, role: Role) {
+    // SAFETY: a plain query of this thread.
+    let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    // A thread the title waits for may stand on this pipeline ([`Standing`]).
+    p.maker.store(thread, Ordering::SeqCst);
+    if p.waiters.load(Ordering::SeqCst) != 0 {
+        raise(thread);
+    }
+    make_rescued(p, thread, index, role);
+    p.maker.store(0, Ordering::SeqCst);
+}
+
+fn make_rescued(p: &Arc<Pending>, thread: u32, index: usize, role: Role) {
     if !rescues() {
         p.make();
         return;
     }
-    // SAFETY: a plain query of this thread.
-    let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     NOW_MAKING.lock().unwrap_or_else(|e| e.into_inner()).push(Making { pipeline: p.clone(), thread, since: Instant::now(), index, role });
     p.make();
     let mut now = NOW_MAKING.lock().unwrap_or_else(|e| e.into_inner());
@@ -3024,6 +3142,7 @@ fn rescue_with(p: Arc<Pending>, build: impl FnOnce(&Pending) -> Option<HostPipel
         let _ = tell.send(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
         let made = catch_unwind(AssertUnwindSafe(|| build(&pipeline))).unwrap_or(None);
         super::packed_provenance::build(pipeline.packed_provenance, &pipeline.key, made.as_ref(), "live-rescue-result");
+        count_made(made.as_ref());
         let _ = pipeline.made.set(made);
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());

@@ -1,6 +1,7 @@
 //! Standalone synthetic VSP1 transport experiment. No title data or runtime
 //! dependencies. Run explicitly with --ignored --nocapture on the target GPU.
 #![cfg(all(windows, feature = "diagnostics"))]
+#![allow(clippy::undocumented_unsafe_blocks)]
 
 use std::{mem::ManuallyDrop, time::Instant};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};

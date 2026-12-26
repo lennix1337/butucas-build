@@ -62,8 +62,10 @@
 "display.scanout.stock" = "b900000004"
 "display.temporal_scale.rva" = 0x28f1e7e
 "display.temporal_scale.stock" = "abaa2a3f"
-"display.ui_viewport.rva" = 0x58048d4
-"display.ui_viewport.stock" = "c5fb100d10f01305"
+# the title's copy of its settings and the free bytes its replacement goes into (apps/victory native_1440p)
+"display.settings_copy.rva" = 0x1d70b98
+"display.settings_copy.stock" = "c5fc118638060000c5f877"
+"display.settings_cave.rva" = 0x55ff285
 "upscale.pick.rva" = 0x7e9421
 "upscale.pick.stock" = "b8060000000f45c1"
 "upscale.mode.rva" = 0x28ef69a
@@ -131,11 +133,34 @@
   "0602c2384acbb3b2",
   "a78d088fa55aa495",
 ]
+# VICTORY_IDLE_LDS_READS=1: programs whose group shared memory reads by inactive lanes are corrected
+"emit.idle_lds_reads" = [
+  "72620bc81caddeb38df9319cddcbd29d",
+  "846fb6fb5fa1e2c9d3093c70d1b87b38",
+  "24126c14dc7619b082ef571296038890",
+  "7099a57fded142613b44f410463d6be6",
+  "df7e0b51b5afbd4566b533b87209690f",
+  "fd306e7dc98a1c82235edc58388a81b4",
+  "c40bd953096e8825ce6450b553f1235c",
+  "4fa58320d761bf558120f92c19d384aa",
+]
 "emit.wide_kernels" = [
+  "9b08183fa70b44662c9e66b0df42c5fe:64",
+  "edeb7ce8a35123150ee5bf4e174b46d6:64",
+  "f7244804c29444471d994100b8dba760:64",
+  "690da83a51ef58677c3aee10260fcbcc:64",
+  "b470f8491ce73de2193c05b575022458:64",
+  "53546733874ad53c8196506fa649c0e3:64",
+  "aaae5257e0f784e51f3fb8c73439f192:64",
+  "f2dd09fc9ee819e177e843fd9816cd0e:64",
+  "89a7c0c9801f34103ade39dfec004736:64",
+  "72620bc81caddeb38df9319cddcbd29d:64",
+  "846fb6fb5fa1e2c9d3093c70d1b87b38:64",
   "581dab2cd8bcf22e5c964b98e90348d1:64",
   "2431bbe7dc154ad759d20bc954829c1c:64",
   "50cf28328b58053da89a8da01aa123c6:128",
   "24126c14dc7619b082ef571296038890:64",
+  "4e13aa943c3749185647d5135b8806ad:64",
   "7099a57fded142613b44f410463d6be6:64",
   "f1f161e47eefa364691839fd7206ccf6:64",
   "19db0c8992e7d723cd740956bc3bbc8c:64",
@@ -172,14 +197,8 @@
 "launch.data_marker" = "shaders.rpf"
 "save.folder" = "7952987A"
 
-"tunables.reader.rva" = 0x501acd8
-"tunables.reader.expect" = "c5fa1044242c"
-"tunables.parser.rva" = 0xfea590
-"tunables.parser.expect" = "565753 4881ec30020000 488d7c2430 4889d6 4889ca"
 "fence_park.rva" = 0x4fb0c22
 "fence_park.expect" = "e869020000"
-"frame_ring.rva" = 0x24747aa
-"frame_ring.expect" = "e8a1c2b302"
 "ring.refill.rva" = 0x4d9f49c
 "ring.refill.expect" = "49898688000000 89da 4189f8 488b442420"
 "ring.refill2.rva" = 0x517a4d3
@@ -266,13 +285,20 @@
 "r2.wide.a_end_half_mb" = 146
 "r2.wide.b_from_half_mb" = 236
 "r2.wide.b_to_half_mb" = 338
+# VICTORY_NATIVE_R2=2: the ring of tables is added to R2, not taken from its chunks: the call that sizes and builds the
+# graphics block, the function it calls, and the configured chunk count and chunk size that function reads.
+"r2.grow_call.rva" = 0x2478e22
+"r2.grow_call.expect" = "e8d9707e03"
+"r2.build.rva" = 0x5c5ff00
+"r2.config.count_global" = 0xa943914
+"r2.config.chunk_global" = 0xa943910
 # Frame generation: the window of the title's memory that holds its camera matrices (image offset, bytes): the camera update's
 # global matrices (0x765a1f0..) and the per-view arrays its scene passes copy into their constants, up to 0x765a540.
 # Found by reading the camera update (0x14162ddb0) and the upscale pass (0x1417bd7f0) of this build; fg_cam.rs proves what it finds.
 "camera.window.rva" = 0x765a1f0
 "camera.window.len" = 0x350
 
-# Private title icon classes. Keep this mapping outside Git.
+# Title icon classes.
 "prompts.icon_controls" = ["4:Up", "5:Down", "6:Left", "7:Right", "8:Up,Down,Left,Right", "9:Up,Down,Left,Right", "10:Up,Down", "11:Left,Right", "12:LeftStickUp", "13:LeftStickDown", "14:LeftStickLeft", "15:LeftStickRight", "16:LeftStick", "17:LeftStickUp,LeftStickLeft,LeftStickDown,LeftStickRight", "18:LeftStickUp,LeftStickDown", "19:LeftStickLeft,LeftStickRight", "20:LeftStickUp,LeftStickLeft,LeftStickDown,LeftStickRight", "21:RightStickUp", "22:RightStickDown", "23:RightStickLeft", "24:RightStickRight", "25:RightStick", "26:RightStickUp,RightStickLeft,RightStickDown,RightStickRight", "27:RightStickUp,RightStickDown", "28:RightStickLeft,RightStickRight", "29:RightStickUp,RightStickLeft,RightStickDown,RightStickRight", "30:A", "31:B", "32:X", "33:Y", "34:LeftShoulder", "35:LeftTrigger", "36:RightShoulder", "37:RightTrigger", "38:Menu", "39:View", "58:LeftStickUp,LeftStickLeft,LeftStickDown,LeftStickRight", "59:RightStickUp,RightStickLeft,RightStickDown,RightStickRight"]
 
 "prompts.movie_address_builder_rva" = 0x62f3388
@@ -290,6 +316,21 @@
   "0xad503d free e8be000000",
   "0xad504f free e8ac000000",
 ]
+
+# How full the title's fixed pools get (victory_loader::title_pools), image offsets: for each pool an instruction
+# that names its global relative to itself, and the two stores of a record set's growth.
+"pool_marks.job_contexts.rva" = 0x5ADA1AC
+"pool_marks.job_contexts.expect" = "48893D850BED03"
+"pool_marks.job_size.rva" = 0x5ADA160
+"pool_marks.job_size.expect" = "E8DB4D5FFF"
+"pool_marks.objects.rva" = 0x5ADA02C
+"pool_marks.objects.expect" = "48893D2D29F104"
+"pool_marks.draw_records.rva" = 0x4F3FADC
+"pool_marks.draw_records.expect" = "488B0DE53CFE03"
+"pool_marks.record_pools.rva" = 0x4F3F96F
+"pool_marks.record_pools.expect" = "4C8D358A3CFE03"
+"pool_marks.record_set.rva" = 0x4DA2EAC
+"pool_marks.record_set.expect" = "49895E086641897E28"
 
 # VICTORY_SHADER_PATCH=1: code rules (victory_shader::patch): "<code bytes> <fnv> <from> <to> <words>"; the programs below run with it
 "shader.patch" = [
@@ -316,6 +357,20 @@
 "races.rain_read1.rva" = 0x359df10
 "races.rain_read1.expect" = "e81bb5c0fd"
 "races.rain_range_at" = 0xf50
+# VICTORY_RANGE_LOCK=1: the range allocator's ensure, its lock and the lock's two functions
+"races.range_ensure.rva" = 0xbc0380
+"races.range_ensure.expect" = "565755534883ec28"
+"races.range_lock" = 0x76b8e70
+"races.range_lock_fn" = 0x4b40
+"races.node_lock.driver.rva" = 0x50E477F
+"races.node_lock.driver.expect" = "E81C020000"
+"races.node_lock.timed.rva" = 0x217E36
+"races.node_lock.timed.expect" = "E865CBEC04"
+"races.node_lock.untimed.rva" = 0x50E4B88
+"races.node_lock.untimed.expect" = "E813FEFFFF"
+"races.node_lock.wake.rva" = 0x50E4DC2
+"races.node_lock.wake.expect" = "E80915F2FA"
+"races.range_unlock_fn" = 0x4d9dab0
 "races.phases.rva" = 0x1d87ef0
 "races.phases.expect" = "415741565657"
 "races.heartbeat" = 0x71b6338
@@ -717,3 +772,254 @@
 "mips.global.layout_vtable" = 0x61ECEF0
 "mips.global.default_view" = 0x999E9E0
 "mips.global.files" = 0x929CF20
+
+# VICTORY_WATER_TILE_ALLOC=1: code rules for the water tile lists, in the form of shader.patch
+"shader.water_tile_alloc" = [
+  "2112 377a8d974fb8631f 6a8 704 7e0a0281 e0c84000 80090500 bf8c3f70",
+  "2112 377a8d974fb8631f 70c 77c 7e0a0281 e0c84020 80090500 f420008e fa0000bc bf8c3f70 bf8cc07f d7450005 00098305",
+]
+
+# heap feed (10/12): places and offsets confirmed with the decompiler (notes: rea/heapfeed-hooks-1210.md); items_most is the layout slot count, not a code cap; frame.fed lists the frame heaps whose statements are trusted (heap 4 stays on the old path)
+"heapfeed.writeback.rva" = 0x4e4b670
+"heapfeed.writeback.expect" = "488d440aff"
+"heapfeed.flip.rva" = 0x26784b0
+"heapfeed.flip.expect" = "0fb6054d5e1305"
+"heapfeed.flip.rip" = 3
+"heapfeed.enqueue_lists.rva" = 0x2a42d0
+"heapfeed.enqueue_lists.expect" = "415741564155"
+"heapfeed.enqueue_batch.rva" = 0x607530
+"heapfeed.enqueue_batch.expect" = "415741564155"
+"heapfeed.discard_batch.rva" = 0x1f6130
+"heapfeed.discard_batch.expect" = "415741564155"
+"heapfeed.kick.rva" = 0x57300
+"heapfeed.kick.expect" = "4157415656"
+"heapfeed.kick_async.rva" = 0x94460
+"heapfeed.kick_async.expect" = "4157415656"
+"heapfeed.end_phase_submit.rva" = 0x60780
+"heapfeed.end_phase_submit.expect" = "56534883ec28"
+"heapfeed.material_create.rva" = 0x4f966a0
+"heapfeed.material_create.expect" = "415741564155"
+"heapfeed.material_set_param.rva" = 0x4f96890
+"heapfeed.material_set_param.expect" = "415741564155"
+"heapfeed.material_copy_param.rva" = 0x12808c0
+"heapfeed.material_copy_param.expect" = "415741564154"
+"heapfeed.material_set_texture.rva" = 0x4f669b0
+"heapfeed.material_set_texture.expect" = "415741564154"
+"heapfeed.material_rebuild_textures.rva" = 0x249a790
+"heapfeed.material_rebuild_textures.expect" = "5541574156"
+"heapfeed.material_bind.rva" = 0x4da8bd0
+"heapfeed.material_bind.expect" = "415741564155"
+"heapfeed.record_rebuild.rva" = 0x4f3f640
+"heapfeed.record_rebuild.expect" = "4156565753"
+"heapfeed.drawpacket_build.rva" = 0x35a3b80
+"heapfeed.drawpacket_build.expect" = "415741564155"
+"heapfeed.view_finish.rva" = 0x31890
+"heapfeed.view_finish.expect" = "415741564155"
+"heapfeed.view.view_at" = 0x184
+"heapfeed.view.lists" = 0x8563f08
+"heapfeed.view.list_stride" = 16
+"heapfeed.view.count_at" = 4
+"heapfeed.view.entries_at" = 8
+"heapfeed.view.entry" = 24
+"heapfeed.view.entry_entity_at" = 8
+"heapfeed.view.skip_at" = 0x33c
+"heapfeed.view.skip_bit" = 4
+"heapfeed.view.item_count_at" = 0x2b0
+"heapfeed.view.items_at" = 0x160
+"heapfeed.view.item_key_at" = 0xa0
+"heapfeed.view.view_shift" = 25
+"heapfeed.view.sub_shift" = 23
+"heapfeed.view.sub_mask" = 3
+"heapfeed.view.lod_lists_at" = 0x28
+"heapfeed.view.lods" = 4
+"heapfeed.view.list_entry" = 4
+"heapfeed.view.record_count_at" = 32
+"heapfeed.view.draws_at" = 0x58
+"heapfeed.view.draw_stride" = 20
+"heapfeed.view.draw_count_at" = 0x50
+"heapfeed.view.counters_at" = 0x88
+"heapfeed.view.counter_stride" = 16
+"heapfeed.frame.base" = 0x77ae310
+"heapfeed.frame.state" = 0x77ae340
+"heapfeed.frame.buffers" = 0x77ae1d0
+"heapfeed.frame.buffer_stride" = 0x18
+"heapfeed.frame.buffer_slots" = 3
+"heapfeed.frame.sizes" = 0x77ae260
+"heapfeed.frame.counts" = 0x77ae280
+"heapfeed.frame.written_back" = ["1", "2", "3"]
+"heapfeed.transient.pool_base" = 0x75df1b8
+"heapfeed.transient.pool_size" = 0x75df1d0
+"heapfeed.transient.page_count" = 0x75df1c8
+"heapfeed.transient.page_size" = 0x75df1cc
+"heapfeed.transient.batch_entries_at" = 0x58
+"heapfeed.transient.entry_next_at" = 0x70
+"heapfeed.transient.entry_freed_at" = 0x68
+"heapfeed.transient.page_next_at" = 0x38
+"heapfeed.transient.page_memory_at" = 0x10
+"heapfeed.transient.entry_taken_at" = 0x60
+"heapfeed.transient.page_next_taken_at" = 0x30
+"heapfeed.transient.page_at" = 0x88
+"heapfeed.transient.cursor_at" = 0x90
+"heapfeed.transient.left_at" = 0x98
+"heapfeed.transient.trim" = 0x80
+"heapfeed.transient.context_cmdbuf_at" = 0x12780
+"heapfeed.transient.submit_flag_at" = 0xc
+"heapfeed.transient.submit_flag" = 1
+"heapfeed.material.handles_at" = 0x30
+"heapfeed.material.handle" = 16
+"heapfeed.material.stamp_at" = 8
+"heapfeed.material.block_count_at" = 0
+"heapfeed.material.block_sizes_at" = 24
+"heapfeed.material.params_at" = 80
+"heapfeed.material.param_stride" = 16
+"heapfeed.material.param_block_at" = 8
+"heapfeed.material.param_kind_at" = 12
+"heapfeed.material.param_constant" = 3
+"heapfeed.material.table_slots_at" = 3325
+"heapfeed.material.table_slot" = 4
+"heapfeed.material.bind_root_at" = 0
+"heapfeed.material.bind_view_at" = 1
+"heapfeed.material.bind_textures_at" = 2
+"heapfeed.material.no_root_constant" = 0xff
+"heapfeed.record.rebuild_at" = 16
+"heapfeed.record.index_mask" = 0x3fffff
+"heapfeed.record.pool" = 0x8f237c8
+"heapfeed.record.records_at" = 16
+"heapfeed.record.stride_at" = 32
+"heapfeed.record.record" = 48
+"heapfeed.draw_record_at" = 0x60
+"heapfeed.draw_record" = 92
+"heapfeed.view.items_most" = 42
+"heapfeed.frame.fed" = ["1", "2", "3", "5"]
+# VICTORY_WATER_INIT / VICTORY_WATER_RESTORE: "<program> <value>" initializations and the pipelines restored
+"emit.water_init" = [
+  "24126c14dc7619b082ef571296038890 230",
+  "7099a57fded142613b44f410463d6be6 244",
+]
+"pipeline.water_restore" = [
+  "5dc3b25986622949",
+  "6f225b641c5b0708",
+]
+# VICTORY_EXEC_LOAD_SKIPS=1: programs with the exact load skip
+"emit.exec_load_skips" = [
+  "d754a1f8580f9c4ced98ca012f36b3e2",
+  "2c72d2aabb8dddc3c2c5d7096276811e",
+  "9f22550fffff4d3b0009c99397b1e456",
+  "44a27373e2298cc9e209cf886fa200da",
+]
+
+# VICTORY_RECORD_POOL (apps/victory record_room): the draw record pool, image offsets. From a fork's table.
+"record_room.laid_out.rva" = 0xCBA720
+"record_room.laid_out.bytes" = "E84BDA0000"
+"record_room.records" = 0x77AE2F8
+"record_room.bytes" = 0x77AE300
+"record_room.region" = 0x77AEB08
+"record_room.region_size" = 0x77AEB18
+"record_room.record" = 48
+"record_room.most" = 40000
+"record_room.taken.rva" = 0x4F3FC06
+"record_room.taken.entry" = "89064889F8"
+"record_room.none" = 0x6BA7C30
+
+# VICTORY_WHITER_SUNLIGHT: two detours, the frame array, the name table and its count. The last three are filled at run time and could not be
+# checked statically: nothing is written unless the name table holds all eight names.
+"sunlight.layers.rva" = 0x52a99c0
+"sunlight.layers.expect" = "55 41 57 41 56 41 55"
+"sunlight.grade.rva" = 0x496bf0
+"sunlight.grade.expect" = "48 83 ec 78 c5 78 29 4c 24 60"
+"sunlight.frame" = 0xab48d40
+"sunlight.names" = 0x764b2c8
+"sunlight.name_count" = 0x764b2d0
+"sunlight.variables" = ["eb32e536", "53d5b682", "0e172b06", "77b1b6bc", "d64a73f0", "559af293", "9130f059", "9c27e2f7"]
+
+# PS5 Pro profile: <offset in the settings manager's block, hex>:<f|i|b>:<value> (block size settings.live.block; low 0 to ultra 3). From a fork's
+# profile, not checked against the image. 4c4 (reflection quality) is left out: taken only at a start, and a change in play was reported to crash.
+"profile.ps5pro.detail" = [
+  "4a8:i:2",
+  "4bc:i:2",
+  "4a0:i:2",
+  "4b8:i:2",
+  "5ac:i:2",
+  "50c:f:2",
+  "4b4:i:2",
+  "4c0:i:2",
+  "4c8:i:2",
+  "4d0:i:2",
+  "4d4:i:2",
+  "4d8:i:1",
+  "4dc:i:2",
+  "4f0:b:1",
+  "4fc:b:1",
+  "500:i:2",
+  "504:i:0",
+  "508:i:2",
+  "514:i:2",
+  "51c:i:2",
+  "520:i:2",
+  "564:i:1",
+  "57c:i:2",
+  "580:i:2",
+  "584:i:2",
+  "59c:i:2",
+  "5a0:b:1",
+  "5a4:i:2",
+  "5a8:b:1",
+  "5a9:b:1",
+  "5cc:b:0",
+  "5d8:i:3",
+  "5dc:i:2",
+  "5e0:i:1",
+  "5e8:b:1",
+  "5ec:i:2",
+  "604:i:2",
+  "608:i:2",
+  "610:i:1",
+  "618:b:1",
+  "619:b:1",
+  "61c:i:1",
+]
+
+# ray-tracing fields, written only with VICTORY_BVH_BUILDER=1 or VICTORY_RT_NATIVE=1
+"profile.ps5pro.rt" = [
+  "4f8:i:3",
+  "588:i:0",
+  "590:b:1",
+  "591:b:1",
+]
+
+# Translator rules (victory_shader::emit::title_rules), each removed by VICTORY_<NAME>=0. A program is the first 16 hex digits of the BLAKE3
+# of its container. VICTORY_CUBE_ARRAYS: "hash:byte offset of the image_sample_lz"
+"emit.cube_arrays" = [
+  "55e52a40b5d79b20:1600",
+  "a885ba5d98ce46bf:1720",
+  "5d4389902b7a1230:1844",
+  "84d690628d0f4d29:195c",
+  "3418d12baef02f3c:08cc",
+  "9ef4880c6edb2123:0adc",
+]
+
+# VICTORY_ROUNDED_POINT_SAMPLES: point samples rounded as the console does
+"emit.rounded_point_samples" = [
+  "52a86f2c41d1882b",
+]
+
+# VICTORY_LOCAL_WAVE_BODY: "hash:from:to", the byte range that runs per half wave
+"emit.local_wave_body" = [
+  "0a5ecfee6b79e13b:1138:7040",
+  "bc76c37f9fa3672b:1108:7010",
+  "12b0005a30bc18a9:12a0:6fb0",
+]
+
+# VICTORY_SUBMERGED_VOLUME_COLUMNS: 3D volume stores split by the columns each group owns
+"emit.submerged_volume_columns" = [
+  "926c46bab3b86bd6",
+]
+
+# VICTORY_SUN_TILE_PACK: the program and its two code rules, in the form of shader.patch
+"emit.sun_tile_pack" = [
+  "2f03a2df10503cef",
+]
+"shader.sun_tile_pack" = [
+  "7424 7c6dae8c1b0c607b 1330 1334 87098f14",
+  "7424 7c6dae8c1b0c607b 1354 1358 98ae0809",
+]

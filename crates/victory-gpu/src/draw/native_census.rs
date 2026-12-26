@@ -23,7 +23,7 @@ pub(crate) fn heap_at(start: u64) {
         // (The reservation is of 185 MB and the heap its beginning; its pages are views of many
         // sections, so Windows does not tell its end.)
         tracing::info!(target: "victory_gpu::frames", "native census: the heap at {start:#x}");
-        (start, start + 185 * (1 << 20))
+        (start, start + 185 * (1 << 20) + victory_core::r2gap::grown() as u64)
     });
 }
 

@@ -61,6 +61,7 @@ fn note_pool_audit(at: usize, len: usize) {
     };
     // SAFETY: the OS writes only the supplied information struct.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: queries virtual memory into a writable local struct of matching size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     if crate::watch::changes() != epoch {
         POOL_MAPPING_CHANGED.fetch_add(1, Relaxed);
@@ -234,6 +235,7 @@ impl Sample {
             // Query outside the exception handler, with no new locks held.
             let origins = origins_on();
             let epoch = if origins { crate::watch::changes() } else { 0 };
+            // SAFETY: all-zero `MEMORY_BASIC_INFORMATION` is valid and overwritten by `VirtualQuery`.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: the OS writes only the supplied information struct.
             let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };

@@ -24,7 +24,7 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        let (word, address) = if kept.is_some() { (view_stride_word(view), entered_address(view)) } else { (0, 0) };
+        let (word, address) = if kept.is_some() { (view_stride_word(view), entered_address(view)) } else { (victory_shader::emit::VIEW_NOT_CONSTANT, 0) };
         self.write_stride(index, word, address);
         let resource = kept.flatten();
         let materialized = resource.is_some();
@@ -382,6 +382,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
+        self.write_stride(index, 0, 0);
         if descriptor_fast() {
             self.keep_ref(index, Some(buffer));
         } else {

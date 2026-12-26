@@ -48,7 +48,7 @@ impl Shadow {
             return 0;
         };
         let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.merge_shared();
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.clone().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
         let skip: Vec<(usize, usize)> = {
@@ -129,6 +129,7 @@ impl Shadow {
                 crate::host::subpage::checked(spans, different);
             }
             let merged =
+                // SAFETY: `now` is the fetched snapshot, `self.data.add(lo)` is inside the mapping, and `parts` are disjoint subranges.
                 unsafe { crate::land::piece_fetched(self.start as usize + lo, now as *const u8, self.data.add(lo), parts, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             #[cfg(feature = "diagnostics")]
@@ -178,7 +179,7 @@ impl Shadow {
             return 0;
         }
         let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.merge_shared();
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
@@ -194,6 +195,7 @@ impl Shadow {
         // lands.
         {
             self.note_read(10, n);
+            // SAFETY: `at + n <= self.len` checked above; `self.merging` and `self.before` locks keep `held` and `self.data` valid.
             unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
         }
     }

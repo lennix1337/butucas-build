@@ -242,23 +242,22 @@ impl State {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        // (On the stack: a root signature holds 64 dwords, and this runs at every draw.)
+        let mut addresses = Few::<u64, 8>::default();
+        let mut constants = Few::<u32, 64>::default();
         // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
+        let mut written = Few::<u64, 8>::default();
+        for u in t.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor) {
+            if let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(u.slot)) {
+                written.push(address);
+            }
+        }
         for root in self.roots_ref(compute) {
             match root {
                 // (Of a program that only walks structures, the structures'
                 // views below: its root views are constants and tables.)
                 Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
-                Root::Constants(values) => constants.extend_from_slice(values),
+                Root::Constants(values) => values.iter().for_each(|&v| constants.push(v)),
                 _ => {}
             }
         }

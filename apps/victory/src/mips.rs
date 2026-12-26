@@ -91,12 +91,14 @@ const TEXINFO: u64 = 0x1FFF_FFFF_FFFF_FFF8;
 /// # Safety
 /// `at` is readable for `T`.
 unsafe fn get<T: Copy>(at: usize) -> T {
+    // SAFETY: caller guarantees `at` is readable for `T`.
     unsafe { (at as *const T).read_unaligned() }
 }
 
 /// # Safety
 /// `at` is writable for `T`.
 unsafe fn put<T>(at: usize, value: T) {
+    // SAFETY: caller guarantees `at` is writable for `T`.
     unsafe { (at as *mut T).write_unaligned(value) }
 }
 
@@ -598,12 +600,15 @@ fn release_in_place(handle: u64) {
     layer::release(handle);
 }
 
-/// The in-place handle `handle` holds the levels from entry `first` on.
-fn set_levels(handle: u64, first: u32) {
+/// The in-place handle `handle` holds the levels from entry `first` on. The
+/// entry a growth's reads stop short of (`layer::set_levels`); 0 for a
+/// memory that is no handle.
+fn set_levels(handle: u64, first: u32) -> u32 {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, first)
     } else {
         warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
+        0
     }
 }
 
@@ -809,8 +814,10 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        // The title counts `cur` levels as held. After a growth that was
+        // not published the handle holds fewer: those are read again.
+        let end = set_levels(handle, class.first(w));
+        (handle, cur.min(class.entries().saturating_sub(end)))
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
         (entry.memory(), 0)
@@ -1217,11 +1224,13 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
         t.call1(t.m.calls.view_alloc, &mut slot as *mut u64 as u64);
         put::<u64>(view + 0x18, slot);
     }
-    // SAFETY (these four): the title's texture and view parameters, alive
-    // for the call.
+    // SAFETY: the title's view parameters stay alive for the call.
     let pb = |o: usize| unsafe { get::<u8>(p + o) };
+    // SAFETY: the title's texture stays alive for the call.
     let tb = |o: usize| unsafe { get::<u8>(tex + o) };
+    // SAFETY: the title's view parameters stay alive for the call.
     let p32 = |o: usize| unsafe { get::<u32>(p + o) };
+    // SAFETY: the title's view parameters stay alive for the call.
     let p64 = |o: usize| unsafe { get::<u64>(p + o) };
     let mut srv = Block::<40>::new();
     let texture_format = u32::from(tb(0x3F));
@@ -1383,9 +1392,11 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
 extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
     let t = at();
     let view = view as usize;
-    // SAFETY: the title's view and its texture.
+    // SAFETY: the title's view and its texture stay alive for the call.
     let tex = unsafe { get::<usize>(view + 8) };
+    // SAFETY: the title's view holds its descriptor slot at +0x18.
     let slot = unsafe { get::<u64>(view + 0x18) };
+    // SAFETY: `tex` is the title's live texture read from `view + 8`.
     let tb = |o: usize| unsafe { get::<u8>(tex + o) };
     let format = u32::from(tb(0x3F));
     let levels = u32::from(tb(0x42));
@@ -3023,10 +3034,16 @@ pub(crate) fn install(ready: Ready, image: &victory_loader::LoadedImage, hash: &
     let Ready { table, fills } = ready;
     let _ = AT.set(At { m: Box::leak(Box::new(table)), base });
     let (replaced, sites) = (replaced(), sites());
-    // SAFETY (every call below): as in `ready`; each hook has the signature of the function or call it stands for.
-    let placed = sites.iter().all(|&(key, hook)| unsafe { call(base, size, hash, key, hook) })
-        && replaced.iter().all(|&(key, hook)| unsafe { entry(base, size, hash, key, hook, &NEVER_CALLED) })
-        && fills.iter().all(|(key, hook)| unsafe { entry(base, size, hash, key, *hook, &NEVER_CALLED) });
+    let placed = sites.iter().all(|&(key, hook)| {
+        // SAFETY: mapped image matching `hash`, checked in `ready`, before title code runs; `hook` matches the call ABI.
+        unsafe { call(base, size, hash, key, hook) }
+    }) && replaced.iter().all(|&(key, hook)| {
+        // SAFETY: mapped image matching `hash`, checked in `ready`, before title code runs; `hook` matches the entry ABI.
+        unsafe { entry(base, size, hash, key, hook, &NEVER_CALLED) }
+    }) && fills.iter().all(|(key, hook)| {
+        // SAFETY: mapped image matching `hash`, checked in `ready`, before title code runs; `hook` matches the entry ABI.
+        unsafe { entry(base, size, hash, key, *hook, &NEVER_CALLED) }
+    });
     // With some replaced and not all, a handle would reach title code that takes it for an address.
     assert!(placed, "stream pager: a mip replacement was not placed after its bytes were compared: mip streaming would be half replaced");
     victory_loader::on_placed(layer::placed);

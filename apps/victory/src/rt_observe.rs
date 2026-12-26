@@ -62,6 +62,8 @@ fn read<const N: usize>(at: usize, off: usize) -> Option<[u8; N]> {
     let mut copied = 0;
     // Do not use the GPU title-read helper here: it may materialize pages or
     // substitute an alias. This does not invoke the runtime materializer.
+    // SAFETY: `out` is a writable `N`-byte buffer and `copied` is a valid out-pointer;
+    // `ReadProcessMemory` validates readability of `at` in this process without faulting.
     let ok = unsafe {
         ReadProcessMemory(
             GetCurrentProcess(),
@@ -590,12 +592,10 @@ pub(crate) unsafe fn install(base: usize, size: usize, hash: &blake3::Hash) -> b
         eprintln!("bvh guest observation: refused native mode");
         return false;
     }
-    let Some(folder) = title::folder() else {
-        eprintln!("bvh guest observation: external facts required");
-        return false;
-    };
-    if !folder.join("title.toml").is_file() || !folder.join("bcpack-tables.bin").is_file() {
-        eprintln!("bvh guest observation: complete external title facts required");
+    // Its keys (`rt_observe.*`) are not among the executable's facts: only the developer's override has them. The
+    // launchers do not pass that on, so it is `victory run` only.
+    if title::override_folder().is_none() {
+        eprintln!("bvh guest observation: complete external title facts required (VICTORY_TITLE_DIR with `victory run`; the launchers do not pass it on)");
         return false;
     }
     let get = |key: &str| title::number(key).and_then(|n| usize::try_from(n).ok());
@@ -682,12 +682,13 @@ pub(crate) unsafe fn install(base: usize, size: usize, hash: &blake3::Hash) -> b
             &FREE_ORIG,
         ),
     ];
-    // SAFETY: caller guarantees mapped, quiescent title. All displacements
-    // checked against external independently verified targets before edits.
     if !entries
         .iter()
         .chain(calls.iter())
-        .all(|&(key, _, _)| unsafe { present(base, size, hash, key) })
+        .all(|&(key, _, _)| {
+            // SAFETY: caller guarantees `base..base + size` is the mapped, quiescent title image matching `hash`.
+            unsafe { present(base, size, hash, key) }
+        })
     {
         eprintln!("bvh guest observation: refused absent/mismatched signatures");
         return false;
@@ -717,10 +718,16 @@ pub(crate) unsafe fn install(base: usize, size: usize, hash: &blake3::Hash) -> b
     }
     let installed = entries
         .iter()
-        .all(|&(key, hook, slot)| unsafe { entry(base, size, hash, key, hook, slot) })
+        .all(|&(key, hook, slot)| {
+            // SAFETY: same mapped, quiescent title image verified by `present`; `hook` matches the entry ABI.
+            unsafe { entry(base, size, hash, key, hook, slot) }
+        })
         && calls
             .iter()
-            .all(|&(key, hook, _)| unsafe { call(base, size, hash, key, hook) });
+            .all(|&(key, hook, _)| {
+                // SAFETY: same mapped, quiescent title image with verified call displacements; `hook` matches the callee ABI.
+                unsafe { call(base, size, hash, key, hook) }
+            });
     ARMED.store(installed, Ordering::Release);
     eprintln!(
         "bvh guest observation: armed={installed} (first semantic path only; native admission disabled)"

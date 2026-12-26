@@ -3,7 +3,8 @@
 
 use toml::{Table, Value};
 
-use super::{Body, Commit, Entry, Field, Meaning, Site, Tmin};
+use super::{Body, Cap, Commit, Entry, Field, Flags, Mask, Meaning, Site, Tmin, View};
+use crate::ir::Reg;
 
 type Read<T> = Result<T, String>;
 
@@ -14,13 +15,33 @@ pub(super) fn table(text: &str) -> Read<Vec<Entry>> {
         .map(|p| {
             let p = as_table(p)?;
             let hash = get(p, "hash")?.as_str().and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok());
-            let sites = array(p, "site")?.iter().map(|s| site(as_table(s)?)).collect::<Read<Vec<_>>>()?;
-            Ok(Entry { hash: hash.ok_or("a program's hash is not a hex string")?, sites: sites.leak() })
+            let sites = array(p, "site")?.iter().enumerate().map(|(k, s)| site(as_table(s)?, k)).collect::<Read<Vec<_>>>()?;
+            let sites = paired(sites, &array(p, "site")?.iter().map(|s| pair_of(as_table(s)?)).collect::<Read<Vec<_>>>()?)?;
+            Ok(Entry { hash: hash.ok_or("a program's hash is not a hex string")?, sites: sites.leak(), completed: crate::asked::Memo::new() })
         })
         .collect()
 }
 
-fn site(t: &Table) -> Read<Site> {
+/// A site's `pair = m`: the other site whose committed hits one block after both reads.
+fn pair_of(t: &Table) -> Read<Option<usize>> {
+    t.get("pair").map(number).transpose()
+}
+
+/// The groups of `sites` from their pairs, which must name each other.
+fn paired(mut sites: Vec<Site>, pairs: &[Option<usize>]) -> Read<Vec<Site>> {
+    for (k, pair) in pairs.iter().enumerate() {
+        if let Some(m) = *pair {
+            if m == k || pairs.get(m).copied().flatten() != Some(k) {
+                return Err(format!("site {k}: pair: the other site does not name this one"));
+            }
+            sites[k].group = k.min(m);
+        }
+    }
+    Ok(sites)
+}
+
+/// One site, the `k`th of its program.
+fn site(t: &Table, k: usize) -> Read<Site> {
     let tmin = match t.get("tmin") {
         Some(v) => Tmin::Const(v.as_float().ok_or("tmin is not a float")? as f32),
         None => Tmin::Reg { reg: number(get(t, "tmin_reg")?)?, test: number(get(t, "tmin_test")?)? },
@@ -35,15 +56,16 @@ fn site(t: &Table) -> Read<Site> {
         test: number(get(t, "test")?)?,
         bottom: t.get("bottom").map(number).transpose()?,
         ray: list(t, "ray", number)?.try_into().map_err(|_| "ray is not seven registers")?,
-        view: number(get(t, "view")?)?,
+        view: View::Table(number(get(t, "view")?)?),
         roots: list(t, "roots", number)?.leak(),
-        flags: number(get(t, "flags")?)?,
-        mask: number(get(t, "mask")?)?,
+        flags: Flags { fixed: number(get(t, "flags")?)?, reg: None, commits_all: false },
+        mask: Mask::Const(number(get(t, "mask")?)?),
         tmin,
+        cap: Cap::None,
         outputs: list(t, "outputs", meaning)?.leak(),
         loads: list(t, "loads", load)?.leak(),
         body,
-        pair: t.get("pair").map(number).transpose()?,
+        group: k,
     })
 }
 
@@ -57,7 +79,7 @@ fn body(t: &Table) -> Read<Body> {
         j: number(get(t, "j")?)?,
         decision: number(get(t, "decision")?)?,
         commit,
-        candidates: list(t, "candidates", meaning)?.leak(),
+        candidates: list(t, "candidates", meaning)?.into_iter().map(|(r, m)| (Reg::V(r), m)).collect::<Vec<_>>().leak(),
         loads: list(t, "loads", load)?.leak(),
     })
 }

@@ -188,7 +188,11 @@ pub(crate) fn is_pieces(container: &[u8]) -> bool {
 /// the library. A stage that does not translate leaves its pipeline with no
 /// host pipeline, and every draw of it is dropped; the title was told the
 /// pipeline exists and never falls back. A pipeline refused at creation
-/// answers as with the switch off, and the title goes without it.
+/// answers as with the switch off: nothing of it is in the title's cache of
+/// pipelines from pieces, and the draw or dispatch that wants it makes it
+/// from the program's whole containers (`CreatePipelineState`, or
+/// `CreateComputePipelineStateX`; read in the title's code, 22/12), so
+/// nothing is left undrawn by the refusal.
 /// One line a stage: the key (the container's hash under the translator's
 /// identity, `shader_cache::untranslated_key`, so a changed translator never
 /// meets an old entry and retries), the shader's hash as logs name it, and
@@ -198,8 +202,8 @@ const UNTRANSLATED: &str = "pieces-untranslated.txt";
 /// `VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1`, read once, off by
 /// default, and only with `VICTORY_PIPELINE_PIECES=1`: a stage that did not
 /// translate in an earlier run of this translator is refused at creation,
-/// and the ones that fail now are added to the list. The run that first
-/// meets such a stage still drops its draws; the next one does not make it.
+/// and the ones that fail now are added to the list and refused the same way
+/// ([`refuse_failed`]).
 fn refusing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -289,7 +293,9 @@ pub(crate) fn note_untranslated(container: &[u8], hash: &str, error: &str) {
         if refusing() {
             let _ = std::fs::create_dir_all(&dir);
             let key = crate::shader_cache::untranslated_key(container);
-            append_untranslated(&dir.join(UNTRANSLATED), &key, hash, &super::failures::reason_of(error));
+            let reason = super::failures::reason_of(error);
+            append_untranslated(&dir.join(UNTRANSLATED), &key, hash, &reason);
+            WHY_NOW.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_owned(), reason);
         }
     }
 }
@@ -381,6 +387,16 @@ mod rejected_corpus_tests {
 /// earlier run.
 pub(crate) const UNTRANSLATED_BEFORE: Refusal = "a stage that did not translate in an earlier run of this translator";
 
+/// The refusal of a description with a stage that does not translate now; its line is
+/// said at info by [`refuse_failed`], with the stage and the translator's reason.
+pub(crate) const UNTRANSLATED_NOW: Refusal = "a stage that does not translate";
+
+/// The reasons of the pieces that failed to translate in this run, by the stage's hash
+/// (kept only while refusing is on; one from an earlier run is refused before it is
+/// translated, so these are the new ones).
+static WHY_NOW: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// Refuses a description with a stage that did not translate in an earlier
 /// run. Title thread: an empty list costs nothing, otherwise one BLAKE3 per
 /// stage and a lookup.
@@ -412,7 +428,24 @@ fn refuse_failed(shaders: &[Arc<Shader>], request: u64) -> Result<(), Refusal> {
     }
     if let Some(stage) = shaders.iter().find(|s| s.translated().is_none()) {
         super::packed_provenance::refused(request, &stage.container, "translation-refusal", stage.stage);
-        return Err("a stage that does not translate");
+        let why = WHY_NOW.lock().unwrap_or_else(|e| e.into_inner()).get(&stage.hash).cloned();
+        let why = why.as_deref().unwrap_or("no reason was kept");
+        static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(why.to_owned()) {
+            // Info: nothing is lost by this refusal (see [`UNTRANSLATED`]). A
+            // draw or dispatch that is lost because the container's stage does
+            // not translate either warns on its own (`super::note_unbuilt`).
+            tracing::info!(
+                stage = stage.stage,
+                hash = %stage.hash,
+                id = "E-PIPE-PIECES-NOT-MADE",
+                "a pipeline is not made from its pieces, so the title builds it from its containers: its {} shader \
+                 does not translate: {why} (said once for this reason)",
+                stage.stage
+            );
+        }
+        return Err(UNTRANSLATED_NOW);
     }
     Ok(())
 }
@@ -434,10 +467,14 @@ fn kind_refused(kind: &str) -> Result<(), Refusal> {
 /// What the creation calls came to, for the stats line of [`counted`]:
 /// calls made, calls refused, and the refusals by reason with the kind of
 /// pipeline that was refused. A refused call answers as with the switch off
-/// (the title is told the pipeline does not exist and goes without it, so
-/// the draws of that pipeline never happen: there is no fallback), so this
-/// is the list of what is not drawn through this module. Diagnostics only,
-/// no switch. Runs on the title's creation thread under a small lock.
+/// (the title is told the pipeline was not made and builds it from the
+/// program's containers when a draw or dispatch wants it), so this is the
+/// list of what does not go through this module, not of what is not drawn.
+/// The line is said on a new reason and then at most every [`TALLY_EVERY`]
+/// seconds when a call comes: the title's calls all come in the first
+/// seconds, so its counts are those at the first refusal of each reason
+/// ([`super::failures`] has the whole run's). Diagnostics only, no switch.
+/// Runs on the title's creation thread under a small lock.
 ///
 /// A kind left to the title by `VICTORY_PIPELINE_PIECES_ONLY` is a choice,
 /// not a fault: it is counted apart (`left_to_title`) and does not start the
@@ -1553,10 +1590,13 @@ fn blend_refusal(v: u32, phso: bool, dual_src: bool, dual: bool) -> Refusal {
 /// which a title may give for the texture it renders depth into, so those
 /// map to the member of the family that is a depth-stencil format. The
 /// console's 16-bit depth with 8-bit stencil (118, and its two view
-/// formats) is the 24-bit one on the host, as for the title's textures.
+/// formats) stays 118 here: the host's description makes it the 24-bit one,
+/// as for the title's textures, and scales the depth bias with it (see
+/// `GraphicsState::host_rasterizer`).
 fn depth_format_of(format: u8) -> Option<DXGI_FORMAT> {
-    let family = match crate::resource::pc_format(format.into()) {
+    let family = match u32::from(format) {
         0 => return Some(DXGI_FORMAT_UNKNOWN),
+        118..=120 => DXGI_FORMAT(crate::resource::DEPTH16_STENCIL8 as i32),
         // R32G8X24_TYPELESS, R32_FLOAT_X8X24_TYPELESS, X32_TYPELESS_G8X24_UINT
         19..=22 => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
         // R32_TYPELESS and R32_FLOAT (as a depth texture's view)
@@ -2548,13 +2588,21 @@ mod tests {
             (41, DXGI_FORMAT_D32_FLOAT),
             (45, DXGI_FORMAT_D24_UNORM_S8_UINT),
             (44, DXGI_FORMAT_D24_UNORM_S8_UINT),
-            (118, DXGI_FORMAT_D24_UNORM_S8_UINT),
-            (119, DXGI_FORMAT_D24_UNORM_S8_UINT),
+            (118, DXGI_FORMAT(118)),
+            (119, DXGI_FORMAT(118)),
             (55, DXGI_FORMAT_D16_UNORM),
             (53, DXGI_FORMAT_D16_UNORM),
             (56, DXGI_FORMAT_D16_UNORM),
         ] {
             assert_eq!(depth_format_of(given), Some(want), "{given}");
+        }
+        // The constant depth bias in the host format's steps, for the
+        // stand-in of 16-bit depth with stencil alone.
+        let mut s = GraphicsState::default();
+        s.rasterizer.DepthBias = -3;
+        for (format, host, bias) in [(118, 45, -768), (45, 45, -3), (55, 55, -3), (40, 40, -3)] {
+            s.depth_format = DXGI_FORMAT(format);
+            assert_eq!((s.host_depth_format().0, s.host_rasterizer().DepthBias), (host, bias));
         }
         // Colour formats are no depth format.
         for given in [1, 2, 10, 28, 87, 255] {
@@ -2642,8 +2690,8 @@ mod tests {
     }
 
     /// A stage known not to translate is refused at creation (the title
-    /// then goes without the pipeline, as with the switch off), and made
-    /// again once it is no longer on the list.
+    /// then builds the pipeline from its containers, as with the switch
+    /// off), and made again once it is no longer on the list.
     #[test]
     fn a_stage_that_did_not_translate_is_refused() {
         // another group size than the test above, so that no other test

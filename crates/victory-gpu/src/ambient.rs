@@ -1470,7 +1470,9 @@ fn uav_barrier_of(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+                // SAFETY: a borrowed pointer for the call; the barrier never releases it
+                // (a clone here was a reference nothing gave back, one per call).
+                pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
     };
@@ -1963,6 +1965,7 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
     use windows::core::Interface;

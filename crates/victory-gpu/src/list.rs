@@ -232,6 +232,8 @@ pub(crate) fn external_warp(this: This, work: External, claim: Option<std::sync:
 /// [`external`]'s work on the list that records `this`'s calls.
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
+    // (In the flight record it names what a long list chunk held.)
+    let _working = crate::timeline::span("work of ours in a list");
     with_state(this, |host, state| {
         if work(host) {
             state.replay(host);
@@ -552,6 +554,7 @@ pub(crate) fn trim_idle() {
         if !dropped.is_empty() && CRITICAL_NOW.load(std::sync::atomic::Ordering::Relaxed) {
             critical_gone().fetch_add(dropped.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        let _call = crate::freeze::call("release of idle host lists", 0);
         drop(dropped);
     }
 }
@@ -580,6 +583,7 @@ pub(crate) fn trim_idle_indirect(pressure: bool) {
     }
     if !gone.is_empty() {
         let count = gone.len();
+        let _call = crate::freeze::call("release of idle indirect scratch", bytes);
         drop(gone);
         tracing::debug!(count, bytes, "cold idle-list indirect scratch released (resource capacity, not DXGI residency)");
     }
@@ -640,7 +644,7 @@ const SPARE_HIGH: usize = 32;
 /// and prelude: some 7% of the submitting thread, run prof3) on the
 /// submitting thread itself.
 #[cfg(windows)]
-fn top_up() {
+pub(crate) fn top_up() {
     static WAKE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::OnceLock::new();
     let wake = WAKE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -671,6 +675,7 @@ fn top_up() {
                         let Ok(list) = host.new_list_ready_of(crate::host::two_queues::Engine::Compute) else { break };
                         IDLE_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).0.push_front(Idle(list, 0, crate::host::coarse_ms()));
                     }
+                    host.stock_budgets();
                 }
             })
             .ok()?;
@@ -703,8 +708,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         drop(_uploads);
         let was_run = did_run[i];
         // Its commands' times, once the card has run it, before the reset.
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "ab")]
         if was_run && crate::host::late() {
+            #[cfg(feature = "diagnostics")]
             host.report_times();
             host.report_list_time();
         }
@@ -712,6 +718,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !was_run || max_lists == 0 || pool.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= max_lists {
             #[cfg(feature = "diagnostics")]
             let_go(usize::from(was_run), 0);
+            let _call = crate::freeze::call("release of a host list let go", 0);
+            drop(host);
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -720,11 +728,16 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
         let kept = idle.0.len() < max_lists && idle.1 + bytes <= max_bytes;
-        if kept {
+        let mut host = Some(host);
+        if kept && let Some(host) = host.take() {
             idle.0.push_back(Idle(host, bytes, crate::host::coarse_ms()));
             idle.1 += bytes;
         }
         drop(idle);
+        if host.is_some() {
+            let _call = crate::freeze::call("release of a host list let go", bytes);
+            drop(host);
+        }
         #[cfg(feature = "diagnostics")]
         let_go(if kept { 3 } else { 2 }, if kept { 0 } else { bytes });
     }
@@ -775,9 +788,9 @@ fn cut(this: This, wait: ValueWait) {
     if this.is_null() {
         return;
     }
-    // SAFETY: the title passes one of our lists; a list is recorded by one
-    // thread at a time and is not submitted while it records.
     let _ = host_list(this);
+    // SAFETY: the title passes one of our lists; a list is recorded by one thread at a time
+    // and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let Some(current) = list.host.as_ref() else {
         return;
@@ -911,6 +924,15 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         held(-(earlier.len() as i64));
         let gate = std::mem::take(&mut list.gate);
+        // (A frame recording notes the queue the title meant and what each part waits for.)
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            let compute = list.kind == crate::host::two_queues::COMPUTE;
+            for part in &earlier {
+                crate::replay::note_list(&part.host, compute, &part.waits);
+            }
+            crate::replay::note_list(&host, compute, &gate);
+        }
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = list.state.lock().unwrap_or_else(|e| e.into_inner()).take();
         let single = earlier.is_empty() && gate.is_empty();
@@ -992,6 +1014,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             };
             // (Submitted again without a reset: it runs closed, empty.)
             host.close_if_left_open();
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::replay::note_list(&host, (*list).kind == crate::host::two_queues::COMPUTE, &[]);
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state = (*list).state.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1419,8 +1443,34 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 list.list.waited();
             }
         }
+        if count > 0 {
+            title_ordered(list);
+        }
     }
     0
+}
+
+/// `VICTORY_MESH_COMPUTE`: a barrier or pipeline sync of the title's has passed, with what the list records for it
+/// already recorded. The open run of converted draws ends behind it, also where that is nothing
+/// ([`crate::host::rec::Rec::title_ordered`]). Thread: the one that records the host list.
+#[cfg(windows)]
+fn title_ordered(list: &crate::host::HostList) {
+    if crate::host::mesh_compute::on() {
+        list.list.title_ordered();
+    }
+}
+
+/// [`title_ordered`] for a call of `count` barrier groups.
+fn groups_ordered(this: This, count: u32) {
+    #[cfg(windows)]
+    if count > 0
+        && crate::host::mesh_compute::on()
+        && let Some(list) = host_list(this)
+    {
+        list.list.title_ordered();
+    }
+    #[cfg(not(windows))]
+    let _ = (this, count);
 }
 
 /// Whether a wait for every earlier shader write is to be recorded in
@@ -1839,6 +1889,7 @@ extern "system" fn copy_texture_region(
         };
         if crate::host::workload_receipt::enabled() {
             // Only geometry, never title/host resource addresses or contents.
+            // SAFETY: `host_box` is either `None` or points to a valid `D3D12_BOX` from the title.
             let b = unsafe { host_box.map(|p| *p) };
             let [l,t,f,r,bt,bk] = b.map_or([0;6], |b| [b.left,b.top,b.front,b.right,b.bottom,b.back]);
             list.workload_op(crate::host::workload_receipt::TEXTURE, None,
@@ -1863,7 +1914,7 @@ fn read_back(
     src: CopyLocation,
     source_box: *const [u32; 6],
 ) -> Result<(), &'static str> {
-    use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1873,37 +1924,38 @@ fn read_back(
     if dst.kind != FOOTPRINT || src.kind != 0 {
         return Err("not a texture subresource into a placed footprint");
     }
-    if (x, y, z) != (0, 0, 0) {
-        return Err("a destination corner other than the footprint's");
-    }
     // Its host texels are wider than the title's (`VICTORY_CONSOLE_FORMATS`).
     if crate::resource::console_stands_in(src.resource) {
         return Err("a texture in a console format's stand-in");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
-    // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
+    // The title's destination is the whole footprint; the copy may write a
+    // part of it, at (x, y, z).
+    let bytes = dst.footprint.bytes().ok_or("an unknown format")?;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     let sub = src.footprint.offset as u32;
     if !readback_subresource_exists(host, texture, sub) {
         return Err("a source subresource outside its texture");
     }
-    // In a class and kept between lists with `VICTORY_READBACK_POOL=1`: the
-    // copy writes the footprint at the buffer's start, whatever its size.
-    // A kept buffer holds the bytes of its last copy, and the rows handed to
-    // the title are the footprint's whole, so it is only for a copy that
-    // writes all of them and no more: a box, or with none the subresource,
-    // exactly as large as the footprint. A new buffer starts zeroed, which
-    // is what any other copy left before.
-    // The switch first: with it off the title's box is not looked at here.
-    let buffer = if crate::host::readback_pool() && box_covers(source_box, dst.footprint, texture, sub) {
-        host.read_back_kept(size)
-    } else {
-        host.read_back_buffer(size)
-    }
-    .ok_or("no read-back buffer")?;
+    // What is copied: the title's box, or with none the whole subresource,
+    // which a smaller mip makes less than the footprint. Only those rows go to
+    // the title: the rest of its memory there is its own.
+    let mut whole = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    // SAFETY: a live texture and a subresource it has (checked above).
+    unsafe { host.device.GetCopyableFootprints(&texture.GetDesc(), sub, 1, 0, Some(&raw mut whole), None, None, None) };
+    let whole = whole.Footprint;
+    // SAFETY: the title's box, or null; read unaligned, as every title pointer.
+    let region = (!source_box.is_null()).then(|| unsafe { source_box.read_unaligned() });
+    let block = crate::resource::element(whole.Format.0 as u32).map_or(1, |(_, block)| block as u32);
+    let Some(blocks) = copied_blocks(region, [whole.Width, whole.Height, whole.Depth], block)? else {
+        return Ok(());
+    };
+    let (footprint, size, rows) = dst.footprint.host_rows([x, y, z], blocks).ok_or("a region outside its footprint")?;
+    // In a class and kept between lists with `VICTORY_READBACK_POOL=1`: what
+    // an older copy left there is never landed, only the rows of this one.
+    let buffer = if crate::host::readback_pool() { host.read_back_kept(size) } else { host.read_back_buffer(size) }
+        .ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1920,8 +1972,8 @@ fn read_back(
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
         format!(
-            "read back of {:?} sub {} into buffer {:?}+{:#x}: {rows} rows of {row} bytes",
-            src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
+            "read back of {:?} sub {} into buffer {:?}+{:#x} at {x},{y},{z}: {} rows of {} bytes, {} slices",
+            src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset, rows.rows, rows.row, rows.slices
         )
     });
     // SAFETY: an open list; both locations in the host's layout (asserted
@@ -1932,8 +1984,8 @@ fn read_back(
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.workload_op(crate::host::workload_receipt::TEXTURE, None,
-        &[2, sub as u64, row, rows, pitch], None);
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+        &[2, sub as u64, rows.row as u64, rows.rows as u64, rows.slices as u64, x.into(), y.into(), z.into()], None);
+    list.defer_read_back(buffer, data, rows);
     Ok(())
 }
 
@@ -1969,60 +2021,20 @@ fn subresource_exists(sub: u32, mips: u32, slices: u32, planes: impl FnOnce() ->
     planes().is_some_and(|n| sub / per_plane < n)
 }
 
-/// Whether a texture to buffer copy with the title's `source_box` (left,
-/// top, front, right, bottom, back; null: the whole subresource `sub` of
-/// `texture`) writes every texel of the `footprint` it lands in at its
-/// corner, and nothing past it.
-///
-/// Only an exact fit counts. A region larger than the footprint is not a
-/// valid copy, and the runtime or the driver may drop it; the title then
-/// gets what the buffer held, zeros from a new one and an older list's
-/// bytes from a kept one. A null box copies the whole subresource, so it
-/// fits only when that subresource is as large as the footprint. A plane
-/// past the first is not judged (planes of video formats are smaller than
-/// the resource), and goes to a new buffer.
+/// The blocks (width, height, depth) a copy takes from a subresource of
+/// `whole` texels with blocks of `block` texels a side: those of the title's
+/// box, or all of it with none. `None`: an empty box, nothing is copied. A box
+/// outside the subresource is no valid copy.
 #[cfg(windows)]
-fn box_covers(
-    source_box: *const [u32; 6],
-    footprint: crate::resource::PlacedFootprint,
-    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    sub: u32,
-) -> bool {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    let size = if source_box.is_null() {
-        // SAFETY: a live host texture, which the copy reads too.
-        let desc = unsafe { texture.GetDesc() };
-        let three_d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        let slices = if three_d { 1 } else { u32::from(desc.DepthOrArraySize) };
-        let mips = u32::from(desc.MipLevels.max(1));
-        if sub >= mips.saturating_mul(slices) {
-            return false;
-        }
-        let depth = if three_d { u32::from(desc.DepthOrArraySize) } else { 1 };
-        let width = u32::try_from(desc.Width).unwrap_or(u32::MAX);
-        mip_extent([width, desc.Height, depth], mips, sub)
-    } else {
-        // SAFETY: the title's box, non-null, which the copy itself reads
-        // too; read unaligned, as every title pointer.
-        let [left, top, front, right, bottom, back] = unsafe { source_box.read_unaligned() };
-        [right.saturating_sub(left), bottom.saturating_sub(top), back.saturating_sub(front)]
-    };
-    box_spans(size, footprint.extent())
-}
-
-/// The extent (width, height, depth) of subresource `sub` of a texture of
-/// `size` at its first level with `mips` levels: halved per level, at
-/// least 1. The array slice in the index does not change it.
-fn mip_extent(size: [u32; 3], mips: u32, sub: u32) -> [u32; 3] {
-    let level = sub % mips.max(1);
-    size.map(|n| n.checked_shr(level).unwrap_or(0).max(1))
-}
-
-/// Whether a region `size` (width, height, depth) is the footprint's
-/// `extent` in every dimension: smaller leaves texels of it unwritten,
-/// larger is not a valid copy.
-fn box_spans(size: [u32; 3], extent: [u32; 3]) -> bool {
-    size == extent
+fn copied_blocks(region: Option<[u32; 6]>, whole: [u32; 3], block: u32) -> Result<Option<[u32; 3]>, &'static str> {
+    let [left, top, front, right, bottom, back] = region.unwrap_or([0, 0, 0, whole[0], whole[1], whole[2]]);
+    if left >= right || top >= bottom || front >= back {
+        return Ok(None);
+    }
+    if right > whole[0] || bottom > whole[1] || back > whole[2] {
+        return Err("a box outside its subresource");
+    }
+    Ok(Some([(right - left).div_ceil(block), (bottom - top).div_ceil(block), back - front]))
 }
 
 #[allow(clippy::too_many_arguments)] // the method's own arguments
@@ -2256,7 +2268,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied_into(dst, len as u64));
             return;
         }
-        list.defer(dst as usize, len, move || {
+        list.defer(dst as usize, len, Some(src as usize), move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {
@@ -2397,6 +2409,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
             record_shader_wait(list);
+            title_ordered(list);
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2454,9 +2467,30 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
-/// the pipeline; depth order and shading rate hints): any arguments,
-/// nothing returned.
+/// the pipeline; depth order hints): any arguments, nothing returned.
 extern "system" fn ignored_state(_: This) {}
+
+/// `RSSetShadingRate(rate, combiners)`: not set on the host, so every draw shades every pixel. The title has a coarse
+/// rate for some kinds of draw, gated by a setting of its own, and recordings do not hold the call: the first one that
+/// asks for other than the full rate says what it asked. Called on the title's recording threads.
+extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let combiners = if combiners.is_null() {
+        [0; 2]
+    } else {
+        // SAFETY: the title passes two combiners, or null (checked).
+        unsafe { combiners.read_unaligned() }
+    };
+    // (0 is one sample a pixel, and the combiner that passes it through.)
+    if (rate != 0 || combiners != [0; 2]) && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            rate,
+            ?combiners,
+            id = "E-GPU-SHADING-RATE-IGNORED",
+            "the title asked for a coarse shading rate, which is not set: draws shade every pixel"
+        );
+    }
+}
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
@@ -2808,14 +2842,14 @@ fn count_dispatch() {
 extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// (Per-thread shards: each draw of each list thread adds to one of them.)
+static DRAWS: crate::sharded::Counter = crate::sharded::Counter::new();
+static DISPATCHES: crate::sharded::Counter = crate::sharded::Counter::new();
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    (DRAWS.take(), DISPATCHES.take())
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
@@ -3164,13 +3198,14 @@ pub(crate) fn barrier_groups_replayed(this: This, words: &[u64]) {
     match words.get(1) {
         Some(6) => {
             let legacy = words.get(2).copied().unwrap_or(0);
-            barrier_groups_waited(this, count, legacy & 1 != 0, legacy & PAST != 0);
+            groups_waited(this, count, legacy & 1 != 0, legacy & PAST != 0);
             let flags = words.get(3).copied().unwrap_or(2);
             let scoped = words.get(4..).and_then(|w| w.chunks(3).map(enhanced::Scoped::from_words).collect::<Option<Vec<_>>>());
             proved_notes(this, flags, scoped.as_deref());
+            groups_ordered(this, count);
         }
         Some(3) => {
-            barrier_groups_waited(this, count, true, false);
+            groups_waited(this, count, true, false);
             let global = words.get(2).is_some_and(|&g| g != 0);
             let named = words.get(3..).and_then(|w| w.chunks(3).map(enhanced::Scoped::from_words).collect::<Option<Vec<_>>>());
             let resolved = named.as_deref().is_some_and(|named| name_buffers(this, named));
@@ -3184,6 +3219,7 @@ pub(crate) fn barrier_groups_replayed(this: This, words: &[u64]) {
                     name_ranges(this, named.as_deref().unwrap_or_default());
                 }
             }
+            groups_ordered(this, count);
         }
         Some(2) => {
             let scoped: Option<Vec<enhanced::Scoped>> =
@@ -3285,8 +3321,9 @@ pub(crate) fn barrier_groups_scoped(this: This, count: u32, scoped: &[enhanced::
             }
         }
     }
+    groups_ordered(this, count);
     #[cfg(not(windows))]
-    let _ = (this, count, scoped);
+    let _ = scoped;
 }
 
 /// `VICTORY_CLAMP_PROVED`: what the buffer barriers of a call do to the notes of this list ([`proved_words`]).
@@ -3520,6 +3557,12 @@ pub(crate) fn groups_past(count: u32, groups: *const u8, wait: bool) -> bool {
 /// need the wait for every earlier shader write, and `past`, whether an
 /// open batch of argument clamps survives them ([`groups_past`]).
 pub(crate) fn barrier_groups_waited(this: This, count: u32, wait: bool, past: bool) {
+    groups_waited(this, count, wait, past);
+    groups_ordered(this, count);
+}
+
+/// What [`barrier_groups_waited`] records, for a caller that records more for the same call.
+fn groups_waited(this: This, count: u32, wait: bool, past: bool) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -3597,9 +3640,9 @@ fn value_written(this: This, address: u64, value: u64) {
         {
             return;
         }
-        // SAFETY: the title passes one of our lists; a list is recorded by
-        // one thread at a time and is not submitted while it records.
         let _ = host_list(this);
+        // SAFETY: the title passes one of our lists; a list is recorded by one thread at a time
+        // and is not submitted while it records.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(current) = list.host.as_ref() else {
             return;
@@ -3694,7 +3737,7 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, shading_rate as *const ()),             // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
@@ -3779,31 +3822,6 @@ mod tests {
         assert!(!subresource_exists(6, 2, 3, || None));
         assert!(!subresource_exists(u32::MAX, 2, 3, || Some(2)));
         assert!(!subresource_exists(0, 3, 0, || panic!("no slices")));
-    }
-
-    /// A pooled read-back buffer is only for a copy that writes the whole
-    /// footprint and no more (constructed sizes: the exposure metering's 5x1
-    /// target). A larger box is not a valid copy and may be dropped.
-    #[test]
-    fn a_box_spans_the_footprint_only_when_as_large() {
-        assert!(box_spans([5, 1, 1], [5, 1, 1]));
-        assert!(!box_spans([8, 2, 1], [5, 1, 1]));
-        assert!(!box_spans([6, 1, 1], [5, 1, 1]));
-        assert!(!box_spans([4, 1, 1], [5, 1, 1]));
-        assert!(!box_spans([5, 1, 0], [5, 1, 1]));
-    }
-
-    /// A null box copies the subresource's level: halved per level, at
-    /// least 1, the same for every array slice (constructed sizes).
-    #[test]
-    fn a_subresource_is_its_level_halved() {
-        assert_eq!(mip_extent([20, 4, 1], 3, 0), [20, 4, 1]);
-        assert_eq!(mip_extent([20, 4, 1], 3, 2), [5, 1, 1]);
-        // slice 1, level 1
-        assert_eq!(mip_extent([20, 4, 1], 3, 4), [10, 2, 1]);
-        assert_eq!(mip_extent([8, 8, 8], 4, 3), [1, 1, 1]);
-        assert_eq!(mip_extent([8, 8, 1], 0, 0), [8, 8, 1]);
-        assert_eq!(mip_extent([8, 8, 1], 64, 40), [1, 1, 1]);
     }
 
     #[test]

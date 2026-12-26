@@ -79,6 +79,31 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     spans
 }
 
+/// The smallest title buffer with a copy, or window outside buffers, that holds `at`: its first byte, length and
+/// whether it is a window (`crate::watch::names`, from a thread that writes the flight record out: what it cannot
+/// read without waiting it leaves out).
+pub(crate) fn title_around(at: u64) -> Option<(u64, u64, bool)> {
+    // (A buffer that holds it may begin many buffers before it: so many are looked at, no more.)
+    const MOST: usize = 4096;
+    let mut best: Option<(u64, u64, bool)> = None;
+    let mut see = |start: u64, len: u64, window: bool| {
+        if start <= at && at - start < len && best.is_none_or(|b| len < b.1) {
+            best = Some((start, len, window));
+        }
+    };
+    if let Ok(map) = BUFFERS.try_read() {
+        for (key, entry) in map.range(..=(at, usize::MAX)).rev().take(MOST) {
+            see(key.0, entry.end - key.0, false);
+        }
+    }
+    if let Ok(loose) = LOOSE.try_read() {
+        for &(start, len) in loose.range(..=(at, u64::MAX)).rev().take(MOST).map(|(key, _)| key) {
+            see(start, len, true);
+        }
+    }
+    best
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).

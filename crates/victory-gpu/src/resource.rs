@@ -38,6 +38,8 @@ mod placed;
 pub use layout::*;
 pub(crate) use formats::*;
 pub(crate) use twins::*;
+#[cfg(windows)]
+pub(crate) use host_texture::is_cast;
 pub(crate) use footprints::*;
 pub use memory::*;
 pub(crate) use hosted::*;
@@ -350,6 +352,7 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
         if resource(this).desc.dimension == BUFFER && crate::pieces::holds(data as u64, 1) {
             data = crate::pieces::readable(data as u64, resource(this).desc.width, crate::pieces::Reader::Map) as *mut u8;
         }
+        // SAFETY: `out` was checked non-null and the title passes room for a pointer.
         unsafe { out.write(data) };
     }
     S_OK
@@ -461,6 +464,12 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {
+    test_buffer_of(width, 0)
+}
+
+/// [`test_buffer`] with the resource's flags.
+#[cfg(test)]
+pub(crate) fn test_buffer_of(width: u64, flags: u32) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -479,7 +488,7 @@ pub(crate) fn test_buffer(width: u64) -> This {
         sample_count: 1,
         sample_quality: 0,
         layout: 1,
-        flags: 0,
+        flags,
     };
     let mut out = std::ptr::null();
     let hr = create_committed(
@@ -492,6 +501,29 @@ pub(crate) fn test_buffer(width: u64) -> This {
         &RESOURCE_IIDS[0],
         &mut out,
     );
+    assert_eq!(hr, S_OK);
+    out
+}
+
+/// A committed 2D RGBA8 texture of the title's, `side` texels square, one mip (benches).
+#[cfg(test)]
+pub(crate) fn test_texture(side: u32) -> This {
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: u64::from(side),
+        height: side,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0,
+    };
+    let mut out = std::ptr::null();
+    let hr = create_committed(std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
     assert_eq!(hr, S_OK);
     out
 }

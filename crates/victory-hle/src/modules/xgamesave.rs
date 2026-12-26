@@ -7,6 +7,9 @@
 //! new version of the container (`v<N>.new/`, unchanged blobs hard-linked
 //! from the previous version), flushed to disk, and one directory rename
 //! commits it (`v<N>`); the highest committed version is the container.
+//! Windows refuses that rename while another program (a scanner, an indexer,
+//! a backup) has a file of the folder open, so it is asked again for a while
+//! ([`rename_held`]) before the save is given up.
 //! A crash leaves the old version or the new one, never a mix; leftovers
 //! are removed on sight. Deleting a container renames it away first.
 //!
@@ -395,6 +398,35 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
     }
 }
 
+/// How many times a rename that commits or deletes a container is asked, and the pause between two asks: 2.3 s of
+/// waiting at most, far under the title's 30 s watchdog where the caller is the title's thread.
+const RENAME_ASKS: u32 = 9;
+const RENAME_PAUSE: std::time::Duration = std::time::Duration::from_millis(290);
+
+/// `std::fs::rename` of a container's folder, asked again while Windows says somebody else holds it: 5 (access
+/// denied, what a folder with an open file inside gives), 32 (sharing violation) and 33 (lock violation). The holder
+/// lets go by itself; giving up on the first refusal lost the save. Any other error is final. Called on the thread
+/// that saves or deletes, under [`SAVES`].
+///
+/// The retry is from the fork Clancy-Larp (d7085e957, GPL-3.0-or-later; there from ReVIctory 330fd13), narrowed to the
+/// rename: the files before it are new ones nobody can hold yet, and writing them again gives a scanner new ones to
+/// open.
+fn rename_held(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut asked = 1;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if asked < RENAME_ASKS && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                if asked == 1 {
+                    tracing::warn!(folder = %from.display(), error = %e, id = "E-HLE-XGAMESAVE-FOLDER-HELD", "game save: another program holds the folder; asking again");
+                }
+                asked += 1;
+                std::thread::sleep(RENAME_PAUSE);
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Where a crash test stops the process (test builds only).
 fn step() {
     #[cfg(test)]
@@ -480,7 +512,7 @@ fn commit(
     }
     write(staged.join(MANIFEST), &manifest)?;
     step();
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    rename_held(&staged, &dir.join(format!("v{number}")))?;
     step();
     Ok(())
 }
@@ -715,7 +747,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
     step();
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = rename_held(&dir, &gone) {
         return io_error(&dir, &e);
     }
     step();
@@ -1247,6 +1279,41 @@ mod tests {
         assert_eq!(reportable_size(u64::from(u32::MAX)), Some(u32::MAX));
         assert_eq!(reportable_size((1 << 32) + 1), None);
         assert_eq!(reportable_size(u64::MAX), None);
+    }
+
+    /// A folder with a file somebody else holds cannot be renamed; the commit waits for the holder to let go, and
+    /// gives up on one that never does.
+    #[cfg(windows)]
+    #[test]
+    fn a_rename_waits_for_a_holder_that_lets_go() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = std::env::temp_dir().join(format!("victory-save-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to) = (root.join("v2.new"), root.join("v2"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("0"), b"data").unwrap();
+        // shared with nobody, as a scanner that opens a new file may
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(0).open(from.join("0")).unwrap();
+
+        let held = hold();
+        let refused = std::fs::rename(&from, &to).expect_err("Windows renames no folder with a held file inside");
+        assert_eq!(refused.raw_os_error(), Some(5));
+        let began = std::time::Instant::now();
+        assert_eq!(rename_held(&from, &to).unwrap_err().raw_os_error(), Some(5), "held for good");
+        assert!(began.elapsed() >= RENAME_PAUSE * (RENAME_ASKS - 1));
+
+        let lets_go = std::thread::spawn(move || {
+            std::thread::sleep(RENAME_PAUSE * 2);
+            drop(held);
+        });
+        rename_held(&from, &to).unwrap();
+        lets_go.join().unwrap();
+        assert_eq!(std::fs::read(to.join("0")).unwrap(), b"data");
+        // another error is not waited on
+        let began = std::time::Instant::now();
+        assert!(rename_held(&from, &to).is_err());
+        assert!(began.elapsed() < RENAME_PAUSE);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

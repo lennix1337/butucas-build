@@ -180,9 +180,10 @@ extern "system" fn create_status_array(
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let polled = (0..capacity).map(|_| AtomicU64::new(0)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written },
+        StatusArray { entries, written, polled },
     );
     put(out, array)
 }
@@ -639,6 +640,9 @@ struct StatusArray {
     /// For the log: when each entry was written ([`stream_log::now`]); 0
     /// once the title has seen it.
     written: Box<[AtomicU64]>,
+    /// The order in which the title first asked for each pending entry, 0 while it has not: a hint for the order of
+    /// starting ([`in_order`]), cleared when the entry is armed again.
+    polled: Box<[AtomicU64]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -647,10 +651,19 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
+    let state = &unsafe { &*this }.state;
+    let result = state
+        .entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
+    if result == E_PENDING
+        && let Some(polled) = state.polled.get(index as usize)
+        && polled.load(Ordering::Relaxed) == 0
+    {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        polled.store(NEXT.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+    }
+    result
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -710,6 +723,23 @@ const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 const STAGING: u64 = 32 << 20;
 /// Prevent smaller queues from starving a staged request that needs room.
 const MAX_HOL_BYPASS: usize = 4;
+/// The class of the real-time queues (priority 2).
+const REALTIME: usize = 3;
+/// How often in a row a polled real-time read goes ahead of the oldest one.
+const MAX_OVERRIDES: u8 = 3;
+
+/// `VICTORY_DSTORAGE_ORDER` (on; `=0` shares the turns of the real-time queues by bytes, as before): their reads
+/// start in the order of their submission, and one the title is polling goes ahead of the oldest, at most
+/// [`MAX_OVERRIDES`] times in a row. Our logs show 17 queues of priority 2, so every read of the title is real-time.
+/// Tequila says 16 of them are a texture ring whose slots the title takes back in the order it filled them, so that
+/// sharing by bytes lets one late slot hold up all behind it: not checked in the title. If so, the 17th queue gains
+/// nothing and now starts behind the ring's backlog unless the title polls it. Same reads, same bytes, same statuses:
+/// only the order of starting. From VODKA `e06be485` by way of tequila `9375e00`. Not measured here: compare the
+/// longest wait of `VICTORY_DSTORAGE_STATS=1` with this on and `=0`.
+fn in_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_ORDER").is_none_or(|v| v != "0"))
+}
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -732,6 +762,9 @@ struct Lanes {
     /// A start waited for staging space since the last finish.
     starved: bool,
     blocked: Option<BlockedWinner>,
+    /// [`in_order`], and the polled reads that have gone ahead in a row.
+    in_order: bool,
+    overrides: u8,
     /// Workers currently parked in `scheduler.work.wait`.
     idle_workers: usize,
     /// Callers currently parked in `scheduler.finished.wait`.
@@ -863,6 +896,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: STAGING,
                     starved: false,
                     blocked: None,
+                    in_order: in_order(),
+                    overrides: 0,
                     idle_workers: 0,
                     finished_waiters: 0,
                     clock: [0; PRIORITY_CLASSES],
@@ -1383,8 +1418,28 @@ impl Lanes {
         Some(window)
     }
 
+    /// The real-time queue other than `winner` whose next read the title is waiting for, the earliest polled first:
+    /// the read stands before the queue's first status entry, the title has asked for that entry, and the staging
+    /// buffer has room.
+    fn polled(&self, winner: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        let waited = self.lanes.iter().filter_map(|(&id, lane)| {
+            if lane.class != REALTIME || id == winner {
+                return None;
+            }
+            let (seq, read) = lane.reads.front()?;
+            let (barrier, status) = lane.statuses.front()?;
+            if seq >= barrier || !fits(staging_bytes(&read.request)) {
+                return None;
+            }
+            let polled = status.polled().load(Ordering::Relaxed);
+            (polled != 0).then_some((polled, *seq, id))
+        });
+        waited.min().map(|(.., id)| id)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
+    /// its lane that has started the fewest bytes (a real-time one: the one
+    /// submitted first, or polled; [`in_order`]), if the staging buffer
     /// has room for it (or nothing else holds any). Other queues may pass a
     /// blocked winner a bounded number of times while staging is occupied.
     fn start(&mut self) -> Option<Job> {
@@ -1398,7 +1453,11 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let capacity = self.staging;
-        let key = |lane: &Lane, seq: u64| (clock[lane.class], lane.class, lane.clock, seq);
+        let in_order = self.in_order;
+        let key = |lane: &Lane, seq: u64| {
+            let share = if in_order && lane.class == REALTIME { 0 } else { lane.clock };
+            (clock[lane.class], lane.class, share, seq)
+        };
         let fits = |size: u64| staged == 0 || staged.saturating_add(size) <= capacity;
         let (_, winner, winner_seq, winner_size) = self.lanes.iter()
             .filter_map(|(&id, lane)| {
@@ -1438,6 +1497,17 @@ impl Lanes {
             }
             bypass
         };
+        // A polled read ahead of the oldest: never in place of a staging bypass, and only within the class.
+        let mut id = id;
+        if in_order && id == winner && self.lanes[&id].class == REALTIME {
+            match self.polled(id, fits) {
+                Some(waited) if self.overrides < MAX_OVERRIDES => {
+                    self.overrides += 1;
+                    id = waited;
+                }
+                _ => self.overrides = 0,
+            }
+        }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, Read { request, note, .. }) = lane.reads.front()?;
@@ -1927,6 +1997,11 @@ impl Status {
         // SAFETY: as above.
         &unsafe { &*self.array }.state.written[self.index as usize]
     }
+
+    fn polled(&self) -> &AtomicU64 {
+        // SAFETY: as above.
+        &unsafe { &*self.array }.state.polled[self.index as usize]
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -1947,13 +2022,14 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    let Some(entry) = state.entries.get(index as usize) else {
         tracing::warn!(index, id = "E-HLE-DSTORAGE-DSTORAGE-STATUS-ENTRY-OUT", "dstorage: status entry out of range");
         return;
     };
+    state.polled[index as usize].store(0, Ordering::Relaxed);
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     let enqueued = stream_log::now();
@@ -4043,6 +4119,8 @@ mod tests {
             staging,
             starved: false,
             blocked: None,
+            in_order: true,
+            overrides: 0,
             idle_workers: 0,
             finished_waiters: 0,
             clock: [0; PRIORITY_CLASSES],

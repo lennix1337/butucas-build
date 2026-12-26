@@ -12,6 +12,7 @@ use super::*;
 pub(super) fn job(dest: u64, inputs: u64) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
+        lost(dest, r.name());
         None
     };
     let Header { top, flags, count, descs: at } = match header(inputs) {

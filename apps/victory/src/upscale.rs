@@ -26,12 +26,12 @@ use victory_loader::PreparedImage;
 pub(crate) fn place(key: &str) -> Result<u32> {
     title::number(&format!("{key}.rva"))
         .and_then(|n| u32::try_from(n).ok())
-        .with_context(|| format!("{key}: the title's places are not known (no such fact in the title folder)"))
+        .with_context(|| format!("{key}: the title's places are not known (no such fact in the title facts)"))
 }
 
 /// The bytes expected at a place (`<key>.stock` of the title's facts).
 pub(crate) fn stock<const N: usize>(key: &str) -> Result<[u8; N]> {
-    title::array::<N>(&format!("{key}.stock")).with_context(|| format!("{key}: the bytes expected there are not known (no such fact in the title folder)"))
+    title::array::<N>(&format!("{key}.stock")).with_context(|| format!("{key}: the bytes expected there are not known (no such fact in the title facts)"))
 }
 
 /// FSR's quality modes, as the title and the FidelityFX API number them.
@@ -100,7 +100,7 @@ impl Mode {
 pub(super) fn prepare(image: &mut PreparedImage, mode: Mode) -> Result<()> {
     ensure!(
         image.is_known_build(),
-        "VICTORY_DLSS_MODE: the places to change are known only for the build the title folder names (`image.build`), and this is not it or there is no title folder (see \"Playing\" in README.md); VICTORY_DLSS_MODE=title leaves the title's own pick"
+        "VICTORY_DLSS_MODE: the places to change are known only for the build the title facts name (`image.build`), and this is not it; VICTORY_DLSS_MODE=title leaves the title's own pick"
     );
     let (pick, mode_at, native_load, scaled_load) = (place("upscale.pick")?, place("upscale.mode")?, place("upscale.native")?, place("upscale.scaled")?);
     ensure!(*field::<8>(image, pick)? == stock::<8>("upscale.pick")?, "unexpected bytes in the renderer pick");

@@ -33,13 +33,18 @@ pub(crate) fn install() {
                 None => EXCEPTION_CONTINUE_SEARCH,
             };
         }
+        // (Before the span, so that it is written after it: `names`.)
+        let _named = (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS)
+            .then(|| names::fault(r.ExceptionInformation[1], r.ExceptionAddress as usize))
+            .flatten();
         let _fault = crate::timeline::span("a fault looked at");
         // What shaders wrote that stays on the card (`crate::lazy`): landed
         // before the access goes on, whoever makes it, ours included.
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
-            && crate::lazy::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == 1)
+            && crate::lazy::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == 1, r.ExceptionAddress as usize)
         {
+            names::outcome("landed what the card held");
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // The writer census's own pages: noted and given back before anyone else looks.
@@ -70,6 +75,7 @@ pub(crate) fn install() {
                 None => materialize(r.ExceptionInformation[1], 1),
             }
         {
+            names::outcome("view made real");
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -83,6 +89,7 @@ pub(crate) fn install() {
                     && r.ExceptionInformation[0] == READ
                     && came_back(r.ExceptionInformation[1], false) =>
                 {
+                    names::outcome("page came back");
                     EXCEPTION_CONTINUE_EXECUTION
                 }
                 None => EXCEPTION_CONTINUE_SEARCH,
@@ -100,6 +107,7 @@ pub(crate) fn install() {
             // SAFETY: the context the system passes, to go on from.
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
+            names::outcome("stored beside the guard");
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Another thread may have opened the block since this one faulted
@@ -110,6 +118,7 @@ pub(crate) fn install() {
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
+                names::outcome("another opened it");
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             #[cfg(feature = "diagnostics")]
@@ -137,15 +146,20 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                 }
                 fault_ahead(block);
+                names::outcome("opened");
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
         if writable(at) {
+            names::outcome("another opened it");
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         match ours {
             Some(exit) => fail(exit),
-            None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
+            None if came_back(at, true) => {
+                names::outcome("page came back");
+                EXCEPTION_CONTINUE_EXECUTION
+            }
             None => EXCEPTION_CONTINUE_SEARCH,
         }
     }

@@ -32,7 +32,7 @@ pub(super) const BLOCK_CHUNK: u64 = 64 << 10;
 
 /// The root UAV `u<SLOT_POOL> space1` of a replacement that declares positions: the pool
 /// ([`Range`]), read only.
-pub(crate) const SLOT_POOL: u8 = 254;
+pub(crate) const SLOT_POOL: u8 = victory_shader::emit::sites::SLOT_POOL;
 /// The root UAV `u<SLOT_INSTANCES + k> space1`: the instance array of the top level bound at
 /// `t<SLOT_RTAS + k>` (in the pool, read only), beside the structure view `k`.
 pub(crate) const SLOT_INSTANCES: u8 = victory_shader::emit::sites::SLOT_RTAS;
@@ -161,10 +161,21 @@ fn make_ready() -> Option<Ready> {
     #[cfg(any(feature = "diagnostics", feature = "aftermath"))]
     let (counts, data) = {
         let bytes = CRUMBS.map_or(u64::from(dwords) * 4, |(at, len)| at + len);
-        let (counts, data) = host.shared_buffer(bytes)?;
-        // SAFETY: the mapping of a buffer of that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-        (counts, data)
+        // A frame being recorded (`VICTORY_RECORD`) is to cost in its replay what the player's costs: its counters are
+        // on the card, as in a release build, and the report reads zeros.
+        #[cfg(feature = "diagnostics")]
+        let recording = !cfg!(feature = "aftermath") && crate::replay::record::on();
+        #[cfg(not(feature = "diagnostics"))]
+        let recording = false;
+        if recording {
+            let unread = Box::leak(vec![0u32; dwords as usize].into_boxed_slice());
+            (host.uav_buffer(bytes)?, unread.as_mut_ptr().cast::<u8>())
+        } else {
+            let (counts, data) = host.shared_buffer(bytes)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+            (counts, data)
+        }
     };
     // (A device-local buffer is made zeroed, as the mapping above was.)
     #[cfg(not(any(feature = "diagnostics", feature = "aftermath")))]
@@ -522,6 +533,8 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
+        #[cfg(feature = "diagnostics")]
+        crate::replay::record::structure(&list.list, desc.DestAccelerationStructureData, info.ResultDataMaxSizeInBytes, true);
     }
     list.keep(&scratch);
     list.close();
@@ -548,11 +561,16 @@ pub(super) fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
+    // Some of these are made per build call, on the thread that records it (a list thread the
+    // frame waits for): the flight record counts them and names one that takes 1 ms or more.
+    crate::tally!("rt.buffers_made", size);
+    let call = crate::freeze::call_from("CreateCommittedResource (a ray tracing buffer)", size, std::panic::Location::caller());
     // SAFETY: plain creation of a buffer.
     let r = unsafe {
         host.device
             .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
     };
+    drop(call);
     match r {
         Ok(()) => made.inspect(|b| crate::host::name(b, || what.into())),
         Err(e) => {

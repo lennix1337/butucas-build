@@ -6,8 +6,8 @@ use super::{Attr, Bin, Const, Module, Op, Term, V, successors};
 /// `VICTORY_SHADER_LOOP_HANDLES=1` (default off): move mandatory uniform
 /// heap-handle index chains out of natural loops; no speculative reads.
 pub(super) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_LOOP_HANDLES").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SHADER_LOOP_HANDLES"))
 }
 
 impl Module {

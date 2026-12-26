@@ -399,8 +399,8 @@ pub unsafe fn prepare(base: usize, size: usize, hash: &blake3::Hash) -> Option<P
             tracing::info!(key, "ownership observer not armed: entry facts missing");
             return None;
         };
-        // SAFETY: the caller's image and hash, before any code runs.
         if !valid_prefix(&bytes) || title::has(&format!("{key}.rip"))
+            // SAFETY: the caller's mapped image and hash, before any title code runs.
             || !unsafe { crate::title_detour::present(base, size, hash, key) }
             || checked.iter().any(|(at, old)| *at < rva + bytes.len() && rva < *at + old.len())
         {

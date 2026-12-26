@@ -158,11 +158,11 @@ pub fn run(
     // facts (`image.build`) are of one hash. "unknown" for every player was only this line, not a failed check.
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
-        None if prepared.is_known_build() => println!("build          the one the title folder describes ({hash})"),
+        None if prepared.is_known_build() => println!("build          the one the title facts describe ({hash})"),
         None if victory_core::title::text("image.build").is_some() => println!(
-            "build          not the one the title folder describes ({hash}): its places and patches stay off"
+            "build          not the one the title facts describe ({hash}): its places and patches stay off"
         ),
-        None => println!("build          {hash} (no title folder: nothing is known of it)"),
+        None => println!("build          {hash} (the title facts name no build: nothing is known of it)"),
     }
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
@@ -275,6 +275,12 @@ pub fn run(
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // DirectStorage's decoded results, beside the translations (`VICTORY_DSTORAGE_CACHE=1`, off).
     victory_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    // Before the card's heap: its table ring is sized by the console. (Series X also reserves its upload space here,
+    // above 4 GiB; the title's image is not mapped at its preferred base there in any case: it is relocated.)
+    victory_hle::console::set(match console {
+        Console::SeriesX | Console::Ps5Pro => victory_hle::console::Console::SeriesX,
+        Console::SeriesS => victory_hle::console::Console::SeriesS,
+    });
     // `VICTORY_NATIVE_R2`: the card's heap now, not in the title's first allocation.
     victory_hle::modules::xmem::prepare_card_memory();
     let image = victory_loader::load(&prepared, &images)?;
@@ -299,7 +305,13 @@ pub fn run(
     {
         crate::subrender::recording_threads(&original_hash.to_hex(), image.base());
         // `VICTORY_RECORD_POOL` (on, `0` off): room in the pool of draw records and an end that does not crash.
-        crate::record_room::install(image.base());
+        crate::record_room::install(image.base(), image.info().size_of_image as usize, &original_hash);
+        // How full the title's other fixed pools get, said in the log as they grow.
+        // SAFETY: the image is mapped and no title code runs yet.
+        unsafe { victory_loader::title_pools::install(image.base()) };
+        // `VICTORY_JOB_CONTEXTS` (4 times; `1`: the title's): the one of them seen full is made larger.
+        // SAFETY: as above.
+        unsafe { victory_loader::title_pools::enlarge_job_contexts(image.base(), image.info().size_of_image as usize, &original_hash) };
     }
     println!(
         "mapped at      {:#x} (preferred {:#x})",
@@ -364,10 +376,6 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
-    victory_hle::console::set(match console {
-        Console::SeriesX | Console::Ps5Pro => victory_hle::console::Console::SeriesX,
-        Console::SeriesS => victory_hle::console::Console::SeriesS,
-    });
     if console == Console::Ps5Pro {
         crate::ps5_pro::apply();
     }
@@ -494,7 +502,7 @@ pub fn run(
                         Err(error) => println!("prompts        PlayStation movie hook refused: {error}; draw-time prompts remain"),
                     }
                 }
-                _ => println!("prompts        PlayStation movie hook needs matching image.build and prompts.* facts in VICTORY_TITLE_DIR; draw-time prompts remain"),
+                _ => println!("prompts        PlayStation movie hook needs matching image.build and prompts.* title facts; draw-time prompts remain"),
             }
         }
     }
@@ -508,8 +516,11 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         title_race_hooks(&image, &original_hash);
+        // SAFETY: the image stays mapped, and nothing of it has run yet.
+        unsafe { victory_loader::node_lock::install(image.base(), image.info().size_of_image as usize, &original_hash) };
         sunlight_hooks(&image, &original_hash);
         heap_feed_hooks(&image, &original_hash);
+        job_time_hook(&image, &original_hash);
         let pager = stream_hooks(&image, &original_hash)?;
         // SAFETY: all ownership entries are still quiescent. Check the
         // observer before pieces replaces any of its overlapping entries.
@@ -647,12 +658,12 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    // SAFETY: imports are bound; from here on we run title code.
     // `VICTORY_PLACEMENT` (off): the title's main thread is placed first thing.
     #[cfg(windows)]
     let first: fn() = victory_hle::modules::placement::title_thread;
     #[cfg(not(windows))]
     let first: fn() = || {};
+    // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, first)? };
     let code = main
         .join()
@@ -721,7 +732,7 @@ fn title_table_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
 }
 
 /// `VICTORY_WHITER_SUNLIGHT` (off unless set, read here once; `victory_gpu::sunlight`): the two hooks on the
-/// title's light update, both or neither, at the places of the title folder's facts (`sunlight.*`). Unset,
+/// title's light update, both or neither, at the places of the title facts (`sunlight.*`). Unset,
 /// or with the facts missing or the bytes different, the title runs untouched.
 #[cfg(windows)]
 fn sunlight_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
@@ -730,7 +741,7 @@ fn sunlight_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
     let Some(percent) = sunlight::asked() else { return };
     let (base, size) = (image.base(), image.info().size_of_image as usize);
     let Some(places) = sunlight::Places::from_facts().filter(|p| p.frame < size && p.names < size && p.name_count < size) else {
-        println!("sunlight       asked for and not hooked (the title folder has no places for it); the light stays as it is");
+        println!("sunlight       asked for and not hooked (the title facts have no places for it); the light stays as it is");
         return;
     };
     // SAFETY: the image stays mapped, nothing of it has run yet, and each hook has the signature of what
@@ -764,6 +775,18 @@ fn title_race_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
             println!("title races:   {what} asked for and not hooked (facts missing or bytes differ)");
         }
     };
+    // The title's watchdog heartbeat, fed while pipelines are finished under a wait of ours (no switch;
+    // `victory_gpu::title_races`). A data address has no bytes to compare: only for the build the facts
+    // are of.
+    if victory_loader::prepare::known_build(hash)
+        && let Some(rva) = victory_core::title::number("races.heartbeat").and_then(|n| usize::try_from(n).ok())
+        && rva.is_multiple_of(8)
+        && rva.saturating_add(8) <= size
+    {
+        races::heartbeat_at(base + rva);
+    } else {
+        println!("title races:   no watchdog heartbeat for this build: a frame that waits 30 s for pipelines ends the run");
+    }
     // In every block below: the image stays mapped, nothing of it has run yet, and each hook has the
     // signature of what it stands for.
     if races::slot_defer_on() {
@@ -824,19 +847,14 @@ fn title_race_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
         }
     }
     if races::phase_wait_on() {
-        let heartbeat = victory_core::title::number("races.heartbeat").and_then(|n| usize::try_from(n).ok());
-        let placed = heartbeat.filter(|rva| rva.saturating_add(8) <= size).is_some_and(|rva| {
-            races::heartbeat_at(base + rva);
-            let hook = races::phases_created as *const () as usize;
-            // SAFETY: as above.
-            unsafe { entry(base, size, hash, "races.phases", hook, &races::PHASES_CREATE) }
-        });
-        said("render phase wait", placed);
+        let hook = races::phases_created as *const () as usize;
+        // SAFETY: as above.
+        said("render phase wait", unsafe { entry(base, size, hash, "races.phases", hook, &races::PHASES_CREATE) });
     }
 }
 
-/// `VICTORY_HEAP_FEED` (on unless `0`): the title's own statements that a range of its graphics heap is written,
-/// heard by seventeen hooks (`victory_gpu::heap_events`, `victory_gpu::heapfeed`). They go in all or none: every
+/// `VICTORY_HEAP_FEED=1` (off otherwise; `victory_gpu::heap_events::wanted` says why): the title's own statements
+/// that a range of its graphics heap is written, heard by seventeen hooks (`victory_gpu::heap_events`, `victory_gpu::heapfeed`). They go in all or none: every
 /// place and every structure offset is a fact of the title folder (`heapfeed.*`), and every place is compared before
 /// the first is written. With one missing or different nothing is hooked, the layer is not told, and the heap is asked
 /// of the write watch as before. A hook placed while a later one fails stays a pass-through (the layer is told only
@@ -846,7 +864,7 @@ fn heap_feed_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
     use victory_gpu::heap_events as feed;
     use victory_loader::title_detour::{entry, present};
     if !feed::wanted() {
-        println!("heap feed:     off (VICTORY_HEAP_FEED=0); the heap is asked of the write watch");
+        println!("heap feed:     off (VICTORY_HEAP_FEED=1 turns it on); the heap is asked of the write watch");
         return;
     }
     let (base, size) = (image.base(), image.info().size_of_image as usize);
@@ -873,7 +891,40 @@ fn heap_feed_hooks(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
         }
     }
     feed::all_placed();
-    println!("heap feed:     installed {} hooks (VICTORY_HEAP_FEED=0 turns it off)", hooks.len());
+    println!("heap feed:     installed {} hooks (VICTORY_HEAP_FEED=1)", hooks.len());
+}
+
+/// `VICTORY_JOB_TIMES=1` (off otherwise): the title's job workers call each job, and its task executor each task's
+/// body, through `victory_gpu::job_times`, which says with the frame-rate line what every kind costs. The two calls
+/// and the layouts are facts of the title folder (`jobs.*`).
+#[cfg(windows)]
+fn job_time_hook(image: &victory_loader::LoadedImage, hash: &blake3::Hash) {
+    use victory_gpu::job_times;
+    if !job_times::wanted() {
+        return;
+    }
+    let (base, size) = (image.base(), image.info().size_of_image as usize);
+    match job_times::prepare(base) {
+        Ok((job, node)) => {
+            use victory_loader::title_detour::{call_through, present};
+            // Both or neither: with one alone the rows would name the time wrongly.
+            // SAFETY: the image is mapped and nothing of it has run; each hook takes the arguments of the function
+            // called there, and the places are the worker's `mov rcx, rbx; call [rbx]` and the executor's
+            // `and rcx, -16; call [rbx+0x50]`, whose `rdx` is the node.
+            let done = unsafe {
+                present(base, size, hash, "jobs.call")
+                    && present(base, size, hash, "jobs.node")
+                    && call_through(base, size, hash, "jobs.call", job)
+                    && call_through(base, size, hash, "jobs.node", node)
+            };
+            if done {
+                println!("job times:     installed (VICTORY_JOB_TIMES=1)")
+            } else {
+                println!("job times:     not hooked (jobs.call or jobs.node missing or bytes differ)")
+            }
+        }
+        Err(missing) => println!("job times:     not hooked (facts missing: {missing})"),
+    }
 }
 
 /// `VICTORY_STREAM_PAGER=1` (the title's streaming pager replaced by `victory_hle::modules::pager`, and with it the

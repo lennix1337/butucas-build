@@ -7,17 +7,20 @@ use super::*;
 // identified direct containers/sites may elect a different initialization lane.
 pub(in crate::emit) fn water_init_sites(digest: &[u8; 16]) -> &'static [usize] {
     if host_max_wave() != 32 { return &[] }
-    static SITES: std::sync::OnceLock<HashMap<[u8; 16], Vec<usize>>> = std::sync::OnceLock::new();
-    let sites = SITES.get_or_init(|| {
+    // (the list is asked about this program, and the switch only if it is in it)
+    if crate::asked::by_digest("emit.water_init", digest).is_empty() || !crate::asked::is_one("VICTORY_WATER_INIT") {
+        return &[];
+    }
+    static SITES: crate::asked::Memo<HashMap<[u8; 16], Vec<usize>>> = crate::asked::Memo::new();
+    // (of the whole list only this program's entries are used, asked above)
+    let sites = crate::asked::covered(|| SITES.get(|| {
         let mut sites: HashMap<[u8; 16], Vec<usize>> = HashMap::new();
-        if std::env::var_os("VICTORY_WATER_INIT").is_some_and(|v| v == "1") {
-            for fact in victory_core::title::list("emit.water_init") {
-                let mut fields = fact.split_whitespace();
-                let Some(digest) = fields.next().and_then(victory_core::title::hex).and_then(|v| <[u8; 16]>::try_from(v).ok()) else { continue };
-                let Some(site) = fields.next().and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok()) else { continue };
-                if fields.next().is_none() && site % 4 == 0 {
-                    sites.entry(digest).or_default().push(site);
-                }
+        for fact in crate::asked::list("emit.water_init") {
+            let mut fields = fact.split_whitespace();
+            let Some(digest) = fields.next().and_then(crate::asked::hex).and_then(|v| <[u8; 16]>::try_from(v).ok()) else { continue };
+            let Some(site) = fields.next().and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok()) else { continue };
+            if fields.next().is_none() && site % 4 == 0 {
+                sites.entry(digest).or_default().push(site);
             }
         }
         for offsets in sites.values_mut() {
@@ -25,7 +28,7 @@ pub(in crate::emit) fn water_init_sites(digest: &[u8; 16]) -> &'static [usize] {
             offsets.dedup();
         }
         sites
-    });
+    }));
     sites.get(digest).map_or(&[], Vec::as_slice)
 }
 
@@ -226,8 +229,8 @@ impl Lower<'_> {
 /// shaders instead of omitting unordered accesses (fixes RT dark-area glow on
 /// NVIDIA; ported from larpcity/larp#5531).
 pub(in crate::emit) fn lds_meet_all_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_MEET_ALL").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_LDS_MEET_ALL"))
 }
 
 /// [`LdsOrder`] of `p`: the program cut at its `s_barrier`s into pieces joined by the edges
@@ -347,7 +350,8 @@ pub(in crate::emit) fn single_thread_lds(p: &Program, st: &Structured, threads: 
     let mut is: HashMap<Value, u8> = HashMap::new();
     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
         let Fields::Valu(v) = &inst.fields else { continue };
-        if !matches!(inst.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32") {
+        // (nor a byte select of it, which several threads of a group over 256 pass)
+        if !matches!(inst.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32") || !plain_valu(v) {
             continue;
         }
         let [a, b] = v.src.as_slice() else { continue };
@@ -443,8 +447,8 @@ pub(in crate::emit) fn single_thread_lds(p: &Program, st: &Structured, threads: 
 /// `VICTORY_LDS_MIXED_GUARD=selected` checks only the externally selected
 /// idle-LDS programs. `1` retains the unrestricted diagnostic policy.
 fn mixed_guard() -> bool {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("VICTORY_LDS_MIXED_GUARD").as_deref() {
+    static MODE: crate::asked::Memo<u8> = crate::asked::Memo::new();
+    match *MODE.get(|| match crate::asked::var("VICTORY_LDS_MIXED_GUARD").as_deref() {
         Ok("1") => 2,
         Ok("selected") => 1,
         _ => 0,

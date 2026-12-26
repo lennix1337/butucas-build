@@ -6,7 +6,7 @@
 //! its `HeapEvents` table is for the same image hash as ours), each one confirmed again in this image with the
 //! decompiler before it was written to the title folder (notes in the title notes' index, "graphics-heap announcement
 //! hooks"). Nothing about the title's image is in this file: every place and every offset is a fact of the title
-//! folder (`heapfeed.*`, key names in `scripts/title-facts.txt`). With one of them missing, or its bytes different,
+//! folder (`heapfeed.*`). With one of them missing, or its bytes different,
 //! nothing is hooked and the heap is asked as before (`apps/victory` `heap_feed_hooks`).
 //!
 //! What is left out of the sibling's port: the guard against a stall in the view finish job (it changes what the title
@@ -76,6 +76,11 @@ struct Facts {
     lods: usize,
     list_entry: usize,
     record_count_at: usize,
+    draws_at: usize,
+    draw_stride: usize,
+    draw_count_at: usize,
+    counters_at: usize,
+    counter_stride: usize,
 
     fh_base: usize,
     fh_state: usize,
@@ -86,8 +91,6 @@ struct Facts {
     fh_counts: usize,
     fh_written_back: Vec<usize>,
     fh_fed: Vec<usize>,
-    fh_gpupool: usize,
-    fh_gpupool_size: usize,
 
     pool_base: usize,
     pool_size: usize,
@@ -183,6 +186,11 @@ impl Facts {
             lods: l.num("view.lods"),
             list_entry: l.num("view.list_entry"),
             record_count_at: l.num("view.record_count_at"),
+            draws_at: l.num("view.draws_at"),
+            draw_stride: l.num("view.draw_stride"),
+            draw_count_at: l.num("view.draw_count_at"),
+            counters_at: l.num("view.counters_at"),
+            counter_stride: l.num("view.counter_stride"),
             fh_base: l.num("frame.base"),
             fh_state: l.num("frame.state"),
             fh_buffers: l.num("frame.buffers"),
@@ -192,8 +200,6 @@ impl Facts {
             fh_counts: l.num("frame.counts"),
             fh_written_back: l.list("frame.written_back"),
             fh_fed: l.list("frame.fed"),
-            fh_gpupool: l.num("frame.gpupool"),
-            fh_gpupool_size: l.num("frame.gpupool_size"),
             pool_base: l.num("transient.pool_base"),
             pool_size: l.num("transient.pool_size"),
             page_count: l.num("transient.page_count"),
@@ -247,10 +253,16 @@ impl Facts {
 /// The facts and the image's base, set before the first detour is placed.
 static TABLE: OnceLock<(Facts, usize)> = OnceLock::new();
 
-/// Whether the heap feed is asked for (`VICTORY_HEAP_FEED`, on unless `0`): read once at load. The switch also
-/// decides in the layer (`crate::heapfeed::on`); a run that asks for it off hooks nothing.
+/// Whether the hooks go in: `VICTORY_HEAP_FEED=1`, or `VICTORY_AB` names the switch (its phases then turn the feed
+/// on and off, [`crate::heapfeed`]). Read once at load; without it nothing is hooked. Off since 22/12: in 112
+/// diagnostics runs with the hooks in, no region was ever asked of the kernel, so none was audited, none became fed
+/// and no statement was ever read, while the title's threads made some 10,000 of them a frame.
 pub fn wanted() -> bool {
-    crate::toggled!("VICTORY_HEAP_FEED")
+    #[cfg(feature = "ab")]
+    if crate::ab::bit("VICTORY_HEAP_FEED").is_some() {
+        return true;
+    }
+    crate::asked_for!("VICTORY_HEAP_FEED")
 }
 
 /// The hooks to place for the image at `base`, if every fact is in the title folder; otherwise the name of the
@@ -463,9 +475,21 @@ unsafe fn flip_ranges(t: &Facts, image: usize) {
             heapfeed::written(start, end - start, Event::Flip);
         }
     }
-    // The regions the feed may answer for: every buffer of the heaps the facts name, the gpupool region and the
-    // transient pool. Frame heap 4 (the card's own in the sibling) is not among them unless the facts name it.
+    // The regions the feed may answer for: every buffer of the heaps the facts name and the transient pool. Frame
+    // heap 4 (the card's own in the sibling) is not among them unless the facts name it. Nor is the gpupool region:
+    // the title's write-back job states it whole every frame, so an answer from statements would copy all of it once
+    // a frame where the kernel names the few pages written.
+    // What of these lies in the card's mapped memory (`VICTORY_NATIVE_R2`) is never asked about, so it is no region:
+    // it would stay in probing with no audit round for good.
     let mut regions: Vec<(String, usize, usize)> = Vec::with_capacity(t.fh_fed.len() * t.fh_buffer_slots + 2);
+    let mut region = |name: String, at: usize, bytes: usize| {
+        if crate::native_r2::owns_range(at, bytes) {
+            let parts = crate::native_r2::outside(at, bytes).into_iter().filter(|&(_, len)| len != 0);
+            regions.extend(parts.map(|(from, len)| (name.clone(), from, from + len)));
+        } else {
+            regions.push((name, at, at + bytes));
+        }
+    };
     for &heap in &t.fh_fed {
         // SAFETY: by the contract, a u32 per heap each and the heap's buffer slots.
         unsafe {
@@ -474,23 +498,16 @@ unsafe fn flip_ranges(t: &Facts, image: usize) {
             for slot in 0..count {
                 let buffer: usize = global(image + t.fh_buffers + t.fh_buffer_stride * heap + size_of::<u64>() * slot);
                 if buffer != 0 && size != 0 {
-                    regions.push((format!("frame heap {heap} buffer {slot}"), buffer, buffer + size));
+                    region(format!("frame heap {heap} buffer {slot}"), buffer, size);
                 }
             }
         }
     }
-    // SAFETY: by the contract: the gpupool region's address and size, and the transient pool's.
-    let ((pool, bytes), (transient, transient_bytes)) = unsafe {
-        (
-            (global::<usize>(image + t.fh_gpupool), global::<u64>(image + t.fh_gpupool_size) as usize),
-            (global::<usize>(image + t.pool_base), global::<u64>(image + t.pool_size) as usize),
-        )
-    };
-    if pool != 0 && bytes != 0 {
-        regions.push(("the gpupool region".to_owned(), pool, pool + bytes));
-    }
+    // SAFETY: by the contract: the transient pool's address and size.
+    let (transient, transient_bytes) =
+        unsafe { (global::<usize>(image + t.pool_base), global::<u64>(image + t.pool_size) as usize) };
     if transient != 0 && transient_bytes != 0 {
-        regions.push(("the transient pool".to_owned(), transient, transient + transient_bytes));
+        region("the transient pool".to_owned(), transient, transient_bytes);
     }
     heapfeed::set_regions(&regions);
 }
@@ -1217,6 +1234,28 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
     result
 }
 
+/// The item's two arrays in the frame heap that the view's finish job counts instances into: its draws' argument
+/// records and their counters. The build writes both back itself (heard by [`written_back`]); the finish's counting
+/// on the CPU path comes after that and is written back by nobody.
+///
+/// # Safety
+/// `item` is a drawpacket item alive for the call, laid out as `t` says.
+unsafe fn draw_blocks_written(t: &Facts, item: usize) {
+    // SAFETY: by the contract. Only the two addresses and the count are read; a stale address only names pages.
+    let (draws, counters, count) = unsafe {
+        (load::<usize>(item + t.draws_at), load::<usize>(item + t.counters_at), load::<u32>(item + t.draw_count_at) as usize)
+    };
+    // (A wrong offset must not name the whole heap.)
+    if count == 0 || count > WALK_GUARD {
+        return;
+    }
+    for (at, stride) in [(draws, t.draw_stride), (counters, t.counter_stride)] {
+        if at != 0 {
+            heapfeed::written(at, count * stride, Event::InstanceLists);
+        }
+    }
+}
+
 /// In place of `drawpacket_build(item, model, a, b, e)` (the fifth on the stack, passed on there): the function, then the
 /// item's draw record, which it writes on every path after its write-backs.
 extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e: u64) -> u64 {
@@ -1306,6 +1345,7 @@ extern "system" fn view_finished(vis: usize) -> u64 {
                 continue;
             }
             told = item;
+            draw_blocks_written(t, item);
             let record: usize = load(item + t.draw_record_at);
             if record == 0 {
                 continue;

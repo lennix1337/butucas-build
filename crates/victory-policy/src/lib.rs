@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 
+pub mod gpu;
+
 /// Placeholder value stored in `VICTORY_LEAVE_OUT` for the title-facts shader list.
 pub const LEFT_OUT: &str = "@title";
 
@@ -61,6 +63,10 @@ pub fn launcher_environment(s: &BTreeMap<String, String>, prebuilt: bool) -> Vec
     push("VICTORY_FRAME_GEN", "0");
     push("VICTORY_LOG", "warn");
 
+    // Steady frame pacing, the player's choice (it adds delay): off unless asked for.
+    if val("pacer") == "1" {
+        push("VICTORY_FRAME_PACER", "1");
+    }
     let card = val("card");
     if !card.is_empty() {
         push("VICTORY_ADAPTER", card);
@@ -135,16 +141,8 @@ pub fn launcher_environment(s: &BTreeMap<String, String>, prebuilt: bool) -> Vec
         push("VICTORY_DLSS_MODE", dlss);
         if !xe && fg != "0" {
             push("VICTORY_FRAME_GEN", "1");
-            push(
-                "VICTORY_FRAME_GEN_FRAMES",
-                if fg == "2" {
-                    "1"
-                } else if fg == "3" {
-                    "2"
-                } else {
-                    "3"
-                },
-            );
+            // Frames generated for each one rendered: one less than the factor.
+            push("VICTORY_FRAME_GEN_FRAMES", &fg.parse::<u32>().map_or(1, |f| f.clamp(2, 6) - 1).to_string());
             push("VICTORY_FRAME_GEN_UI", val("fgui"));
         }
     }
@@ -263,30 +261,178 @@ mod tests {
         pairs.into_iter().collect()
     }
 
+    struct ReflexCase {
+        name: String,
+        console: String,
+        sr: String,
+        fg: String,
+        dlss: String,
+        prebuilt: bool,
+        reflex: String,
+        expect: Option<String>,
+    }
+
+    fn skip_ws(s: &str, i: &mut usize) {
+        let bytes = s.as_bytes();
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+    }
+
+    fn parse_json_string(s: &str, i: &mut usize) -> String {
+        let bytes = s.as_bytes();
+        assert_eq!(bytes[*i], b'"', "expected '\"' at byte {i}");
+        *i += 1;
+        let mut out = String::new();
+        while *i < bytes.len() {
+            let ch = s[*i..].chars().next().unwrap();
+            *i += ch.len_utf8();
+            match ch {
+                '"' => return out,
+                '\\' => {
+                    let esc = s[*i..].chars().next().unwrap();
+                    *i += esc.len_utf8();
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => panic!("unsupported JSON escape \\{other}"),
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        panic!("unterminated JSON string");
+    }
+
+    fn parse_json_bool(s: &str, i: &mut usize) -> bool {
+        if s[*i..].starts_with("true") {
+            *i += 4;
+            true
+        } else if s[*i..].starts_with("false") {
+            *i += 5;
+            false
+        } else {
+            panic!("expected bool at byte {i}");
+        }
+    }
+
+    fn parse_json_nullable_string(s: &str, i: &mut usize) -> Option<String> {
+        if s[*i..].starts_with("null") {
+            *i += 4;
+            None
+        } else {
+            Some(parse_json_string(s, i))
+        }
+    }
+
+    fn parse_reflex_cases(json: &str) -> Vec<ReflexCase> {
+        let mut cases = Vec::new();
+        let mut i = 0;
+        skip_ws(json, &mut i);
+        assert_eq!(json.as_bytes()[i], b'[', "expected '['");
+        i += 1;
+        loop {
+            skip_ws(json, &mut i);
+            if json.as_bytes()[i] == b']' {
+                i += 1;
+                break;
+            }
+            assert_eq!(json.as_bytes()[i], b'{', "expected '{{'");
+            i += 1;
+            let mut name = None;
+            let mut console = None;
+            let mut sr = None;
+            let mut fg = None;
+            let mut dlss = None;
+            let mut prebuilt = None;
+            let mut reflex = None;
+            let mut expect = None;
+            let mut has_expect = false;
+            loop {
+                skip_ws(json, &mut i);
+                if json.as_bytes()[i] == b'}' {
+                    i += 1;
+                    break;
+                }
+                let key = parse_json_string(json, &mut i);
+                skip_ws(json, &mut i);
+                assert_eq!(json.as_bytes()[i], b':', "expected ':'");
+                i += 1;
+                skip_ws(json, &mut i);
+                match key.as_str() {
+                    "name" => name = Some(parse_json_string(json, &mut i)),
+                    "console" => console = Some(parse_json_string(json, &mut i)),
+                    "sr" => sr = Some(parse_json_string(json, &mut i)),
+                    "fg" => fg = Some(parse_json_string(json, &mut i)),
+                    "dlss" => dlss = Some(parse_json_string(json, &mut i)),
+                    "prebuilt" => prebuilt = Some(parse_json_bool(json, &mut i)),
+                    "reflex" => reflex = Some(parse_json_string(json, &mut i)),
+                    "expect" => {
+                        has_expect = true;
+                        expect = parse_json_nullable_string(json, &mut i);
+                    }
+                    "panelChoice" => {
+                        let _ = parse_json_bool(json, &mut i);
+                    }
+                    other => panic!("unexpected field {other} in reflex-cases.json"),
+                }
+                skip_ws(json, &mut i);
+                match json.as_bytes()[i] {
+                    b',' => i += 1,
+                    b'}' => {}
+                    other => panic!("expected ',' or '}}', got {}", other as char),
+                }
+            }
+            assert!(has_expect, "missing expect field in reflex-cases.json");
+            cases.push(ReflexCase {
+                name: name.expect("missing name"),
+                console: console.expect("missing console"),
+                sr: sr.expect("missing sr"),
+                fg: fg.expect("missing fg"),
+                dlss: dlss.expect("missing dlss"),
+                prebuilt: prebuilt.expect("missing prebuilt"),
+                reflex: reflex.expect("missing reflex"),
+                expect,
+            });
+            skip_ws(json, &mut i);
+            match json.as_bytes()[i] {
+                b',' => i += 1,
+                b']' => {}
+                other => panic!("expected ',' or ']', got {}", other as char),
+            }
+        }
+        skip_ws(json, &mut i);
+        assert_eq!(i, json.len(), "trailing bytes in reflex-cases.json");
+        cases
+    }
+
     #[test]
     fn reflex_cases_match_policy_table() {
-        let cases: &[(&str, &str, &str, &str, bool, &str, Option<&str>)] = &[
-            ("series-x", "dlss", "0", "performance", false, "boost", Some("boost")),
-            ("series-x", "dlss", "2", "performance", false, "on", Some("on")),
-            ("series-x", "dlss", "0", "off", false, "boost", None),
-            ("series-x", "dlss", "xess", "performance", false, "boost", Some("0")),
-            ("series-x", "xess", "0", "performance", false, "boost", Some("0")),
-            ("series-s", "dlss", "0", "performance", false, "boost", None),
-            ("series-s", "dlss", "0", "performance", true, "boost", Some("boost")),
-        ];
-        for &(console, sr, fg, dlss, prebuilt, reflex, expect) in cases {
+        let cases = parse_reflex_cases(include_str!("../../../scripts/reflex-cases.json"));
+        assert!(!cases.is_empty(), "reflex-cases.json must not be empty");
+        for case in cases {
             let s = settings(&[
-                ("console", console),
-                ("sr", sr),
-                ("fg", fg),
-                ("dlss", dlss),
-                ("reflex", reflex),
+                ("console", &case.console),
+                ("sr", &case.sr),
+                ("fg", &case.fg),
+                ("dlss", &case.dlss),
+                ("reflex", &case.reflex),
             ]);
-            let env = env_map(launcher_environment(&s, prebuilt));
+            let env = env_map(launcher_environment(&s, case.prebuilt));
             assert_eq!(
                 env.get("VICTORY_REFLEX").map(String::as_str),
-                expect,
-                "case console={console} sr={sr} fg={fg} dlss={dlss} prebuilt={prebuilt}"
+                case.expect.as_deref(),
+                "case '{}' (console={} sr={} fg={} dlss={} prebuilt={})",
+                case.name,
+                case.console,
+                case.sr,
+                case.fg,
+                case.dlss,
+                case.prebuilt
             );
         }
     }

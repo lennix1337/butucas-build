@@ -6,7 +6,7 @@ Runs an Xbox Series X|S title's own code natively on Windows, on an **NVIDIA RTX
 maps the title's x86-64 image, console calls (the GDK runtime, `xgameruntime`) are answered by Windows ones, console D3D12.X
 (`d3d12_xs`) goes to the host's D3D12, and console RDNA2 wave64 shaders are recompiled to DXIL for wave32. Written in Rust.
 
-> **No playable game is in this repository.** Only the two approved compatibility inputs are bundled; a lawfully obtained copy is still required. It offers, links to
+> **No playable game is in this repository.** Only the approved compatibility inputs are bundled (`title.toml`, `bcpack-tables.bin`, the text files of `compat/`); a lawfully obtained copy is still required. It offers, links to
 > and helps with no other, and does not endorse piracy. Not affiliated with or endorsed by any game developer, publisher,
 > console or graphics card maker. Read [LEGAL.md](LEGAL.md) and [docs/asset-policy.md](docs/asset-policy.md).
 
@@ -24,9 +24,8 @@ You need: Windows 11, an **NVIDIA RTX** card with a current driver, and **your o
 
 To build the exe yourself instead, see [Building the exe](#building-the-exe): `START-HERE.cmd` also does that in a source checkout.
 
-The approved compatibility inputs (`title.toml`, `bcpack-tables.bin`) are embedded in the executable. No separate title folder is needed.
-An optional local folder with a complete pair overrides both together; otherwise the bundled pair is used. Setup checks TOML syntax,
-BCPack table structure and the executable build identifier when supplied, without starting the title.
+The approved compatibility inputs (`title.toml`, `bcpack-tables.bin`, the text files of `compat/`) are embedded in the executable. There is no title folder to set up.
+Setup checks that your copy's executable is the build they describe, without starting the title.
 
 ## Começo rápido
 
@@ -42,11 +41,12 @@ Você precisa de: Windows 11, uma placa **NVIDIA RTX** com driver atual e a **su
 
 Para compilar você mesmo, veja [Building the exe](#building-the-exe): num checkout do código-fonte, o `COMECE-AQUI.cmd` também faz isso.
 
-Os dados de compatibilidade aprovados (`title.toml`, `bcpack-tables.bin`) já estão incorporados no executável. Não é necessário configurar
-uma pasta de título separada. Uma pasta local opcional com os dois arquivos substitui o par incorporado; sem ela, vale o padrão.
-O instalador verifica a sintaxe TOML, a estrutura das tabelas BCPack e a identidade da versão do executável, quando informada, sem iniciar o jogo.
+Os dados de compatibilidade aprovados (`title.toml`, `bcpack-tables.bin` e os arquivos de texto de `compat/`) já estão incorporados no executável. Não há pasta de título a
+configurar. O instalador verifica se o executável da sua cópia é a versão que eles descrevem, sem iniciar o jogo.
 
 ## Where it stands (11 December 2026)
+
+> **Note (23 December 2026):** For the latest status, the open fronts and what is settled, start at [docs/start-here.md](docs/start-here.md); every switch tried is in [docs/tried.md](docs/tried.md). Per [docs/findings-lab-2026-12-19.md](docs/findings-lab-2026-12-19.md), `VICTORY_BURN_CARD` actually costs 1.19 ms (not 4 ms), so slopes drawn from it are void, and card-time verdicts from captures taken between native R2 memory and 19 December are void (they read zeros for culling, geometry, and constants).
 
 **Current target: Series X fidelity, native base-present p95 at or below 16.667 ms (60 FPS), zero intervals above 50 ms in qualified gameplay, and substantial reductions in RAM and VRAM, with frame generation disabled.** Architectural changes are authorized to reach this target. This is not achieved yet. Native ray-tracing, decal relocation and water-pass compatibility still have open work; the current frame timings are not a full-fidelity certification. The exact timing and memory baseline is in [the floor measurements](docs/findings-floors-2026-12-10.md).
 
@@ -139,6 +139,7 @@ capture metrics, coverage limits and the remaining RT/OMM blockers.
 | Boots, reaches the menu, loads a save | ✅ |
 | Plays in the world (keyboard and mouse, XInput pad, DualShock 4 over USB) | ✅ |
 | DLSS (Streamline) and DLSS frame generation on RTX | ✅ |
+| DLSS multi frame generation on RTX 40 (built in) and RTX 30/20 (external unlocker), unofficial ([who gets what](docs/dlss.md#multi-frame-generation)) | 🟡 not yet confirmed in a play session |
 | 60 fps at the median without frame generation | ✅ 60.0 fps (Series S) / 36.3 fps (Series X) |
 | 60 fps at p95 without frame generation | 🟡 53.6 fps (18.66 ms, Series S) / 31.2 fps (32.01 ms, Series X) |
 | Tests | `cargo test --workspace`, run by CI on every push |
@@ -196,11 +197,11 @@ light stands in. Some 150 draws a frame are left out (passes known to be slow or
    beside the launcher: `if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=<folder>"`. `local.cmd` is not in Git.
 2. Build (below).
 3. Start [`Launcher.cmd`](Launcher.cmd): a panel with tabs for picture, performance, controls, experimental and diagnostics (presets, a dot on each default,
-   the last choices kept), which starts `Play-VIctory.cmd` with what you picked (amber notes mark what is not proven). The **Engine** choice on the first tab can also install and launch [Larp](https://github.com/gamingwithhomie/larp) (`scripts/larp.ps1`, see [HELP.md](HELP.md) / [AJUDA.md](AJUDA.md)) without touching VIctory's settings. Or start
+   the last choices kept), which starts `Play-VIctory.cmd` with what you picked (amber notes mark what is not proven). The **Engine** choice on the first tab can also install and launch [Larp](https://github.com/gamingwithhomie/larp) (`scripts/larp.ps1`, see [HELP.md](HELP.md) / [AJUDA.md](AJUDA.md)) without touching VIctory's settings; because `Launcher.cmd` now runs the native Rust launcher (which does not yet expose Larp), use [`Launcher-Legacy.cmd`](Launcher-Legacy.cmd) for Larp until parity lands. Or start
    [`Play-VIctory.cmd`](Play-VIctory.cmd) itself. It sets every default, preloads shaders only if the translator, its settings,
    the driver or the exe's path changed, and runs `target\release\victory.exe`.
 
-The approved `title.toml` and `bcpack-tables.bin` pair is embedded. A complete optional local pair in `VICTORY_TITLE_DIR` overrides it ([docs/architecture.md](docs/architecture.md)). Additional private experimental facts and certificates are not distributed; paths requiring them retain their guarded fallback when evidence is missing.
+The approved inputs (`title.toml`, `bcpack-tables.bin`, `compat/`) are embedded and are the one source at run time. `VICTORY_TITLE_DIR` is a developer's override of them ([docs/architecture.md](docs/architecture.md)); the launchers do not pass it on. Other private experimental facts are not distributed; paths requiring them retain their guarded fallback when evidence is missing.
 
 **F1** settings, **F3** stats. `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` say where caches and saves go.
 
@@ -211,12 +212,15 @@ Only for building from source (a checkout of this repository; `START-HERE.cmd` d
 ```powershell
 git clone https://github.com/lennix1337/butucas-build
 cd butucas-build
-bash scripts/dlss/fetch.sh                              # NVIDIA's DLSS SDK into third_party\dlss (needs Git's bash)
-.\Get-NVIDIA-DLSS.cmd                                   # NVIDIA's run-time files, once
+.\Get-NVIDIA-DLSS.cmd                                   # NVIDIA's Streamline run-time files, once
 cargo build --release --locked -p victory               # target\release\victory.exe
+cargo build --release --locked --manifest-path launcher-native/Cargo.toml --target-dir launcher-native/target
+Copy-Item launcher-native\target\release\victory-launcher.exe target\release\  # for Launcher.cmd locally
 ```
 
-Without the DLSS SDK the build works, but the title falls back to its own upscaler and dies some 50 s in.
+**Replacement programs.** Some of the title's shader programs can be replaced by hand-written ones (ray tracing walks, a water program). They are derived from the title, so they are not in the tree. A build whose `VICTORY_REPLACE_PACK_DIR` names the folder of the compiled ones (the absolute path of `shaders-replace\out`) packs them into the executable; `scripts/pgo.sh` and `START-HERE.cmd` set it when the folder is beside the data folder. Without it, the released package included, the build warns and the run's log says so: host ray tracing (`VICTORY_RT_HOST`) then comes from the player's own files, translated by the preload before the first start (`VICTORY_RT_AUTO`, on by default, [how](docs/rt-host-plan.md)), and the water program is not replaced. **An executable built with replacement programs is for your own machine: do not distribute it** ([docs/asset-policy.md](docs/asset-policy.md)).
+
+Release builds do not fetch or link `third_party\dlss` (as `.github/workflows/release.yml` builds): DLSS runs through NVIDIA's Streamline files fetched by `Get-NVIDIA-DLSS.cmd` (or `START-HERE.cmd`) and loaded at run time (`VICTORY_DLSS=1`). Running `bash scripts/dlss/fetch.sh` (needs Git's bash) is optional and only needed for local builds that link the NGX DLSS SDK directly (`VICTORY_DLSS=ngx`).
 
 | Build | Command | For |
 |---|---|---|

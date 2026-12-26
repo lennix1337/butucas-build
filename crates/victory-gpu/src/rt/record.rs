@@ -22,6 +22,7 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
             if j.transforms.is_empty() {
                 return true;
             }
+            lost(j.dest, "no upload memory for its transforms");
             if let Some(ticket) = &j.ticket { ticket.refuse_recording(); }
             false
         });
@@ -106,6 +107,7 @@ pub(super) fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
+    let first = jobs[0].dest;
     let work = Sent((copies, jobs));
     // at this place of the title's list: now, or when its words are translated. Our passes set
     // the compute root signature and pipeline: true has the title's state set again.
@@ -121,6 +123,7 @@ pub(super) fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     );
     if !done {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+        lost(first, "a build on a list that is not ours");
     }
 }
 
@@ -240,7 +243,12 @@ fn stale_lease_route_never_uses_a_replaced_or_newly_mapped_backing() {
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+        for job in &jobs {
+            lost(job.dest, "a build on a list without ray tracing");
+        }
+        return false;
+    };
     // (not those whose memory the title ended since their call)
     jobs.retain(|j| !j.ticket.as_ref().is_some_and(Ticket::ended));
     if jobs.is_empty() {
@@ -267,6 +275,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }, |jobs| {
         SCRATCH_PREFLIGHT_FAILED.fetch_add(1, Ordering::Relaxed);
         for job in &jobs {
+            lost(job.dest, "no scratch buffer for its build");
             if let Some(ticket) = &job.ticket { ticket.refuse_recording(); }
         }
     }).unwrap_or(false)
@@ -300,11 +309,12 @@ fn record_prepared(
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some(out) = super::spare::of_list(l, decoded)
     {
         // Decoding reads the original geometry buffers, not just its new
         // private output. Order preceding shader writes before these reads;
         // the later build barrier is too late for the decoder itself.
+        // SAFETY: open command list; global UAV barrier orders prior shader writes.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
         l.used_pipeline("[layer: ray-tracing input decode]");
         // SAFETY: a live buffer.
@@ -360,6 +370,7 @@ fn record_prepared(
             if j.decodes.is_empty() && j.positions.is_empty() {
                 return true;
             }
+            lost(j.dest, "no buffer to decode its indices or positions");
             if let Some(ticket) = &j.ticket { ticket.refuse_recording(); }
             false
         });
@@ -377,10 +388,9 @@ fn record_prepared(
     let instance_batch = if super::instance_index::batch_enabled() {
         super::instance_index::batch_layout(jobs.iter().map(|job| job.instances.map(|_| job.count)))
             .and_then(|(offsets, bytes)| {
-                let resource = buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT instance batch")?;
-                // Retain the allocation through list retirement regardless of
-                // which builds pass admission. Only recorded writers need a transition.
-                l.keep(&resource);
+                // The list's through retirement regardless of which builds
+                // pass admission. Only recorded writers need a transition.
+                let resource = super::spare::of_list(l, bytes)?;
                 // SAFETY: live private buffer with this call's disjoint outputs.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
                 Some((resource, gpu, offsets))
@@ -402,8 +412,7 @@ fn record_prepared(
         {
             (InstanceOutput::Batch(resource), gpu + at)
         } else {
-            let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-            else { continue };
+            let Some(out) = super::spare::of_list(l, u64::from(job.count) * 64) else { continue };
             // SAFETY: live buffer.
             let gpu = unsafe { out.GetGPUVirtualAddress() };
             (InstanceOutput::Private(out), gpu)
@@ -485,11 +494,13 @@ fn record_prepared(
             let instances = next_indexed(&tables, &mut table_cursor, k, |t| t.job);
             if job.top && job.array.is_none() {
                 // No room for its instance array (counted).
+                lost(job.dest, "no room for its instance array");
                 if let Some(ticket) = &job.ticket { ticket.refuse_recording(); }
                 continue;
             }
             if job.top && job.count > 0 && instances.is_none() {
                 Refusal::NoCopy.count();
+                lost(job.dest, "no buffer to translate its instances");
                 if let Some(ticket) = &job.ticket { ticket.refuse_recording(); }
                 continue;
             }
@@ -579,10 +590,20 @@ fn record_prepared(
                 // Refuse the requested generation rather than let an older
                 // structure masquerade as its successful result.
                 STALE_BACKING.fetch_add(1, Ordering::Relaxed);
-                if !behind { gone(m, job.dest); }
+                if !behind {
+                    lost(job.dest, "its range changed while one was chosen for it");
+                    gone(m, job.dest);
+                }
                 continue;
             }
             let Some((resource, gpu, lease)) = placed else {
+                // (a build with no block of the title's was let through for a range of ours)
+                if !rehydrate && job.block.is_none() {
+                    let what = if updating { "an update with no structure to update" } else { "a build" };
+                    no_room(job.dest, info.ResultDataMaxSizeInBytes, None, what);
+                } else if !behind {
+                    lost(job.dest, "no range of ours for it");
+                }
                 if !behind { gone(m, job.dest); }
                 continue;
             };
@@ -594,7 +615,10 @@ fn record_prepared(
                 // Incompatible or missing source: do not silently turn an
                 // update into a full build in a possibly compact allocation.
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
-                if !behind { gone(m, job.dest); }
+                if !behind {
+                    lost(job.dest, "an update with no structure of its layout to update");
+                    gone(m, job.dest);
+                }
                 continue;
             }
             // In a reserved block the build writes only bytes its span was taken for at the call
@@ -606,6 +630,7 @@ fn record_prepared(
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                    no_room(job.dest, writes, Some(*spanned), "a full build in an update's span");
                     if !behind { gone(m, job.dest); }
                     continue;
                 }
@@ -619,7 +644,10 @@ fn record_prepared(
             };
             let Some(end) = gpu.checked_add(size).filter(|&end| end > gpu) else {
                 C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                if !behind { gone(m, job.dest); }
+                if !behind {
+                    lost(job.dest, "its range runs past the address space");
+                    gone(m, job.dest);
+                }
                 continue;
             };
             // Every admitted job was included in the checked preflight;
@@ -868,6 +896,11 @@ fn record_prepared(
         l4.ResourceBarrier(&[uav_barrier()]);
     }
     super::marks::write(l, &ready.marks, &marks_after);
+    // (for the frame recorder: what stands where)
+    #[cfg(feature = "diagnostics")]
+    for ((_, k, _), &(_, (gpu, end))) in descs.iter().zip(&scratch_at) {
+        crate::replay::record::structure(&l.list, gpu, end - gpu, jobs[*k].top);
+    }
     for top in tops {
         l.keep_rt_top(top);
     }
@@ -1034,6 +1067,18 @@ impl InstanceWork<'_> {
         keep_position_owner(l, array);
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, &self.live.table, &self.live.offsets);
+        // The card addresses the pass reads from upload memory, for a capture: the host's half of each (title, host)
+        // pair, and the structure that stood before, in each entry's marks.
+        #[cfg(feature = "diagnostics")]
+        {
+            let entries = self.live.offsets.len() as u64;
+            crate::replay::record::addresses(&l.list, self.table_gpu + 8, 16, || {
+                self.live.table.as_chunks::<2>().0.iter().map(|pair| pair[1]).collect()
+            });
+            crate::replay::record::addresses(&l.list, self.offsets_gpu + 4 * entries + 16, 32, || {
+                self.live.marks.iter().map(|m| u64::from(m[4]) | u64::from(m[5]) << 32).collect()
+            });
+        }
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list; the array, output, input and BLAS owners
         // are retained through list retirement.
@@ -1070,15 +1115,9 @@ impl InstanceWork<'_> {
     }
 }
 
-/// Spare scratch buffers kept, at most.
-const SCRATCH_SPARES: usize = 4;
-
-/// Scratch buffers whose lists have run, in the unordered access state.
-static SPARE_SCRATCH: Mutex<Vec<Scratch>> = Mutex::new(Vec::new());
-
 /// The scratch of one call's builds, a card buffer of the layer's: the title's own scratch range
 /// is title memory, of which the layer has no copy the card alone writes. Held by the list until
-/// it is reset, then spare for a later call.
+/// it is reset, then spare for a later call ([`super::spare`]).
 struct Scratch(Option<ID3D12Resource>, u64, bool); // capacity, eligible as spare
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -1087,12 +1126,9 @@ unsafe impl Send for Scratch {}
 impl Scratch {
     /// The smallest spare of at least `len` bytes, else a new buffer.
     fn take(len: u64) -> Option<Self> {
-        let mut spare = SPARE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
-        let fits = spare.iter().enumerate().filter(|(_, s)| s.1 >= len).min_by_key(|(_, s)| s.1).map(|(i, _)| i);
-        if let Some(i) = fits {
-            return Some(spare.swap_remove(i));
+        if let Some((buffer, bytes)) = super::spare::take_scratch(len) {
+            return Some(Self(Some(buffer), bytes, true));
         }
-        drop(spare);
         let size = len.checked_add((1 << 20) - 1)? & !((1 << 20) - 1);
         buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch").map(|b| Self(Some(b), size, false))
     }
@@ -1100,17 +1136,8 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let Some(buffer) = self.0.take() else { return };
-        if !self.2 { return; }
-        let mut spare = SPARE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
-        spare.push(Self(Some(buffer), self.1, true));
-        // The largest are kept.
-        if spare.len() > SCRATCH_SPARES {
-            let smallest = spare.iter().enumerate().min_by_key(|(_, s)| s.1).map(|(i, _)| i);
-            if let Some(mut gone) = smallest.map(|i| spare.swap_remove(i)) {
-                // (emptied, so that it is not made spare again)
-                gone.0 = None;
-            }
+        if let Some(buffer) = self.0.take() {
+            super::spare::give_scratch(buffer, self.1, self.2);
         }
     }
 }
@@ -1306,6 +1333,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
         // ordering alone does not protect them from the preceding writer.
         // The pool allocation bounds all writes of this job.
         if batch_dest_barrier(&mut active, (range.at, range.at + range.len)) {
+            // SAFETY: open command list; global UAV barrier orders prior position-copy writes.
             unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
         }
         let job = &jobs[*k];

@@ -156,7 +156,7 @@ player's frame: the cause of the difference (cache key or switches not reaching 
 rank programs or test a translator change against what the player runs:
 
     set VICTORY_HOST_NVIDIA=1 and the translator switches of play-defaults (not VICTORY_USER_ZERO, which --retranslate refuses),
-    VICTORY_GAME_DIR / VICTORY_TITLE_DIR set to this PC's paths, and a cache folder of its own:
+    VICTORY_GAME_DIR set to this PC's path, and a cache folder of its own:
     victory replay <capture> --retranslate <folder>        (50 s, 1,359 of the frame's 1,630 programs; the rest are not in the title's files)
     frame.py <name> --both shaders=<folder> --b shaders=<folder with the changed programs>
 

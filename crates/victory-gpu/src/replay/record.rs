@@ -27,7 +27,7 @@ use super::states::{self, Change, States};
 use super::wire::{
     self, ALL, Barrier, BufferBarrier, Cmd, EnhancedGroup, Loc, NONE, Part, Place, Slot, Va, Wire, slot,
 };
-use super::{gpu, pso, snap};
+use super::{gpu, pso, rays, snap};
 
 type Ptr = *mut c_void;
 type Out = *mut *mut c_void;
@@ -132,11 +132,7 @@ impl Res {
     }
 }
 
-/// A COM object named by its address, without a reference.
-pub(super) fn borrow<T: Interface>(p: Ptr) -> ManuallyDrop<T> {
-    // SAFETY: the caller's live object; never released here.
-    ManuallyDrop::new(unsafe { T::from_raw(p) })
-}
+pub(super) use super::hook::borrow;
 
 /// A descriptor heap: where it lies and what its slots hold.
 pub(super) struct Heap {
@@ -281,6 +277,11 @@ struct ListInner {
     bytes: Vec<u8>,
     changes: Vec<Change>,
     closed: Option<(Option<Arc<Vec<u8>>>, Arc<Vec<Change>>)>,
+    /// Structures the list builds ([`structure`]): address, bytes, top level. Of the open and of the closed recording.
+    built: Vec<(u64, u64, bool)>,
+    built_closed: Arc<Vec<(u64, u64, bool)>>,
+    /// Of the closed recording, for a list of the title's ([`snap::note_list`]).
+    note: Option<Arc<snap::Note>>,
 }
 
 impl ListState {
@@ -296,6 +297,19 @@ impl ListState {
     /// reset.
     pub(super) fn closed(&self) -> Option<(Option<Arc<Vec<u8>>>, Arc<Vec<Change>>)> {
         lock(&self.inner).closed.clone()
+    }
+
+    /// The structures the recording closed last builds.
+    pub(super) fn built(&self) -> Arc<Vec<(u64, u64, bool)>> {
+        lock(&self.inner).built_closed.clone()
+    }
+
+    pub(super) fn set_note(&self, note: snap::Note) {
+        lock(&self.inner).note = Some(Arc::new(note));
+    }
+
+    pub(super) fn note(&self) -> Option<Arc<snap::Note>> {
+        lock(&self.inner).note.clone()
     }
 }
 
@@ -342,7 +356,7 @@ pub(super) struct Recorder {
     ids: Ids,
     pub(super) resources: RwLock<HashMap<u32, Arc<Res>>>,
     /// Buffers by their GPU address: size and id.
-    addresses: RwLock<BTreeMap<u64, (u64, u32)>>,
+    pub(super) addresses: RwLock<BTreeMap<u64, (u64, u32)>>,
     pub(super) descriptors: RwLock<Heaps>,
     lists: RwLock<HashMap<usize, Arc<ListState>>>,
     pub(super) heaps: Mutex<HashMap<u32, wire::Heap>>,
@@ -367,6 +381,8 @@ pub(super) struct Recorder {
     pub(super) held: Mutex<HashMap<u32, ID3D12Resource>>,
     /// What could not be recorded, with how often.
     problems: Mutex<BTreeMap<String, u64>>,
+    /// The ray tracing structures on the card, kept as lists run (`super::rays`).
+    pub(super) standing: Mutex<rays::Standing>,
     /// Submissions and presents, one at a time.
     pub(super) submits: Mutex<snap::Phase>,
 }
@@ -456,6 +472,7 @@ impl Recorder {
             writes: Mutex::default(),
             held: Mutex::default(),
             problems: Mutex::default(),
+            standing: Mutex::default(),
             submits: Mutex::new(snap::Phase::default()),
         })
     }
@@ -470,12 +487,18 @@ impl Recorder {
     }
 
     pub(super) fn problem_times(&self, what: &str, n: u64) {
-        let mut problems = lock(&self.problems);
-        let seen = problems.entry(what.to_owned()).or_insert(0);
-        if *seen == 0 {
+        if self.count_problem(what, n) {
             tracing::warn!(id = "E-GPU-REPLAY-RECORD-FRAME-RECORDER", "frame recorder: {what}");
         }
+    }
+
+    /// Notes it `n` times; whether it was not noted before.
+    pub(super) fn count_problem(&self, what: &str, n: u64) -> bool {
+        let mut problems = lock(&self.problems);
+        let seen = problems.entry(what.to_owned()).or_insert(0);
+        let new = *seen == 0;
         *seen += n;
+        new
     }
 
     /// The problems so far.
@@ -494,6 +517,11 @@ impl Recorder {
 
     pub(super) fn arm(&self, on: bool) {
         self.armed.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether lists are recorded now.
+    pub(super) fn armed(&self) -> bool {
+        self.armed.load(Ordering::Relaxed)
     }
 
     pub(super) fn device(&self) -> Option<ID3D12Device> {
@@ -585,8 +613,8 @@ impl Recorder {
         };
         let subs = gpu::subresources(&desc);
         let is_buffer = desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
-        // SAFETY: a live buffer.
         let va = if is_buffer {
+            // SAFETY: `object` is a live buffer resource.
             unsafe { object.GetGPUVirtualAddress() }
         } else {
             0
@@ -650,7 +678,10 @@ impl Recorder {
                     );
                 }
                 self.ids.remove(ptr, id);
-                write(&self.resources).remove(&id);
+                let gone = write(&self.resources).remove(&id);
+                if va != 0 && let Some(res) = gone.filter(|res| res.made_in as u32 == rays::STRUCTURES) {
+                    lock(&self.standing).forget(va, va.saturating_add(res.desc.width));
+                }
                 if va != 0 {
                     let mut all = write(&self.addresses);
                     if all.get(&va).is_some_and(|&(_, i)| i == id) {
@@ -1232,6 +1263,14 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         t,
         ID3D12GraphicsCommandList6_Vtbl.DispatchMesh = dispatch_mesh
     );
+    set!(
+        t,
+        ID3D12GraphicsCommandList4_Vtbl.BuildRaytracingAccelerationStructure = build_rays
+    );
+    set!(
+        t,
+        ID3D12GraphicsCommandList4_Vtbl.CopyRaytracingAccelerationStructure = copy_rays
+    );
     let _ = list_rest(t);
 }
 
@@ -1251,9 +1290,7 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList4_Vtbl.EndRenderPass,
         ID3D12GraphicsCommandList4_Vtbl.InitializeMetaCommand,
         ID3D12GraphicsCommandList4_Vtbl.ExecuteMetaCommand,
-        ID3D12GraphicsCommandList4_Vtbl.BuildRaytracingAccelerationStructure,
         ID3D12GraphicsCommandList4_Vtbl.EmitRaytracingAccelerationStructurePostbuildInfo,
-        ID3D12GraphicsCommandList4_Vtbl.CopyRaytracingAccelerationStructure,
         ID3D12GraphicsCommandList4_Vtbl.SetPipelineState1,
         ID3D12GraphicsCommandList4_Vtbl.DispatchRays,
         ID3D12GraphicsCommandList5_Vtbl.RSSetShadingRate,
@@ -1387,6 +1424,7 @@ unsafe extern "system" fn create_list(
 fn begin(inner: &mut ListInner, r: &Recorder, pso: Ptr) {
     inner.bytes = Vec::new();
     inner.changes.clear();
+    inner.built.clear();
     if inner.whole && !pso.is_null() {
         Cmd::Pipeline {
             pso: r.object(pso, "a pipeline"),
@@ -1990,11 +2028,11 @@ unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
             return go();
         };
         let kind = hook::state::<QueueState>(this).kind;
+        let all = std::slice::from_raw_parts(lists, n as usize);
         if kind != D3D12_COMMAND_LIST_TYPE_DIRECT.0 {
-            snap::other_queue(r, n);
+            snap::other_queue(r, all);
             return go();
         }
-        let all = std::slice::from_raw_parts(lists, n as usize);
         snap::submit(r, &borrow::<ID3D12CommandQueue>(this), all, go);
     }
 }
@@ -2027,6 +2065,7 @@ unsafe extern "system" fn list_close(this: Ptr) -> HRESULT {
             let mut inner = lock(&state.inner);
             let bytes = std::mem::take(&mut inner.bytes);
             let changes = Arc::new(std::mem::take(&mut inner.changes));
+            inner.built_closed = Arc::new(std::mem::take(&mut inner.built));
             inner.closed = Some((inner.whole.then(|| Arc::new(bytes)), changes));
         }
         hr
@@ -2045,6 +2084,8 @@ unsafe extern "system" fn list_reset(this: Ptr, allocator: Ptr, pso: Ptr) -> HRE
         {
             let mut inner = lock(&state.inner);
             inner.closed = None;
+            inner.built_closed = Arc::default();
+            inner.note = None;
             inner.whole =
                 r.armed.load(Ordering::SeqCst) && state.kind == D3D12_COMMAND_LIST_TYPE_DIRECT.0;
             begin(&mut inner, r, pso);
@@ -2111,6 +2152,96 @@ unsafe extern "system" fn dispatch(this: Ptr, x: u32, y: u32, z: u32) {
     unsafe {
         own!(this, ID3D12GraphicsCommandList_Vtbl.Dispatch)(this, x, y, z);
         note(this, |_| Cmd::Dispatch { groups: [x, y, z] });
+    }
+}
+
+unsafe extern "system" fn build_rays(
+    this: Ptr,
+    desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    n: u32,
+    post: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+) {
+    // SAFETY: as above; the description and its asks are the call's.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList4_Vtbl.BuildRaytracingAccelerationStructure)(this, desc, n, post);
+        if let Some((r, state)) = of(this)
+            && r.armed.load(Ordering::Relaxed)
+        {
+            match rays::build(r, &*desc, n, post) {
+                Ok(cmd) => state.push(&cmd),
+                Err(why) => rays::refuse(r, why),
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn copy_rays(
+    this: Ptr,
+    dest: u64,
+    source: u64,
+    mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE,
+) {
+    // SAFETY: as above.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList4_Vtbl.CopyRaytracingAccelerationStructure)(this, dest, source, mode);
+        if let Some((r, state)) = of(this)
+            && r.armed.load(Ordering::Relaxed)
+        {
+            match rays::copy(r, dest, source, mode) {
+                Ok(cmd) => state.push(&cmd),
+                Err(why) => rays::refuse(r, why),
+            }
+        }
+    }
+}
+
+/// The layer built, or copied to, a structure of at most `size` bytes at `va` on `list` (a top level: `top`). Kept
+/// whether lists are recorded or not, and applied when the list runs: the capture takes what stands. Thread: the one
+/// that records the list. Nothing without a recorder.
+pub fn structure(list: &ID3D12GraphicsCommandList, va: u64, size: u64, top: bool) {
+    let Some(r) = recorder() else { return };
+    if let Some(state) = r.list(list.as_raw()) {
+        lock(&state.inner).built.push((va, size, top));
+    }
+}
+
+/// The upscaler's library recorded its work into `list`. It goes by the driver's own calls, which no hook sees, so it
+/// is not in a capture: in a replay the output keeps what it held at the frame's start, and the presented picture shows
+/// that instead of what the frame drew. Said once in the capture's notes. Thread: the one that records the list.
+/// Nothing while lists are not recorded.
+pub(crate) fn upscaled(list: &ID3D12GraphicsCommandList) {
+    let Some(r) = recorder().filter(|r| r.armed()) else { return };
+    if r.list(list.as_raw()).is_some() {
+        r.problem(UPSCALED);
+    }
+}
+
+/// The note of [`upscaled`], which `scripts/lab/frame.py` looks for in a replay's report.
+const UPSCALED: &str = "the upscaler's work is not in the capture: the presented picture is no check of the frame";
+
+/// The layer put card addresses of structures into upload memory that `list` reads: `values` stand every `stride`
+/// bytes from `at`. A replay writes its own there. Zeros among them are left alone. Nothing while lists are not
+/// recorded.
+pub fn addresses(list: &ID3D12GraphicsCommandList, at: u64, stride: u32, values: impl FnOnce() -> Vec<u64>) {
+    let Some(r) = recorder().filter(|r| r.armed()) else { return };
+    let Some(state) = r.list(list.as_raw()) else { return };
+    match r.va(at) {
+        at @ Va::At { .. } => state.push(&Cmd::Addresses { at, stride, values: values() }),
+        _ => rays::refuse(r, "structure addresses were written where no buffer was seen made"),
+    }
+}
+
+/// The layer's instance pass, for the constructed scene of `tests/replay_rays.rs`.
+#[cfg(feature = "diagnostics")]
+#[doc(hidden)]
+pub fn instance_pass(device: &ID3D12Device) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    crate::rt::instance_pass(device)
+}
+
+/// Memory of the structures' buffers lost its card memory: what lay there is gone.
+pub(crate) fn unmapped(va: u64, len: u64) {
+    if let Some(r) = recorder() {
+        lock(&r.standing).forget(va, va.saturating_add(len));
     }
 }
 

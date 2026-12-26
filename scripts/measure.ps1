@@ -89,10 +89,11 @@ function Format-FrameSummary($s) {
     $line = {
         param($name, $d)
         if ($d.frames -eq 0) { return "  $name`: no frames" }
-        '  {0}: {1} frames, p50 {2} ms, p95 {3} ms, p99 {4} ms, max {5} ms, {6} above 50 ms, {7} fps on average' -f $name, $d.frames,
+        '  {0}: {1} frames, p50 {2} ms, p95 {3} ms, p99 {4} ms, max {5} ms, {6} above 50 ms, {7} presents a second on average' -f $name, $d.frames,
             $d.p50.ToString('0.00', $inv), $d.p95.ToString('0.00', $inv), $d.p99.ToString('0.00', $inv), $d.max.ToString('0.00', $inv), $d.above50, $d.fps.ToString('0.0', $inv)
     }
-    $out = @("rows in the CSV: $($s.rows); percentiles are nearest rank, in milliseconds")
+    $out = @("rows in the CSV: $($s.rows); percentiles are nearest rank, in milliseconds",
+        'PresentMon counts every present. With frame generation on (2x or more) the generated frames are among them: these are then not the game''s frames, and its frame rate is the FPS figure of its own line and log.')
     foreach ($name in $s.series.Keys) {
         $one = $s.series[$name]
         $out += "$name ($($one.column))"

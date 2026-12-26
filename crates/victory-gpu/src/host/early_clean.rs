@@ -36,7 +36,7 @@ impl Flight {
         if !self.readback_ranges.is_empty()
             || self.card_late.is_some()
             || self.back.iter().any(|(_, ranges)| !ranges.is_empty())
-            || self.card.as_ref().is_some_and(|card| card.ranges.iter().any(|r| !r.picked))
+            || self.card.as_ref().is_some_and(|card| !card.unread.is_empty() || card.ranges.iter().any(|r| !r.picked))
             || self.own.iter().any(card_steps::Taken::writes_copies)
         {
             return false;

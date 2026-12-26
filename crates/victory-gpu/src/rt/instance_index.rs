@@ -142,7 +142,11 @@ impl Drop for Permit {
 /// Each list holds it through the same retirement path that protects its
 /// scratch. The per-TLAS BLAS range/span/lease holds are unchanged.
 pub(super) struct Upload {
-    _resource: ID3D12Resource,
+    /// Of the lists' upload pool, with its mapping and size: back there when the last list that held it was reset
+    /// (some 40 of these a second of play were each made and released).
+    resource: Option<ID3D12Resource>,
+    data: usize,
+    size: u64,
     _permit: Permit,
     pub(super) table: u64,
     pub(super) offsets: u64,
@@ -154,6 +158,15 @@ pub(super) struct Upload {
 unsafe impl Send for Upload {}
 // SAFETY: as above.
 unsafe impl Sync for Upload {}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        // (The last holder: every list that read it has been reset.)
+        if let Some(resource) = self.resource.take() {
+            crate::host::done_with_upload(resource, self.data, self.size);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) enum Cached {
@@ -222,7 +235,7 @@ pub(super) fn get(live: &Live) -> Option<Arc<Upload>> {
         return None;
     };
     let upload = saved.publish_upload(|| {
-        let (resource, data) = super::host()?.upload_buffer(total as u64)?;
+        let (resource, data, size) = super::host()?.upload_kept(total as u64)?;
         // SAFETY: this private upload covers both tables and the directory.
         // Inputs are owned by the immutable live snapshot; only this call
         // writes the destination before publishing the GPU addresses.
@@ -242,7 +255,9 @@ pub(super) fn get(live: &Live) -> Option<Arc<Upload>> {
             resource.GetGPUVirtualAddress()
         };
         Some(Upload {
-            _resource: resource,
+            resource: Some(resource),
+            data: data as usize,
+            size,
             _permit: permit,
             table: gpu,
             offsets: gpu + offsets_at as u64,

@@ -52,10 +52,37 @@ pub struct Packet {
     pub skip: u32,
 }
 
-pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
+/// A buffer of packets as the parser reads it: a few bytes at a time, by value. A buffer in memory another owns is
+/// read where it lies, so that one frame costs what the frame is long and not what the buffer is.
+pub trait Packets: Copy {
+    /// Bytes in the buffer.
+    fn size(self) -> usize;
+    /// The `N` bytes at `at`, `None` where they do not all lie in the buffer.
+    fn array<const N: usize>(self, at: usize) -> Option<[u8; N]>;
+    /// Which buffer this is, the same from one read of it to the next.
+    fn id(self) -> usize;
+}
+
+impl<T: AsRef<[u8]> + ?Sized> Packets for &T {
+    #[inline]
+    fn size(self) -> usize {
+        self.as_ref().len()
+    }
+
+    #[inline]
+    fn array<const N: usize>(self, at: usize) -> Option<[u8; N]> {
+        self.as_ref().get(at..)?.first_chunk().copied()
+    }
+
+    #[inline]
+    fn id(self) -> usize {
+        self.as_ref().as_ptr() as usize
+    }
+}
+
+pub fn packet(data: impl Packets, index: usize) -> Option<Packet> {
     let start = index.checked_mul(PACKET_BYTES)?;
-    let b = data.get(start..)?.get(..4)?;
-    let h = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let h = u32::from_be_bytes(data.array(start)?);
     Some(Packet {
         frames: h >> 26,
         first_frame_bit: (h >> 11) & 0x7fff,
@@ -90,6 +117,7 @@ pub struct FrameMeta {
 pub struct PacketCursor {
     next: Option<(usize, usize, usize, u32)>,
     prefix: Vec<u8>,
+    now: Vec<u8>,
 }
 
 impl PacketCursor {
@@ -98,15 +126,16 @@ impl PacketCursor {
         self.prefix.clear();
     }
 
-    fn prefix(data: &[u8], at: usize) -> Option<&[u8]> {
-        let packet = at / PACKET_BITS * PACKET_BYTES;
-        data.get(packet..at.div_ceil(8))
+    /// The bytes of `at`'s packet before bit `at`, into `out`; false where the buffer ends first.
+    fn prefix(data: impl Packets, at: usize, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        (at / PACKET_BITS * PACKET_BYTES..at.div_ceil(8)).all(|byte| data.array::<1>(byte).map(|[b]| out.push(b)).is_some())
     }
 
-    pub fn read(&mut self, data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
-        let key = (data.as_ptr() as usize, data.len(), start);
+    pub fn read(&mut self, data: impl Packets, start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+        let key = (data.id(), data.size(), start);
         let known = self.next.take().filter(|&(p, n, at, _)| {
-            (p, n, at) == key && Self::prefix(data, start) == Some(self.prefix.as_slice())
+            (p, n, at) == key && Self::prefix(data, start, &mut self.now) && self.now == self.prefix
         }).map(|(_, _, _, i)| i);
         self.prefix.clear();
         out.clear();
@@ -115,9 +144,8 @@ impl PacketCursor {
             return None;
         };
         if let (Some(next), Some(index)) = (meta.next, index)
-            && let Some(prefix) = Self::prefix(data, next)
+            && Self::prefix(data, next, &mut self.prefix)
         {
-            self.prefix.extend_from_slice(prefix);
             self.next = Some((key.0, key.1, next, index));
         }
         Some(meta)
@@ -126,12 +154,12 @@ impl PacketCursor {
 
 /// Bit positions in a buffer of packets, skipping each packet's header and
 /// the packets of other streams.
-struct Cursor<'a> {
-    data: &'a [u8],
+struct Cursor<D> {
+    data: D,
     pos: usize,
 }
 
-impl Cursor<'_> {
+impl<D: Packets> Cursor<D> {
     fn bit(&mut self) -> Option<u32> {
         if self.pos.is_multiple_of(PACKET_BITS) {
             // Leaving a packet: jump over the other streams' packets.
@@ -142,7 +170,7 @@ impl Cursor<'_> {
             }
             self.pos += HEADER_BITS;
         }
-        let byte = *self.data.get(self.pos / 8)?;
+        let [byte] = self.data.array(self.pos / 8)?;
         let bit = (byte >> (7 - self.pos % 8)) & 1;
         self.pos += 1;
         Some(bit as u32)
@@ -160,10 +188,10 @@ impl Cursor<'_> {
         if n <= 24
             && in_packet > 0
             && in_packet + n as usize <= PACKET_BITS
-            && let Some(chunk) = self.data.get((self.pos >> 3)..(self.pos >> 3) + 4)
+            && let Some(chunk) = self.data.array(self.pos >> 3)
         {
             let shift = self.pos & 7;
-            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let raw = u32::from_be_bytes(chunk);
             self.pos += n as usize;
             return Some((raw << shift) >> (32 - n));
         }
@@ -179,11 +207,12 @@ impl Cursor<'_> {
         }
         let at = self.pos / 8;
         let shift = self.pos % 8;
-        let first = *self.data.get(at)?;
+        let [first] = self.data.array(at)?;
         let byte = if shift == 0 {
             first
         } else {
-            (first << shift) | (self.data.get(at + 1)? >> (8 - shift))
+            let [second] = self.data.array(at + 1)?;
+            (first << shift) | (second >> (8 - shift))
         };
         self.pos += 8;
         Some(byte)
@@ -192,14 +221,14 @@ impl Cursor<'_> {
 
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
-pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+pub fn read_frame(data: impl Packets, start: usize) -> Option<Frame> {
     let mut out = Vec::new();
     let meta = read_frame_into(data, start, &mut out)?;
     Some(Frame { data: out, bits: meta.bits, start: meta.start, next: meta.next })
 }
 
 /// Reuses the caller's allocation. A failed read leaves no usable frame.
-pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+pub fn read_frame_into(data: impl Packets, start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
     out.clear();
     let meta = read_frame_payload(data, start, out, None).map(|(meta, _)| meta);
     if meta.is_none() {
@@ -208,7 +237,7 @@ pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<F
     meta
 }
 
-fn read_frame_payload(data: &[u8], start: usize, out: &mut Vec<u8>, known: Option<u32>) -> Option<(FrameMeta, Option<u32>)> {
+fn read_frame_payload(data: impl Packets, start: usize, out: &mut Vec<u8>, known: Option<u32>) -> Option<(FrameMeta, Option<u32>)> {
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
@@ -236,11 +265,11 @@ fn read_frame_payload(data: &[u8], start: usize, out: &mut Vec<u8>, known: Optio
 /// unless it was the last frame to begin in its packet and the rest of that
 /// packet is padding.
 #[cfg(test)]
-fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+fn next_frame(data: impl Packets, start: usize, end: usize) -> Option<usize> {
     next_frame_indexed(data, start, end, None)?.0
 }
 
-fn next_frame_indexed(data: &[u8], start: usize, end: usize, known: Option<u32>) -> Option<(Option<usize>, Option<u32>)> {
+fn next_frame_indexed(data: impl Packets, start: usize, end: usize, known: Option<u32>) -> Option<(Option<usize>, Option<u32>)> {
     let index = start / PACKET_BITS;
     let header = packet(data, index)?;
     let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
@@ -250,9 +279,9 @@ fn next_frame_indexed(data: &[u8], start: usize, end: usize, known: Option<u32>)
         // The length field may cross a packet/stream boundary. The fast
         // read is used only while all its bits belong to this packet.
         let bits = if at + LENGTH_BITS as usize <= packet_end
-            && let Some(chunk) = data.get((at >> 3)..(at >> 3) + 4)
+            && let Some(chunk) = data.array(at >> 3)
         {
-            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let raw = u32::from_be_bytes(chunk);
             ((raw << (at & 7)) >> (32 - LENGTH_BITS)) as usize
         } else {
             let mut cursor = Cursor { data, pos: at };
@@ -295,7 +324,7 @@ fn next_frame_indexed(data: &[u8], start: usize, end: usize, known: Option<u32>)
         }
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     }
-    let next = (end / 8 < data.len()).then_some(end);
+    let next = (end / 8 < data.size()).then_some(end);
     let cursor = (exact && !jumped && end_packet == index).then_some(number + 1);
     Some((next, cursor))
 }
@@ -1389,7 +1418,7 @@ mod tests {
 
     /// The former implementation, independent of the optimized load, is the
     /// reference for bit values AND the cursor's position after failed reads.
-    fn slow_cursor_bits(cursor: &mut Cursor<'_>, n: u32) -> Option<u32> {
+    fn slow_cursor_bits(cursor: &mut Cursor<impl Packets>, n: u32) -> Option<u32> {
         (0..n).try_fold(0, |value, _| Some(value << 1 | cursor.bit()?))
     }
 

@@ -20,6 +20,9 @@ if defined diag if /i not "%VICTORY_LAUNCHER_FRAME_WARP%"=="qualify" set "run_lo
 if "%VICTORY_PRELOAD_ONLY%"=="1" set "run_log=%VICTORY_DATA_DIR%\last-preload.log"
 for %%i in ("%run_log%") do if not exist "%%~dpi." mkdir "%%~dpi."
 > "%run_log%" echo VIctory launcher started. || exit /b 2
+rem Said on the console and in the log: a VICTORY_TITLE_DIR given on purpose does not reach the game (see :play).
+if defined VICTORY_TITLE_DIR echo VICTORY_TITLE_DIR is not passed on: the title facts are the executable's own.
+if defined VICTORY_TITLE_DIR >> "%run_log%" echo VICTORY_TITLE_DIR is not passed on: the title facts are the executable's own.
 if "%VICTORY_LOG_WINDOW%"=="1" start "VIctory log" powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\tail-log.ps1" -Path "%run_log%"
 set "VICTORY_LOG_FILE="
 set "victory_run_started="
@@ -47,6 +50,7 @@ if /i "%VICTORY_LAUNCHER_FRAME_WARP%"=="qualify" (
 )
 if not exist "%runner%" (
   echo No %runner%. Build it: cargo build --release --locked -p victory 1>&2
+  echo   ^(set VICTORY_REPLACE_PACK_DIR to the folder of replacement programs first, where there is one^) 1>&2
   echo   or, for diag: cargo build --locked --profile diag -p victory --features diagnostics 1>&2
   exit /b 2
 )
@@ -72,9 +76,7 @@ set "menu_has_sr="
 set "menu_has_dlss="
 set "menu_has_fg="
 set "menu_has_fps="
-if defined VICTORY_MENU_FILE if exist "%VICTORY_MENU_FILE%" (
-  for /f "usebackq eol=# delims=" %%L in ("%VICTORY_MENU_FILE%") do call :parse_menu_line "%%L"
-)
+if defined VICTORY_MENU_FILE if exist "%VICTORY_MENU_FILE%" call :load_menu_file
 call :apply_menu_choices
 rem Native launcher selections take precedence over local.cmd/tudo/defaults/F1 overrides.
 rem An absent marker preserves CLI and classic launcher behavior.
@@ -109,19 +111,22 @@ if /i "%VICTORY_LAUNCHER_FRAME_WARP%"=="qualify" (
 rem The console the title sees: series-s (what is measured), series-x or ps5-pro (series-x with more detail). Launcher.cmd sets this and the rest of a player's choices.
 if "%VICTORY_RT_HOST%"=="1" if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-x"
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"
-rem Host DXR 1.1 ray tracing (VICTORY_RT_HOST=1) uses replacement shaders in shaders-replace\out\rt
-rem compiled without root CBVs and replaces the console BVH builder.
+rem Host DXR 1.1 ray tracing (VICTORY_RT_HOST=1) replaces the console BVH builder. Its programs are the replacement
+rem shaders packed at build time (VICTORY_REPLACE_PACK_DIR) or, in an executable without them, the ones the preload below
+rem translates from the title's files (VICTORY_RT_AUTO=1). Where a walk is left over it stays off, and the log says so.
 if "%VICTORY_RT_HOST%"=="1" (
   if not "%VICTORY_RT_HOST_ROOT_CBV%"=="1" set "VICTORY_ROOT_CBV=0"
   set "VICTORY_BVH_BUILDER=0"
 )
 if not defined VICTORY_CACHE_DIR if exist "%~dp0target\release\PREBUILT" set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\victory\cache"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=D:\VIctory-data\cache-pareto"
-rem Optional local override; the executable contains both compatibility inputs by default.
-if not defined VICTORY_TITLE_DIR for %%d in ("%VICTORY_DATA_DIR%\title" "%VICTORY_GAME_DIR%\title" "%VICTORY_GAME_DIR%") do if not defined VICTORY_TITLE_DIR if exist "%%~d\title.toml" if not exist "%%~d\title.toml\" if exist "%%~d\bcpack-tables.bin" if not exist "%%~d\bcpack-tables.bin\" set "VICTORY_TITLE_DIR=%%~d"
-if not defined VICTORY_TITLE_DIR set "VICTORY_TITLE_DIR=%VICTORY_DATA_DIR%\title"
+rem The title's facts and files are in the executable. A VICTORY_TITLE_DIR saved by an earlier launcher (local.cmd) must
+rem not put an older copy in their place: it is not passed on. A measuring run that means another folder (facts not yet in
+rem the executable, VICTORY_JOB_TIMES) names it in VICTORY_TITLE_DIR_DEV.
+set "VICTORY_TITLE_DIR=%VICTORY_TITLE_DIR_DEV%"
 if exist "%~dp0target\release\PREBUILT" (
-  "%runner%" check-title "%VICTORY_TITLE_DIR%" "%game_exe%"
+  rem The folder first: an older exe (a self-update that failed) wants it, a newer one ignores it.
+  "%runner%" check-title "%~dp0." "%game_exe%"
   if errorlevel 1 exit /b 2
 )
 rem The builder's memory switches only with the builder: with it off they cost the frame 7 ms (bis-bvhoff 40.0 ms against 47.0, RT off).
@@ -218,6 +223,11 @@ exit /b %errorlevel%
 :preload_only
 "%runner%" preload "%VICTORY_GAME_DIR%"
 exit /b %errorlevel%
+
+:load_menu_file
+rem Filter lines in PowerShell so quotes and cmd.exe metacharacters never reach cmd.exe expansion.
+for /f "usebackq delims=" %%L in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "foreach ($l in [IO.File]::ReadLines($env:VICTORY_MENU_FILE)) { if ($l -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$' -and $l -notmatch '[\x22\x25\x26\x3c\x3e\x5e\x7c\r\n]') { $Matches[1] + '=' + $Matches[2] } }"`) do call :parse_menu_line "%%L"
+exit /b 0
 
 :parse_menu_line
 set "menu_line=%~1"

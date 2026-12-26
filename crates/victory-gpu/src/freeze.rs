@@ -371,6 +371,28 @@ impl Watch {
         let said: Vec<String> = by.iter().take(most).map(|&(what, us)| format!("'{}' {:.0} ms", unpack(what), us as f64 / 1e3)).collect();
         if said.is_empty() { "no thread was inside a named phase".into() } else { said.join(", ") }
     }
+
+    /// What a stand of `idle` microseconds has to add to its phases when they cover less
+    /// than half of it: the longest phases alone read as the cause (the freeze of 20/12
+    /// said one of 51 ms in 16 s, a timed round of a helper). The sum is thread time, so
+    /// what is left of `idle` is at least what no thread spent in a named phase.
+    fn outside(spent: &[(u32, u64, u64)], idle: u64) -> String {
+        if spent.is_empty() || !Self::uncovered(spent, idle) {
+            return String::new();
+        }
+        let named: u64 = spent.iter().map(|s| s.2).sum();
+        format!(
+            "; for at least {:.0} ms of it no thread of the layer was in a named phase (the wait is the title's own, \
+             or one the layer does not name)",
+            (idle - named) as f64 / 1e3
+        )
+    }
+
+    /// Whether the phases cover less than half of a stand of `idle` microseconds: they then do
+    /// not say what it waits on, and the threads' stacks are asked ([`say_standing`]).
+    fn uncovered(spent: &[(u32, u64, u64)], idle: u64) -> bool {
+        spent.iter().map(|s| s.2).sum::<u64>() < idle / 2
+    }
 }
 
 // --- paging -----------------------------------------------------------------
@@ -487,6 +509,38 @@ pub(crate) fn paging_since(mark: &PagingMark) -> Option<(String, bool)> {
     paging_text(&mark.0, &now, hard).map(|text| (text, ours))
 }
 
+/// What a long session changes under the layer, for the flight record's line a
+/// second: the PC's free memory and commit left, this process's page faults
+/// since it began (soft and hard), the card's memory as the sampler last read
+/// it (0: not read; no call of the driver's here), and whether the layer holds
+/// itself short of PC memory (`residency::pressured`). All in bytes but the
+/// faults.
+#[cfg(windows)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MemoryState {
+    pub(crate) ram_free: u64,
+    pub(crate) commit_left: u64,
+    pub(crate) faults: u64,
+    pub(crate) card_used: u64,
+    pub(crate) card_budget: u64,
+    pub(crate) pressured: bool,
+}
+
+/// [`MemoryState`] now: two calls of the system, a few microseconds.
+#[cfg(windows)]
+pub(crate) fn memory_state() -> MemoryState {
+    let mem = mem_now();
+    let (card_budget, card_used) = card::memory();
+    MemoryState {
+        ram_free: mem.avail * 4096,
+        commit_left: mem.limit.saturating_sub(mem.committed) * 4096,
+        faults: mem.faults,
+        card_used,
+        card_budget,
+        pressured: crate::residency::pressured(),
+    }
+}
+
 // --- the process's threads ----------------------------------------------------
 
 /// What the system says of one thread of ours: where it stands and the
@@ -575,77 +629,171 @@ fn look() -> Option<Look> {
     None
 }
 
-/// Where the threads of a freeze that wait for a page of the disk, or stand in our handler of faults,
-/// stand: the addresses of our code on their stacks (`llvm-symbolizer --relative-address`), three
-/// threads at most. A line of its own, written by a thread of its own: a context is not given
-/// before a page waited for is there.
+/// Words of stack read of a thread that is looked at.
 #[cfg(windows)]
-fn say_standing(now: &Look, inside: &[(u32, u64)], loud: bool) {
+pub(crate) const STACK_WORDS: usize = 2048;
+
+/// Held by whoever suspends another thread of ours while the process runs on: [`stand`] and a
+/// landing that holds every other thread (`lazy::others_held`). Two such threads that
+/// suspend each other never run again, and the landing suspends every thread, ours too.
+/// Its holder waits for no other thread, so a suspended one may be waiting for it.
+pub(crate) static SUSPENDING: Mutex<()> = Mutex::new(());
+
+/// What the system says `thread` (a handle with `THREAD_QUERY_INFORMATION`) is doing:
+/// its state (1 ready, 2 running, 3 standby, 5 waiting) and why it waits (`KWAIT_REASON`).
+/// `ThreadSystemThreadInformation`: 80 bytes as in `SystemProcessInformation`, the state at
+/// byte 68 and the wait reason at 72. No allocation and no lock.
+#[cfg(windows)]
+pub(crate) fn scheduled(thread: *mut core::ffi::c_void) -> Option<(u32, u32)> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationThread(thread: *mut core::ffi::c_void, class: i32, info: *mut core::ffi::c_void, len: u32, returned: *mut u32) -> i32;
+    }
+    let mut info = [0u32; 20];
+    // SAFETY: a buffer of the 80 bytes of that answer.
+    let status = unsafe { NtQueryInformationThread(thread, 40, info.as_mut_ptr().cast(), 80, std::ptr::null_mut()) };
+    (status >= 0).then(|| (info[17], info[18]))
+}
+
+/// A thread's registers and how many words of its stack were copied ([`stand`]).
+#[cfg(windows)]
+#[repr(C, align(16))]
+pub(crate) struct Stood {
+    /// (`GetThreadContext` wants it 16-byte aligned: it is first.)
+    pub(crate) context: windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+    pub(crate) words: usize,
+    /// What it was doing just before it was suspended ([`scheduled`]).
+    pub(crate) was: Option<(u32, u32)>,
+}
+
+/// Where thread `tid` of this process stands: what it was doing, its registers and, in
+/// `words`, its stack from its stack pointer to the end of the committed region. Under
+/// [`SUSPENDING`]. `still` is asked while it is
+/// suspended (`None` if it says no). The thread may hold any lock of the process, the heap's
+/// too: between its suspension and its resume nothing here allocates, locks or calls anything
+/// but the kernel, and `still` must not either. A thread that waits for a page is given back
+/// once the page is there.
+#[cfg(windows)]
+pub(crate) fn stand(tid: u32, words: &mut [usize], still: impl FnOnce() -> bool) -> Option<Stood> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
+    // SAFETY: zeroed is a valid CONTEXT; a thread of our own process, which runs on before
+    // anything here allocates or locks; its stack is read from its pointer to the end of
+    // the committed region, no more than `words` holds.
+    unsafe {
+        let thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid);
+        if thread.is_null() {
+            return None;
+        }
+        let _one = SUSPENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stood = Stood { context: std::mem::zeroed(), words: 0, was: scheduled(thread) };
+        stood.context.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
+        let mut found = false;
+        if SuspendThread(thread) != u32::MAX {
+            if GetThreadContext(thread, &mut stood.context) != 0 && still() {
+                let sp = stood.context.Rsp as usize & !7;
+                let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                // (A plain stack only: a read of a page we keep from being read would run
+                // our fault handler here, with the thread still suspended.)
+                if VirtualQuery(sp as *const _, &mut info, size_of_val(&info)) != 0 && info.Protect == PAGE_READWRITE {
+                    stood.words = ((info.BaseAddress as usize + info.RegionSize - sp) / 8).min(words.len());
+                    std::ptr::copy_nonoverlapping(sp as *const usize, words.as_mut_ptr(), stood.words);
+                }
+                found = true;
+            }
+            ResumeThread(thread);
+        }
+        CloseHandle(thread);
+        found.then_some(stood)
+    }
+}
+
+/// The module `address` is in: its base and its file's name. It takes the loader's lock:
+/// never with a thread suspended.
+#[cfg(windows)]
+pub(crate) fn module_at(address: u64) -> Option<(usize, String)> {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
-        GetModuleHandleW,
     };
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-    use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
-    };
-    /// `GetThreadContext` wants a 16-byte aligned context.
-    #[repr(C, align(16))]
-    struct Aligned(CONTEXT);
-    fn module(address: u64) -> String {
-        let mut module = std::ptr::null_mut();
-        let mut path = [0u16; 260];
-        // SAFETY: an address, no name; plain queries.
-        unsafe {
-            let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-            if GetModuleHandleExW(flags, address as *const u16, &mut module) == 0 {
-                return format!("{address:#x}");
-            }
-            let len = GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize;
-            let path = String::from_utf16_lossy(&path[..len]);
-            format!("{}+{:#x}", path.rsplit('\\').next().unwrap_or("?"), address - module as u64)
+    let mut module = std::ptr::null_mut();
+    let mut path = [0u16; 260];
+    // SAFETY: an address, no name; plain queries.
+    unsafe {
+        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if GetModuleHandleExW(flags, address as *const u16, &mut module) == 0 {
+            return None;
         }
+        let len = GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize;
+        let path = String::from_utf16_lossy(&path[..len]);
+        Some((module as usize, path.rsplit('\\').next().unwrap_or("?").to_owned()))
     }
-    const WORDS: usize = 2048;
+}
+
+/// Our executable's base.
+#[cfg(windows)]
+pub(crate) fn own_base() -> usize {
+    // SAFETY: the process's own module.
+    unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as usize }
+}
+
+/// The process's hard page faults since it began (a walk of every process's threads, about
+/// 1.2 ms: the sampler's once a second, never a frame thread's).
+pub(crate) fn hard_faults() -> Option<u32> {
+    look().map(|l| l.hard_faults)
+}
+
+/// The most threads one [`say_standing`] line holds.
+const STOOD_MOST: usize = 12;
+
+/// The threads asked in a stand its phases do not cover, of those the layer has seen in a phase
+/// (`(tid, name)`): the line's, the send thread and the relay, then the title's own (`title-main`,
+/// and those with no name, as the title's `CreateThread` makes them; its presents and submissions
+/// come from these). Our workers that sleep between jobs are left out.
+fn awaited(threads: &[(u32, String)]) -> Vec<u32> {
+    const LINE: [&str; 3] = ["victory-submit", "victory-send", "victory-relay"];
+    let ours = LINE.iter().filter_map(|&n| threads.iter().find(|t| t.1 == n));
+    let main = threads.iter().filter(|t| t.1 == "title-main");
+    let unnamed = threads.iter().filter(|t| t.1.is_empty());
+    ours.chain(main).chain(unnamed).map(|t| t.0).collect()
+}
+
+/// Where the threads of a freeze stand: those that wait for a page of the disk or stand in our
+/// handler of faults (three at most), and with `uncovered` (the phases cover less than half of the
+/// stand) those of [`awaited`] too. The line holds the addresses of our code on their stacks
+/// (`llvm-symbolizer --relative-address`). Written by a thread of its own: a context is not given
+/// before a page waited for is there. Which thread calls: the watchdog's.
+#[cfg(windows)]
+fn say_standing(now: &Look, inside: &[(u32, u64)], uncovered: bool, loud: bool) {
+    fn module(address: u64) -> String {
+        module_at(address).map_or_else(|| format!("{address:#x}"), |(base, name)| format!("{name}+{:#x}", address - base as u64))
+    }
     let faulting = inside.iter().filter(|r| unpack(r.1) == "a fault looked at").map(|r| r.0);
     let paging = now.threads.iter().filter(|t| t.state == 5 && matches!(t.wait, 2 | 9)).map(|t| t.tid);
-    let waiting: Vec<u32> = faulting.chain(paging).take(3).collect();
+    let mut waiting: Vec<u32> = faulting.chain(paging).take(3).collect();
+    if uncovered {
+        let known: Vec<(u32, String)> =
+            SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| (s.tid, s.name.clone())).collect();
+        for tid in awaited(&known) {
+            if !waiting.contains(&tid) {
+                waiting.push(tid);
+            }
+        }
+        waiting.truncate(STOOD_MOST);
+    }
     if waiting.is_empty() {
         return;
     }
     let work = move || {
         let mut said = Vec::new();
-        let mut words = vec![0usize; WORDS];
+        let mut words = vec![0usize; STACK_WORDS];
         for tid in waiting {
-            // SAFETY: zeroed is a valid CONTEXT; a thread of our own process, which runs on before
-            // anything here allocates or locks; its stack is read from its pointer to the end of
-            // the committed region.
-            let (rip, n) = unsafe {
-                let thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, tid);
-                if thread.is_null() {
-                    continue;
-                }
-                let mut context = Aligned(std::mem::zeroed());
-                context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
-                let mut n = 0;
-                if SuspendThread(thread) != u32::MAX {
-                    if GetThreadContext(thread, &mut context.0) != 0 {
-                        let sp = context.0.Rsp as usize & !7;
-                        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                        if VirtualQuery(sp as *const _, &mut info, size_of_val(&info)) != 0 {
-                            n = ((info.BaseAddress as usize + info.RegionSize - sp) / 8).min(WORDS);
-                            std::ptr::copy_nonoverlapping(sp as *const usize, words.as_mut_ptr(), n);
-                        }
-                    }
-                    ResumeThread(thread);
-                }
-                CloseHandle(thread);
-                (context.0.Rip, n)
-            };
-            // SAFETY: the process's own module.
-            let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+            let Some(stood) = stand(tid, &mut words, || true) else { continue };
+            let (rip, n) = (stood.context.Rip, stood.words);
+            let base = own_base();
             let ours: Vec<String> =
                 words[..n].iter().filter_map(|w| w.checked_sub(base)).filter(|at| (0x1000..0x200_0000).contains(at)).take(40).map(|at| format!("{at:#x}")).collect();
             said.push(format!("{} at {}: {}", who(tid, &thread_name(tid)), module(rip), ours.join(" ")));
@@ -664,7 +812,7 @@ fn say_standing(now: &Look, inside: &[(u32, u64)], loud: bool) {
 }
 
 #[cfg(not(windows))]
-fn say_standing(_now: &Look, _inside: &[(u32, u64)], _loud: bool) {}
+fn say_standing(_now: &Look, _inside: &[(u32, u64)], _uncovered: bool, _loud: bool) {}
 
 /// The hard page faults of ours between two looks.
 fn hard_faults_between(begun: &Look, now: &Look) -> u32 {
@@ -683,43 +831,82 @@ struct Slow {
     tid: u32,
     what: &'static str,
     us: u64,
+    /// Of `us`, the microseconds its thread was on a processor ([`crate::flight::span_end`]).
+    ran: Option<u32>,
     bytes: u64,
+    from: Option<&'static std::panic::Location<'static>>,
     /// When it ended ([`now_us`]).
     ended: u64,
 }
 
 static SLOW: Mutex<(Vec<Slow>, usize)> = Mutex::new((Vec::new(), 0));
 
-/// A call into the driver (or the system) that a freeze may sit in:
-/// `MakeResident`, a heap's creation, `Present`, a queue's submission. Two
-/// clock reads, and a lock only when the call took [`SLOW_US`] or more; the
-/// slow ones are said with the freeze's snapshot. `bytes` is what the call
-/// was for (0 when it is not about memory).
+/// A call this long (microseconds) or more is a span of its own in the flight
+/// record, under its name. Shorter ones are left out: a list's reset and an
+/// allocator's come hundreds of times a frame.
+#[cfg(windows)]
+const FLIGHT_US: u64 = 1_000;
+
+/// A call into the driver (or the system) that a freeze or a long frame may
+/// sit in: a creation or a release of card memory, a reset of a list or an
+/// allocator, `MakeResident`, `Present`, a queue's submission. Two clock
+/// reads; a lock only when the call took [`SLOW_US`] or more (those are said
+/// with the freeze's snapshot and the slow window's line); a span in the
+/// flight record from [`FLIGHT_US`] on, which names what a thread stood in.
+/// `bytes` is what the call was for (0 when it is not about memory).
 pub(crate) struct Call {
     what: &'static str,
     bytes: u64,
+    /// Where the call was asked for, for those that pass it on ([`call_from`]).
+    from: Option<&'static std::panic::Location<'static>>,
     began: std::time::Instant,
+    /// The beginning for the flight recorder.
+    #[cfg(windows)]
+    flight: crate::flight::Began,
 }
 
 /// Starts a [`Call`]: it ends when the guard is dropped.
 #[inline]
 pub(crate) fn call(what: &'static str, bytes: u64) -> Call {
-    Call { what, bytes, began: std::time::Instant::now() }
+    begin(what, bytes, None)
+}
+
+/// [`call`] that says who asked for it: a creation is made in one function for many callers, and a
+/// slow one names them (`from` is the caller's of a `#[track_caller]` maker).
+#[inline]
+pub(crate) fn call_from(what: &'static str, bytes: u64, from: &'static std::panic::Location<'static>) -> Call {
+    begin(what, bytes, Some(from))
+}
+
+#[inline]
+fn begin(what: &'static str, bytes: u64, from: Option<&'static std::panic::Location<'static>>) -> Call {
+    Call {
+        what,
+        bytes,
+        from,
+        began: std::time::Instant::now(),
+        #[cfg(windows)]
+        flight: crate::flight::span_begin(),
+    }
 }
 
 impl Drop for Call {
     #[inline]
     fn drop(&mut self) {
         let us = self.began.elapsed().as_micros() as u64;
+        #[cfg(windows)]
+        let ran = if us >= FLIGHT_US { crate::flight::span_end(self.what, self.flight) } else { None };
+        #[cfg(not(windows))]
+        let ran = None;
         if us >= SLOW_US {
-            slow(self.what, us, self.bytes);
+            slow(self.what, us, self.bytes, ran, self.from);
         }
     }
 }
 
 #[cold]
-fn slow(what: &'static str, us: u64, bytes: u64) {
-    let entry = Slow { tid: tid(), what, us, bytes, ended: now_us() };
+fn slow(what: &'static str, us: u64, bytes: u64, ran: Option<u32>, from: Option<&'static std::panic::Location<'static>>) {
+    let entry = Slow { tid: tid(), what, us, ran, bytes, from, ended: now_us() };
     let mut ring = SLOW.lock().unwrap_or_else(|e| e.into_inner());
     let at = ring.1 % SLOW_KEPT;
     if ring.0.len() < SLOW_KEPT {
@@ -730,11 +917,27 @@ fn slow(what: &'static str, us: u64, bytes: u64) {
     ring.1 += 1;
 }
 
+/// A [`Slow`] copied out of the lock: thread, what, us, us on a processor, bytes, end, asked from.
+type SlowRow = (u32, &'static str, u64, Option<u32>, u64, u64, Option<&'static std::panic::Location<'static>>);
+
+fn row(c: &Slow) -> SlowRow {
+    (c.tid, c.what, c.us, c.ran, c.bytes, c.ended, c.from)
+}
+
 /// The slow calls, the newest first, as the log says them.
-fn format_slow_entry(tid: u32, what: &'static str, us: u64, bytes: u64, ended: u64, now: u64) -> String {
-    let size = if bytes == 0 { String::new() } else { format!(" for {} MB", bytes >> 20) };
+fn format_slow_entry(&(tid, what, us, ran, bytes, ended, from): &SlowRow, now: u64) -> String {
+    let ran = ran.map_or_else(String::new, |r| format!(" ({:.1} ms of it on a processor)", f64::from(r) / 1e3));
+    let size = match bytes {
+        0 => String::new(),
+        1..0x10_0000 => format!(" for {} KB", bytes >> 10),
+        _ => format!(" for {} MB", bytes >> 20),
+    };
+    // (The file's name alone: the path is this tree's.)
+    let from = from.map_or_else(String::new, |at| {
+        format!(" asked at {}:{}", at.file().rsplit(['/', '\\']).next().unwrap_or_default(), at.line())
+    });
     format!(
-        "{what}{size} {:.1} ms on {} ended {:.1} s ago",
+        "{what}{size}{from} {:.1} ms{ran} on {} ended {:.1} s ago",
         us as f64 / 1e3,
         who(tid, &thread_name(tid)),
         now.saturating_sub(ended) as f64 / 1e6
@@ -742,18 +945,15 @@ fn format_slow_entry(tid: u32, what: &'static str, us: u64, bytes: u64, ended: u
 }
 
 fn slow_text(now: u64) -> String {
-    let mut kept: Vec<(u32, &'static str, u64, u64, u64)> = {
+    let mut kept: Vec<SlowRow> = {
         let ring = SLOW.lock().unwrap_or_else(|e| e.into_inner());
-        ring.0.iter().map(|c| (c.tid, c.what, c.us, c.bytes, c.ended)).collect()
+        ring.0.iter().map(row).collect()
     };
     if kept.is_empty() {
         return "no driver call took 5 ms or more before".to_string();
     }
-    kept.sort_by_key(|c| std::cmp::Reverse(c.4));
-    let said: Vec<String> = kept
-        .iter()
-        .map(|&(tid, what, us, bytes, ended)| format_slow_entry(tid, what, us, bytes, ended, now))
-        .collect();
+    kept.sort_by_key(|c| std::cmp::Reverse(c.5));
+    let said: Vec<String> = kept.iter().map(|c| format_slow_entry(c, now)).collect();
     format!("driver calls of 5 ms or more, newest first: {}", said.join("; "))
 }
 
@@ -761,23 +961,16 @@ fn slow_text(now: u64) -> String {
 pub(crate) fn slow_in_window(within_us: u64, limit: usize) -> Option<String> {
     let now = now_us();
     let cutoff = now.saturating_sub(within_us);
-    let mut kept: Vec<(u32, &'static str, u64, u64, u64)> = {
+    let mut kept: Vec<SlowRow> = {
         let ring = SLOW.lock().unwrap_or_else(|e| e.into_inner());
-        ring.0
-            .iter()
-            .filter(|c| c.ended >= cutoff)
-            .map(|c| (c.tid, c.what, c.us, c.bytes, c.ended))
-            .collect()
+        ring.0.iter().filter(|c| c.ended >= cutoff).map(row).collect()
     };
     if kept.is_empty() {
         return None;
     }
     kept.sort_by_key(|c| std::cmp::Reverse(c.2));
     kept.truncate(limit);
-    let said: Vec<String> = kept
-        .iter()
-        .map(|&(tid, what, us, bytes, ended)| format_slow_entry(tid, what, us, bytes, ended, now))
-        .collect();
+    let said: Vec<String> = kept.iter().map(|c| format_slow_entry(c, now)).collect();
     Some(said.join("; "))
 }
 
@@ -873,6 +1066,12 @@ mod card {
         assert!(text.contains("GetCompletedValue returned UINT64_MAX (device removed)"));
         assert!(text.contains("reached 5 (1 handed over and not reached)"));
         assert!(!text.contains("reached 18446744073709551615"));
+    }
+
+    /// The card's own memory in the last sample: budget and use, in bytes
+    /// (0, 0: none taken, or the system does not name the adapter).
+    pub(super) fn memory() -> (u64, u64) {
+        LATEST.lock().unwrap_or_else(|e| e.into_inner()).and_then(|s| s.memory).map_or((0, 0), |m| (m[0][0], m[0][1]))
     }
 
     /// The sampler's side of the snapshot at `now`.
@@ -1076,7 +1275,9 @@ fn watch(threshold: u64) {
                 if let Some(l) = &found {
                     // A warning only where the freeze lines are (a freeze still going in the world):
                     // a load stands in faults and page waits as a matter of course.
-                    say_standing(l, &phases, !began && in_world());
+                    // The stacks of a stand with no phase to name are asked from 2 s on: a load's
+                    // first quarter second is often outside every phase and no fault.
+                    say_standing(l, &phases, !began && Watch::uncovered(&watch.spent, idle), !began && in_world());
                 }
                 if begun.is_none() {
                     begun = found;
@@ -1089,15 +1290,21 @@ fn watch(threshold: u64) {
                         tracing::$level!(
                             target: "victory_gpu::freeze",
                             id = "E-GPU-FREEZE-FRAME-PRESENTED-MS",
-                            "{}: no frame presented for {:.0} ms; in: {}",
+                            "{}: no frame presented for {:.0} ms; in: {}{}",
                             if began { "frozen" } else { "still frozen" },
                             idle as f64 / 1e3,
                             Watch::top_phases(&watch.spent, 3),
+                            Watch::outside(&watch.spent, idle),
                         )
                     };
                 }
                 if !began && in_world() {
                     say!(warn);
+                    // A recorder that finds the title's chunk pool empty sleeps and asks again: the pool's state says
+                    // whether that is what the frame waits on (the freeze of 20/12 was).
+                    if let Some(pool) = crate::native_r2::pool_state() {
+                        tracing::warn!(target: "victory_gpu::freeze", id = "E-GPU-FREEZE-CHUNK-POOL", "{pool}");
+                    }
                 } else {
                     say!(info);
                 }
@@ -1272,6 +1479,14 @@ mod tests {
         let mut w = Watch::new(900_000);
         assert_eq!(w.tick(1_000_000, 1_000_000, T, &[]), None);
         (w, 1_000_000)
+    }
+
+    #[test]
+    fn a_stand_its_phases_do_not_cover_says_so() {
+        let spent = [(7, pack("a copy's refresh"), 50_000)];
+        assert!(Watch::outside(&spent, 16_000_000).starts_with("; for at least 15950 ms of it no thread"));
+        assert_eq!(Watch::outside(&spent, 90_000), "");
+        assert_eq!(Watch::outside(&[], 16_000_000), "");
     }
 
     #[test]

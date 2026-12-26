@@ -8,8 +8,8 @@ fn enabled() -> bool {
     if let Some(on) = TEST_ENABLED.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MASK_RESTRICT").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_MASK_RESTRICT"))
 }
 
 #[cfg(test)]

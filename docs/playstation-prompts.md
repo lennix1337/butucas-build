@@ -41,12 +41,11 @@ input module. The icon setting does not change input mappings.
 ## Per-build requirements
 
 The hook is enabled only for a build whose `image.build` matches the
-title. Three additional facts live in the player's private
-`VICTORY_TITLE_DIR/title.toml`:
+title. Three additional facts are read from the title facts (`title.toml`):
 
 ```toml
 # Example names and format only. The actual offsets and icon numbers
-# must be determined for the player's verified build and kept outside Git.
+# are those of the verified build.
 "prompts.movie_address_builder_rva" = 0x0
 "prompts.string_assign_rva" = 0x0
 "prompts.icon_controls" = ["101:A", "102:B", "103:Up,Down"]
@@ -71,4 +70,4 @@ icon safety checks and replacement at the memory-address hook.
 These components were adapted from
 [tyr0nsur/Darner](https://github.com/tyr0nsur/Darner), licensed under
 GPL-3.0-or-later, to use VIctory's loader, settings, gamepad detection
-and private title facts. Both codebases use GPL-compatible licenses.
+and title facts. Both codebases use GPL-compatible licenses.

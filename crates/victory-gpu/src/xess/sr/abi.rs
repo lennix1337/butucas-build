@@ -76,6 +76,7 @@ type OptimalDriver = unsafe extern "C" fn(Handle) -> i32;
 struct Library(HMODULE);
 // SAFETY: owned module handle, immutable exports.
 unsafe impl Send for Library {}
+// SAFETY: owned module handle, immutable exports.
 unsafe impl Sync for Library {}
 impl Drop for Library {
     fn drop(&mut self) {

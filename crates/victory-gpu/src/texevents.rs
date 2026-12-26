@@ -693,6 +693,12 @@ pub(crate) fn slot_written(handle: u64, slot: u64) {
     }
 }
 
+/// The mip host textures alive and their bytes on the card. A texture only a descriptor slot still shows is not among
+/// them (its [`Hosted`] is gone, the slot holds the resource): `crate::host` `owners`.
+pub(crate) fn alive_now() -> [u64; 2] {
+    std::array::from_fn(|i| ALIVE[i].load(Relaxed))
+}
+
 /// The mip handle `handle` was released (`crate::mips`): its entry
 /// leaves, and those waiting behind it. The slots that show its texture
 /// keep it until they are made again (module comment).

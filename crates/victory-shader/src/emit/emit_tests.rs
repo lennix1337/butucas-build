@@ -942,9 +942,13 @@ fn stub_pipeline_is_created() {
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        heap_structures: false,
         table_cbvs: Vec::new(),
         root_indexed_views: Vec::new(),
         table_reads: Vec::new(),
+        writes_buffers: false,
+        stores_textures: false,
+        mesh_compute: None,
     };
     let file = |var: &str, stage| {
         std::env::var(var).ok().map(|p| super::HostShader {
@@ -956,9 +960,13 @@ fn stub_pipeline_is_created() {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            heap_structures: false,
             table_cbvs: Vec::new(),
             root_indexed_views: Vec::new(),
             table_reads: Vec::new(),
+            writes_buffers: false,
+            stores_textures: false,
+            mesh_compute: None,
         })
     };
     let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -1575,9 +1583,13 @@ fn scalar_buffer_loads_read_the_same_dwords_one_call_or_four() {
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
+        heap_structures: l.heap_structures,
         table_cbvs: l.table_cbvs,
         root_indexed_views: Vec::new(),
         table_reads: Vec::new(),
+        writes_buffers: false,
+        stores_textures: false,
+        mesh_compute: None,
     };
     let (root, pso) = host.compute_pipeline(&cs).unwrap();
     // Twelve dwords: the loads below run across the view's end.
@@ -1712,9 +1724,13 @@ fn table_constant_buffers_read_as_raw_bytes_through_their_twins() {
             root_cbvs: l.root_cbvs,
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
+            heap_structures: l.heap_structures,
             table_cbvs: l.table_cbvs,
             root_indexed_views: Vec::new(),
             table_reads: Vec::new(),
+            writes_buffers: false,
+            stores_textures: false,
+            mesh_compute: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let views: Vec<super::host::View> = if raw {
@@ -1861,9 +1877,13 @@ fn valu_div_f32_sequence_executes_on_gpu() {
             root_cbvs: l.root_cbvs,
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
+            heap_structures: l.heap_structures,
             table_cbvs: l.table_cbvs,
             root_indexed_views: Vec::new(),
             table_reads: Vec::new(),
+            writes_buffers: false,
+            stores_textures: false,
+            mesh_compute: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let inputs: Vec<u32> = [

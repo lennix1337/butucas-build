@@ -17,27 +17,42 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// `VICTORY_RT_HOST=1` (off by default, read once): the title's ray-tracing structures are built
-/// as the host's (D3D12 ray tracing) and the programs listed in the title folder query them
-/// (docs/rt-host-plan.md).
+/// `VICTORY_RT_HOST=1` (off in code; `play-defaults.txt` sets it; read once): the title's ray-tracing
+/// structures are built as the host's (D3D12 ray tracing) and the programs that walk them query them
+/// (docs/rt-host-plan.md). On only where every known walk has something that queries the host's
+/// structures ([`cover`]): a structure taken over is no longer built where the other walks read. Decided
+/// at the first call, which is before any hook is placed, and said in one line. Any thread.
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_HOST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_RT_HOST").is_none_or(|v| v != "1") {
+            return false;
+        }
+        match cover::check() {
+            Ok(covered) => {
+                println!("host ray tracing (VICTORY_RT_HOST): {covered}");
+                true
+            }
+            Err(why) => {
+                println!("host ray tracing (VICTORY_RT_HOST): off, {why}; the title's own builds and translated walks run");
+                false
+            }
+        }
+    })
 }
+
+mod cover;
+pub(crate) use cover::refused;
+pub(crate) mod found;
+pub use found::{Found, recorded, walking, walking_untranslated};
 
 /// Whether the host's default adapter has the tier the structures and queries need (1.1), asked
 /// of a device of our own before the title makes its: translations are made earlier.
 pub fn supported() -> bool {
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     static TIER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TIER.get_or_init(|| {
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: plain creation of a device, dropped here.
-        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
-            return false;
-        }
-        let Some(device) = device else { return false };
+        let Some(device) = probe_device() else { return false };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
         // SAFETY: a plain query into a struct of its size.
         let asked = unsafe {
@@ -51,19 +66,34 @@ pub fn supported() -> bool {
     })
 }
 
+/// A device of the default adapter, for a question asked before the title makes its own.
+fn probe_device() -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: plain creation of a device, dropped by the caller.
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.ok()?;
+    device
+}
+
 /// The listed programs may be translated with host ray queries from here on: call before the
 /// first translation or cache lookup, and only where the hooks are or will be placed.
 pub fn substitute() {
     victory_shader::emit::sites::host_binds();
 }
 
+/// Takes [`substitute`] back: a preload that looked at what the walking programs become and
+/// found that a run leaves host ray tracing off. No translation runs beside this call.
+pub fn unsubstitute() {
+    victory_shader::emit::sites::host_unbinds();
+}
+
 /// Binds since the last report of each program that walks structures ([`walker_bound`]).
 #[cfg(feature = "diagnostics")]
 static WALKS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
 
-/// The title's programs that walk structures, hash and name: `rt_walkers.txt` in the title
-/// folder (`victory_core::title`), one `<hash> <name>` a line; none without the file.
-#[cfg(feature = "diagnostics")]
+/// The title's programs that walk structures, hash and name: `rt_walkers.txt`
+/// (`victory_core::title`, embedded from `compat/`), one `<hash> <name>` a line.
 fn walkers() -> &'static [(String, String)] {
     static LIST: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {

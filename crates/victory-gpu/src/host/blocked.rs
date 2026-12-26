@@ -577,6 +577,52 @@ pub(super) fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<cra
 /// Of `spans` (a copy shaders may be writing, and the span of what a
 /// submission refreshes of it), those [`stale_under_flights`] answers.
 pub(crate) fn stale_of(
+    spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    scanning: std::time::Instant,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    // A pass that takes long says what it was made of in the flight record.
+    let began = crate::flight::span_begin();
+    let before = crate::shadow::under_now();
+    let (copies, started) = (spans.len(), std::time::Instant::now());
+    let stale = stale_spans(spans, scanning);
+    if began.tsc != 0 && started.elapsed() >= LONG_PASS {
+        stale_parts(copies, before, crate::shadow::under_now());
+    }
+    stale
+}
+
+/// A stale pass this long is told apart in the flight record (median 0.8 ms,
+/// one in a hundred over 9; records of 20/12).
+const LONG_PASS: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// What [`crate::shadow::UNDER_NS`] grew by in a pass of `copies` copies, as
+/// numbers in this thread's flight ring, behind the pass. Times are in us;
+/// those of the pool's threads are summed, so they may be more than the pass.
+fn stale_parts(copies: usize, before: [u64; 10], after: [u64; 10]) {
+    let grew = |i: usize| after[i].saturating_sub(before[i]);
+    crate::flight::value("stale pass: copies", copies as u64);
+    for (i, name) in [
+        (9, "stale pass: calls with a range under writes"),
+        (7, "stale pass: pieces left on the card, not read"),
+        (8, "stale pass: stale pages"),
+    ] {
+        crate::flight::value(name, grew(i));
+    }
+    for (i, name) in [
+        (0, "stale pass: us asking what was written"),
+        (1, "stale pass: us finding the pages"),
+        (2, "stale pass: us waiting for the locks"),
+        (3, "stale pass: us in the page loops"),
+        (5, "stale pass: us reading title memory"),
+        (6, "stale pass: us comparing and putting in"),
+        (4, "stale pass: us noting the runs"),
+    ] {
+        crate::flight::value(name, grew(i) / 1000);
+    }
+}
+
+/// [`stale_of`], untimed.
+fn stale_spans(
     mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     scanning: std::time::Instant,
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {

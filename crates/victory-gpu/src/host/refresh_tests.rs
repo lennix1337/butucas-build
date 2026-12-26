@@ -1,3 +1,5 @@
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 use super::{Batch, lean};
 use crate::shadow::Shadow;
 use std::sync::Arc;

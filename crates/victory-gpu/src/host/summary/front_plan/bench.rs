@@ -1,5 +1,6 @@
 //! Opt-in, device-free measurement of the real Summary front joins. No title
 //! data, D3D device or watch/refresh execution; only synthetic closed-list facts.
+#![allow(clippy::undocumented_unsafe_blocks)]
 
 use super::*;
 use crate::shadow::Shadow;

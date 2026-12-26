@@ -38,6 +38,7 @@ The tools hang on the frame; they are not stages of it.
 | up-copy check | `host/upcheck.rs` (`on`, `record`, `at_rest`) | `host/submit.rs::submit_cut` and the refreshes |
 | pop watch | `popwatch.rs` | every presented frame in the asked seconds |
 | recorder, replay | `replay/record.rs`, `replay/play.rs`, `apps/victory/src/replay.rs` | the host's D3D12 objects (hooked) |
+| card time by command, live (`VICTORY_CARD_PASSES`, `ab` or diagnostics; docs/replay.md) | `replay/passes.rs` | the host's lists and queues (hooked) |
 | burn probes | `burn.rs::spin`, `host/burn.rs`, `cores.rs::burn_frame` | stage entry points (below) |
 | run script | `scripts/capture/capture.sh` | the launcher `Play-VIctory.cmd` |
 
@@ -69,7 +70,7 @@ and the run folder of capture.sh.
 
 ## 4. Data
 
-A worktree or a test reads the title folder through `VICTORY_DATA_DIR` (`title` under it) or `VICTORY_TITLE_DIR` (`victory_core::title`); a run without it has those features off.
+The title facts and files are embedded in the executable (`victory_core::title`): a worktree or a test needs no folder. `VICTORY_TITLE_DIR` overrides them for a developer.
 
 ### 4.1 The switch macros (switch.rs)
 
@@ -163,13 +164,16 @@ These scripts hard-code regions of the street save: they are valid only there.
 
 ### 5.1 Build
 
-1. Player build: `cargo build --release --locked -p victory`.
+1. Player build: `cargo build --release --locked -p victory`, with
+   `VICTORY_REPLACE_PACK_DIR` naming the folder of replacement programs (step 4);
+   without it the exe holds none, the ray tracing walks are the translator's (`VICTORY_RT_AUTO`), and `capture.sh` refuses it.
 2. A/B build for timing: `--profile quick --features ab` (inferred from
    Cargo features and findings.md; the capture.sh name for it is `QUICK=1 RELEASE=1`).
 3. Diagnostics build: `cargo build --locked --profile diag -p victory --features diagnostics`
    (`QUICK=1` is `quick-diag`). The profile alone does not build the probes.
-4. In a worktree set `VICTORY_DLSS_SDK` and a shared `CARGO_TARGET_DIR`
-   (AGENTS.md). Check the exe: `A/B phase` must be in it for an A/B, and
+4. In a worktree set `VICTORY_DLSS_SDK`, `VICTORY_REPLACE_PACK_DIR` (the
+   absolute path of `shaders-replace/out`, where it exists) and a shared
+   `CARGO_TARGET_DIR` (AGENTS.md). Check the exe: `A/B phase` must be in it for an A/B, and
    "this build has no DLSS" must not be.
 5. Profile-guided release: `scripts/pgo.sh train` builds an instrumented exe in
    `$PGO/train` (`<data dir>/pgo`), you play or capture with it (counters every
@@ -234,7 +238,9 @@ ours). `target/` is git-ignored, so `cargo clean` or a fresh clone loses them.
    submission and its memory copied out (8 GB of card memory in the made-up
    frame of replay.md), then drained again before each later submission to
    write what the CPU changed. `frame.bin` means done, `failed.txt` means not,
-   `notes.txt` lists what could not be recorded (read it first).
+   `notes.txt` lists what could not be recorded (read it first). With host ray
+   tracing on, the builds, the standing structures and their addresses are kept
+   too (docs/replay.md "Ray tracing").
 3. `victory replay <capture> [--loops N] [--timing detailed] [experiment]`
    (apps/victory/src/replay.rs, crates/victory-gpu/src/replay). Experiments are
    in docs/replay.md; the ones used most: `--pixel x,y` (which commands write a
@@ -251,14 +257,18 @@ ours). `target/` is git-ignored, so `cargo clean` or a fresh clone loses them.
   then `freeze over: the frame took N ms; seen every 50 ms in: ...`, and an
   info line `the card and the PC: ...; commit left ..`. They are WARN only once the world is up
   (`pipeline::failures::world_up`); in the load they are INFO, which a default
-  `warn` level hides. A diagnostics build also logs
-  `where threads stand in a freeze:` (id E-GPU-FREEZE-STANDING).
+  `warn` level hides. The `frozen` lines' `in:` are the longest phases; where all phases together cover
+  less than half of the stand the line says for how long no thread of the layer was in one. The watchdog also logs
+  `where threads stand in a freeze:` (id E-GPU-FREEZE-STANDING): the threads in a fault or waiting for a page, and, in
+  a stand of 2 s or more that the phases do not cover, the line's, the send thread, the relay and the title's threads
+  (12 at most).
   Wrap new long waits in `freeze::enter("name")`.
 - `VICTORY_FREEZE_FENCE_WAIT=1` with `VICTORY_LOG=warn,victory_gpu::freeze=info` adds the active fence identity, value and elapsed time at instrumented host waits to the watchdog snapshot (up to 16). It does not change queue signals, waits or lifetimes. A completed-value removal sentinel is reported as such.
 - **The flight recorder** (`flight.rs`, always on in every build; `VICTORY_FLIGHT=0` off,
   `VICTORY_FLIGHT_CARD=0` leaves out the card's timestamp lists). One run tells what each
   part did, with no A/B and no diagnostics build:
-  - memory: up to 32 thread rings and two card rings, each with a 1 MiB event buffer.
+  - memory: up to 96 thread rings and two card rings: 1 MiB of events for each of the first 32 threads and
+    the card's two, 256 KiB for the 64 after them (48 MiB of threads at most, made as threads record).
     Published rings stay alive for recorders and dump readers. A candidate that loses
     the atomic slot registration was never published; its ring and event buffer are
     freed immediately, rather than being abandoned beside the bounded registry.
@@ -295,9 +305,64 @@ ours). `target/` is git-ignored, so `cargo clean` or a fresh clone loses them.
     after the first world window with p95 at least 100 ms, outside the startup freeze quota.
     `otherData` holds the
     switches, the variables and the second-by-second history.
+  - `python -I scripts/flight/list_waits.py <trace>...` prints what the frame waits for list translation: the
+    line's idle time cut by whether the title had submitted and how many list threads translate meanwhile, read
+    two ways (the records do not say which call a job came from), with the what-ifs for frames the present holds and
+    frames it does not.
+  - since 22/12: a stale pass of 4 ms or more leaves numbers in its thread's ring (instant events
+    `stale pass: ...` with `args.value`: copies, calls, pieces left on the card and not read, stale
+    pages, us asking / finding / locks / page loops / reading title memory / comparing / noting);
+    spans `a touch lands what was left on the card`, `waiting for a copy's merge lock`, `waiting for
+    a pool's turn`, `a pool's last jobs`; counter `lazy.landed_at_a_touch`.
+  - **names for what a write fault waited for, and the whole run** (`VICTORY_FLIGHT_NAMES=1`, off by default;
+    `watch/names.rs`, `flight/stream.rs`; 23/12, [findings](../findings-fault-names-2026-12-23.md)): each fault on a
+    guarded page as an event with its page, writing instruction, who guarded it, each lock waited for and who held it
+    since when; every hold of those locks of 5 us or more; and every ring appended to `flight-<run>-whole-0.bin` beside
+    the run log, so that a long frame is never outside the record. With `VICTORY_JOB_TIMES=1` the title's jobs are in it.
+    Reading: in a fault's event, landing and protection time leave each other and the waits for our locks out; a holder at
+    `watch/ring_soft.rs` is a fault that waits for block claims under the shared guards, not the cause.
+  - **what a stall was** (`flight/dispatch.rs`, `flight/sampler.rs`; 22/12, on with the recorder). Press F10
+    while it is slow (or take the dump of a freeze or a severe drop), then
+    `python -I scripts/flight/summary.py <dump> [--stalls N] [--exe victory.exe]`. It says the worst long frames
+    and long spans in words, and a table by cause. What the dump holds for it:
+    - every span or timed driver call of 5 ms or more: `ran_us` (on a processor), `switches`, `waits` (a bit
+      for each `KWAIT_REASON` of the switches inside it) and the large allocations of its thread
+      (`made`, `made_kib`, `freed`, `freed_kib`: 64 KiB or more through the global allocator, not the card's
+      heaps nor `VirtualAlloc`);
+    - `stack of a long span`: a list chunk or reset that stood 8 ms, looked at once or twice: `state` and `wait`
+      (the thread's state and `KWAIT_REASON` just before the look), `at` (module and offset), `syscall` (just
+      past a `syscall` instruction), `through` (modules of the stack), `ours`
+      (return addresses in our executable, unwound);
+    - `process memory: faults, commit MiB` every 4 ms and `process hard page faults` once a second, in the
+      sampler's ring: whole process, not the thread;
+    - `long frame: us, median us`: a frame over 1.5 x the median of the 64 before it and 8 ms past it (not
+      behind another window, not an interval of 2 s or more); counter `frame.long_us` in the flight line.
+    Reading it: off the processor, the looks name the cause: ready is `had no processor`, waiting is its reason.
+    `from the disk` is said only for a look that waited (`Executive` or `PageIn`) outside a `syscall` while the
+    process's hard faults rose. `waited for another thread` is a lock, condition, park or channel. Without a
+    look (under 8 ms, or another thread than a chunk's or reset's) the bits hold no durations: one kind is
+    said as the cause, more as `more than one reason`. Spans that wait by design (`BY_DESIGN` in the script)
+    are listed apart. `worked while the process took many faults or ...`: 1,000 faults meanwhile or 4 MiB
+    made and freed, which switch no thread.
   - `python -I scripts/flight/summary.py <trace>` prints the history and the busy time of each thread;
     `--window T0 T1` narrows it, `--diff A0 A1 B0 B1` compares two windows per frame (card, threads,
     spans, counters). Spans are inclusive: a thread's busy time is the union of its spans.
+    `<trace...> --walls [MIN_MS]` gives each stage of the CPU chain (line, list threads, relay, send) in ms a frame, waits apart (only spans named in the script's `WAITS`; a new wait span goes there),
+    p50/p95/p99 over the frames of all the traces given, or over those of MIN_MS or more.
+    Pipeline waits are spans of their own (`waiting for a host ... pipeline`), so a long chunk with no span
+    inside it did not wait for a pipeline.
+  - since 22/12: work of ours at a place in a title list (`list::external`: the upscaling, ray tracing builds) is
+    the span `work of ours in a list`; the upscaling inside it is `the upscaling of a
+    list`, with `DLSS: the inputs prepared`, `waiting for Streamline's calls`, `waiting for a Streamline frame
+    token` (both waits in `--walls`), `slEvaluateFeature` (a timed driver call) and `frame generation: the inputs'
+    snapshot` inside.
+  - since 22/12: a driver call timed by `freeze::call` that took 1 ms or more is a span under its name (committed
+    buffers and heaps made, `CreateCommandAllocator`, `reset of a command allocator` / `list`, `release of ...` by the
+    sweeps and of host lists let go, `reset: ...` the two parts of a host list's reset that call the driver); 5 ms or
+    more also goes into the slow calls of the log's lines. Each second of the dump's history has `ram_free_mib`,
+    `commit_left_mib`, `page_faults` (that second's), `card_used_mib` / `card_budget_mib` (the freeze sampler's last)
+    and `ram_pressure` (`residency::pressured`); `summary.py` prints them beside the frames, to date a full card, a PC
+    short of memory or paging against what got slower ([findings-late-session](../findings-late-session-2026-12-22.md)).
   - Cost: 14 ns a span too short to keep (two clock reads), about 22 ns a span that is kept; the card's
     lists cost two more lists in each `ExecuteCommandLists` (measure with `VICTORY_AB=2,VICTORY_FLIGHT_CARD`).
     Memory: 1 MiB a recording thread, 32 threads at most, made at a thread's first event.
@@ -436,9 +501,6 @@ code address. Needs `VICTORY_NATIVE_R2=0` and `VICTORY_LAND_ONLY_READ=0`; resolv
 - A cold start (new translator, new driver or exe path) poisons a run: zero
   draws dropped for pipeline and zero pipelines being made is the warm test.
 - Known gaps in the tools, from reading:
-  - docs/measuring.md still says capture.sh maps builds "at lines 24-26" and
-    that the diagnostics feature is needed for `A/B phase`; the `ab` feature now
-    exists and is cheaper.
   - `freeze` lines before the world are INFO and hidden by the default level.
 
 ## 8. How to look at it, and the playbooks
@@ -501,7 +563,8 @@ The worked example is findings.md, "The flicker and the frame, 30/11" and the
 entries of 1/12 (runs dipb, dipe, wcn1, so2, th1, ta1, lk2, vf3 ...). There were
 two faults with the same picture. The added one (`EARLY_SIGNAL`, `MARKS`,
 `PLACED_FORWARD`, `RESULTS_RING`: a landing over ring memory the title gave to a
-new frame) is still open and the four stay off. The launcher's own (some 10 in
+new frame) is still open with the first two, which stay off (`RESULTS_RING` is on
+again since 5/12). The launcher's own (some 10 in
 108 s) was found last and is mended. Order of the steps, and what each answer
 meant there:
 
@@ -601,6 +664,9 @@ of flights or a read made early; (c) `VICTORY_AB=2r,<suspects>` with video and `
    did in the seconds before (`scripts/flight/summary.py`, or Perfetto).
 4. `VICTORY_FREEZE_MS=55` finds smaller ones (memory note "mini freezes").
    A stall with no named phase: add `freeze::enter` there, rerun.
+5. A freeze that goes on in the world also says the title's chunk pool (`E-GPU-FREEZE-CHUNK-POOL`): 0 free and many
+   "in lists not submitted" with the card idle is a recorder waiting for a chunk that cannot come back (the freeze of
+   20/12, docs/findings.md "Native R2's ring"). The same numbers are in the `native r2:` line every window.
 
 ### 8.7 Playbook: memory
 

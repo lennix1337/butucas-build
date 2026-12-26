@@ -534,7 +534,7 @@ impl HostHeap {
     /// A record key alone can name a null descriptor after host texture
     /// creation failed. A bake only skips publication when the slot also
     /// holds the host resource whose descriptor was made.
-    pub(super) fn bake_slot_published(&self, index: u32, key: u64) -> bool {
+    pub(crate) fn bake_slot_published(&self, index: u32, key: u64) -> bool {
         bake_slot_published_state(self.made.get(index), key, || self.kept_present(index))
     }
 

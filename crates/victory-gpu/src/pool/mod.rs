@@ -401,11 +401,24 @@ fn staging_pool(lasting: bool) -> (&'static Mutex<Pool<Upload>>, &'static Mutex<
     if lasting && staging_apart() { (&STAGING_LASTING, &STAGING_LASTING_GROWTH) } else { (&STAGING, &STAGING_GROWTH) }
 }
 
-/// Keep the original staging path available while qualifying the independent
-/// growth gate. No ahead worker or new reserve is introduced.
+fn grow_outside_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// `VICTORY_TEXTURE_GROW_OUTSIDE=0` restores inline growth under `TEXTURES`.
+/// Default-on: driver heap creation, residency, and GPU mapping run outside
+/// `TEXTURES`, serialized with `nudge_blocks` on `BUFFER_GROWTH[Texture]`.
+fn texture_grow_outside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| grow_outside_for(std::env::var_os("VICTORY_TEXTURE_GROW_OUTSIDE").as_deref()))
+}
+
+/// `VICTORY_STAGING_GROW_OUTSIDE=0` restores inline growth under `STAGING` /
+/// `STAGING_LASTING`. Default-on: upload buffer creation runs outside the
+/// pool lock. No ahead worker or new reserve is introduced.
 fn staging_grow_outside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGING_GROW_OUTSIDE"))
+    *ON.get_or_init(|| grow_outside_for(std::env::var_os("VICTORY_STAGING_GROW_OUTSIDE").as_deref()))
 }
 
 /// Blocks of the copies of title memory ([`copy_buffer`], [`card_buffer`]).
@@ -1041,6 +1054,7 @@ unsafe fn texture_in(
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
+        // SAFETY: live device; plain allocation-info query with default alignment.
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
@@ -1048,32 +1062,51 @@ unsafe fn texture_in(
     }
     let grow = fuller.is_none() && !IN_HOLES.get();
     let ripe = ripe_now();
-    let mut pool = lock(&TEXTURES);
-    pool.avoid_below = relocate_line();
+    let avoid_below = relocate_line();
     // With `VICTORY_WAIT_RESIDENT=2` the blocks kept empty ahead are made
     // by the worker of [`blocks_ahead`], resident and mapped before they
     // join the pool. Under host pressure that worker's target is zero:
     // likewise do not grow the optional reserve inline, even while the
     // pool is allowed to keep two existing spares. Demand cuts and their
     // normal growth retain the same size, age and retirement rules.
-    pool.ahead_apart = crate::host::resident_for_slots_only()
+    let ahead_apart = crate::host::resident_for_slots_only()
         || crate::residency::pressured() || crate::residency::critical_commit()
         || TEXTURE_VRAM_TIGHT.load(Ordering::Relaxed);
-    let taken = if let Some((from, limit)) = fuller {
+    let (taken, ahead_wanted) = if let Some((from, limit)) = fuller {
         if info.SizeInBytes > limit { return None; }
-        pool.take_fuller(from, info.SizeInBytes, info.Alignment.max(1), ripe)
-    } else { pool.take_ripe(
-        info.SizeInBytes,
-        info.Alignment.max(1),
-        now(),
-        fence_floor(),
-        SPARES.load(Ordering::Relaxed) * texture_scale(),
-        ripe,
-        grow,
-        || texture_block(device),
-    ) };
-    let ahead_wanted = pool.ahead_apart && grow && pool.empty_blocks() < ripe.ahead;
-    drop(pool);
+        let mut pool = lock(&TEXTURES);
+        pool.avoid_below = avoid_below;
+        pool.ahead_apart = ahead_apart;
+        (pool.take_fuller(from, info.SizeInBytes, info.Alignment.max(1), ripe), false)
+    } else if grow && texture_grow_outside() {
+        take_texture_outside(
+            &TEXTURES,
+            &BUFFER_GROWTH[BufferKind::Texture.index()],
+            info.SizeInBytes,
+            info.Alignment.max(1),
+            avoid_below,
+            ahead_apart,
+            ripe,
+            || (now(), fence_floor(), SPARES.load(Ordering::Relaxed) * texture_scale()),
+            || texture_block(device),
+        )
+    } else {
+        let mut pool = lock(&TEXTURES);
+        pool.avoid_below = avoid_below;
+        pool.ahead_apart = ahead_apart;
+        let taken = pool.take_ripe(
+            info.SizeInBytes,
+            info.Alignment.max(1),
+            now(),
+            fence_floor(),
+            SPARES.load(Ordering::Relaxed) * texture_scale(),
+            ripe,
+            grow,
+            || texture_block(device),
+        );
+        let ahead_wanted = pool.ahead_apart && grow && pool.empty_blocks() < ripe.ahead;
+        (taken, ahead_wanted)
+    };
     if ahead_wanted {
         nudge_blocks(device, BufferKind::Texture);
     }
@@ -1322,17 +1355,152 @@ fn ahead_target() -> usize {
 
 static AHEAD_WORKER: Mutex<Option<std::sync::mpsc::Sender<(BufferKind, ID3D12Device)>>> = Mutex::new(None);
 
-/// `VICTORY_BUFFER_GROW_OUTSIDE=1`: only growth misses take this second
-/// gate. Driver allocation/residency/mapping happens without the pool's
-/// ownership lock. Ahead and demand share the gate, so concurrent misses
-/// cannot allocate duplicate blocks while reusable pieces are available.
-/// Existing range selection, piece retirement and zeroing stay unchanged.
+/// `VICTORY_BUFFER_GROW_OUTSIDE=0` restores inline growth under `MAPPED`,
+/// `CARD`, and `BAR`. Default-on: only growth misses take this second gate;
+/// driver allocation/residency/mapping happens without the pool's ownership
+/// lock. Ahead and demand share the gate, so concurrent misses cannot allocate
+/// duplicate blocks while reusable pieces are available. Existing range
+/// selection, piece retirement and zeroing stay unchanged.
 fn buffer_grow_outside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_BUFFER_GROW_OUTSIDE"))
+    *ON.get_or_init(|| grow_outside_for(std::env::var_os("VICTORY_BUFFER_GROW_OUTSIDE").as_deref()))
 }
 
 static BUFFER_GROWTH: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+
+/// Outside-lock growth for `TEXTURES`: preserves `Ripe` admission, age
+/// (`made = ripe.started`), `avoid_below`, `growth_failed` 500 ms backoff,
+/// `taken.unripe` reporting, and ahead-reserve creation (`!ahead_apart`)
+/// without holding the pool mutex across driver heap creation.
+/// Returns `(taken, ahead_wanted)` where `ahead_wanted` tells `texture_in`
+/// to nudge the background ahead worker when `ahead_apart` is true.
+#[allow(clippy::too_many_arguments)]
+fn take_texture_outside<B: Clone>(
+    pool: &Mutex<Pool<B>>,
+    growth: &Mutex<()>,
+    len: u64,
+    align: u64,
+    avoid_below: u64,
+    ahead_apart: bool,
+    ripe: Ripe,
+    limits: impl Fn() -> (u64, u64, usize),
+    mut make: impl FnMut() -> Option<B>,
+) -> (Option<allocator::Taken<B>>, bool) {
+    let ahead_target = |held: &Pool<B>, spares: usize| -> usize {
+        if ripe.ahead > 0 && spares != 0 && !ahead_apart {
+            ripe.ahead.min(spares).min(held.most())
+        } else {
+            0
+        }
+    };
+    let try_take = |held: &mut Pool<B>| {
+        held.avoid_below = avoid_below;
+        held.ahead_apart = ahead_apart;
+        let (now, buried, spares) = limits();
+        let taken = held.take_ripe(len, align, now, buried, spares, ripe, false, || unreachable!("no inline growth"));
+        (taken, now, spares)
+    };
+    let mut taken = {
+        let mut held = pool.lock().unwrap_or_else(|e| e.into_inner());
+        held.avoid_below = avoid_below;
+        held.ahead_apart = ahead_apart;
+        if len == 0 || len > ripe.most(held.size()) {
+            let ahead_wanted = ahead_apart && held.empty_blocks() < ripe.ahead;
+            return (None, ahead_wanted);
+        }
+        let (taken, now, spares) = try_take(&mut held);
+        if let Some(piece) = taken {
+            let target = ahead_target(&held, spares);
+            if target == 0 || held.empty_blocks() >= target || !held.growth_allowed(now) {
+                let ahead_wanted = ahead_apart && held.empty_blocks() < ripe.ahead;
+                return (Some(piece), ahead_wanted);
+            }
+            Some(piece)
+        } else {
+            None
+        }
+    };
+    // Acquire the per-pool growth mutex only when no pool mutex is held.
+    let _growth = growth.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ahead_checked = false;
+    if taken.is_none() {
+        let (recheck, allowed, ahead_wanted) = {
+            let mut held = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let (recheck, now, _) = try_take(&mut held);
+            let allowed = recheck.is_none() && held.growth_allowed(now);
+            let ahead_wanted = ahead_apart && held.empty_blocks() < ripe.ahead;
+            (recheck, allowed, ahead_wanted)
+        };
+        if let Some(piece) = recheck {
+            taken = Some(piece);
+        } else if !allowed {
+            return (None, ahead_wanted);
+        } else {
+            let mut made = make();
+            let (got, ahead_wanted) = {
+                let mut held = pool.lock().unwrap_or_else(|e| e.into_inner());
+                let (retry, now, spares) = try_take(&mut held);
+                if made.is_none() {
+                    held.growth_failed(now);
+                }
+                let got = if let Some(piece) = retry {
+                    if let Some(memory) = made.take() {
+                        let target = ahead_target(&held, spares);
+                        if target > 0 {
+                            made = held.add_ahead(memory, ripe.started, now, target);
+                            ahead_checked = true;
+                        } else {
+                            made = Some(memory);
+                        }
+                    }
+                    Some(piece)
+                } else if let Some(memory) = made.take() {
+                    held.add(memory, ripe.started, now);
+                    try_take(&mut held).0
+                } else {
+                    None
+                };
+                let ahead_wanted = ahead_apart && held.empty_blocks() < ripe.ahead;
+                (got, ahead_wanted)
+            };
+            // Drop any unused allocation outside the pool mutex.
+            drop(made);
+            if got.is_none() {
+                return (None, ahead_wanted);
+            }
+            taken = got;
+        }
+    }
+    // When `ahead_apart` is false and an ahead reserve block is needed,
+    // create that second block outside the pool lock under the same growth
+    // mutex and publish it with `add_ahead`.
+    if !ahead_apart && !ahead_checked {
+        let need_ahead = {
+            let held = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let (now, _, spares) = limits();
+            let target = ahead_target(&held, spares);
+            target > 0 && held.empty_blocks() < target && held.growth_allowed(now)
+        };
+        if need_ahead {
+            let memory = make();
+            let unused = {
+                let mut held = pool.lock().unwrap_or_else(|e| e.into_inner());
+                let (now, _, spares) = limits();
+                let target = ahead_target(&held, spares);
+                match memory {
+                    Some(memory) => held.add_ahead(memory, ripe.started, now, target),
+                    None => {
+                        held.growth_failed(now);
+                        None
+                    }
+                }
+            };
+            drop(unused);
+        }
+    }
+    let ahead_wanted = ahead_apart && pool.lock().unwrap_or_else(|e| e.into_inner()).empty_blocks() < ripe.ahead;
+    (taken, ahead_wanted)
+}
 
 /// The same allocator as the inline path, but `make` runs outside the
 /// allocator lock. A successful driver allocation is unpublished until a
@@ -1394,9 +1562,13 @@ fn nudge_blocks(device: &ID3D12Device, kind: BufferKind) {
             crate::host::waits_off_path();
             for (kind, device) in rx {
                 while lock(kind.pool()).empty_blocks() < kind.target() {
-                    // Do not contend with a live demand allocation for the
-                    // same buffer class. Texture growth uses its own policy.
-                    let _growth = if buffer_grow_outside() && !matches!(kind, BufferKind::Texture) {
+                    // Serialize demand misses and ahead-block creation on the
+                    // same per-pool growth mutex when outside-lock growth is on.
+                    let grow_outside = match kind {
+                        BufferKind::Texture => texture_grow_outside(),
+                        _ => buffer_grow_outside(),
+                    };
+                    let _growth = if grow_outside {
                         Some(BUFFER_GROWTH[kind.index()].lock().unwrap_or_else(|e| e.into_inner()))
                     } else { None };
                     if lock(kind.pool()).empty_blocks() >= kind.target() { break; }
@@ -1510,7 +1682,7 @@ pub(crate) fn copy_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Res
     let mut data = std::ptr::null_mut();
     // SAFETY: a buffer the CPU may map; dropped (its piece back) if not.
     unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
-    crate::memcensus::mapped_in("copies of title memory, PC (pool)", std::panic::Location::caller(), data.cast(), size);
+    crate::memcensus::mapped_buffer("copies of title memory, PC (pool)", std::panic::Location::caller(), data.cast(), size, &buffer);
     if again {
         // SAFETY: the piece is ours alone, `size` bytes of it mapped.
         unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
@@ -1571,6 +1743,149 @@ pub(crate) fn card_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grow_outside_switches_default_on_with_zero_opt_out() {
+        use std::ffi::OsStr;
+        assert!(grow_outside_for(None));
+        assert!(grow_outside_for(Some(OsStr::new("1"))));
+        assert!(grow_outside_for(Some(OsStr::new("true"))));
+        assert!(!grow_outside_for(Some(OsStr::new("0"))));
+        assert!(texture_grow_outside());
+        assert!(staging_grow_outside());
+        assert!(buffer_grow_outside());
+    }
+
+    #[test]
+    fn texture_outside_growth_keeps_pool_unlocked_and_preserves_ripe_and_ahead() {
+        use std::sync::{Arc, mpsc::channel};
+        use std::time::Duration;
+        let pool = Arc::new(Mutex::new(Pool::<u32>::sized(4, 1024)));
+        let growth = Arc::new(Mutex::new(()));
+        let ripe = Ripe { started: 10, finished: 5, ahead: 1 };
+        let (started, running) = channel();
+        let (release, blocked) = channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (p, g, c) = (pool.clone(), growth.clone(), calls.clone());
+        let worker = std::thread::spawn(move || {
+            take_texture_outside(&p, &g, 1024, 64, 0, false, ripe, || (1000, u64::MAX, 4), || {
+                let n = c.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 {
+                    started.send(()).unwrap();
+                    blocked.recv().unwrap();
+                }
+                Some(n as u32)
+            })
+        });
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Pool mutex must stay unlocked during driver heap creation so
+        // concurrent frees, occupancy queries, and hits never stall.
+        {
+            let held = pool.try_lock().expect("TEXTURES must not be held during block creation");
+            assert_eq!(held.blocks(), 0);
+        }
+        release.send(()).unwrap();
+        let (taken, ahead_wanted) = worker.join().unwrap();
+        let taken = taken.expect("full-block piece admitted when ripe.ahead > 0");
+        assert!(!ahead_wanted);
+        assert!(taken.unripe, "piece from newly made block with started > finished must report unripe");
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "demand block plus one ahead reserve block");
+        let held = pool.lock().unwrap();
+        assert_eq!(held.blocks(), 2);
+        assert_eq!(held.empty_blocks(), 1);
+        assert_eq!(held.blocks[taken.piece.block].as_ref().unwrap().made, 10);
+    }
+
+    #[test]
+    fn texture_outside_growth_preserves_avoid_below_admission_and_backoff() {
+        let pool = Mutex::new(Pool::<u32>::sized(4, 1024));
+        let growth = Mutex::new(());
+        // Admission with ripe.ahead == 0 rejects > half block without calling make.
+        let (none, _) = take_texture_outside(
+            &pool, &growth, 513, 64, 0, true, Ripe::ALL, || (1000, u64::MAX, 4), || panic!("over half"),
+        );
+        assert!(none.is_none());
+        // Failure triggers 500 ms backoff.
+        let (none, _) = take_texture_outside(
+            &pool, &growth, 256, 64, 0, true, Ripe::ALL, || (1000, u64::MAX, 4), || None,
+        );
+        assert!(none.is_none());
+        let (none, _) = take_texture_outside(
+            &pool, &growth, 256, 64, 0, true, Ripe::ALL, || (1499, u64::MAX, 4), || panic!("backoff"),
+        );
+        assert!(none.is_none());
+        // After 500 ms growth is allowed again.
+        let (first, _) = take_texture_outside(
+            &pool, &growth, 128, 64, 0, true, Ripe::ALL, || (1500, u64::MAX, 4), || Some(1),
+        );
+        let first = first.unwrap();
+        assert_eq!(first.memory, 1);
+        // Add a fuller ripe block (held = 512 >= avoid_below 256); block 0 is sparse (held = 128 < 256).
+        {
+            let mut held = pool.lock().unwrap();
+            let b1 = held.add(2, 0, 1500);
+            held.blocks[b1].as_mut().unwrap().free.take(512, 64).unwrap();
+            held.blocks[b1].as_mut().unwrap().held = 512;
+        }
+        let (second, _) = take_texture_outside(
+            &pool, &growth, 128, 64, 256, true, Ripe::ALL, || (1500, u64::MAX, 4), || panic!("existing block"),
+        );
+        assert_eq!(second.unwrap().memory, 2, "must prefer fuller block over sparse block below avoid_below");
+    }
+
+    #[test]
+    fn texture_outside_growth_drops_unused_ahead_block_outside_pool_lock() {
+        use std::sync::{Arc, mpsc::channel};
+        use std::time::Duration;
+        #[derive(Clone)]
+        struct GuardedBlock {
+            pool: Arc<Mutex<Pool<GuardedBlock>>>,
+            drops: Arc<AtomicUsize>,
+            token: Arc<()>,
+        }
+        impl Drop for GuardedBlock {
+            fn drop(&mut self) {
+                // Only check on the last reference (actual COM Release).
+                if Arc::strong_count(&self.token) == 1 {
+                    drop(self.pool.try_lock().expect("unused block must be dropped outside pool lock"));
+                    self.drops.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let pool: Arc<Mutex<Pool<GuardedBlock>>> = Arc::new(Mutex::new(Pool::sized(4, 1024)));
+        let growth = Arc::new(Mutex::new(()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let make_block = |d: Arc<AtomicUsize>| GuardedBlock { pool: pool.clone(), drops: d, token: Arc::new(()) };
+        // Seed one ripe block with 512 free so demand hits, triggering ahead reserve creation.
+        {
+            let mut held = pool.lock().unwrap();
+            let i = held.add(make_block(Arc::new(AtomicUsize::new(0))), 0, 1000);
+            held.blocks[i].as_mut().unwrap().free.take(512, 64).unwrap();
+            held.blocks[i].as_mut().unwrap().held = 512;
+        }
+        let ripe = Ripe { started: 10, finished: 10, ahead: 1 };
+        let (started, running) = channel();
+        let (release, blocked) = channel();
+        let (p, g, d) = (pool.clone(), growth.clone(), drops.clone());
+        let worker = std::thread::spawn(move || {
+            take_texture_outside(&p, &g, 256, 64, 0, false, ripe, || (1000, u64::MAX, 4), || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                Some(GuardedBlock { pool: p.clone(), drops: d.clone(), token: Arc::new(()) })
+            })
+        });
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Another thread satisfies the ahead target while `make` is blocked.
+        {
+            let mut held = pool.try_lock().expect("ahead creation must not hold pool lock");
+            held.add(make_block(Arc::new(AtomicUsize::new(0))), 0, 1000);
+        }
+        release.send(()).unwrap();
+        let (taken, _) = worker.join().unwrap();
+        assert!(taken.is_some());
+        assert_eq!(drops.load(Ordering::Relaxed), 1, "unused ahead block must drop outside pool lock");
+        assert_eq!(pool.lock().unwrap().empty_blocks(), 1);
+    }
 
     #[test]
     fn buffer_growth_does_not_hold_the_ownership_lock_and_reuses_late_space() {

@@ -2,7 +2,8 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Md, Module, Ty, V};
+pub(crate) mod mesh_compute;
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -41,6 +42,14 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// The whole [`SLOT_STRIDES`] dword of a slot that shows neither a buffer view
+/// nor a constant buffer view (a texture, a null view, nothing yet). A constant
+/// buffer view's dword is 0. A program that picks a slot by a computed index
+/// and finds no stride there loads constants from it only where the dword is 0:
+/// reading any other descriptor as a constant buffer is undefined on the host
+/// (a lost device). The bit is the signed one, which says nothing without
+/// [`VIEW_INTEGER`] and is no part of the stride ([`VIEW_STRIDE_BITS`]).
+pub const VIEW_NOT_CONSTANT: u32 = VIEW_SIGNED;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// Where the [`SLOT_STRIDES`] buffer's second table begins (bytes): two
@@ -113,7 +122,23 @@ pub const USER_VIEW_ADDRESS: u32 = 0x101;
 /// anywhere (the structure builder's counters sit at addresses ending in
 /// 4 and c). The shader adds the dword to every byte offset through that
 /// view. Asked for every root UAV.
+///
+/// With `VICTORY_GEOMETRY_VIEW=1` also for the title's root SRVs
+/// (`lower::descriptors` `title_root_srv`): the host binds one view of the
+/// whole copy, from its buffer's first byte to the copy's end, and the dword
+/// is where the title's address lies in it (at most [`GEOMETRY_VIEW_END`];
+/// 0 where it binds a view at the address).
 pub const USER_VIEW_BIAS: u32 = 0x103;
+/// The most bytes a view of a whole copy covers, and so the largest word its
+/// loads add ([`USER_VIEW_BIAS`]): 2^27 dwords, what D3D12 gives a buffer
+/// view. A copy that ends further than this keeps a view at the address.
+pub const GEOMETRY_VIEW_END: u32 = 1 << 29;
+/// What a load's own offset through such a view is held to before the word is
+/// added, so that the sum does not wrap: an offset near 2^32 reads zeros past
+/// a view at the address, and must not come back to the bytes under it. Past
+/// every view's end, on 16 bytes, and with [`GEOMETRY_VIEW_END`] and a load's
+/// 16 bytes still below 2^32.
+const GEOMETRY_OFFSET_MOST: u32 = 0xC000_0000;
 /// `RootType::Other` code of a user-data dword the host computes: the low
 /// 32 bits of the title address in the root view of root parameter `slot`;
 /// [`USER_ROOT_ADDRESS`] + 1: its bits from 32 up. Programs with a spilled
@@ -260,8 +285,8 @@ pub fn mesh_wave32() -> bool {
     if let Some(on) = MESH_WAVE32_HERE.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MESH_WAVE32").map_or(true, |v| v.trim() != "0"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::var("VICTORY_MESH_WAVE32").map_or(true, |v| v.trim() != "0"))
 }
 
 #[cfg(test)]
@@ -283,8 +308,8 @@ pub fn root_cbv() -> bool {
     if let Some(on) = ROOT_CBV_HERE.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_ROOT_CBV").is_ok_and(|v| v.trim() == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::var("VICTORY_ROOT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
@@ -298,8 +323,8 @@ pub fn constants_raw() -> bool {
     if let Some(on) = CONSTANTS_RAW_HERE.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
@@ -364,8 +389,14 @@ pub(crate) struct Shader {
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    /// Handles whose raw loads add a word the host computes to their byte
+    /// offsets, with that word ([`USER_VIEW_BIAS`], root SRVs with
+    /// `VICTORY_GEOMETRY_VIEW=1`); [`Shader::op`] adds it.
+    pub view_words: Vec<(V, V)>,
     /// The slots of [`Shader::root_srvs`] that are ray-tracing structures.
     pub rtas: Vec<u8>,
+    /// A ray-tracing structure was picked from the view heap ([`Shader::rtas_heap_handle`]).
+    pub heap_structures: bool,
     /// Table CBVs promoted to direct root SRVs `t0..` in [`TABLE_CBV_SPACE`]:
     /// `((title_root_slot, table_offset_dwords), handle)`.
     pub table_cbvs: Vec<((u8, u32), V)>,
@@ -373,11 +404,16 @@ pub(crate) struct Shader {
     pub index_table: Option<V>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// A texture was taken, through either view (`annotate`): the layer asks it of a compute form (`mesh_compute`).
+    pub takes_textures: bool,
     pub flags: u64,
     /// Group barriers emitted so far (`op` counts them: a loop that holds one cannot let a wave leave early).
     pub barriers: u32,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// The counters' view and where the next view heap index goes ([`super::mul_count::births`]).
+    #[cfg(feature = "diagnostics")]
+    pub probe: Option<(V, V)>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -434,13 +470,18 @@ impl Shader {
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            view_words: Vec::new(),
             rtas: Vec::new(),
+            heap_structures: false,
             table_cbvs: Vec::new(),
             index_table: None,
             root_uavs: Vec::new(),
+            takes_textures: false,
             flags: 0,
             barriers: 0,
             nonuniform_handles: 0,
+            #[cfg(feature = "diagnostics")]
+            probe: None,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -479,6 +520,22 @@ impl Shader {
         #[cfg(test)]
         if name == "barrier" {
             super::TEST_BARRIERS.with(|n| n.set(n.get() + 1));
+        }
+        // Every raw load passes here: the one place where a view of a whole
+        // copy gets the title's address back (handle, byte offset, ..).
+        let mut moved;
+        let mut args = args;
+        if name.starts_with("rawBufferLoad")
+            && let [handle, at, ..] = *args
+            && let Some(word) = self.view_words.iter().find(|w| w.0 == handle).map(|w| w.1)
+        {
+            let most = self.m.i32(GEOMETRY_OFFSET_MOST);
+            let i32t = self.t.i32;
+            // (As `dx.op.binary` UMin, see `lower::descriptors`.)
+            let at = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[at, most]);
+            moved = args.to_vec();
+            moved[1] = self.m.bin(block, Bin::Add, at, word);
+            args = &moved;
         }
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
@@ -586,6 +643,15 @@ impl Shader {
         h
     }
 
+    /// The handle of the ray-tracing structure at view heap slot `index`, which the host shows
+    /// its top level at (`nonuniform`: lanes may take different slots).
+    pub fn rtas_heap_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        self.heap_structures = true;
+        // (resource kind 16: a ray-tracing structure)
+        self.heap_handle(block, index, false, nonuniform, (16, 0))
+    }
+
     /// The handle of a table CBV `(slot, table_offset_dwords)` promoted to a
     /// direct root SRV `t<reg>` in [`TABLE_CBV_SPACE`] (`VICTORY_ROOT_CBV=1`).
     pub fn table_cbv_handle(&mut self, slot: u8, table_offset_dwords: u32) -> V {
@@ -678,6 +744,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        // (DXIL resource kinds 1 to 9 are textures.)
+        self.takes_textures |= (1..=9).contains(&(props0 & 0xff));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -744,6 +812,13 @@ impl Shader {
             flags::RESOURCE_HEAP
         };
         self.nonuniform_handles += u32::from(nonuniform);
+        // (`VICTORY_LEGACY_MUL_BIRTH`: a load leaves the index of the view it reads in its site)
+        #[cfg(feature = "diagnostics")]
+        if !sampler && let Some((view, at)) = self.probe {
+            let (void, iu) = (self.t.void, self.m.undef(self.t.i32));
+            let (align, mask) = (self.m.i32(4), self.m.i8(1));
+            self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[view, at, iu, index, iu, iu, iu, mask, align]);
+        }
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -766,10 +841,11 @@ impl Shader {
     /// translator (its pull request 5449); the exactness argument is in the
     /// module function's comment.
     pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
-        if !mesh_wave32() || super::lower::host_max_wave() != 32 {
+        if super::lower::host_max_wave() != 32 {
             return false;
         }
-        let Some(mesh) = self.mesh else {
+        // (the switch is asked of a mesh program only: it is part of the cache key of those that ask)
+        let Some(mesh) = self.mesh.filter(|_| mesh_wave32()) else {
             return false;
         };
         if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
@@ -796,7 +872,13 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_noting().0
+    }
+
+    /// [`Shader::finish`], and [`super::bitcode::Module::writes_buffers`] and
+    /// [`super::bitcode::Module::stores_textures`] of what it made.
+    pub fn finish_noting(mut self) -> (Vec<u8>, bool, bool) {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -837,6 +919,23 @@ impl Shader {
             | if hot & super::hot::VOTES != 0 { super::bitcode::opt::VOTES } else { 0 };
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        // The legacy multiply's guards the finished module proves away, and the live watch's gates: before the flags,
+        // since a gate that never passes takes its block's wave operation with it.
+        let rewrite = || super::lower::host_rdna() == 0 && (super::legacy_mul_proven() || super::legacy_mul_trusted());
+        self.m.legacy_guards(rewrite, super::legacy_mul_trusted);
+        // A light loop a console wave walks together, walked by each lane over its own lights (compute alone, where
+        // no helper lane asks a derivative of its neighbour). After the clean-up, on the module as it will be written,
+        // and before the flags, which are read from what is left.
+        let compute = !self.pixel && self.mesh.is_none() && self.geometry.is_none() && self.threads.is_some();
+        if compute && super::bitcode::lane_loops::on() {
+            let (done, left) = self.m.lane_light_loops();
+            if (done != 0 || !left.is_empty()) && crate::asked::diag_set("VICTORY_WAVE_WHY") {
+                let hash = super::SHADER.with_borrow(Clone::clone);
+                eprintln!("[{hash}] LANE-LIGHT-LOOPS {done} rewritten, left: {left:?}");
+            }
+        }
+        if passes != 0 {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -853,8 +952,11 @@ impl Shader {
             }
         }
         // after the clean-up and before the metadata and PSV0, which name the group size
-        self.try_fold_mesh_wave32();
-        super::note_barriers(super::bitcode::paired::sync_barriers(&self.m));
+        let folded = self.try_fold_mesh_wave32();
+        self.mesh_form(folded);
+        let syncs = super::bitcode::paired::sync_barriers(&self.m);
+        let repeated = if syncs == 0 { 0 } else { super::bitcode::repeat::repeated_syncs(&self.m) };
+        super::note_barriers(syncs, repeated);
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
@@ -1276,7 +1378,8 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let (writes_buffers, stores_textures) = (self.m.writes_buffers(), self.m.stores_textures());
+        (container::build(&parts), writes_buffers, stores_textures)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
@@ -1488,6 +1591,11 @@ mod mesh_fold_tests {
         let mut refused = early_return(true);
         assert!(!refused.try_fold_mesh_wave32(), "early return + waveReadLaneFirst: no fold");
         assert_eq!(refused.threads, Some([128, 1, 1]));
+        // The hang guard's exit is such a return, taken only by a loop cut short: it folds.
+        let mut guarded = early_return(true);
+        let Some(Term::CondBr(_, exit, _)) = guarded.m.term(guarded.entry) else { unreachable!() };
+        guarded.m.aborts.push(exit);
+        assert!(guarded.try_fold_mesh_wave32(), "the hang guard's exit beside waveReadLaneFirst folds");
         let mut folds = early_return(false);
         assert!(folds.try_fold_mesh_wave32(), "an early return alone still folds");
 

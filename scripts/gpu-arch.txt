@@ -1,0 +1,10 @@
+# NVIDIA's generation by PCI device id (vendor 10DE): first and last id of each range, hexadecimal.
+# The one list: the layer, `victory`, the launchers and the F1 menu read it through
+# crates/victory-policy/src/gpu.rs, and the PowerShell scripts through scripts/gpu-arch.ps1.
+# Ids past the last known range are newer than Blackwell and are left alone like it.
+# GTX 16 cards (TU117 1f80-1fff, TU116 2180-21ff) are Turing without DLSS: not listed, so nothing is offered.
+turing    1e00 1f7f
+ampere    2000 20ff
+ampere    2200 25ff
+ada       2600 28ff
+blackwell 2900 ffff

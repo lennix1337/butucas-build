@@ -170,8 +170,8 @@ impl Declared {
     }
     pub(super) fn finish(&mut self, d: &Deferred) {
         for &(_, _, n) in &d.writes { add(&mut self.bytes[7], n as u64, &mut self.bad); }
-        for &(_, _, [row, rows, _pitch]) in &d.backs {
-            if let Some(n) = (row as u64).checked_mul(rows as u64) { add(&mut self.bytes[8], n, &mut self.bad); }
+        for &(_, _, rows) in &d.backs {
+            if let Some(n) = (rows.row as u64).checked_mul((rows.rows * rows.slices) as u64) { add(&mut self.bytes[8], n, &mut self.bad); }
             else { self.bad = true; }
         }
     }
@@ -532,6 +532,7 @@ pub(super) fn observed(host: &Host, fence: u64, path: &'static str) {
     }
     // SAFETY: plain queries of the same live singleton host fence/device.
     let complete = unsafe { host.fence.GetCompletedValue() };
+    // SAFETY: live singleton host device; plain device-removed query.
     if complete == u64::MAX || complete < fence || unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
         gap("unhealthy-fence-observation", fence); return;
     }
@@ -604,10 +605,12 @@ fn observe_direct_links(host: &Host) {
         let out = out.lock().unwrap_or_else(|e| e.into_inner());
         if out.stopped || out.direct_waiting.is_empty() { return; }
     }
+    // SAFETY: live singleton host device; plain device-removed query.
     if !direct_domain(host) || !async_link::healthy(1) || unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
         gap("async-link-unhealthy", 0); return;
     }
     let Some(complete) = async_compute::direct_link_completed() else { gap("async-link-unhealthy", 0); return; };
+    // SAFETY: live singleton host device; plain device-removed query.
     if complete == u64::MAX || !async_link::healthy(1) || unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
         gap("async-link-unhealthy", 0); return;
     }
@@ -672,6 +675,7 @@ fn observe_async(host: &Host, fence: u64, path: &'static str) {
         let Some(proof) = p.retirement.as_deref().copied() else { return; };
         proof
     };
+    // SAFETY: live singleton host device; plain device-removed query.
     if !async_link::healthy(proof.mask) || unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
         gap("async-link-unhealthy", fence); return;
     }
@@ -684,6 +688,7 @@ fn observe_async(host: &Host, fence: u64, path: &'static str) {
             return;
         }
     }
+    // SAFETY: live singleton host device; plain device-removed query.
     if !async_link::healthy(proof.mask) || unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
         gap("async-link-unhealthy", fence); return;
     }

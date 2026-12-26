@@ -309,9 +309,9 @@ impl<'a> Lower<'a> {
             stages: u8,
             keep: Vec<String>,
         }
-        static POLICY: std::sync::OnceLock<Policy> = std::sync::OnceLock::new();
-        let p = POLICY.get_or_init(|| {
-            let value = std::env::var("VICTORY_LEGACY_MUL_PLAIN").unwrap_or_default();
+        static POLICY: crate::asked::Memo<Policy> = crate::asked::Memo::new();
+        let p = POLICY.get(|| {
+            let value = crate::asked::var("VICTORY_LEGACY_MUL_PLAIN").unwrap_or_default();
             let mut stages = 0u8;
             for word in value.split(',').map(str::trim) {
                 stages |= match word {
@@ -325,7 +325,7 @@ impl<'a> Lower<'a> {
                     _ => 0,
                 };
             }
-            let keep = std::env::var("VICTORY_LEGACY_MUL_KEEP")
+            let keep = crate::asked::var("VICTORY_LEGACY_MUL_KEEP")
                 .unwrap_or_default()
                 .split(',')
                 .map(|h| h.trim().to_owned())
@@ -348,16 +348,57 @@ impl<'a> Lower<'a> {
         (p.stages & bit != 0 || tex) && !super::super::SHADER.with_borrow(|name| p.keep.iter().any(|k| k == name))
     }
 
+    /// Whether the program in hand is named in `VICTORY_LEGACY_MUL_PROGRAMS`
+    /// ([`super::super::legacy_mul_programs`]).
+    fn legacy_listed() -> bool {
+        let listed = super::super::legacy_mul_programs();
+        !listed.is_empty()
+            && super::super::SHADER.with_borrow(|name| u64::from_str_radix(name, 16).is_ok_and(|h| listed.contains(&h)))
+    }
+
+    /// A +0 the driver cannot prove, made once in the entry block: x(x+1) is even for every x, here
+    /// the lane's number, so its low bit read as a float is +0 (no host word, no root binding). As
+    /// the addend of a multiply-add it turns a -0 product into the +0 the console gives and leaves
+    /// every other product as it is (fused: an underflow keeps its -0). A literal +0 does not do
+    /// this: the driver folds `mad(a, b, 0)` into `a * b`. Both seen on an RTX 4070 SUPER, 24/12.
+    fn hidden_zero(&mut self) -> V {
+        if let Some(z) = self.hidden_zero {
+            return z;
+        }
+        let entry = self.s.entry;
+        let i32t = self.s.t.i32;
+        self.s.flags |= flags::WAVE_OPS;
+        let x = self.s.op(entry, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(entry, Bin::Add, x, one);
+        let product = self.s.m.bin(entry, Bin::Mul, x, next);
+        let bit = self.s.m.bin(entry, Bin::And, product, one);
+        let z = self.s.m.cast(entry, Cast::Bitcast, bit, self.s.t.f32);
+        self.hidden_zero = Some(z);
+        z
+    }
+
     /// `VICTORY_LEGACY_MUL_WATCH=1` (diagnostics builds only, off by default; part of the key):
     /// every guarded legacy multiply notes, in the dword of its program in the tail of the faults
     /// buffer, a 1 when the guard changed the result to something other than
     /// the plain product's value (zero times infinity or NaN: a NaN made 0). `=2` also counts a
     /// zero product whose sign the guard changed (a -0 made +0). The program's counter is the low
     /// 12 bits of its hash ([`super::super::watch_index`]); the layer logs the counts with the hashes.
+    /// With a list of programs ([`super::super::legacy_mul_watched`]) only those are noted, each on the
+    /// counter of its place in the list: the NaN flag, which is all the unguarded form of theirs would
+    /// change (the sign of a zero is the console's there, so `=2` adds nothing), and the same counter of
+    /// the second kind, `ran`: without it, a quiet NaN flag could be a program that never ran. That second
+    /// flag is stored by one lane a wave at one place of the program, so that hundreds of programs can be
+    /// watched at once: of `VICTORY_LEGACY_MUL_PROGRAMS` its first legacy multiply; of one only
+    /// `VICTORY_LEGACY_MUL_TRUST` names, its first guard with a test that rests on the trust. It says
+    /// nothing of the program's other guards.
+    /// Every guard of a listed program stays. A program of `VICTORY_LEGACY_MUL_PROGRAMS` notes every
+    /// guard; one only `VICTORY_LEGACY_MUL_TRUST` names notes the tests that the trusted form would
+    /// take out ([`super::super::bitcode::legacy::WATCH_GATE`]).
     #[cfg(feature = "diagnostics")]
     fn legacy_watch() -> u8 {
-        static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| match std::env::var("VICTORY_LEGACY_MUL_WATCH").as_deref() {
+        static ON: crate::asked::Memo<u8> = crate::asked::Memo::new();
+        *ON.get(|| match crate::asked::var("VICTORY_LEGACY_MUL_WATCH").as_deref() {
             Ok("1") => 1,
             Ok("2") => 2,
             _ => 0,
@@ -367,47 +408,302 @@ impl<'a> Lower<'a> {
     /// See [`Self::legacy_watch`]: counts where the guard `z` changed the product `m`.
     #[cfg(feature = "diagnostics")]
     fn legacy_note(&mut self, z: V, m: V) {
-        use super::super::shader::{MEMORY_FAULTS, SLOT_FAULTS};
+        use super::super::bitcode::legacy::{WATCH_RAN, WATCH_TESTS};
+        use super::super::shader::MEMORY_FAULTS;
         let mode = Self::legacy_watch();
         if mode == 0 {
             return;
         }
-        let index = super::super::SHADER.with_borrow(|name| super::super::watch_index(name));
-        let c = self.cur;
+        let Some(index) = super::super::SHADER.with_borrow(|name| super::super::watch_index(name)) else {
+            return;
+        };
+        if !super::super::watch_listed() {
+            let c = self.cur;
+            let nan = self.s.m.cmp(c, pred::UNE, m, m);
+            let changed = self.s.m.bin(c, Bin::And, z, nan);
+            self.watch_store(index, changed);
+            if mode == 2 {
+                let c = self.cur;
+                let bits = self.as_int(m);
+                let k = self.s.m.i32(0x8000_0000);
+                let neg_zero = self.s.m.cmp(c, pred::EQ, bits, k);
+                let changed = self.s.m.bin(c, Bin::And, z, neg_zero);
+                self.watch_store(MEMORY_FAULTS + index, changed);
+            }
+            return;
+        }
+        let listed = Self::legacy_listed();
+        if !listed {
+            // (one guard of the program passes the gate, which the proof names: the others' blocks are pruned)
+            let here = self.watch_gate(WATCH_RAN, z);
+            let at = self.begin_guarded(Some(here));
+            let first = self.watch_first_lane();
+            self.watch_store(MEMORY_FAULTS + index, first);
+            self.end_guarded(at, &[]);
+        } else if !self.watch_ran {
+            self.watch_ran = true;
+            let first = self.watch_first_lane();
+            self.watch_store(MEMORY_FAULTS + index, first);
+        }
+        // (`is_nan_f32` reads the bits: no driver drops it.)
+        let nan = self.is_nan_f32(m);
+        let tests = if listed { z } else { self.watch_gate(WATCH_TESTS, z) };
+        let changed = self.s.m.bin(self.cur, Bin::And, tests, nan);
+        self.watch_store(index, changed);
+    }
+
+    /// Whether the lane is the wave's first: one store a wave.
+    #[cfg(feature = "diagnostics")]
+    fn watch_first_lane(&mut self) -> V {
+        let i1 = self.s.t.i1;
+        self.s.flags |= flags::WAVE_OPS;
+        self.s.op(self.cur, "waveIsFirstLane", Attr::NoUnwind, i1, 110, &[])
+    }
+
+    /// The condition of kind `code` that stands, at the guard `z`, until the module's proof says what it
+    /// is ([`super::super::bitcode::legacy`]).
+    #[cfg(feature = "diagnostics")]
+    fn watch_gate(&mut self, code: u32, z: V) -> V {
+        let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
+        let fty = self.s.m.func_ty(i1, vec![i32t, i1]);
+        self.s.m.ptr(fty);
+        // (declared as a call with effects, so that no clean-up pass merges or drops one)
+        let f = self.s.m.function(super::super::bitcode::legacy::WATCH_GATE, fty, Some(Attr::NoUnwind), false);
+        let code = self.s.m.i32(code);
+        self.s.m.call(self.cur, f, vec![code, z])
+    }
+
+    /// Stores a 1 in flag `place` of the faults buffer's tail where `hit`.
+    #[cfg(feature = "diagnostics")]
+    fn watch_store(&mut self, place: u32, hit: V) {
+        use super::super::shader::{MEMORY_FAULTS, SLOT_FAULTS};
         let i32t = self.s.t.i32;
         let iu = self.s.m.undef(i32t);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let mut kinds = vec![(0u32, {
-            let nan = self.s.m.cmp(c, pred::UNE, m, m);
-            self.s.m.bin(c, Bin::And, z, nan)
-        })];
-        if mode == 2 {
-            let bits = self.as_int(m);
-            let k = self.s.m.i32(0x8000_0000);
-            let neg_zero = self.s.m.cmp(c, pred::EQ, bits, k);
-            kinds.push((1, self.s.m.bin(c, Bin::And, z, neg_zero)));
-        }
-        for (kind, hit) in kinds {
-            let at = self.begin_guarded(Some(hit));
-            let byte = self.s.m.i32((MEMORY_FAULTS + kind * MEMORY_FAULTS + index) * 4);
-            let (one, align, mask) = (self.s.m.i32(1), self.s.m.i32(4), self.s.m.i8(1));
-            let void = self.s.t.void;
-            // A plain store, as the page faults are noted: the buffer lies in the PC's memory,
-            // where the card's atomics are not known to work. The layer reads it and clears it.
-            self.s.op(
-                self.cur,
-                "rawBufferStore.i32",
-                Attr::NoUnwind,
-                void,
-                140,
-                &[faults, byte, iu, one, iu, iu, iu, mask, align],
-            );
-            self.end_guarded(at, &[]);
-        }
+        let at = self.begin_guarded(Some(hit));
+        let byte = self.s.m.i32((MEMORY_FAULTS + place) * 4);
+        let (one, align, mask) = (self.s.m.i32(1), self.s.m.i32(4), self.s.m.i8(1));
+        let void = self.s.t.void;
+        // A plain store, as the page faults are noted: the buffer lies in the PC's memory,
+        // where the card's atomics are not known to work. The layer reads it and clears it.
+        self.s.op(
+            self.cur,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[faults, byte, iu, one, iu, iu, iu, mask, align],
+        );
+        self.end_guarded(at, &[]);
     }
 
     #[cfg(not(feature = "diagnostics"))]
     fn legacy_note(&mut self, _z: V, _m: V) {}
+
+    /// `VICTORY_LEGACY_MUL_COUNT=<slot>` (diagnostics builds, unset off; part of the key): at every guarded legacy
+    /// multiply, counts of the lanes `inst` writes into the site's [`super::super::mul_count::STRIDE`] dwords of the
+    /// raw view at that heap slot: how often the guard's zero met an infinity or a NaN, and how often the plain
+    /// product is -0 where the guard gives +0 (`z` the guard's test, `m` the plain product). A lane with such a
+    /// product adds one itself, inside one branch a site. How many lanes ran it is counted once for all the sites of
+    /// one block under one lane mask, at the first of them, by one addition a host wave.
+    #[cfg(feature = "diagnostics")]
+    fn legacy_count(&mut self, inst: &Inst, a: V, b: V, z: V, m: V) {
+        use super::super::mul_count;
+        let Some(slot) = mul_count::slot() else {
+            return;
+        };
+        let (guard, addend) = (self.count.0, self.count.1);
+        let hash = super::super::SHADER.with_borrow(|name| name.clone());
+        let (stage, program) = (self.x.native.stage, self.x.p);
+        let site = mul_count::site(
+            &hash,
+            inst.machine.offset,
+            || format!("{stage:?}\t{}\t{}\t{:?}", inst.name(), addend.is_some(), inst.fields),
+            || listing(program),
+        );
+        let i32t = self.s.t.i32;
+        let view = self.count_view(slot);
+        let helper = self.s.pixel.then(|| self.helper_lane());
+        let c = self.cur;
+        let yes = self.s.m.bool(true);
+        let exec = guard.unwrap_or(yes);
+        let iu = self.s.m.undef(i32t);
+        let none = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let base = site * mul_count::STRIDE * 4;
+        let void = self.s.t.void;
+        // The lanes that run this block under this mask: counted at the first such site, named to the rest.
+        let key = (self.cur_ir, guard);
+        let leader = match self.count_groups.iter().find(|g| g.0 == key) {
+            Some(g) => g.1,
+            None => {
+                self.count_groups.push((key, site));
+                let not_helper = helper.map(|h| self.s.m.bin(c, Bin::Xor, h, yes));
+                let live = match not_helper {
+                    Some(n) => self.s.m.bin(c, Bin::And, exec, n),
+                    None => exec,
+                };
+                let x = self.s.m.cast(c, Cast::ZExt, live, i32t);
+                let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+                let total = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[x, sum, unsigned]);
+                let rank = self.s.op(c, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[x, sum, unsigned]);
+                let first = self.s.m.cmp(c, pred::EQ, rank, none);
+                let first = self.s.m.bin(c, Bin::And, live, first);
+                let outer = self.begin_guarded(Some(first));
+                let at = self.s.m.i32(base);
+                self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[view, none, at, iu, iu, total]);
+                self.end_guarded(outer, &[]);
+                site
+            }
+        };
+        mul_count::group(site, leader);
+        let c = self.cur;
+        let (ia, ib, im) = (self.as_int(a), self.as_int(b), self.as_int(m));
+        let magnitude = self.s.m.i32(0x7FFF_FFFF);
+        let infinity = self.s.m.i32(0x7F80_0000);
+        let sign = self.s.m.i32(0x8000_0000);
+        let mm = self.s.m.bin(c, Bin::And, im, magnitude);
+        let nan = self.s.m.cmp(c, pred::IUGT, mm, infinity);
+        let negative_zero = self.s.m.cmp(c, pred::EQ, im, sign);
+        let either = self.s.m.bin(c, Bin::Or, nan, negative_zero);
+        let met = self.s.m.bin(c, Bin::And, z, either);
+        let met = self.s.m.bin(c, Bin::And, exec, met);
+        let hit = self.begin_guarded(Some(met));
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let source0_zero = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let other = self.s.m.select(c, source0_zero, ib, ia);
+        let other = self.s.m.bin(c, Bin::And, other, magnitude);
+        let other_infinite = self.s.m.cmp(c, pred::EQ, other, infinity);
+        let word = |l: &mut Self, k: u32| l.s.m.i32(base + 4 * k);
+        let (w1, w2, w3, w4, w5, w6, w7) = (
+            word(self, 1), word(self, 2), word(self, 3), word(self, 4), word(self, 5), word(self, 6), word(self, 7),
+        );
+        let unbounded = self.s.m.select(c, other_infinite, w1, w2);
+        let mut at = self.s.m.select(c, nan, unbounded, w3);
+        if let Some(h) = helper {
+            at = self.s.m.select(c, h, w6, at);
+        }
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[view, none, at, iu, iu, one]);
+        // (word 7 is where an addition that counts nothing goes)
+        let by_source0 = self.s.m.bin(c, Bin::And, nan, source0_zero);
+        let mut at = self.s.m.select(c, by_source0, w5, w7);
+        if let Some(x) = addend {
+            // (+0 and -0 differ after an addition only where the addend is -0)
+            let x = self.as_int(x);
+            let minus = self.s.m.cmp(c, pred::EQ, x, sign);
+            let kept = self.s.m.bin(c, Bin::And, negative_zero, minus);
+            at = self.s.m.select(c, kept, w4, at);
+        }
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[view, none, at, iu, iu, one]);
+        let (align, mask) = (self.s.m.i32(4), self.s.m.i8(1));
+        for (k, x) in [(8u32, ia), (9, ib)] {
+            let kept = word(self, k);
+            let drop = word(self, 7);
+            let c = self.cur;
+            let at = self.s.m.select(c, nan, kept, drop);
+            self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[view, at, iu, x, iu, iu, iu, mask, align]);
+        }
+        self.end_guarded(hit, &[]);
+    }
+
+    /// The raw view the counters are written through, made once in the entry block.
+    #[cfg(feature = "diagnostics")]
+    fn count_view(&mut self, slot: u32) -> V {
+        if let Some(h) = self.count.2 {
+            return h;
+        }
+        let k = self.s.m.i32(slot);
+        let entry = self.s.entry;
+        let h = self.s.heap_handle_at(entry, k, false, false, (11 | 0x1000, 0), true);
+        self.s.flags |= flags::WAVE_OPS;
+        self.count.2 = Some(h);
+        h
+    }
+
+    /// The site of register `n` of those `inst` writes, for a program of [`super::super::mul_count::births`].
+    #[cfg(feature = "diagnostics")]
+    fn birth_site(&mut self, inst: &Inst, n: usize, reg: Reg) -> u32 {
+        use super::super::mul_count;
+        let hash = super::super::SHADER.with_borrow(|name| name.clone());
+        let (stage, program) = (self.x.native.stage, self.x.p);
+        mul_count::site(
+            &hash,
+            inst.machine.offset | (n + 1) << 32,
+            || format!("{stage:?}\tbirth {}\t{reg:?}\t{:?}", inst.name(), inst.fields),
+            || listing(program),
+        )
+    }
+
+    /// Before `inst` of a listed program: where a load leaves the heap index of the view it reads.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn birth_before(&mut self, inst: &Inst) {
+        use super::super::mul_count;
+        self.s.probe = None;
+        let Some(slot) = mul_count::slot() else { return };
+        let name = inst.name();
+        let load = name.starts_with("image_") || name.starts_with("buffer_load") || name.starts_with("tbuffer_load");
+        if !load || !super::super::SHADER.with_borrow(|h| mul_count::births(h)) {
+            return;
+        }
+        let Some(&(reg, _)) = inst.writes.first() else { return };
+        let view = self.count_view(slot);
+        let site = self.birth_site(inst, 0, reg);
+        self.s.probe = Some((view, self.s.m.i32(site * mul_count::STRIDE * 4 + 40)));
+    }
+
+    /// After `inst`: the lanes it wrote an infinity or a NaN to, register by register.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn birth_after(&mut self, inst: &Inst, b: usize, i: usize) {
+        use super::super::mul_count;
+        self.s.probe = None;
+        let Some(slot) = mul_count::slot() else { return };
+        if !super::super::SHADER.with_borrow(|h| mul_count::births(h)) {
+            return;
+        }
+        let smem = inst.name().starts_with("s_buffer_load") || inst.name().starts_with("s_load");
+        let written: Vec<(usize, Reg, V)> = inst
+            .writes
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| matches!(w.0, Reg::V(_)) || smem)
+            .filter_map(|(n, &(reg, v))| match self.vals.get(&v) {
+                Some(&Val::I32(x)) => Some((n, reg, x)),
+                _ => None,
+            })
+            .collect();
+        if written.is_empty() {
+            return;
+        }
+        let Ok(guard) = self.guard(b, i) else { return };
+        let view = self.count_view(slot);
+        for (n, reg, x) in written {
+            let site = self.birth_site(inst, n, reg);
+            mul_count::group(site, site);
+            let base = site * mul_count::STRIDE * 4;
+            let c = self.cur;
+            let magnitude = self.s.m.i32(0x7FFF_FFFF);
+            let infinity = self.s.m.i32(0x7F80_0000);
+            let size = self.s.m.bin(c, Bin::And, x, magnitude);
+            let mut bad = self.s.m.cmp(c, pred::IUGE, size, infinity);
+            if let Some(g) = guard.filter(|_| !smem) {
+                bad = self.s.m.bin(c, Bin::And, g, bad);
+            }
+            let at = self.begin_guarded(Some(bad));
+            let c = self.cur;
+            let i32t = self.s.t.i32;
+            let iu = self.s.m.undef(i32t);
+            let (w1, w2) = (self.s.m.i32(base + 4), self.s.m.i32(base + 8));
+            let inf = self.s.m.cmp(c, pred::EQ, size, infinity);
+            let word = self.s.m.select(c, inf, w1, w2);
+            let (none, one) = (self.s.m.i32(0), self.s.m.i32(1));
+            self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[view, none, word, iu, iu, one]);
+            let void = self.s.t.void;
+            let (align, mask, sample) = (self.s.m.i32(4), self.s.m.i8(1), self.s.m.i32(base + 32));
+            self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[view, sample, iu, x, iu, iu, iu, mask, align]);
+            self.end_guarded(at, &[]);
+        }
+    }
 
     /// Whether [`Self::fsrc`] reads sources 0 and 1 of `inst` as one value: the same operand with the same
     /// selection and modifiers, source 0 not replaced by another lane's value.
@@ -430,8 +726,20 @@ impl<'a> Lower<'a> {
             SELF_MUL_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
-        if host_rdna() & super::super::rdna::LEGACY == 0 && self.legacy_plain() {
-            return self.s.m.bin(c, Bin::Mul, a, b);
+        if host_rdna() & super::super::rdna::LEGACY == 0 {
+            if Self::legacy_listed() {
+                // With the watch on, a listed program keeps its guard and is watched.
+                #[cfg(feature = "diagnostics")]
+                let watched = Self::legacy_watch() != 0;
+                #[cfg(not(feature = "diagnostics"))]
+                let watched = false;
+                if !watched {
+                    let zero = self.hidden_zero();
+                    return self.fmad(a, b, zero);
+                }
+            } else if self.legacy_plain() {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
         }
         if host_rdna() & super::super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
@@ -464,6 +772,8 @@ impl<'a> Lower<'a> {
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
         self.legacy_note(z, m);
+        #[cfg(feature = "diagnostics")]
+        self.legacy_count(inst, a, b, z, m);
         let c = self.cur;
         let r = self.s.m.select(c, z, zero, m);
         for t in [az, bz, z, r] {
@@ -567,4 +877,24 @@ impl<'a> Lower<'a> {
             Atom::Constant(_) => Err("a constant lane mask"),
         }
     }
+}
+
+/// The program as the IR holds it, for the offline look at where a site's sources come from
+/// (`VICTORY_LEGACY_MUL_COUNT`): `B` a block, `P` a phi, `I` an instruction, `N` the program's inputs.
+#[cfg(feature = "diagnostics")]
+fn listing(p: &crate::ir::Program) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let pairs = |v: &[(Reg, Value)]| v.iter().map(|(r, x)| format!("{r:?}={}", x.0)).collect::<Vec<_>>().join(" ");
+    let _ = writeln!(out, "N\t{}", pairs(&p.inputs));
+    for (n, b) in p.blocks.iter().enumerate() {
+        let _ = writeln!(out, "B\t{n}\t{}\t{:?}\t{:?}", b.offset, b.preds, b.exit);
+        for f in &b.phis {
+            let _ = writeln!(out, "P\t{}\t{:?}\t{}", f.value.0, f.reg, f.args.iter().map(|a| a.0.to_string()).collect::<Vec<_>>().join(" "));
+        }
+        for i in &b.insts {
+            let _ = writeln!(out, "I\t{}\t{}\t{}\t{}\t{:?}", i.machine.offset, i.name(), pairs(&i.reads), pairs(&i.writes), i.fields);
+        }
+    }
+    out
 }

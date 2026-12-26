@@ -667,7 +667,25 @@ mod sdk {
                 (true, CnnState::Ready(cnn)) => (ActiveModel::Cnn, *cnn),
                 _ => (ActiveModel::Default, state.default),
             };
+            let before = state.tracker.last_evaluation;
             let reset = state.tracker.reset_for(model, inputs.reset, inputs.dispatch, inputs.presents);
+            // A history we throw away and the title did not ask to: a dispatch or a present that did
+            // not follow the last, a failed evaluation, another model. No log said so, so whether it
+            // happens in steady play was not known.
+            if reset && !inputs.reset && before.is_some() {
+                static OURS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = OURS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        n,
+                        last = ?before,
+                        dispatch = inputs.dispatch,
+                        presents = inputs.presents,
+                        ?model,
+                        "DLSS: history reset by the layer, not by the title (said at 1, 2, 4, 8 ...; last is dispatch, present, success)"
+                    );
+                }
+            }
             let parameters = instance.parameters as *mut c_void;
             // SAFETY: the chosen instance's handle and parameters are owned by `state`
             // under this lock, live textures are held by `list`, and names are NUL-terminated.

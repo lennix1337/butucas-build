@@ -558,6 +558,9 @@ impl HostList {
         };
         // Noted after the states' lock is let go: `has_recorded_work` takes
         // the two the other way round.
+        if moved.is_some() && async_compute::reads_on() {
+            self.deferred().moved.insert(key);
+        }
         if crate::copyskip::skip_on() && crate::copyskip::writes(wanted) {
             self.deferred().wrote.insert(key);
         }
@@ -599,6 +602,9 @@ impl HostList {
             }
         };
         drop(states);
+        if before.is_some() && async_compute::reads_on() {
+            self.deferred().moved.insert(std::sync::Arc::as_ptr(copy) as usize);
+        }
         // A colour twin or a depth texture moved to a write state here is
         // written as much as one moved by `transition`.
         if crate::copyskip::skip_on() && crate::copyskip::writes(wanted) {
@@ -848,9 +854,10 @@ impl HostList {
     /// the handles (`mips_queue`), find them there.
     pub(super) fn own_back(&self) {
         let mut barriers = Vec::new();
+        let mut rested = Vec::new();
         {
             let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, last, copy) in states.values_mut() {
+            for (key, (_, last, copy)) in states.iter_mut() {
                 if let Some(rest) = copy.rest
                     && *last != rest
                 {
@@ -860,8 +867,12 @@ impl HostList {
                         D3D12_RESOURCE_STATES(rest as i32),
                     ));
                     *last = rest;
+                    rested.push(*key);
                 }
             }
+        }
+        if !rested.is_empty() && async_compute::reads_on() {
+            self.deferred().moved.extend(rested);
         }
         if !barriers.is_empty() {
             self.changed_something();
@@ -886,7 +897,9 @@ impl HostList {
         // `twins_written` on this thread, so a clear flag here is exact;
         // set after, the next call takes it.
         let flag = crate::toggled!("VICTORY_TWINS_WRITTEN_FLAG");
-        if flag && !self.twins_writing.swap(false, Ordering::Relaxed) {
+        // (Read before it is taken: an exchange at every draw and dispatch is a locked
+        // instruction, and most find it clear.)
+        if flag && (!self.twins_writing.load(Ordering::Relaxed) || !self.twins_writing.swap(false, Ordering::Relaxed)) {
             return;
         }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());

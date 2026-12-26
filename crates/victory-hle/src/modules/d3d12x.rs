@@ -22,6 +22,8 @@ extern "system" fn create_device(
     victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
+    #[cfg(windows)]
+    victory_gpu::on_quit(super::gameinput::stop_rumble);
     device::create(adapter, parameters, iid, out)
 }
 
@@ -31,6 +33,7 @@ extern "system" fn create_device(
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     victory_loader::log_crash(&format!("VIctory: host GPU failure: {what}"));
+    super::gameinput::stop_rumble();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
@@ -48,6 +51,18 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     {
         let _ = container;
         Err("no host".into())
+    }
+}
+
+/// How many [`precompile`] translated and how many the cache already had, in words.
+pub fn precompile_counts() -> String {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::counts_line()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
     }
 }
 

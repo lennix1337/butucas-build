@@ -61,8 +61,10 @@ separate runs at the same resolution, and a void run is void for both sides.
 
 ## Commands
 
-Build once (Git Bash; the lab refuses an executable older than the sources):
+Build once (Git Bash; the lab refuses an executable older than the sources, and one without the replacement
+programs, `docs/measuring.md`):
 
+    export VICTORY_REPLACE_PACK_DIR=D:/VIctory-data/shaders-replace/out   # the folder of the compiled programs
     cargo build --locked --profile quick -p victory --features ab
 
 A file outside Git holds this PC's settings of every lab run, one `KEY=value`
@@ -75,9 +77,11 @@ run's name. It may set `VICTORY_*` variables and capture.sh's `SAVE_FROM`,
 What it does, in order:
 
 1. Preflight, under a second, nothing started. Refused: no `local.cmd` in the
-   checkout; no executable, or one older than a source file; an executable
-   without the in-run A/B, without its frames line, with diagnostics, or built
-   without the DLSS SDK; a switch read nowhere; a switch read once at the start
+   checkout; no executable, or one older than a source file, a title file it
+   embeds or the replacement programs' folder; an executable without the in-run
+   A/B, without its frames line, with diagnostics, built without the DLSS SDK,
+   or without the replacement programs (`--allow-empty-replace` if that is
+   meant); a switch read nowhere; a switch read once at the start
    (only those read through `toggled!`, `toggled_off!`, `asked_for!` or
    `ab::pick` change in a run: 414 names); a setting given twice; the switch
    under test also set; a replacement folder with no `.dxil` file.
@@ -89,7 +93,7 @@ What it does, in order:
    that value (`VICTORY variables set in this process`), the switch was read as
    `ab` (`switches read so far`), the world was reached and kept, no pipeline
    was being made in the window, 3 GiB stayed free, a replacement set installed
-   files, the card was not lost. With a blessed run (`lab.py bless <run>`) the
+   programs, the card was not lost. With a blessed run (`lab.py bless <run>`) the
    baseline is held against it: any variable, switch or line of the start that
    differs and was not declared makes the run void.
 4. The verdict. Pairs before the camera's start and its settle are left out. For

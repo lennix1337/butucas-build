@@ -456,8 +456,9 @@ fn quiet() -> Quiet {
 /// Per host view heap (by address): the first slot of its run, and how many
 /// copies have their view there. Written under the mutex after the views
 /// are in the heap, read there and by a quiet call ([`quiet`]).
-static HEAPS: std::sync::LazyLock<std::sync::RwLock<HashMap<usize, (u32, u32)>>> =
-    std::sync::LazyLock::new(Default::default);
+// (Sharded: every draw of each list thread reads it, and one lock's word passed between their cores.)
+static HEAPS: std::sync::LazyLock<crate::sharded::RwLock<HashMap<usize, (u32, u32)>>> =
+    std::sync::LazyLock::new(|| crate::sharded::RwLock::new(HashMap::new()));
 /// View heap `key` (its host heap's address) was dropped: forget its run.
 /// Without it a new heap at a recycled address inherits (base, made), skips
 /// making its null and raw-UAV views, and the map grows by one entry per
@@ -494,7 +495,7 @@ static READY_AT: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
 /// Since the last report: quiet calls returned, reading and building; with
 /// `=check` the calls judged quiet, of them those that did something, and
 /// their microseconds waiting for the mutex.
-static QUIET_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static QUIET_STATS: [crate::sharded::Counter; 5] = [const { crate::sharded::Counter::new() }; 5];
 
 /// The keys [`ready`] gives its list's `first_use`; the quiet test asks
 /// the same ones (the two change together).
@@ -904,6 +905,11 @@ pub(crate) fn tile_maps_pending() -> bool {
 pub(crate) fn queue_tile_map(resource: ID3D12Resource, start_tile: u32, tiles: u32, heap: ID3D12Heap) {
     PENDING_TILES.lock().unwrap_or_else(|e| e.into_inner()).push(PendingTileMap { resource, start_tile, tiles, heap });
     PENDING_TILES_ANY.store(true, Ordering::Release);
+}
+
+/// Drops the tile maps of `resource` still waiting for a queue: its heaps are being given back.
+pub(crate) fn forget_tile_maps(resource: &ID3D12Resource) {
+    PENDING_TILES.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.resource != *resource);
 }
 
 pub(crate) fn flush_tile_maps(queue: &ID3D12CommandQueue) {
@@ -2082,6 +2088,14 @@ impl Memory {
     /// [`watch_only_buffer`] that programs without title memory write to), one line a flag set
     /// since the last look, with the hashes of the programs that share the counter; the flags are
     /// cleared. Kind 0 is a NaN the guard turned into 0, kind 1 a -0 turned into +0.
+    /// With a list (`VICTORY_LEGACY_MUL_PROGRAMS`, `VICTORY_LEGACY_MUL_TRUST`) the listed programs
+    /// alone are noted, hundreds of them: a line at every look, quiet or not, with the looks so far,
+    /// how many programs are listed, how many of them `ran` (a `VICTORY_LEGACY_MUL_PROGRAMS` one
+    /// reached its first legacy multiply, a trusted one its first test that rests on the trust) and
+    /// how many had a NaN the guard made 0 where the list's form would not (`nan`); a line with the
+    /// hashes that ran for the first time, and one a program the first time its NaN flag is found. A
+    /// quiet program says nothing of what it did not run. What a flag got after the last look is not
+    /// read.
     #[cfg(feature = "diagnostics")]
     fn watch_line(&mut self) {
         static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -2099,7 +2113,8 @@ impl Memory {
         if let Some((_, data)) = WATCH_ONLY.get() {
             sources.push(data.0);
         }
-        for i in 0..watch_dwords() {
+        // Whether flag `i` of the tail was set since the last look, in either buffer; cleared.
+        let take = |i: usize| {
             let mut hit = false;
             for &base in &sources {
                 // SAFETY: inside the buffer's mapping (the tail follows the faults); the GPU may
@@ -2112,7 +2127,38 @@ impl Memory {
                     unsafe { at.write_volatile(0) };
                 }
             }
-            if hit {
+            hit
+        };
+        // Looks, and by listed program whether it ran and whether a NaN was made 0.
+        static SEEN: std::sync::Mutex<(u32, Vec<[bool; 2]>)> = std::sync::Mutex::new((0, Vec::new()));
+        static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+        let listed = LIST.get_or_init(victory_shader::emit::legacy_mul_watched);
+        // (also with a list that names nothing, which would else print no line at all)
+        if victory_shader::emit::watch_listed() {
+            let mut seen = SEEN.lock().unwrap();
+            seen.0 += 1;
+            seen.1.resize(listed.len(), [false; 2]);
+            let looks = seen.0;
+            let mut first = Vec::new();
+            for (i, (hash, [ran, nan])) in listed.iter().zip(&mut seen.1).enumerate() {
+                if take(MEMORY_FAULTS as usize + i) && !*ran {
+                    *ran = true;
+                    first.push(format!("{hash:016x}"));
+                }
+                if take(i) && !*nan {
+                    *nan = true;
+                    tracing::info!(program = format!("{hash:016x}"), looks, "legacy multiply watch: a NaN made 0 in a listed program");
+                }
+            }
+            let count = |k: usize| seen.1.iter().filter(|p| p[k]).count();
+            tracing::info!(looks, listed = seen.1.len(), ran = count(0), nan = count(1), "legacy multiply watch: the listed programs");
+            for part in first.chunks(24) {
+                tracing::info!(programs = %part.join(" "), "legacy multiply watch: listed programs that ran for the first time");
+            }
+            return;
+        }
+        for i in 0..watch_dwords() {
+            if take(i) {
                 let (kind, index) = (i / MEMORY_FAULTS as usize, (i % MEMORY_FAULTS as usize) as u32);
                 tracing::info!(
                     kind,
@@ -2505,8 +2551,7 @@ impl Memory {
             ));
         }
         if quiet() != Quiet::Off {
-            use std::sync::atomic::Ordering::Relaxed;
-            let [reads, builds, judged, did, waited] = [0, 1, 2, 3, 4].map(|i| QUIET_STATS[i].swap(0, Relaxed));
+            let [reads, builds, judged, did, waited] = [0, 1, 2, 3, 4].map(|i| QUIET_STATS[i].take());
             lines.push(format!(
                 "title memory by address, quiet calls (VICTORY_MEMORY_QUIET): per frame {:.1} reading and {:.1} building returned \
                  without the mutex (not in the counts above); checked: {:.1} a frame judged quiet, {:.1} ms a frame of the waiting \
@@ -3071,7 +3116,7 @@ pub(crate) fn ready(
             list.first_use(SIZES);
         }
         let heap_key = std::ptr::from_ref(heap) as usize;
-        if let Some(ready) = quiet_call(|key| list.used(key), heap_key, addresses, written, constants, builds) {
+        if let Some(ready) = list.used_among(|used| quiet_call(used, heap_key, addresses, written, constants, builds)) {
             if quiet() == Quiet::On {
                 QUIET_STATS[usize::from(builds)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(ready);

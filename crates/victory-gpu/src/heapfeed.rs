@@ -1,5 +1,5 @@
-//! The title's graphics heap fed by its own statements instead of found by asking (`VICTORY_HEAP_FEED`, on
-//! unless `0`; `VICTORY_HEAP_FEED_PROBE=1` keeps it in the audit stage for the whole run).
+//! The title's graphics heap fed by its own statements instead of found by asking (`VICTORY_HEAP_FEED=1`, off
+//! otherwise: `crate::heap_events::wanted`; `VICTORY_HEAP_FEED_PROBE=1` keeps it in the audit stage for the whole run).
 //!
 //! Today every submission asks the kernel's write watch (`crate::watch::kernel_written`) which pages of the
 //! heap the title wrote since the last asking, a walk of the whole range and a page-table flush for every
@@ -55,8 +55,10 @@
 //! two `fetch_or` a page); [`ask`] runs where the kernel was asked (the submission lane, refresh workers, the
 //! early asker); [`set_regions`] runs at the title's flip.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::watch::PAGE;
 
@@ -190,6 +192,12 @@ pub(crate) struct Region {
     found_all: AtomicU64,
     /// Asks the kernel refused in an audit (memory that is not write-watched cannot be audited).
     unaudited: AtomicU64,
+    /// In all, for the player's line: audits' 4 KiB parts the kernel found written and the statements named (how
+    /// much more the statements would have copied), and pages found before their statement that had it by the
+    /// next audit.
+    found_parts: AtomicU64,
+    named_parts: AtomicU64,
+    late_all: AtomicU64,
 }
 
 impl Region {
@@ -216,6 +224,9 @@ impl Region {
             missed_all: AtomicU64::new(0),
             found_all: AtomicU64::new(0),
             unaudited: AtomicU64::new(0),
+            found_parts: AtomicU64::new(0),
+            named_parts: AtomicU64::new(0),
+            late_all: AtomicU64::new(0),
         }
     }
 
@@ -314,16 +325,22 @@ impl Region {
     /// found and nobody had named count as missed only if they are still unnamed now (a statement may follow its
     /// write by a little). Counts a round once a frame.
     fn audit(&self, first: usize, last: usize, found: &[(usize, u16)], frame: u64) {
-        let (mut seen, mut missed) = (0u64, 0u64);
+        let (mut seen, mut missed, mut late) = (0u64, 0u64, 0u64);
+        let (mut found_parts, mut named_parts) = (0u64, 0u64);
         for page in first..last {
             let at = page - self.from;
             let held = self.suspect[at].swap(0, Relaxed);
-            if held & !self.since[at].load(Relaxed) != 0 {
+            let since = self.since[at].load(Relaxed);
+            named_parts += u64::from(since.count_ones());
+            if held & !since != 0 {
                 missed += 1;
+            } else if held != 0 {
+                late += 1;
             }
         }
         for &(page, parts) in found.iter().filter(|(p, _)| (first..last).contains(p)) {
             seen += 1;
+            found_parts += u64::from(parts.count_ones());
             let unnamed = parts & !self.since[page - self.from].load(Relaxed);
             if unnamed != 0 {
                 self.suspect[page - self.from].fetch_or(unnamed, Relaxed);
@@ -336,6 +353,12 @@ impl Region {
         self.missed.fetch_add(missed, Relaxed);
         self.found_all.fetch_add(seen, Relaxed);
         self.missed_all.fetch_add(missed, Relaxed);
+        self.late_all.fetch_add(late, Relaxed);
+        self.found_parts.fetch_add(found_parts, Relaxed);
+        self.named_parts.fetch_add(named_parts, Relaxed);
+        if missed != 0 {
+            MISSED.add_many(missed, 0);
+        }
         if self.round_frame.swap(frame, Relaxed) != frame {
             let rounds = self.rounds.fetch_add(1, Relaxed) + 1;
             if rounds.is_multiple_of(WINDOW) {
@@ -372,6 +395,107 @@ const OUTSIDE: usize = 2 * EVENTS;
 /// Asks answered without the kernel (pages), asks audited, pages the kernel found in audits, pages of those
 /// not named.
 static ASKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the start, askings of the kernel that came through [`ask`]: `[calls, ns, pages asked]` for those that
+/// touch a region, then for those that touch none. A touching asking counts whole, pages outside the region too.
+static KERNEL: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// The same as flight-recorder counters (the sum is microseconds), and what the audits found unnamed.
+static KERNEL_US: [crate::flight::Counter; 2] =
+    [crate::flight::Counter::new("heapfeed.kernel_us_regions"), crate::flight::Counter::new("heapfeed.kernel_us_elsewhere")];
+static SPARED: crate::flight::Counter = crate::flight::Counter::new("heapfeed.pages_from_statements");
+static MISSED: crate::flight::Counter = crate::flight::Counter::new("heapfeed.audit_pages_missed");
+
+/// The kernel's asking of `[first, last)`, counted and timed (`elsewhere`: the asking touches no region).
+fn timed(
+    raw: &mut impl FnMut(usize, usize) -> Option<Vec<(usize, u16)>>,
+    elsewhere: bool,
+    first: usize,
+    last: usize,
+) -> Option<Vec<(usize, u16)>> {
+    let began = Instant::now();
+    let found = raw(first, last);
+    let ns = began.elapsed().as_nanos() as u64;
+    let at = 3 * usize::from(elsewhere);
+    KERNEL[at].fetch_add(1, Relaxed);
+    KERNEL[at + 1].fetch_add(ns, Relaxed);
+    KERNEL[at + 2].fetch_add((last - first) as u64, Relaxed);
+    KERNEL_US[usize::from(elsewhere)].add(ns / 1000);
+    found
+}
+
+/// Frames of the world since the start.
+static WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// How often the player's line is printed.
+const SAY: Duration = Duration::from_secs(60);
+
+/// Called by the submitting thread at each present in the world: once a minute, on stdout past the log's filter
+/// (the player's is WARN, and this is not a fault), the kernel's askings a frame of that minute, what stage each
+/// part of the heap is in and what its audits have found since the start. The stage changes are otherwise only in info lines no player's log holds.
+pub(crate) fn frame_said() {
+    if !HOOKED.load(Relaxed) {
+        return;
+    }
+    let frames = WORLD_FRAMES.fetch_add(1, Relaxed) + 1;
+    // When the last line was printed, and the frames and askings counted by then (the first: by the first frame of
+    // the world, so that boot, menu and loading are in no line).
+    static SAID: Mutex<Option<(Instant, u64, [u64; 6])>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.is_some_and(|(at, ..)| now.duration_since(at) < SAY) {
+        return;
+    }
+    let kernel: [u64; 6] = std::array::from_fn(|i| KERNEL[i].load(Relaxed));
+    let last = said.replace((now, frames, kernel));
+    drop(said);
+    if let Some((_, frames_then, then)) = last {
+        use std::io::Write as _;
+        let since: [u64; 6] = std::array::from_fn(|i| kernel[i] - then[i]);
+        // (A closed stdout must not end the line's thread, as `println!` would.)
+        let _ = writeln!(std::io::stdout(), "heap feed:     {}", text(frames - frames_then, since));
+    }
+}
+
+/// The line in words: the kernel's askings a frame (`kernel`, as [`KERNEL`], over `frames`), then per part of
+/// the heap (its buffers together) the stages and what the audits found since the start.
+fn text(frames: u64, kernel: [u64; 6]) -> String {
+    use std::fmt::Write as _;
+    let n = |i: usize| kernel[i] as f64 / frames.max(1) as f64;
+    let mb = |i: usize| n(i) * PAGE as f64 / 1e6;
+    let mut out = format!(
+        "{frames} frames of the world; kernel askings a frame: {:.1} touching the heap's regions ({:.3} ms, {:.0} MB), {:.1} elsewhere \
+         ({:.3} ms, {:.0} MB); audits since the start",
+        n(0),
+        n(1) / 1e6,
+        mb(2),
+        n(3),
+        n(4) / 1e6,
+        mb(5),
+    );
+    let table = TABLE.read().unwrap_or_else(|e| e.into_inner());
+    // Regions of one name less its buffer's number are one part.
+    let mut parts: BTreeMap<&str, ([u32; 3], [u64; 7])> = BTreeMap::new();
+    for r in &table.regions {
+        let name = r.name.split_once(" buffer ").map_or(r.name.as_str(), |(part, _)| part);
+        let (stages, counts) = parts.entry(name).or_default();
+        stages[r.stage() as usize] += 1;
+        let of = [&r.rounds, &r.found_all, &r.missed_all, &r.late_all, &r.found_parts, &r.named_parts, &r.fed_pages];
+        for (sum, a) in counts.iter_mut().zip(of) {
+            *sum += a.load(Relaxed);
+        }
+    }
+    if parts.is_empty() {
+        out.push_str("; no region yet (the title's flip has not been heard)");
+    }
+    for (name, ([probing, fed, old], [rounds, found, missed, late, found_parts, named_parts, fed_pages])) in parts {
+        let _ = write!(
+            out,
+            "; {name}: {fed} fed, {probing} probing, {old} old, {rounds} audit rounds, {found} pages found written, \
+             {missed} never named, {late} named late, {found_parts} parts found against {named_parts} named, \
+             {fed_pages} pages from statements"
+        );
+    }
+    out
+}
 
 /// All the title's hooks are in: statements will come.
 pub fn hooked() {
@@ -503,6 +627,7 @@ pub(crate) fn ask(
         return raw(first, last);
     }
     let table = TABLE.read().unwrap_or_else(|e| e.into_inner());
+    let elsewhere = table.overlapping(first, last).next().is_none();
     let frame = crate::frame::current();
     let auditing = audit_frame(frame);
     // The regions of this asking that the kernel is spared, and the ranges it is asked about.
@@ -516,7 +641,7 @@ pub(crate) fn ask(
         }
     }
     if spared.is_empty() && audited.is_empty() {
-        return raw(first, last);
+        return timed(&mut raw, elsewhere, first, last);
     }
     for region in spared.iter().chain(audited.iter()) {
         region.settle(frame);
@@ -527,7 +652,7 @@ pub(crate) fn ask(
         if from >= to {
             return true;
         }
-        match raw(from, to) {
+        match timed(&mut raw, elsewhere, from, to) {
             Some(found) => {
                 pages.extend(found);
                 true
@@ -568,6 +693,7 @@ pub(crate) fn ask(
                 pages.push((page, named));
                 region.fed_pages.fetch_add(1, Relaxed);
                 ASKS[0].fetch_add(1, Relaxed);
+                SPARED.add(0);
             }
         }
     }

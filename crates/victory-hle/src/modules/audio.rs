@@ -47,6 +47,9 @@ struct HeapBlock {
 // decoder thread, matching console APU memory; `Drop` only runs after the last
 // `Arc<HeapBlock>` reference (both `HEAP` and any live `HeapSlice`) is gone.
 unsafe impl Send for HeapBlock {}
+// SAFETY: `ptr` and `layout` are immutable after allocation, callers never form
+// Rust references to the shared APU memory, and `Drop` runs only after the last
+// `Arc<HeapBlock>` reference is gone.
 unsafe impl Sync for HeapBlock {}
 
 impl Drop for HeapBlock {
@@ -65,11 +68,17 @@ struct HeapSlice {
 impl HeapSlice {
     /// Reads the shared APU range into a local copy so parsers never hold a
     /// `&[u8]` over memory the title may mutate concurrently.
+    #[cfg(any(test, feature = "diagnostics"))]
     fn snapshot(&self) -> Vec<u8> {
         let mut out = vec![0u8; self.len];
         // SAFETY: `_block` keeps `[ptr, ptr + len)` allocated for the lifetime of `self`.
         unsafe { std::ptr::copy_nonoverlapping(self.ptr, out.as_mut_ptr(), self.len) };
         out
+    }
+
+    /// The range as the XMA parser reads it, where it lies.
+    fn packets(&self) -> Shared<'_> {
+        Shared(self)
     }
 
     /// Writes `bytes` into `[0..bytes.len()]` without fabricating `&mut [u8]`
@@ -78,6 +87,30 @@ impl HeapSlice {
         let n = bytes.len().min(self.len);
         // SAFETY: `_block` keeps `[ptr, ptr + len)` allocated for the lifetime of `self`.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr, n) };
+    }
+}
+
+/// A [`HeapSlice`] read a few bytes at a time and by value, so that no `&[u8]` is held over memory the title may
+/// write: the XMA parser's input. One frame reads its own bytes, not the buffer (a copy of the whole of it was made
+/// for every frame, into memory zeroed first).
+#[derive(Clone, Copy)]
+struct Shared<'a>(&'a HeapSlice);
+
+impl xma::Packets for Shared<'_> {
+    fn size(self) -> usize {
+        self.0.len
+    }
+
+    #[inline]
+    fn array<const N: usize>(self, at: usize) -> Option<[u8; N]> {
+        (at.checked_add(N)? <= self.0.len).then(|| {
+            // SAFETY: inside `[ptr, ptr + len)`, which the slice's `_block` keeps allocated; bytes, so no alignment.
+            unsafe { std::ptr::read_unaligned(self.0.ptr.add(at).cast::<[u8; N]>()) }
+        })
+    }
+
+    fn id(self) -> usize {
+        self.0.ptr as usize
     }
 }
 
@@ -407,6 +440,8 @@ struct Taken {
     blocks: usize,
     takes: u32,
     partial_takes: u32,
+    /// Blocks in the title's last take that was not empty; 0 before one.
+    last: u32,
 }
 
 /// Lock order is voice, then ring. The mixer may take ring alone; every
@@ -628,6 +663,9 @@ impl Xma {
         taken.blocks = taken.blocks.saturating_add(blocks as usize);
         taken.takes = taken.takes.saturating_add(1);
         taken.partial_takes = taken.partial_takes.saturating_add(u32::from(blocks < size));
+        if blocks > 0 {
+            taken.last = blocks;
+        }
         drop(taken);
         drop(voice);
         wake_decoder();
@@ -740,8 +778,15 @@ fn publish(context: Context, size: u32, write: u32, ring: &Mutex<Taken>) {
         }
 }
 
+/// Whether a writable ring of `size` blocks holds more than the title took
+/// last time, so its next take does not depend on anything we still hold.
+/// False before the first take: nothing says what the title waits for.
+fn covers_next_take(write: u32, read: u32, size: u32, last: u32) -> bool {
+    last != 0 && (write % size + size - read % size) % size > last
+}
+
 /// Decodes the next frame of the current input into `voice.pcm`; false
-/// when there is nothing left to decode.
+/// when there is nothing to decode now.
 fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     context.refresh();
     let valid = context.field(0, 20, 2);
@@ -763,7 +808,18 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     if valid & (1 << current) == 0 {
         voice.packet_cursor.reset();
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
+            // Out of input, which a title late with its next buffer is too.
+            // The tail, the padded last block and a decoder without its
+            // overlap are a seam in the middle of the sound, so none of it
+            // happens while the ring still covers the title's next take: a
+            // buffer published by then goes on sample for sample. The
+            // title's next read command wakes us to look again.
+            let size = context.field(0, 22, 5).max(1);
+            let last = lock(context.ring).last;
+            if covers_next_take(context.field(0, 27, 5), context.field(9, 0, 5), size, last) {
+                return false;
+            }
+            // The overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
                 voice.scratch.clear();
                 decoder.flush(&mut voice.scratch);
@@ -788,16 +844,16 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let data = data.snapshot();
+    let data = data.packets();
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         voice.packet_cursor.reset();
-        at = 32 + xma::packet(&data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
     let Some(frame) = (if xma_packet_cursor() {
-        voice.packet_cursor.read(&data, at, &mut voice.frame_buf)
+        voice.packet_cursor.read(data, at, &mut voice.frame_buf)
     } else {
-        xma::read_frame_into(&data, at, &mut voice.frame_buf)
+        xma::read_frame_into(data, at, &mut voice.frame_buf)
     }) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
@@ -1727,6 +1783,13 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_covers_the_next_take_only_past_the_last_one() {
+        assert!(covers_next_take(1, 6, 8, 2), "three unread, across the wrap");
+        assert!(!covers_next_take(0, 6, 8, 2), "no more than the last take");
+        assert!(!covers_next_take(5, 5, 8, 2) && !covers_next_take(5, 0, 8, 0));
+    }
+
+    #[test]
     fn full_message_queues_count_drops() {
         let mut acp = std::ptr::null_mut();
         assert_eq!(AcpHalCreate(&mut acp), S_OK);
@@ -1815,6 +1878,8 @@ mod tests {
 
     #[test]
     fn heap_slice_outlives_concurrent_free() {
+        // (The heap is one for the process: a block taken here can be the one another test just gave back.)
+        let _serial = lock(&CONTEXT_TESTS);
         let (ptr, apu) = heap_alloc(64, 16).expect("alloc");
         let slice = heap_bytes(apu, 64).expect("slice");
         slice.write_bytes(&[0x5a; 64]);

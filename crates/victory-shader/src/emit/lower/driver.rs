@@ -193,7 +193,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
-                if wave == 64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                if wave == 64 && crate::asked::diag_set("VICTORY_WAVE_WHY") {
                     let mut why: Vec<&str> = Vec::new();
                     for i in insts() {
                         let n = i.name();
@@ -384,6 +384,13 @@ impl<'a> Lower<'a> {
             user_data: None,
             user_reads: BTreeMap::new(),
             user_zero: None,
+            hidden_zero: None,
+            #[cfg(feature = "diagnostics")]
+            watch_ran: false,
+            #[cfg(feature = "diagnostics")]
+            count: (None, None, None),
+            #[cfg(feature = "diagnostics")]
+            count_groups: Vec::new(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -392,7 +399,10 @@ impl<'a> Lower<'a> {
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
+            computed_constants: HashSet::new(),
+            constant_ends: HashMap::new(),
             ray_queries: HashMap::new(),
+            query_loops: super::super::sites::bodies::query_loops(p),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             color_outputs: outputs::color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: {
@@ -403,7 +413,7 @@ impl<'a> Lower<'a> {
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
                 // one refused for it ([`with_first_half_pairs`]).
-                if is_first_half_pairs() && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
+                if is_first_half_pairs() && crate::asked::not_zero("VICTORY_FIRST_HALF") {
                     for (_, i) in &x.io.interps {
                         if let Interp::Interpolated { first, .. } = i {
                             for s in first {
@@ -428,6 +438,7 @@ impl<'a> Lower<'a> {
             split_lds,
             lds_meet,
             local: exchange.is_some() && is_local_waves(),
+            met_in_query_loop: None,
             local_ok: false,
             local_any: is_local_any(),
             uniform: match &exchange {
@@ -438,7 +449,7 @@ impl<'a> Lower<'a> {
             },
             own_bits: match &exchange {
                 Some((_, false, _)) if !is_local_waves() && own_bits_on() => {
-                    super::super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
+                    super::super::own_bits::find(p, x.st, crate::asked::diag_set("VICTORY_WAVE_WHY"))
                 }
                 _ => Default::default(),
             },
@@ -697,6 +708,7 @@ impl<'a> Lower<'a> {
             }
         }
         self.find_coherent();
+        self.find_constant_reads();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -712,7 +724,7 @@ impl<'a> Lower<'a> {
         // Loop headers count iterations (`LOOP_LIMIT`), but those of loops that count to a literal
         // (`counted_loops`).
         let counted = (counted_loops() && super::super::loop_limit() == LOOP_LIMIT).then(|| super::super::counted::Counted::new(p));
-        let counted_why = counted.is_some() && std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let counted_why = counted.is_some() && crate::asked::diag_set("VICTORY_WAVE_WHY");
         for &b in &order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
             if p.blocks[b].preds.iter().any(|&q| back(q)) {
@@ -791,10 +803,16 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
+        if let Some(b) = self.met_in_query_loop {
+            return Err(unsupported(p.blocks[b].offset, "a meeting of the host waves inside a ray query's loop"));
+        }
         self.fill_phis()?;
         if self.s.geometry.is_some() {
             self.gs_finish().map_err(|why| unsupported(0, why))?;
         }
+        // (No load of the title's root SRVs comes after the program's own instructions, and the pass
+        // below numbers every value anew: an old handle's number may then name another view.)
+        self.s.view_words.clear();
         if is_paired()
             && let Err(why) = super::super::bitcode::paired::run(&mut self.s)
         {
@@ -810,35 +828,52 @@ impl<'a> Lower<'a> {
             }
             return Err(unsupported(0, why));
         }
+        // Inside a query loop every lane is at a candidate of its own: nothing there may be
+        // taken from another lane.
+        if let Some((b, _)) = self.s.m.wave_call(&|b| self.query_loops.holds(b)) {
+            let at = self.x.p.blocks[b].offset;
+            return Err(unsupported(at, "a wave intrinsic in a query loop"));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
-        let table_cbvs = self.s.table_cbvs.iter().map(|r| r.0).collect();
+        let heap_structures = self.s.heap_structures;
+        let table_cbvs = self
+            .s
+            .table_cbvs
+            .iter()
+            .map(|&((slot, at), _)| (slot, at, self.constant_ends.get(&(slot, at)).copied().unwrap_or(0)))
+            .collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         lds::check_water_init_seen(&self.water_init_seen)?;
+        #[cfg(test)]
+        let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let (nonuniform_handles, flags_now) = (self.s.nonuniform_handles, self.s.flags);
+        let (dxil, writes_buffers, stores_textures) = self.s.finish_noting();
+        super::super::record_barriers(&dxil);
         Ok(Lowered {
             wave_size,
             cmp_samplers,
             root_cbvs,
             root_srvs,
             root_uavs,
+            heap_structures,
             table_cbvs,
             #[cfg(test)]
-            nonuniform_handles: self.s.nonuniform_handles,
+            nonuniform_handles,
             #[cfg(test)]
-            wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            wave_ops: flags_now & flags::WAVE_OPS != 0,
             #[cfg(test)]
-            early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            early_depth: flags_now & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
-            user_rows: self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h)),
-            dxil: {
-                let dxil = self.s.finish();
-                super::super::record_barriers(&dxil);
-                dxil
-            },
+            user_rows,
+            dxil,
+            writes_buffers,
+            stores_textures,
             user_data,
             samplers: self.samplers,
         })
@@ -858,6 +893,8 @@ impl<'a> Lower<'a> {
         let offset = inst.machine.offset;
         let name = inst.name();
         self.s.m.set_origin(name);
+        #[cfg(feature = "diagnostics")]
+        self.birth_before(inst);
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");
@@ -989,6 +1026,10 @@ impl<'a> Lower<'a> {
         };
         if ordered && r.is_ok() {
             self.memory_fence();
+        }
+        #[cfg(feature = "diagnostics")]
+        if r.is_ok() {
+            self.birth_after(inst, b, i);
         }
         match r {
             Ok(()) => Ok(()),

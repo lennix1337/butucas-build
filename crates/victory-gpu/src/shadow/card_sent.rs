@@ -72,7 +72,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                let mut dirty = crate::lazy::waited(&c.dirty, crate::lazy::WAIT_UP);
                 // What stays on the card (`crate::lazy`) is newer there than
                 // on the CPU's side: it never goes up.
                 let ranges = crate::lazy::cut(shadow, joined(std::mem::take(&mut *dirty)));

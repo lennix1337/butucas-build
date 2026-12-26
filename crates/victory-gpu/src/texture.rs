@@ -560,12 +560,13 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// The copy of an alias ([`alias`]) that a list's prelude records when the
 /// stamps say the view is out of date (`VICTORY_COPY_SKIP`,
 /// [`crate::copyskip`]): the host copies of the written texture and of the
-/// view, and the buffer between them.
+/// view, and the buffer between them (none: the two are of one format,
+/// `crate::resource::cast_texture`).
 #[derive(Clone)]
 pub(crate) struct AliasCopy {
     pub(crate) from: std::sync::Arc<crate::resource::HostTexture>,
     pub(crate) to: std::sync::Arc<crate::resource::HostTexture>,
-    through: Arc<Through>,
+    through: Option<Arc<Through>>,
 }
 
 impl AliasCopy {
@@ -588,9 +589,33 @@ impl AliasCopy {
     /// Records the copy into `list`, the two textures already in the copy
     /// states.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
-        note_cast_copy(&self.through, AliasRecord::Prelude);
-        record_alias_copy(list, &self.from.texture, &self.to.texture, &self.through);
+        record_alias(list, &self.from.texture, &self.to.texture, self.through.as_deref(), AliasRecord::Prelude);
     }
+}
+
+/// Alias copies recorded since the last frame-rate line: straight from the one texture into the other, and through a buffer.
+pub(crate) static ALIAS_COPIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the two textures of an alias copy are of one format and shape:
+/// one copy brings all of it over ([`crate::resource::cast_texture`]).
+fn alias_alike(from: &D3D12_RESOURCE_DESC, to: &D3D12_RESOURCE_DESC) -> bool {
+    let shape = |d: &D3D12_RESOURCE_DESC| {
+        (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format, d.SampleDesc.Count, d.SampleDesc.Quality)
+    };
+    shape(from) == shape(to)
+}
+
+/// The copy of an alias, both textures in the copy states: whole and
+/// straight, or `through` the buffer.
+fn record_alias(list: &ID3D12GraphicsCommandList, from: &ID3D12Resource, to: &ID3D12Resource, through: Option<&Through>, origin: AliasRecord) {
+    ALIAS_COPIES[usize::from(through.is_some())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(through) = through else {
+        // SAFETY: an open list; live textures of one description, in the copy states.
+        unsafe { list.CopyResource(to, from) };
+        return;
+    };
+    note_cast_copy(through, origin);
+    record_alias_copy(list, from, to, through);
 }
 
 /// The two copies through the buffer: the written texture's levels into it
@@ -674,7 +699,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let Some(host) = host() else { return false };
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-    let through = {
+    let through = if alias_alike(&of_from, &of_to) {
+        None
+    } else {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         // Made for these two textures as they are, or made again
@@ -700,7 +727,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 );
             }
         }
-        match map.get(&(placed as usize)) {
+        Some(match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
                 let parts = alias_parts(&of_from);
@@ -773,7 +800,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 map.insert(placed as usize, through.clone());
                 through
             }
-        }
+        })
     };
     let first = list.first_use(placed as usize);
     // With `VICTORY_COPY_SKIP` the first read of a view in a list leaves
@@ -789,7 +816,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         && to_copy.tiled.is_none()
         && !list.wrote_in_list(&from_copy)
     {
-        list.keep(&through.buffer);
+        if let Some(through) = &through {
+            list.keep(&through.buffer);
+        }
         list.defer_alias(AliasCopy { from: from_copy, to: to_copy, through });
         return true;
     }
@@ -813,13 +842,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     crate::list::ensure_state(list, placed, COPY_DEST);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    note_cast_copy(&through, if before.is_some_and(|b| b & TARGET_OR_UNORDERED != 0) {
-        AliasRecord::RestoreWritable
-    } else {
-        AliasRecord::Immediate
-    });
-    record_alias_copy(&list.list, from, to, &through);
-    list.keep(&through.buffer);
+    let origin = if before.is_some_and(|b| b & TARGET_OR_UNORDERED != 0) { AliasRecord::RestoreWritable } else { AliasRecord::Immediate };
+    record_alias(&list.list, from, to, through.as_deref(), origin);
+    if let Some(through) = &through {
+        list.keep(&through.buffer);
+    }
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.

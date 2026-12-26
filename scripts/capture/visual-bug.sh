@@ -55,7 +55,8 @@ arm)
     W=$(cygpath -w "$D")
     echo "Build once (diagnostics build; the recorder is not in a release build):"
     echo "  cargo build --locked --profile diag -p victory --features diagnostics"
-    echo "  (check: the exe contains the text 'A/B phase'; a played exe needs VICTORY_DLSS_SDK=<main checkout>\\third_party\\dlss)"
+    echo "  (check: the exe contains the text 'A/B phase'; a played exe needs VICTORY_DLSS_SDK=<main checkout>\\third_party\\dlss"
+    echo "  and VICTORY_REPLACE_PACK_DIR=<absolute path of shaders-replace\\out>, or it holds no replacement programs)"
     echo
     echo "Play with the recorder armed (cmd.exe, in the repository folder):"
     echo "  set VICTORY_RECORD=$W&& Play-VIctory.cmd diag"

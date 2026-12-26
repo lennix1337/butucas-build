@@ -227,6 +227,23 @@ for needle in ['preparing per frame, the submitting thread', 'of the waiting for
                'waited for flights, per frame', 'the relay per frame', 'submissions prepared by a thread of ours',
                'shader writes looked for on the CPU', 'steps done on the card instead']:
     p('- ' + last(NORMAL, needle)[:900])
+# The flight recorder's line (one a second, every build): where the card's time goes without a timing run.
+# Its "our sends" runs from the end of the send before, so it holds the waits ahead of our list too;
+# only what is stamped inside that list is work of ours.
+FLIGHT = re.compile(
+    r'flight: ([\d.]+) fps over [\d.]+ s; card [\d.]+ ms/frame \([\d.]+ submissions: title lists ([\d.]+) ms, '
+    r'title compute queue ([\d.]+) ms, own lists \(present\) ([\d.]+) ms, our sends ([\d.]+) ms, fetch ([\d.]+) ms\), '
+    r'of which DLSS ([\d.]+) ms.*?in the list of our sends ([\d.]+) ms.*?; ([\d.]+) ms/frame idle between sends')
+flights = [[float(x) for x in m.groups()] for m in (FLIGHT.match(l[3]) for l in window(NORMAL)) if m]
+p('\n## The card by the flight recorder (means of %d lines in the window, stamped frames only)' % len(flights))
+if flights:
+    fps, title, compute, present, sends, fetch, dlss, inside, idle = (statistics.mean(c) for c in zip(*flights))
+    p('- frame %.1f ms; title lists %.2f ms (DLSS %.2f of them), title compute lists %.2f, present %.2f, fetch %.2f'
+      % (1000 / fps, title, dlss, compute, present, fetch))
+    p('- our sends %.2f ms, of them %.2f inside our list and the rest waiting ahead of it; idle between sends %.2f'
+      % (sends, inside, idle))
+else:
+    p('- (none: no flight line in the window; capture.sh asks for victory_gpu::flight=info)')
 p('\n## Memory')
 for needle in ['the card: ', 'memory: ', 'memory in blocks', "host copies in the card's memory", 'the copies made hold']:
     p('- ' + last(NORMAL, needle)[:600])

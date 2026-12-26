@@ -15,6 +15,13 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// The test executable allocates as the player does (`apps/victory`, mimalloc): on the system heap
+// the benches priced every allocation several times over. (The `diagnostics` build counts with an
+// allocator of its own, `copystat`.)
+#[cfg(all(test, not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(all(windows, feature = "diagnostics"))]
 mod announce;
 #[cfg(feature = "aftermath")]
@@ -149,6 +156,9 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+/// Steady frame pacing: the controller (`host/pace_thread.rs` waits and presents).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pacer;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
@@ -159,7 +169,8 @@ mod primitive;
 pub mod quality;
 pub mod query;
 pub mod queue;
-#[cfg(all(windows, feature = "diagnostics"))]
+// (In `ab` builds only its card stamps, `replay::passes`; the recorder and the replay are diagnostics builds'.)
+#[cfg(all(windows, feature = "ab"))]
 pub mod replay;
 #[cfg(windows)]
 mod residency;
@@ -179,6 +190,7 @@ mod rt_deps;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod shader_set;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
@@ -215,6 +227,8 @@ pub mod title_tables;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
+#[cfg(windows)]
+pub mod mfg;
 mod switch;
 #[cfg(windows)]
 mod table_fill;
@@ -242,6 +256,8 @@ mod heapfeed;
 #[cfg(windows)]
 pub mod heap_events;
 #[cfg(windows)]
+pub mod job_times;
+#[cfg(windows)]
 mod dirty;
 mod finals;
 mod fresh;
@@ -249,7 +265,7 @@ mod fresh;
 mod texback;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{on_failure, on_quit};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

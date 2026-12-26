@@ -18,13 +18,13 @@ const RECORDS: u32 = 64;
 /// enhanced ones: a legacy transition names no stage, so a copy after the title's barrier for
 /// indirect reads (sync after: the indirect stage only) could run before the shader write it reads
 /// (the first version of this census read zeros that way: the picture was complete).
-fn fence_in() -> Cmd {
+pub(super) fn fence_in() -> Cmd {
     // sync all -> copy (0x200), access unordered write, copy dest -> copy source (0x800).
     Cmd::EnhancedBarriers { groups: vec![EnhancedGroup::Global { all: vec![[1, 0x200, 0x10 | 0x400, 0x800]] }] }
 }
 
 /// And back: the copy stage to everything, the copy source to reads of every later kind.
-fn fence_out() -> Cmd {
+pub(super) fn fence_out() -> Cmd {
     // sync copy -> all, access copy source -> unordered access and indirect argument.
     Cmd::EnhancedBarriers { groups: vec![EnhancedGroup::Global { all: vec![[0x200, 1, 0x800, 0x10 | 0x200]] }] }
 }
@@ -313,6 +313,23 @@ impl Player {
         // `VICTORY_REPLAY_EMPTY_OUT=<file>`: the places of those that run nothing, for `VICTORY_REPLAY_SKIP_EMPTY`.
         if let Some(file) = std::env::var_os("VICTORY_REPLAY_EMPTY_OUT") {
             std::fs::write(&file, idle.join("\n"))?;
+        }
+        // `VICTORY_REPLAY_ARGS_OUT=<file>`: place, work and the words of each record an execution runs, for `VICTORY_REPLAY_DIRECT`.
+        if let Some(file) = std::env::var_os("VICTORY_REPLAY_ARGS_OUT") {
+            let mut out = String::new();
+            for s in seen.iter().filter(|s| s.most <= RECORDS) {
+                let eff = if s.counted { word(s.count_off).min(s.most) } else { s.most };
+                let words = if s.work == "indexed draw" { 5 } else if s.work == "draw" { 4 } else { 3 };
+                out += &format!("{} {}", s.place, words);
+                out += if s.work == "mesh" { " mesh" } else { " other" };
+                for r in 0..eff.min(s.nrec) {
+                    let end = s.rec_off + u64::from(r + 1) * s.stride;
+                    let all: Vec<String> = (0..words).map(|i| word(end - 4 * (words - i)).to_string()).collect();
+                    out += &format!(" {}", all.join(","));
+                }
+                out.push('\n');
+            }
+            std::fs::write(&file, out)?;
         }
         Ok(())
     }

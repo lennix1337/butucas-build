@@ -350,8 +350,10 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (two call sites) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
+/// object `out` names and draws with it (or derives the draw's state from
+/// it); on failure it keeps nothing, silently, and builds the pipeline from
+/// the program's containers when a draw or dispatch wants it. What the
+/// descriptions hold is not known: the calls
 /// fail as they always did, with `out` null, and the first ones log the
 /// description's words and what its first word points at, so that the two
 /// methods can be written.
@@ -411,7 +413,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
                         tracing::info!(
                             slot = format_args!("{:#x}", SLOT),
                             calls,
-                            "pipelines of this creation method are left to the title on purpose, on the settings of the run: {why} (said once; the title goes without them)"
+                            "pipelines of this creation method are left to the title on purpose, on the settings of the run: {why} (said once; the title builds them from its containers when it needs them)"
                         );
                     }
                     refusal = Some(why);
@@ -434,12 +436,14 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
                                 )
                             };
                         }
-                        // A stage known not to translate from an earlier run:
-                        // the failure was warned where it happened (the
-                        // translation of that run, or this one's), and the
-                        // refusal only spares the title a pipeline that
-                        // cannot be made; info.
-                        if why == crate::pipeline::pieces::UNTRANSLATED_BEFORE {
+                        // A stage that does not translate, now or in an earlier
+                        // run: the refusal only spares the title a pipeline that
+                        // could never draw, and it builds one from the containers
+                        // instead; info. The one of now was also said with its
+                        // stage and reason where it was refused.
+                        if why == crate::pipeline::pieces::UNTRANSLATED_BEFORE
+                            || why == crate::pipeline::pieces::UNTRANSLATED_NOW
+                        {
                             say!(info);
                         } else {
                             say!(warn);
@@ -468,7 +472,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             slot = format_args!("{:#x}", SLOT),
             calls,
             id = "E-PIPE-CREATE-UNIMPLEMENTED",
-            "a pipeline creation method that is implemented but refused this description: the title goes without this pipeline (the reason is the one warned above)"
+            "a pipeline creation method that is implemented but refused this description: the title builds this pipeline from its containers instead (the reason is the one warned above)"
         );
     } else if !deliberate && (calls <= 4 || calls.is_power_of_two()) {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
@@ -505,9 +509,9 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             // refusal and its reason are logged above and counted in
             // `pipeline::pieces`' tally); only with it off is it missing
             if cfg!(windows) && crate::pipeline::pieces::asked() {
-                "a pipeline creation method that is implemented but refused this description: the title goes without this pipeline"
+                "a pipeline creation method that is implemented but refused this description: the title builds this pipeline from its containers instead"
             } else {
-                "a pipeline creation method that is not implemented: the title goes without this pipeline"
+                "a pipeline creation method that is not implemented: the title builds this pipeline from its containers instead"
             }
         );
     }

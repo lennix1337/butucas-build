@@ -17,6 +17,8 @@ victory-gpu.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
 victory-formats.workspace = true
+# (What `replay --retranslate` and the `xlate` tool share.)
+victory-xlate.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 serde.workspace = true
@@ -25,6 +27,10 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 mimalloc = { workspace = true, optional = true }
+
+[build-dependencies]
+# The replay identity (build.rs).
+blake3.workspace = true
 
 [features]
 default = ["mimalloc"]

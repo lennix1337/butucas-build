@@ -151,9 +151,12 @@ impl State {
                     (p.recovered_proof != 0 && !rects && count != 0 && instances != 0)
                         .then(|| list.begin_recovered(p, self.host_pipeline)).flatten().map(|s| (p, s))
                 });
+                let holds = self.mesh_run_holds(list, owner.as_deref());
+                // SAFETY: open command list with graphics pipeline and draw state bound.
                 unsafe {
                     list.list.DrawInstanced(count, instances, from, first_instance)
                 };
+                self.mesh_run_held(list, holds);
                 #[cfg(feature = "diagnostics")]
                 if let (Some(probe), Some(p)) = (ui_probe.as_mut(), owner.as_deref()) {
                     self.ui_probe_recorded(probe, list, p, "direct", [count, instances, from, 0, first_instance], frontend.as_ref());
@@ -334,9 +337,12 @@ impl State {
                             && indices != 0 && instances != 0)
                             .then(|| list.begin_recovered(p, self.host_pipeline)).flatten().map(|s| (p, s))
                     });
+                    let holds = self.mesh_run_holds(list, owner.as_deref());
+                    // SAFETY: open command list with graphics pipeline, index buffer, and draw state bound.
                     unsafe {
                         list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance)
                     };
+                    self.mesh_run_held(list, holds);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = owner.as_deref() {
                         if let Some(probe) = ui_probe.as_mut() {

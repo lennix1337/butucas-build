@@ -51,12 +51,8 @@ pub(super) struct Flight {
     pub(super) readback_ranges: Vec<(usize, usize)>,
 }
 
-/// The ordinary pitched read-back's title-memory envelope, as in the
-/// list summary. Padding between rows is conservatively included.
-pub(super) fn readback_range(at: usize, [row, rows, pitch]: [usize; 3]) -> (usize, usize) {
-    (at, at + rows.saturating_sub(1) * pitch + row)
-}
-
+/// The title memory a flight still owes: what its shaders were declared to
+/// write, then its read backs' ranges, the gaps between their rows included.
 pub(super) fn pending_write_ranges<'a>(back: &[Declared], readbacks: &'a [(usize, usize)]) -> impl Iterator<Item = (usize, usize)> + 'a {
     hot::hazards(back).into_iter().chain(readbacks.iter().copied())
 }
@@ -404,7 +400,7 @@ pub(super) struct Held<'a> {
     pub(super) guard: std::sync::MutexGuard<'a, u64>,
     pub(super) kind: usize,
     pub(super) since: std::time::Instant,
-    flight_began: u64,
+    flight_began: crate::flight::Began,
 }
 
 impl Host {
@@ -414,7 +410,7 @@ impl Host {
         HELD_WAITING.with(|w| w.set(0));
         // VICTORY_SUBMIT_LOCK_FLIGHT=1: record actual slow holder intervals
         // in the release flight recorder for tail attribution. Off otherwise.
-        let flight_began = if crate::asked_for!("VICTORY_SUBMIT_LOCK_FLIGHT") { crate::flight::span_begin() } else { 0 };
+        let flight_began = if crate::asked_for!("VICTORY_SUBMIT_LOCK_FLIGHT") { crate::flight::span_begin() } else { Default::default() };
         Held { guard, kind, since: std::time::Instant::now(), flight_began }
     }
 }
@@ -440,7 +436,7 @@ impl Drop for Held<'_> {
         LOCK_HELD[at].fetch_add(1, Ordering::Relaxed);
         LOCK_HELD[at + 1].fetch_add(us, Ordering::Relaxed);
         LOCK_HELD[at + 2].fetch_add(waited, Ordering::Relaxed);
-        if self.flight_began != 0 && us >= 1_000 {
+        if self.flight_began.tsc != 0 && us >= 1_000 {
             crate::flight::span_end(HOLD_NAMES[self.kind], self.flight_began);
         }
     }
@@ -457,22 +453,27 @@ pub(super) fn hold_kind(why: usize) -> usize {
 }
 
 /// With [`relay`]: whether a settle outside a submission waits for the
-/// landings without the submission lock (`VICTORY_SETTLE_UNLOCKED=1`; off by
-/// default; `VICTORY_AB` may name it).
+/// landings without the submission lock (`VICTORY_SETTLE_UNLOCKED`, on; `0`
+/// holds it through the wait, as before; `VICTORY_AB` may name it).
 ///
 /// What the lock protects at a settle: that no submission is half prepared
 /// (its flight not yet in the line) when the settle looks at the line, so
 /// that "everything given to the card before this call" is in it. The wait
 /// itself needs no lock: with the relay [`Host::settle`] touches nothing the
 /// lock guards (the thread that lands flights does the work and never takes
-/// it). Held through the wait, the lock kept the submitting thread out for
-/// as long as a present or a fence wait of the title stood for the card and
-/// the landings (the submitting thread waited 12.6 ms a frame for it while
-/// threads of the title waited 22.9 ms at presents, run fg1-1127-1703).
-/// With the switch the lock is taken, the things in the line counted, and it
-/// is let go before the wait, which is for those things only.
+/// it). The lock is taken, the things in the line counted, and it is let go
+/// before the wait, which is for those things only. What a caller has on
+/// return is the same either way: all that was in the line when it called
+/// has landed, and new submissions may follow at once.
+///
+/// Held through the wait, the lock kept the submitting thread out for as
+/// long as the caller stood for the card. In the flight records of 20/12 a
+/// list thread's [`settle_for_fence`] did that in 10 of 44 waits of 2 ms or
+/// more for the lock, 128 ms of 550; 33 others were the texture bake's own
+/// submission ([`Host::execute_sync_internal`]). It was off before that:
+/// noise in lock1-1127-1716, where every holder of the lock was a submission.
 pub(super) fn settle_unlocked() -> bool {
-    crate::asked_for!("VICTORY_SETTLE_UNLOCKED")
+    crate::toggled!("VICTORY_SETTLE_UNLOCKED")
 }
 
 /// How many things were ever put in the line, as of now: those landed, those
@@ -534,10 +535,9 @@ mod readback_hazard_tests {
 
     #[test]
     fn readback_destinations_survive_early_and_full_rebuild() {
-        let compact_qword = readback_range(0x1000, [8, 1, 8]);
-        let pitched = readback_range(0x2000, [8, 3, 32]);
-        assert_eq!(compact_qword, (0x1000, 0x1008));
-        assert_eq!(pitched, (0x2000, 0x2048));
+        // One row of 8 bytes, and three rows of 8 pitched 32.
+        let compact_qword = (0x1000, 0x1008);
+        let pitched = (0x2000, 0x2048);
         let mut written = Vec::new();
         // The normal enqueue path uses this same range iterator.
         join_ranges(&mut written, pending_write_ranges(&[], &[compact_qword]));

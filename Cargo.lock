@@ -675,6 +675,7 @@ dependencies = [
  "victory-pe",
  "victory-policy",
  "victory-shader",
+ "victory-xlate",
  "walkdir",
 ]
 
@@ -718,7 +719,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "mimalloc",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
  "tempfile",
+ "toml",
  "tracing",
  "victory-core",
  "victory-formats",
@@ -792,12 +798,31 @@ name = "victory-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
  "thiserror",
  "toml",
  "victory-core",
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "victory-xlate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "memchr",
+ "mimalloc",
+ "tempfile",
+ "victory-core",
+ "victory-game",
+ "victory-shader",
+ "walkdir",
 ]
 
 [[package]]

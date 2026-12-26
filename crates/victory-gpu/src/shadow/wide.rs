@@ -243,7 +243,7 @@ impl<'a> SideHold<'a> {
         // Solo first: nothing is popped from the shared queue while this
         // thread waits for the lock either.
         let was_solo = SOLO.replace(true);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::lazy::waited(lock, crate::lazy::WAIT_SIDE);
         SideHold { _guard, was_solo, since: std::time::Instant::now() }
     }
 }
@@ -316,7 +316,13 @@ pub(super) const LAZY_SPIN: std::time::Duration = std::time::Duration::from_micr
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
+///
+/// Each job a thread runs is a span of the flight recorder named by the file
+/// that forked it (its argument: the line), so a dump says what the pool's
+/// time goes to. The recorder's read is about 20 ns a job.
+#[track_caller]
 pub(super) fn wide(jobs: Vec<Job>) {
+    let forked_at = std::panic::Location::caller();
     // The write-behind pump's thread does its jobs itself ([`Shadow::pump_update`]).
     if jobs.len() < 2 || SOLO.get() {
         for job in jobs {
@@ -382,7 +388,9 @@ pub(super) fn wide(jobs: Vec<Job>) {
                     }
                 }
                 let _done = Done(left, remaining, waiter, atomic_join);
+                let began = crate::flight::span_begin();
                 job();
+                crate::flight::span_end_with_arg(forked_at.file(), began, u64::from(forked_at.line()));
             }));
         }
     }
@@ -443,6 +451,7 @@ pub(super) fn wide(jobs: Vec<Job>) {
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
+#[track_caller]
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
@@ -524,6 +533,7 @@ pub(super) fn adapt_window(n: usize, next: &std::sync::atomic::AtomicUsize, run:
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+#[track_caller]
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     wide_each_solo(n, n, work);
 }
@@ -550,6 +560,7 @@ pub(super) const CHUNK_MOST: usize = 4;
 /// [`wide_each`], the first `solo` numbers one at a time (the caller put its
 /// heavy ones there) and, with [`wide_chunk`], the rest in chunks of up to
 /// [`CHUNK_MOST`], fewer as they run out so that the last are spread.
+#[track_caller]
 pub(crate) fn wide_each_solo(n: usize, solo: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let chunked = wide_chunk() && n > solo.saturating_add(64);
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -596,6 +607,7 @@ pub(crate) fn wide_each_solo(n: usize, solo: usize, work: impl Fn(usize) + Send 
 /// [`wide_each`] for a borrowed `work` (`VICTORY_GROUP_PASS`, in place of the
 /// landing pool's `each_under` for the stale pass). Returns when every number
 /// has been called, as [`wide_map`] does.
+#[track_caller]
 pub(crate) fn wide_each_borrowed(n: usize, work: &(dyn Fn(usize) + Sync)) {
     // SAFETY: `wide` blocks until every queued job has finished (also on
     // unwind of a job, by `Done::drop`), so the borrow outlives every call.
@@ -606,6 +618,7 @@ pub(crate) fn wide_each_borrowed(n: usize, work: &(dyn Fn(usize) + Sync)) {
 /// Calls `work(i)` for every `i in 0..n` on the kept worker threads and this
 /// thread, returning the results in index order without per-slot mutexes or
 /// caller-side `unsafe`.
+#[track_caller]
 pub(crate) fn wide_map<T: Send + 'static>(n: usize, work: impl Fn(usize) -> T + Send + Sync) -> Vec<T> {
     if n == 0 {
         return Vec::new();

@@ -192,6 +192,7 @@ pub(crate) fn writes_line(frames: f64) {
     );
 }
 
+#[track_caller]
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     writes_above(start, end, guarded, 0)
 }
@@ -205,6 +206,7 @@ pub(crate) fn noted(start: usize, end: usize) -> Vec<(usize, u64)> {
 /// the caller knows every page of the range it will look at was taken after
 /// `floor`, so a note at or below it changes nothing there. Notes are made
 /// as before; 0 answers as [`writes`] always did.
+#[track_caller]
 pub(crate) fn writes_above(start: usize, end: usize, guarded: bool, floor: u64) -> Option<(u64, Vec<(usize, u64)>)> {
     let mut out = Vec::new();
     let now = writes_above_into(start, end, guarded, floor, &mut out)?;
@@ -213,6 +215,7 @@ pub(crate) fn writes_above(start: usize, end: usize, guarded: bool, floor: u64) 
 
 /// Caller-owned answer storage. No change to asking, guards, publication,
 /// floor or locking; only the journal's answer allocation is reused.
+#[track_caller]
 pub(crate) fn writes_above_into(start: usize, end: usize, guarded: bool, floor: u64, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     out.clear();
     #[cfg(feature = "diagnostics")]
@@ -233,6 +236,7 @@ pub(crate) fn writes_above_into(start: usize, end: usize, guarded: bool, floor: 
     r
 }
 
+#[track_caller]
 pub(super) fn writes_in(start: usize, end: usize, guarded: bool, floor: u64, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is

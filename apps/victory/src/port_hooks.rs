@@ -71,9 +71,10 @@ fn copy_back(at: &At) -> Option<usize> {
             ],
         )?;
     let hooks = copyback::hooks();
-    // SAFETY (every call below): the image stays mapped and nothing of it has run; each hook has the signature of what it
-    // stands for.
-    if !hooks.iter().map(|h| h.0).chain(["copyback.query_read"]).all(|key| unsafe { matches(at.base, at.size, &at.hash, key) }) {
+    if !hooks.iter().map(|h| h.0).chain(["copyback.query_read"]).all(|key| {
+        // SAFETY: the image at `at.base` (`at.size` bytes, `at.hash`) stays mapped and no title code has run yet.
+        unsafe { matches(at.base, at.size, &at.hash, key) }
+    }) {
         return None;
     }
     copyback::set_title(copyback::Title {
@@ -110,8 +111,10 @@ fn video(at: &At) -> Option<usize> {
 
 fn room(at: &At) -> Option<usize> {
     const ENTRIES: [&str; 2] = ["capacities.wc_alloc", "capacities.wc_free"];
-    // SAFETY (every call below): as above.
-    if !ENTRIES.iter().all(|key| unsafe { matches(at.base, at.size, &at.hash, key) }) {
+    if !ENTRIES.iter().all(|key| {
+        // SAFETY: the image at `at.base` (`at.size` bytes, `at.hash`) stays mapped and no title code has run yet.
+        unsafe { matches(at.base, at.size, &at.hash, key) }
+    }) {
         return None;
     }
     let allocator = at.base + number("capacities.wc_allocator")?;

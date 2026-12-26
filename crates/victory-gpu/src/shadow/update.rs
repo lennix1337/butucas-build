@@ -433,7 +433,7 @@ impl Shadow {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
+        let (from, to) = (address.max(start).max(self.refreshed_from()), (address + len).min(end));
         if from >= to {
             return true;
         }
@@ -482,7 +482,7 @@ impl Shadow {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
+        let (from, to) = (address.max(start).max(self.refreshed_from()), (address + len).min(end));
         if from >= to {
             return true;
         }
@@ -522,6 +522,15 @@ impl Shadow {
     /// [`Shadow::update_free`] with whole pages left out (`skip`, in order and
     /// apart, inside the range): nothing is noted of them.
     pub(super) fn update_skipping(&self, from: usize, to: usize, skip: &[(usize, usize)]) -> usize {
+        // Bytes the card has no memory for are not brought up to date ([`Shadow::refreshed_from`]).
+        let backed = self.refreshed_from();
+        if from < backed {
+            if to <= backed {
+                return 0;
+            }
+            let skip: Vec<(usize, usize)> = skip.iter().filter(|s| s.1 > backed).map(|s| (s.0.max(backed), s.1)).collect();
+            return self.update_skipping(backed, to, &skip);
+        }
         // `VICTORY_NATIVE_R2`: the part inside the card's mapped heap has no host copy to bring up to date and the write watch
         // cannot be asked about it (a mapping of card memory: the kernel refuses, and the whole range would be taken as not
         // watched and read whole through the bus). Each part outside it is refreshed on its own.
@@ -1282,8 +1291,8 @@ impl Shadow {
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
-                // SAFETY: inside the mapping, as above.
                 let observed = fanout::begin();
+                // SAFETY: `a` is inside the shadow mapping (`from..to` clipped to `start..end`).
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 fanout::end(observed, self.id, start + a, b - a, fanout::Read::Opaque);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));

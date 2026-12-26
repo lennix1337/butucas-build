@@ -552,6 +552,7 @@ pub(crate) fn log(frames: f64) {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

@@ -13,17 +13,18 @@ fn check_facts(text: &[u8], hash: blake3::Hash) -> Result<bool> {
     Ok(true)
 }
 
-pub fn run(folder: &Path, exe: &Path) -> Result<()> {
-    let inputs = victory_core::title::inputs_from(Some(folder));
+/// Checks the facts and tables in use (the executable's own, or a developer's override) against `exe`.
+pub fn run(exe: &Path) -> Result<()> {
+    let inputs = victory_core::title::inputs();
     Tables::parse(&inputs.tables).context("invalid BCPack table structure")?;
     ensure!(inputs.facts.len() <= 1024 * 1024, "title.toml is too large");
     let mut file = std::fs::File::open(exe).context("opening the selected executable")?;
     let mut hasher = blake3::Hasher::new();
     std::io::copy(&mut file, &mut hasher)?;
     if check_facts(&inputs.facts, hasher.finalize())? {
-        println!("Title files: TOML and BCPack structure valid; executable build matches.");
+        println!("Title facts: TOML and BCPack structure valid; executable build matches.");
     } else {
-        println!("Title files: TOML and BCPack structure valid; no executable build identifier supplied.");
+        println!("Title facts: TOML and BCPack structure valid; no executable build identifier supplied.");
     }
     Ok(())
 }

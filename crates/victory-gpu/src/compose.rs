@@ -292,6 +292,7 @@ impl Composer {
         // (where the picture lies on the back buffer; black around it.)
         let [x, y, w, h] = at.unwrap_or([0, 0, width, height]);
         while self.views.len() <= slot {
+            // SAFETY: live device creating a shader-visible SRV heap for this slot.
             let heap = unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -541,6 +542,7 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

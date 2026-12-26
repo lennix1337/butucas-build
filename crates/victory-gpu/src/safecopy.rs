@@ -220,6 +220,11 @@ std::arch::global_asm!(
     "vmovdqu ymm2, ymmword ptr [rcx]",
     "vpcmpeqd ymm3, ymm2, ymm5",
     "vpandn ymm4, ymm1, ymm3",
+    // Where the title holds the card's dword already, nothing is stored there and `held` takes it: left behind, the
+    // next new dword of the card's would read as a write of the title's and never land.
+    "vpcmpeqd ymm2, ymm2, ymm0",
+    "vpandn ymm2, ymm1, ymm2",
+    "vpor ymm2, ymm2, ymm4",
     "vmovmskps eax, ymm4",
     "test eax, eax",
     "jz 4f",
@@ -234,11 +239,16 @@ std::arch::global_asm!(
     "inc r10",
     "popcnt eax, eax",
     "add r11, rax",
+    "4:",
+    "vmovmskps eax, ymm2",
+    "test eax, eax",
+    "jz 8f",
+    "vpblendvb ymm5, ymm5, ymm0, ymm2",
+    "vmovdqu ymmword ptr [r8], ymm5",
+    "popcnt eax, eax",
     "shl rax, 32",
     "sub r11, rax",
-    "vpblendvb ymm5, ymm5, ymm0, ymm4",
-    "vmovdqu ymmword ptr [r8], ymm5",
-    "4:",
+    "8:",
     "vmovmskps eax, ymm1",
     "xor eax, 255",
     "popcnt eax, eax",
@@ -468,9 +478,10 @@ pub(crate) unsafe fn merge_aligned_progress(title: *mut u8, now: *const u8, held
 /// Fused single-pass `LAND_NEWER` merge over 32-byte aligned whole blocks.
 ///
 /// For each dword where `now != held`: if `title == held`, writes `now` to
-/// `title` and `held`; if `title != held` (a concurrent title write), keeps
-/// both `title` and `held` unchanged and counts it in the returned `kept`
-/// dword total. Blocks where `now == held` never read `title`.
+/// `title` and `held`; if `title == now`, `held` alone takes it (the title has
+/// it already); else (a concurrent title write) keeps both `title` and `held`
+/// unchanged and counts it in the returned `kept` dword total. Blocks where
+/// `now == held` never read `title`.
 ///
 /// # Safety
 /// As `merge_aligned_progress`: owned, disjoint, 32-byte aligned inputs,
@@ -551,6 +562,7 @@ pub(crate) unsafe fn immutable_page_edges(a: *const u8, b: *const u8) -> Option<
     }
     // SAFETY: all group indices are in both pages, with AVX2 enabled.
     let first = (0..32).find(|&i| unsafe { differs(a, b, i) })?;
+    // SAFETY: all group indices are in both pages, with AVX2 enabled.
     let last = ((first + 1)..32).rev().find(|&i| unsafe { differs(a, b, i) }).unwrap_or(first);
     Some((first * 128, (last + 1) * 128))
 }
@@ -680,6 +692,7 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
@@ -1385,7 +1398,7 @@ mod tests {
             rng as u32
         };
 
-        for mode in 0..5 {
+        for mode in 0..6 {
             // SAFETY: all buffers are 4096 bytes and 4096-byte aligned.
             unsafe {
                 let t_ref = std::slice::from_raw_parts_mut(title_ref.0.cast::<u32>(), page / 4);
@@ -1419,6 +1432,15 @@ mod tests {
                             c[i] = if r < 3 { base ^ 0x01 } else { base };
                             t_ref[i] = if r == 1 || r == 5 { base ^ 0x0100_0000 } else { base };
                         }
+                        4 => {
+                            // The title holds some of the card's new dwords already, in blocks with others that are stored or kept.
+                            c[i] = base ^ 0x0000_0100;
+                            t_ref[i] = match next() % 3 {
+                                0 => base,
+                                1 => c[i],
+                                _ => base ^ 0x0200_0000,
+                            };
+                        }
                         _ => {
                             // Dense mixed changes + byte-level diffs inside dwords
                             let r = next() % 4;
@@ -1442,6 +1464,8 @@ mod tests {
                                 h_ref[i] = c[i];
                                 ref_dwords += 1;
                                 blk_wrote = true;
+                            } else if t_ref[i] == c[i] {
+                                h_ref[i] = c[i];
                             } else {
                                 ref_kept += 1;
                             }

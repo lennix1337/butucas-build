@@ -8,8 +8,11 @@
 use crate::fast::Map as HashMap;
 
 pub mod census;
+pub(crate) mod lane_loops;
+pub(crate) mod legacy;
 pub mod opt;
 pub(crate) mod paired;
+pub(crate) mod repeat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -387,6 +390,30 @@ impl Module {
     }
 
     /// A function declaration (or `main` with `body`), found by name.
+    /// Whether the module declares a plain texture store (`textureStore`, `textureStoreSample`).
+    pub fn stores_textures(&self) -> bool {
+        self.funcs.iter().any(|f| f.name.starts_with("dx.op.textureStore"))
+    }
+
+    /// Whether the module declares a DXIL operation that writes a resource other than by a plain texture store: a
+    /// store into a buffer, typed or raw, an atomic (of a buffer or a texture), a view's counter, sampler feedback.
+    /// `textureStore` and `textureStoreSample`, render targets, depth, stage outputs and group memory are not.
+    pub fn writes_buffers(&self) -> bool {
+        const WRITES: [&str; 5] = [
+            "bufferStore",
+            "rawBufferStore",
+            "atomicBinOp",
+            "atomicCompareExchange",
+            "bufferUpdateCounter",
+        ];
+        self.funcs.iter().any(|f| {
+            f.name.strip_prefix("dx.op.").is_some_and(|n| {
+                let class = n.split('.').next().unwrap_or(n);
+                WRITES.contains(&class) || class.starts_with("writeSamplerFeedback")
+            })
+        })
+    }
+
     pub fn function(&mut self, name: &str, ty: Ty, attr: Option<Attr>, body: bool) -> V {
         if let Some(&i) = self.func_ids.get(name) {
             return V::Func(i);
@@ -466,6 +493,20 @@ impl Module {
     }
 
     /// The program's block block `b` was made for.
+    /// The first call of a wave or quad intrinsic in a block made for one of the program's
+    /// blocks `of`: that block and the intrinsic's name.
+    pub fn wave_call(&self, of: &dyn Fn(usize) -> bool) -> Option<(usize, &str)> {
+        self.blocks.iter().zip(&self.owner).filter(|(_, owner)| of(**owner)).find_map(|(block, &owner)| {
+            block.body.iter().find_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, _) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    (name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad")).then_some((owner, name))
+                }
+                _ => None,
+            })
+        })
+    }
+
     pub fn owner_of(&self, b: usize) -> Option<usize> {
         self.owner.get(b).copied()
     }
@@ -649,6 +690,53 @@ impl Module {
         live
     }
 
+    /// The calls of `block`, in order: the instruction, its `dx.op` code and its arguments.
+    pub(crate) fn calls(&self, block: usize) -> Vec<(u32, Option<i64>, Vec<V>)> {
+        self.blocks[block]
+            .body
+            .iter()
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(_, args) => Some((i, args.first().and_then(|&a| self.int_value(a)), args.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The type suffix of the function the call `inst` names (`f32` of `dx.op.storeOutput.f32`).
+    pub(crate) fn call_suffix(&self, inst: u32) -> &str {
+        match &self.insts[inst as usize].op {
+            Op::Call(f, _) => self.funcs[*f as usize].name.rsplit('.').next().unwrap_or_default(),
+            _ => "",
+        }
+    }
+
+    /// The instructions of `block`, taken out to be put back one by one ([`Module::put_back`]).
+    pub(crate) fn take_body(&mut self, block: usize) -> Vec<u32> {
+        std::mem::take(&mut self.blocks[block].body)
+    }
+
+    pub(crate) fn put_back(&mut self, block: usize, inst: u32) {
+        self.blocks[block].body.push(inst);
+    }
+
+    /// How many instructions `block` has.
+    pub(crate) fn block_len(&self, block: usize) -> usize {
+        self.blocks[block].body.len()
+    }
+
+    /// What was appended to `block` after its first `had` instructions goes in front of them.
+    pub(crate) fn front(&mut self, block: usize, had: usize) {
+        self.blocks[block].body.rotate_left(had);
+    }
+
+    pub(crate) fn term_of(&self, block: usize) -> Option<Term> {
+        self.blocks[block].term
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     /// Waves of 32 (`Shader::try_fold_mesh_wave32`): folds a `32 * passes`-thread mesh shader
     /// (`passes in 2..=4`) into a single 32-lane warp (`[32, 1, 1]`) executing `passes`
     /// iterations (`flat = lane + iter * 32`), hoisting `setMeshOutputCounts`, `lane`, and
@@ -667,7 +755,7 @@ impl Module {
     ///   vertex and primitive counts.
     /// - At least one reachable `Term::Ret`, and only one if the shader reads
     ///   `waveReadLaneFirst` (an early return could start a lane's next pass before the
-    ///   others leave this one).
+    ///   others leave this one). The hang guard's exits ([`Module::aborts`]) do not count.
     ///
     /// Returns `true` iff the module was transformed; otherwise leaves `self` untouched.
     pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
@@ -699,7 +787,10 @@ impl Module {
         let mut reads_first_lane = false;
 
         for b in (0..old_n).filter(|&b| reached[b]) {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+            // (Only a loop cut short at its iteration limit leaves through these: its lanes' values
+            // are wrong already. Counted, they kept the programs with a loop no pass proves
+            // counted out of the fold, and those were the dearest of the frame.)
+            if matches!(self.blocks[b].term, Some(Term::Ret)) && !self.aborts.contains(&b) {
                 ret_count += 1;
             }
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
@@ -778,8 +869,7 @@ impl Module {
         }
         // A lane that returns early would branch to the latch and could start its next pass
         // while the others are still in this one; D3D12 does not promise they reconverge
-        // first, so a later `waveReadLaneFirst` could take a lane of the next pass. None of
-        // the folded programs seen in-game return early, so refusing the pair costs nothing.
+        // first, so a later `waveReadLaneFirst` could take a lane of the next pass.
         if reads_first_lane && ret_count > 1 {
             return false;
         }

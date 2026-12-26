@@ -10,6 +10,10 @@
 //! under `cfg(windows)`.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The swap chain would not take HDR10: from then on there is no HDR display.
+static REFUSED: AtomicBool = AtomicBool::new(false);
 
 /// What the display says about itself, in nits. Read from the output's DXGI
 /// description once, before the title has a window (see `display`).
@@ -30,16 +34,30 @@ pub fn asked() -> bool {
     *ASKED.get_or_init(|| std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1"))
 }
 
-/// The display's luminances when HDR output is on: `Some` only if `asked()`
-/// and the selected (or primary) monitor reports G2084/P2020. Read once; logs why when not.
+/// The display's luminances when HDR output is on: `Some` only if `asked()`,
+/// the selected (or primary) monitor reports G2084/P2020 and no swap chain has
+/// refused HDR10 ([`refused`]). The monitor is read once; logs why when not.
 pub fn display() -> Option<Display> {
     static DISPLAY: OnceLock<Option<Display>> = OnceLock::new();
+    if REFUSED.load(Ordering::Relaxed) {
+        return None;
+    }
     *DISPLAY.get_or_init(|| {
         if !asked() {
             return None;
         }
         probe()
     })
+}
+
+/// A swap chain would not take HDR10. The display is HDR no more for this run:
+/// the title is told SDR when it asks next and nothing is put in PQ, where
+/// before an HDR picture was shown as SDR. `VICTORY_HDR_REFUSED=0`: as before.
+fn refused() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_REFUSED").is_none_or(|v| v != "0")) {
+        REFUSED.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Whether the title is told HDR and the swap chain is HDR10.
@@ -243,21 +261,25 @@ mod win {
     }
 
     /// Put the swap chain in HDR10: G2084/P2020 and the display's metadata.
-    /// A no-op returning false when HDR is not active. The title was told HDR
-    /// already, so a swap chain that cannot do it leaves the picture wrong,
-    /// and that is logged as an error.
+    /// A no-op returning false when HDR is not active. A swap chain that cannot
+    /// do it ends HDR for the run ([`super::refused`]); what the title has
+    /// drawn in HDR until it asks again is wrong, and that is logged as an error.
     pub(crate) fn set_swap_chain(swap_chain: &IDXGISwapChain3) -> bool {
         let Some(shown) = super::display() else { return false };
         let space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
         // SAFETY: a live swap chain and a local out value.
         let support = unsafe { swap_chain.CheckColorSpaceSupport(space) }.unwrap_or(0);
         if support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 == 0 {
-            tracing::error!(id = "E-GPU-HDR-HDR10-SUPPORTED-SWAP-CHAIN", "HDR10 not supported by this swap chain; the picture will be wrong (the title was told HDR already)");
+            tracing::error!(id = "E-GPU-HDR-HDR10-SUPPORTED-SWAP-CHAIN", "HDR10 not supported by this swap chain; SDR for the rest of the run, wrong colours until the title asks again");
+            super::refused();
             return false;
         }
         // SAFETY: a live swap chain and a colour space it just reported as presentable.
-        if let Err(e) = unsafe { swap_chain.SetColorSpace1(space) } {
-            tracing::error!(id = "E-GPU-HDR-HDR10-SUPPORTED-SWAP-CHAIN-2", "HDR10 not supported by this swap chain; the picture will be wrong (SetColorSpace1: {e}; the title was told HDR already)");
+        let set = || unsafe { swap_chain.SetColorSpace1(space) };
+        // (asked twice: the answer decides the whole run, and one passing failure must not)
+        if let Err(e) = set().or_else(|_| set()) {
+            tracing::error!(id = "E-GPU-HDR-HDR10-SUPPORTED-SWAP-CHAIN-2", "HDR10 not supported by this swap chain; SDR for the rest of the run, wrong colours until the title asks again (SetColorSpace1: {e})");
+            super::refused();
             return false;
         }
         // Rec.2020 primaries and D65 in units of 0.00002

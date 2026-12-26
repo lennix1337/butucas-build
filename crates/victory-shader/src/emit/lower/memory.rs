@@ -852,8 +852,10 @@ impl<'a> Lower<'a> {
         // batch records, mesh headers and instance transforms this way, so
         // it passed no meshlet and every indirect mesh draw ran empty.
         // The host's table of strides by heap slot tells a buffer view
-        // (not 0) from anything else, which is still read as a constant
-        // buffer; only the load that fits the slot runs.
+        // (a stride) from a constant buffer view (a dword of 0), which is read
+        // as one; only the load that fits the slot runs. Any other slot
+        // (`VIEW_NOT_CONSTANT`) has no constants: its lanes load nothing and
+        // read 0.
         if raw_cbv_diamond_on() && kind.is_none()
             && super::super::shader::constants_raw() && super::super::shader::raw_views() != 0
             && (Self::wide_loads() || count == 1)
@@ -870,11 +872,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let picked = match kind {
-            None => self.slot_stride(src)?,
+            None => self.slot_word(src, false)?,
             Some(_) => None,
         };
-        if let Some(stride) = picked {
+        if let Some(word) = picked {
             let zero = self.s.m.i32(0);
+            let bits = self.s.m.i32(super::super::shader::VIEW_STRIDE_BITS);
+            let stride = self.s.m.bin(self.cur, Bin::And, word, bits);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
@@ -903,7 +907,7 @@ impl<'a> Lower<'a> {
                 raw.push((x, zero));
             }
             let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
+            let other = self.s.m.cmp(self.cur, pred::EQ, word, zero);
             let at = self.begin_guarded(Some(other));
             // (Renderer port 5: the twin of a constant buffer's slot is a
             // raw view of its bytes, read as one.)
@@ -1108,44 +1112,35 @@ impl<'a> Lower<'a> {
         // `VICTORY_ROOT_CBV=1`: promote a static descriptor-table CBV to a
         // direct 2-dword root SRV (`TABLE_CBV_SPACE`) so the host binds its
         // 4-byte-aligned address directly without rebuilding the table.
-        if super::super::shader::root_cbv() {
-            let leaves = src.leaves();
-            if leaves.len() == 1
-                && let Some(Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaves.first()
-                && let Some(a) = self.scalar.get(load)
-                && a.dynamic.is_none()
-                && a.second.is_none()
-                && a.offset.is_multiple_of(4)
-                && let Some(&rp) = self.x.native.layout.get(a.param)
-                && rp.root == RootType::Table
+        if super::super::shader::root_cbv()
+            && let Some(key) = self.promotion_key(src)
+            && !self.computed_constants.contains(&key)
+        {
+            let is_cbv = self.x.native.used.iter().any(|u| {
+                u.root == RootType::Table
+                    && u.slot == key.0
+                    && u.table_offset_dwords == key.1
+                    && u.kind == ResourceType::Cbv
+            });
+            let max_user = self.user_reads.values().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4) as usize;
+            let base_dwords = max_user
+                + 2 * self.s.root_cbvs.len()
+                + 2 * self.s.root_srvs.len()
+                + 2 * self.s.root_uavs.len()
+                + usize::from(!self.samplers.is_empty());
+            // Keep multi-stage graphics pipelines safely under D3D12's 64-dword
+            // root signature limit (28 dwords per stage -> <= 56 total).
+            let (dword_cap, count_cap) = if self.x.native.stage == crate::HwStage::Cs {
+                (60usize, 12usize)
+            } else {
+                (28usize, 8usize)
+            };
+            if is_cbv
+                && (self.s.table_cbvs.iter().any(|r| r.0 == key)
+                    || (self.s.table_cbvs.len() < count_cap
+                        && base_dwords + 2 * (self.s.table_cbvs.len() + 1) <= dword_cap))
             {
-                let key = (rp.slot, a.offset / 4);
-                let is_cbv = self.x.native.used.iter().any(|u| {
-                    u.root == RootType::Table
-                        && u.slot == key.0
-                        && u.table_offset_dwords == key.1
-                        && u.kind == ResourceType::Cbv
-                });
-                let max_user = self.user_reads.values().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4) as usize;
-                let base_dwords = max_user
-                    + 2 * self.s.root_cbvs.len()
-                    + 2 * self.s.root_srvs.len()
-                    + 2 * self.s.root_uavs.len()
-                    + usize::from(!self.samplers.is_empty());
-                // Keep multi-stage graphics pipelines safely under D3D12's 64-dword
-                // root signature limit (28 dwords per stage -> <= 56 total).
-                let (dword_cap, count_cap) = if self.x.native.stage == crate::HwStage::Cs {
-                    (60usize, 12usize)
-                } else {
-                    (28usize, 8usize)
-                };
-                if is_cbv
-                    && (self.s.table_cbvs.iter().any(|r| r.0 == key)
-                        || (self.s.table_cbvs.len() < count_cap
-                            && base_dwords + 2 * (self.s.table_cbvs.len() + 1) <= dword_cap))
-                {
-                    return Ok(Some((self.s.table_cbv_handle(key.0, key.1), true)));
-                }
+                return Ok(Some((self.s.table_cbv_handle(key.0, key.1), true)));
             }
         }
         if !super::super::shader::constants_raw() {
@@ -1160,7 +1155,7 @@ impl<'a> Lower<'a> {
             };
             let kind = self.x.native.used.iter().find(|u| u.user_data == rp.user_data).map(|u| u.kind);
             if rp.root == RootType::Descriptor && matches!(kind, Some(ResourceType::Cbv) | None) {
-                return Ok(Some((self.s.root_srv_handle(rp.slot), false)));
+                return Ok(Some((self.title_root_srv(rp), false)));
             }
             return Ok(None);
         }
@@ -1181,6 +1176,76 @@ impl<'a> Lower<'a> {
         }
         // (Raw, so `raw_twin` gives the twin's index.)
         Ok(Some((self.handle(site, src, false, (11, 0))?, false)))
+    }
+
+    /// The table entry `src` names alone, whose constant buffer view a root view can stand for.
+    fn promotion_key(&self, src: &Source) -> Option<(u8, u32)> {
+        let leaves = src.leaves();
+        let [Source::Loaded { load, .. } | Source::Fetched { load, .. }] = leaves[..] else { return None };
+        let a = self.scalar.get(load)?;
+        let rp = self.x.native.layout.get(a.param)?;
+        (a.dynamic.is_none() && a.second.is_none() && a.offset.is_multiple_of(4) && rp.root == RootType::Table)
+            .then_some((rp.slot, a.offset / 4))
+    }
+
+    /// Before anything is lowered: how the program reads each table entry that could be a root view.
+    /// A root view carries no size, so a read past the view's end returns the bytes beside it, where
+    /// the console's returns 0. The furthest read at a fixed offset is noted, and the host gives a
+    /// shorter view a copy with zeros after it. `VICTORY_CBV_BOUNDS=0`: nothing is noted.
+    ///
+    /// `VICTORY_CBV_BOUNDS=1` also keeps an entry read at an offset the code computes as a constant
+    /// buffer view of the table (one binding: one computed read keeps all of its reads there). Off
+    /// by default: that view still ends at the next 256 bytes, not at the view's size, and the list
+    /// threads make the table again for each draw.
+    pub(super) fn find_constant_reads(&mut self) {
+        if !super::super::shader::root_cbv() || !crate::asked::not_zero("VICTORY_CBV_BOUNDS") {
+            return;
+        }
+        let keep_computed = crate::asked::is_one("VICTORY_CBV_BOUNDS");
+        // The offset a scalar offset operand adds, if the instruction says it.
+        let fixed = |o: &Operand| match *o {
+            Operand::Scalar { code: NULL, .. } => Some(0),
+            Operand::Const(code @ 128..=192) => Some(i64::from(code) - 128),
+            Operand::Const(code @ 193..=208) => Some(192 - i64::from(code)),
+            _ => None,
+        };
+        let p = self.x.p;
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                // Where the read ends, or `None` for one at a computed offset.
+                let end = match &inst.fields {
+                    Fields::Smem { data, offset, soffset, .. } if inst.name().starts_with("s_buffer_load") => {
+                        let dwords = match data {
+                            Some(Operand::Scalar { dwords, .. }) => i64::from(*dwords),
+                            _ => 16,
+                        };
+                        fixed(soffset).map(|s| s + i64::from(*offset) + 4 * dwords)
+                    }
+                    Fields::Buffer { soffset, offset, offen, idxen, .. } => {
+                        let name = inst.name();
+                        let bytes = [("x4", 16), ("x3", 12), ("x2", 8)]
+                            .iter()
+                            .find(|(x, _)| name.contains(&format!("dword{x}")))
+                            .map_or(if name.contains("format") { 16 } else { 4 }, |&(_, n)| n);
+                        fixed(soffset).filter(|_| !*offen && !*idxen).map(|s| s + i64::from(*offset) + bytes)
+                    }
+                    _ => continue,
+                };
+                let Some(&src) = self.descriptors.get(&((b, i), false)) else { continue };
+                let Some(key) = self.promotion_key(src) else { continue };
+                match end {
+                    None if keep_computed => {
+                        self.computed_constants.insert(key);
+                    }
+                    // (Past 65536 the code itself reads 0.)
+                    Some(end @ 1..=65536) => {
+                        let most = self.constant_ends.entry(key).or_insert(0);
+                        *most = (*most).max(end as u32);
+                    }
+                    None | Some(_) => {}
+                }
+            }
+        }
     }
 
     /// The dword at a computed byte address of a constant buffer.

@@ -19,6 +19,8 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         #[cfg(feature = "diagnostics")]
         crate::origin::declared(address as usize, len as usize);
+        // Before every way out: a constant read of this list after this place may not be filled in front of it.
+        list.note_card_write(&self.buffer, address, len.min(self.left(address)));
         // A piece is the card's from the first declared write on: nothing comes back.
         if self.pieced {
             crate::pieces::gpu_written(address, len);

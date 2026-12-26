@@ -1004,6 +1004,9 @@ pub(super) struct Batch {
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<super::AddressHash>>,
     pub(super) due: Vec<Arc<Staging>>,
     pub(super) placed: Vec<(Arc<Shadow>, usize, Vec<u8>)>,
+    /// Placed copies of the submission so far that title memory has not taken: it takes them if a step reads or writes
+    /// where one of them writes (`host/deferred_work.rs`, `VICTORY_PLACED_OWED`).
+    pub(super) owed: Vec<super::place::Placed>,
     pub(super) fills: Vec<(usize, usize, usize)>,
     ahead: ByCopy<(usize, usize)>,
     /// The last entry of `ahead` that [`Batch::add`] found to hold a refresh
@@ -1138,6 +1141,7 @@ impl Batch {
         self.textures.clear();
         self.due.clear();
         self.placed.clear();
+        self.owed.clear();
         self.fills.clear();
         self.ahead.clear();
         self.ahead_changed();
@@ -1555,6 +1559,11 @@ impl Batch {
         // (What the next flush's order is told from: [`hot_first`].)
         shadow.note_heat(copied);
         let us = started.elapsed().as_micros() as u64;
+        // Which copy (our own number) and how many bytes, for each refresh long enough to have a span: the record
+        // then says whether a long frame's refreshes are of more copies, of one copy more often or of more bytes.
+        if us >= 5 {
+            crate::flight::value("a copy's refresh: copy << 32 | bytes", shadow.id() << 32 | (copied as u64).min(u64::from(u32::MAX)));
+        }
         #[cfg(feature = "diagnostics")]
         {
             let ns = started.elapsed().as_nanos() as u64;

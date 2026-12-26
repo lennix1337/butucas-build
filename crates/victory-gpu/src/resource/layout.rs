@@ -324,11 +324,14 @@ fn footprint_of(desc: &ResourceDesc) -> Option<AllocationInfo> {
     })
 }
 
+/// The console's D16_UNORM_S8_UINT.
+pub(crate) const DEPTH16_STENCIL8: u32 = 118;
+
 /// A format as the host has it. The console's 16-bit depth with stencil
 /// (and its typeless views) has no PC format: the 24-bit ones stand in.
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
-        118 => 45,
+        DEPTH16_STENCIL8 => 45,
         119 => 46,
         120 => 47,
         other => other,

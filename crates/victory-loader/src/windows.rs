@@ -114,7 +114,7 @@ fn title_hooks(loaded: &LoadedImage, prepared: &PreparedImage) {
             id = "E-TITLE-FACTS-MISSING",
             feature = gap.id,
             keys = gap.keys.join(" "),
-            "{} is off: the title folder's title.toml lacks keys for it. {}. Update the title folder.",
+            "{} is off: the title facts in use lack keys for it (VICTORY_TITLE_DIR replaces the executable's own). {}. Unset it or update that folder.",
             gap.name,
             gap.cost
         );
@@ -186,7 +186,7 @@ fn unapplied(feature: &str, applied: usize) {
         tracing::warn!(
             id = "E-LOADER-HOOK-NOT-APPLIED",
             feature,
-            "{feature} is off: the title's image or the bytes at its places are not the ones the title folder's facts name (another build of the title?). The frame is slower."
+            "{feature} is off: the title's image or the bytes at its places are not the ones the title facts name (another build of the title?). The frame is slower."
         );
     }
 }

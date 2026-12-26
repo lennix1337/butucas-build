@@ -1,6 +1,11 @@
 //! Modal Win32 GDI dialog for interactive keyboard control remapping.
 
-use crate::{config, keybinds, theme, ui};
+use crate::{
+    config,
+    i18n::{self, Lang},
+    keybinds::{self, KEY_BTN_W, LABEL_W, RESET_BTN_W},
+    theme, ui,
+};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -29,9 +34,6 @@ const COL_LEFT_X: i32 = 24;
 const COL_RIGHT_X: i32 = 530;
 const ROW_PITCH: i32 = 32;
 const ROW_H: i32 = 26;
-const LABEL_W: i32 = 148;
-const KEY_BTN_W: i32 = 112;
-const RESET_BTN_W: i32 = 54;
 const NOTE_W: i32 = 156;
 
 const KEY_BTN_BASE: u16 = 2000;
@@ -83,7 +85,7 @@ const GROUP_HEADERS: [(usize, i32, i32); 5] = [
 ];
 
 struct DialogState {
-    hwnd: HWND,
+    lang: Lang,
     root: PathBuf,
     controls_path: PathBuf,
     keys: [u8; keybinds::COUNT],
@@ -137,7 +139,13 @@ impl DialogState {
         }
     }
 
-    fn build(hwnd: HWND, root: PathBuf, controls_path: PathBuf, keys: [u8; keybinds::COUNT]) -> Self {
+    fn build(
+        hwnd: HWND,
+        lang: Lang,
+        root: PathBuf,
+        controls_path: PathBuf,
+        keys: [u8; keybinds::COUNT],
+    ) -> Self {
         let banner = Self::control(
             hwnd,
             "STATIC",
@@ -166,7 +174,7 @@ impl DialogState {
             reset_btns[i] = Self::control(
                 hwnd,
                 "BUTTON",
-                "Padrão",
+                keybinds::reset_btn_label(lang),
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
                 RESET_BTN_BASE + i as u16,
                 (rst_x, y, RESET_BTN_W, ROW_H),
@@ -185,7 +193,7 @@ impl DialogState {
         let reset_all_btn = Self::control(
             hwnd,
             "BUTTON",
-            "Restaurar teclas",
+            lang.t("Restaurar teclas", "Restore keys"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             BTN_RESET_ALL,
             (24, footer_y, 152, 38),
@@ -193,7 +201,7 @@ impl DialogState {
         Self::control(
             hwnd,
             "BUTTON",
-            "Abrir controls.txt",
+            lang.t("Abrir controls.txt", "Open controls.txt"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             BTN_NOTEPAD,
             (184, footer_y, 160, 38),
@@ -201,7 +209,7 @@ impl DialogState {
         Self::control(
             hwnd,
             "BUTTON",
-            "Cancelar",
+            lang.t("Cancelar", "Cancel"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             BTN_CANCEL,
             (DLG_WIDTH - 272, footer_y, 116, 38),
@@ -209,14 +217,14 @@ impl DialogState {
         Self::control(
             hwnd,
             "BUTTON",
-            "Salvar",
+            lang.t("Salvar", "Save"),
             WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             BTN_SAVE,
             (DLG_WIDTH - 148, footer_y, 124, 38),
         );
 
         let mut s = Self {
-            hwnd,
+            lang,
             root,
             controls_path,
             keys,
@@ -249,13 +257,13 @@ impl DialogState {
         for i in 0..keybinds::COUNT {
             let is_capturing = self.capturing == Some(i);
             let label = if is_capturing {
-                "Aperte tecla…".to_owned()
+                keybinds::capture_btn_label(self.lang).to_owned()
             } else {
-                keybinds::key_name(self.keys[i])
+                keybinds::key_name(self.keys[i], self.lang)
             };
             set_text(self.key_btns[i], &label);
             let is_modified = self.keys[i] != keybinds::BINDS[i].default;
-            let (note_text, has_conflict) = keybinds::row_note(&self.keys, i);
+            let (note_text, has_conflict) = keybinds::row_note(&self.keys, i, self.lang);
             self.conflicts[i] = has_conflict;
             if has_conflict {
                 any_conflict = true;
@@ -277,16 +285,20 @@ impl DialogState {
         }
 
         if let Some(idx) = self.capturing {
-            let msg = format!(
-                "Capturando \"{}\": aperte a nova tecla agora (Esc cancela).",
-                keybinds::action_name(idx)
-            );
+            let action = keybinds::action_name(idx, self.lang);
+            let msg = match self.lang {
+                Lang::Pt => format!("Capturando \"{action}\": aperte a nova tecla agora (Esc cancela)."),
+                Lang::En => format!("Capturing \"{action}\": press the new key now (Esc cancels)."),
+            };
             self.set_banner(&msg, false);
         } else if let Some(msg) = banner_msg {
             self.set_banner(msg, warn);
         } else if any_conflict {
             self.set_banner(
-                "Atenção: há teclas duplicadas destacadas em laranja (as duas ações ocorrem juntas).",
+                self.lang.t(
+                    "Atenção: há teclas duplicadas destacadas em laranja (as duas ações ocorrem juntas).",
+                    "Warning: duplicate keys are highlighted in orange (both actions trigger together).",
+                ),
                 true,
             );
         } else {
@@ -306,7 +318,10 @@ impl DialogState {
         };
         if raw_vk == VK_ESC {
             self.capturing = None;
-            self.refresh(Some("Captura cancelada."), false);
+            self.refresh(
+                Some(self.lang.t("Captura cancelada.", "Capture canceled.")),
+                false,
+            );
             return;
         }
         let scancode = ((lp >> 16) & 0xFF) as u32;
@@ -317,7 +332,7 @@ impl DialogState {
             0
         };
         let vk = keybinds::resolve_modifier_vk(raw_vk, scancode, extended, mapped_shift);
-        if let Some(reason) = keybinds::rejection_reason(vk) {
+        if let Some(reason) = keybinds::rejection_reason(vk, self.lang) {
             self.capturing = None;
             self.refresh(Some(reason), true);
             return;
@@ -327,33 +342,42 @@ impl DialogState {
         self.refresh(None, false);
     }
 
-    fn handle_command(&mut self, id: u16, code: u16) {
+    fn handle_command(&mut self, id: u16, code: u16) -> Option<String> {
         if code != BN_CLICKED as u16 {
-            return;
+            return None;
         }
         if (KEY_BTN_BASE..KEY_BTN_BASE + keybinds::COUNT as u16).contains(&id) {
             let idx = (id - KEY_BTN_BASE) as usize;
             if self.capturing == Some(idx) {
                 self.capturing = None;
-                self.refresh(Some("Captura cancelada."), false);
+                self.refresh(
+                    Some(self.lang.t("Captura cancelada.", "Capture canceled.")),
+                    false,
+                );
             } else {
                 self.capturing = Some(idx);
                 self.refresh(None, false);
             }
-            return;
+            return None;
         }
         if (RESET_BTN_BASE..RESET_BTN_BASE + keybinds::COUNT as u16).contains(&id) {
             let idx = (id - RESET_BTN_BASE) as usize;
             self.capturing = None;
             self.keys[idx] = keybinds::BINDS[idx].default;
             self.refresh(None, false);
-            return;
+            return None;
         }
         match id {
             BTN_RESET_ALL => {
                 self.capturing = None;
                 self.keys = keybinds::defaults();
-                self.refresh(Some("Todas as teclas restauradas para o padrão."), false);
+                self.refresh(
+                    Some(self.lang.t(
+                        "Todas as teclas restauradas para o padrão.",
+                        "All keys restored to default.",
+                    )),
+                    false,
+                );
             }
             BTN_NOTEPAD => {
                 self.cancel_capture(None, false);
@@ -362,7 +386,11 @@ impl DialogState {
                     .current_dir(&self.root)
                     .spawn()
                 {
-                    self.set_banner(&format!("Não foi possível abrir o Bloco de Notas: {e}"), true);
+                    let msg = match self.lang {
+                        Lang::Pt => format!("Não foi possível abrir o Bloco de Notas: {e}"),
+                        Lang::En => format!("Could not open Notepad: {e}"),
+                    };
+                    self.set_banner(&msg, true);
                 }
             }
             BTN_CANCEL => {
@@ -373,16 +401,12 @@ impl DialogState {
                 self.cancel_capture(None, false);
                 match ui::game_running() {
                     Ok(true) => {
-                        let msg = "Feche o jogo antes de salvar controles; o menu F1 pode estar editando o mesmo arquivo.";
-                        unsafe {
-                            MessageBoxW(
-                                self.hwnd,
-                                w(msg).as_ptr(),
-                                w("VIctory | Launcher").as_ptr(),
-                                MB_OK | MB_ICONWARNING,
-                            );
-                        }
+                        let msg = self.lang.t(
+                            "Feche o jogo antes de salvar controles; o menu F1 pode estar editando o mesmo arquivo.",
+                            "Close the game before saving controls; the F1 menu may be editing the same file.",
+                        );
                         self.set_banner(msg, true);
+                        return Some(msg.to_owned());
                     }
                     Ok(false) => match keybinds::save_to_file(&self.controls_path, &self.keys) {
                         Ok(()) => {
@@ -390,30 +414,33 @@ impl DialogState {
                             self.done = true;
                         }
                         Err(e) => {
-                            let msg = format!("Erro ao salvar controls.txt: {e}");
-                            unsafe {
-                                MessageBoxW(
-                                    self.hwnd,
-                                    w(&msg).as_ptr(),
-                                    w("VIctory | Launcher").as_ptr(),
-                                    MB_OK | MB_ICONWARNING,
-                                );
-                            }
+                            let msg = match self.lang {
+                                Lang::Pt => format!("Erro ao salvar controls.txt: {e}"),
+                                Lang::En => format!("Error saving controls.txt: {e}"),
+                            };
                             self.set_banner(&msg, true);
+                            return Some(msg);
                         }
                     },
                     Err(e) => {
-                        let msg = format!("Não foi possível verificar se o jogo está aberto: {e}");
+                        let msg = match self.lang {
+                            Lang::Pt => format!("Não foi possível verificar se o jogo está aberto: {e}"),
+                            Lang::En => format!("Could not check if the game is running: {e}"),
+                        };
                         self.set_banner(&msg, true);
                     }
                 }
             }
             _ => {}
         }
+        None
     }
 }
 
 fn paint_dialog(hwnd: HWND, dc: HDC) {
+    let lang = DIALOG
+        .with(|cell| cell.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.lang)))
+        .unwrap_or_else(i18n::current);
     let mut r = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut r);
@@ -422,7 +449,7 @@ fn paint_dialog(hwnd: HWND, dc: HDC) {
     theme::label(
         dc,
         theme::rect(24, 14, 520, 26),
-        "Teclas do teclado",
+        lang.t("Teclas do teclado", "Keyboard keys"),
         theme::WHITE,
         2,
         DT_SINGLELINE | DT_VCENTER,
@@ -430,7 +457,10 @@ fn paint_dialog(hwnd: HWND, dc: HDC) {
     theme::label(
         dc,
         theme::rect(24, 41, DLG_WIDTH - 48, 18),
-        "Clique na tecla de uma ação e aperte a nova. Duas ações na mesma tecla ficam em laranja.",
+        lang.t(
+            "Clique na tecla de uma ação e aperte a nova. Duas ações na mesma tecla ficam em laranja.",
+            "Click an action's key and press the new one. Two actions on the same key are shown in orange.",
+        ),
         theme::MUTED,
         1,
         DT_SINGLELINE,
@@ -441,7 +471,7 @@ fn paint_dialog(hwnd: HWND, dc: HDC) {
         theme::label(
             dc,
             theme::rect(x, y, 460, 18),
-            keybinds::GROUPS[group],
+            keybinds::group_label(group, lang),
             theme::PINK,
             1,
             DT_SINGLELINE,
@@ -453,7 +483,7 @@ fn paint_dialog(hwnd: HWND, dc: HDC) {
         theme::label(
             dc,
             theme::rect(x, y, LABEL_W, ROW_H),
-            bind.label,
+            bind.label_for(lang),
             theme::WHITE,
             0,
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
@@ -480,14 +510,19 @@ fn draw_button(l: LPARAM) -> LRESULT {
     let hot = theme::hovered(d.hwndItem);
 
     let (is_capturing, is_conflict) = DIALOG.with(|cell| {
-        cell.borrow().as_ref().map_or((false, false), |s| {
-            if (KEY_BTN_BASE..KEY_BTN_BASE + keybinds::COUNT as u16).contains(&id) {
-                let idx = (id - KEY_BTN_BASE) as usize;
-                (s.capturing == Some(idx), s.conflicts[idx])
-            } else {
-                (false, false)
-            }
-        })
+        cell.try_borrow()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().map(|s| {
+                    if (KEY_BTN_BASE..KEY_BTN_BASE + keybinds::COUNT as u16).contains(&id) {
+                        let idx = (id - KEY_BTN_BASE) as usize;
+                        (s.capturing == Some(idx), s.conflicts[idx])
+                    } else {
+                        (false, false)
+                    }
+                })
+            })
+            .unwrap_or((false, false))
     });
 
     theme::fill(dc, r, theme::BG);
@@ -573,26 +608,31 @@ fn draw_button(l: LPARAM) -> LRESULT {
 fn color_static(dc: HDC, child: HWND) -> LRESULT {
     let ctl_id = unsafe { GetDlgCtrlID(child) } as u16;
     let color = DIALOG.with(|cell| {
-        cell.borrow().as_ref().map_or(theme::MUTED, |s| {
-            if ctl_id == BANNER_ID {
-                if s.capturing.is_some() {
-                    theme::TEAL
-                } else if s.banner_warn {
-                    theme::ORANGE
-                } else {
-                    theme::MUTED
-                }
-            } else if (NOTE_BASE..NOTE_BASE + keybinds::COUNT as u16).contains(&ctl_id) {
-                let idx = (ctl_id - NOTE_BASE) as usize;
-                if s.conflicts[idx] {
-                    theme::ORANGE
-                } else {
-                    theme::MUTED
-                }
-            } else {
-                theme::MUTED
-            }
-        })
+        cell.try_borrow()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().map(|s| {
+                    if ctl_id == BANNER_ID {
+                        if s.capturing.is_some() {
+                            theme::TEAL
+                        } else if s.banner_warn {
+                            theme::ORANGE
+                        } else {
+                            theme::MUTED
+                        }
+                    } else if (NOTE_BASE..NOTE_BASE + keybinds::COUNT as u16).contains(&ctl_id) {
+                        let idx = (ctl_id - NOTE_BASE) as usize;
+                        if s.conflicts[idx] {
+                            theme::ORANGE
+                        } else {
+                            theme::MUTED
+                        }
+                    } else {
+                        theme::MUTED
+                    }
+                })
+            })
+            .unwrap_or(theme::MUTED)
     });
     unsafe {
         SetTextColor(dc, theme::rgb(color));
@@ -626,13 +666,27 @@ unsafe extern "system" fn dlg_wndproc(
             0
         }
         WM_COMMAND => {
-            DIALOG.with(|cell| {
+            // Drop the DIALOG borrow before showing a modal MessageBoxW, whose nested
+            // message loop dispatches WM_DRAWITEM and WM_CTLCOLORSTATIC on this thread.
+            let modal_warn = DIALOG.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut()
                     && let Some(s) = guard.as_mut()
                 {
-                    s.handle_command(wp as u16, (wp >> 16) as u16);
+                    s.handle_command(wp as u16, (wp >> 16) as u16)
+                } else {
+                    None
                 }
             });
+            if let Some(msg) = modal_warn {
+                unsafe {
+                    MessageBoxW(
+                        hwnd,
+                        w(&msg).as_ptr(),
+                        w("VIctory | Launcher").as_ptr(),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            }
             0
         }
         WM_CLOSE => {
@@ -652,7 +706,7 @@ unsafe extern "system" fn dlg_wndproc(
 
 /// Opens the modal keybinding dialog owned by `owner`.
 /// Returns `Ok(true)` if the player saved changes, or `Ok(false)` if canceled.
-pub fn show(owner: HWND, home: &Path, root: &Path) -> Result<bool> {
+pub fn show(owner: HWND, lang: Lang, home: &Path, root: &Path) -> Result<bool> {
     let controls_path = config::controls_file(home);
     let keys = keybinds::load_from_file(&controls_path)?;
 
@@ -704,7 +758,7 @@ pub fn show(owner: HWND, home: &Path, root: &Path) -> Result<bool> {
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             class_name.as_ptr(),
-            w("VIctory | Teclas do teclado").as_ptr(),
+            w(lang.t("VIctory | Teclas do teclado", "VIctory | Keyboard keys")).as_ptr(),
             style,
             x,
             y,
@@ -720,7 +774,7 @@ pub fn show(owner: HWND, home: &Path, root: &Path) -> Result<bool> {
         }
 
         theme::dark_frame(hwnd);
-        let state = DialogState::build(hwnd, root.to_path_buf(), controls_path, keys);
+        let state = DialogState::build(hwnd, lang, root.to_path_buf(), controls_path, keys);
         DIALOG.with(|cell| *cell.borrow_mut() = Some(state));
 
         EnableWindow(owner, 0);
@@ -763,14 +817,20 @@ pub fn show(owner: HWND, home: &Path, root: &Path) -> Result<bool> {
                         WM_CHAR | WM_SYSCHAR => true,
                         WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
                             s.cancel_capture(
-                                Some("Botões do mouse não podem ser vinculados como tecla."),
+                                Some(s.lang.t(
+                                    "Botões do mouse não podem ser vinculados como tecla.",
+                                    "Mouse buttons cannot be bound as a key.",
+                                )),
                                 true,
                             );
                             true
                         }
                         WM_LBUTTONDOWN if msg.hwnd == hwnd => {
                             s.cancel_capture(
-                                Some("Captura cancelada. Botões do mouse não podem ser vinculados como tecla."),
+                                Some(s.lang.t(
+                                    "Captura cancelada. Botões do mouse não podem ser vinculados como tecla.",
+                                    "Capture canceled. Mouse buttons cannot be bound as a key.",
+                                )),
                                 true,
                             );
                             true

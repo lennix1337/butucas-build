@@ -218,7 +218,7 @@ fn quiet_for() -> u64 {
 /// kept their clamp for a layout or a copy (2), for a pipeline being made (3),
 /// for a copy no barrier of the title's named for indirect reads (4);
 /// title barriers made buffer barriers that name one (5).
-static COUNTS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+static COUNTS: [crate::sharded::Counter; 21] = [const { crate::sharded::Counter::new() }; 21];
 
 /// Executions read where they lie because the title names their copy for
 /// indirect reads in another list or an earlier frame (15), and title
@@ -405,7 +405,7 @@ pub(crate) fn line(frames: f64) {
         );
     }
     let [straight, waited, layout, recent, unnamed, groups, never, other, cleared, no_bytes, overlap, no_copy, unwritable, idle, written, carried, global, ranged, after_global, clean, volatile] =
-        std::array::from_fn::<f64, 21, _>(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
+        std::array::from_fn::<f64, 21, _>(|i| COUNTS[i].take() as f64 / frames);
     if !on() && straight + layout + recent + unnamed + groups == 0.0 {
         return;
     }

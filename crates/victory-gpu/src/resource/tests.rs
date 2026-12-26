@@ -654,6 +654,49 @@ fn buffer_data_reaches_the_host_texture() {
         let at = row * 256;
         assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
     }
+
+    // The title's own read back: a 2x2 box of the texture, to (5, 1) of an
+    // 8x4 destination. Its two rows land, and no other byte of the title's.
+    let mut destination = null;
+    assert_eq!(
+        create_committed(null, &PROPERTIES, 0, &buffer(1024), 0, null.cast(), iid, &mut destination),
+        S_OK
+    );
+    let (landing, _) = buffer_bytes(destination).unwrap();
+    // SAFETY: the buffer holds 1024 bytes.
+    unsafe { std::ptr::write_bytes(landing, 0xee, 1024) };
+    let (mut allocator, mut list) = (null, null);
+    assert_eq!(crate::list::create_allocator(null, 0, &allocator_iid, &mut allocator), S_OK);
+    assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list), S_OK);
+    let part = Location {
+        resource: destination,
+        kind: 1,
+        footprint: PlacedFootprint { width: 8, ..rows },
+    };
+    let of = Location {
+        resource: image,
+        kind: 0,
+        footprint: to.footprint,
+    };
+    let region = [1u32, 1, 0, 3, 3, 1];
+    slot::<Copy>(list, 0x80)(list, &part, 5, 1, 0, &of, region.as_ptr().cast());
+    slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+    slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+    let mut expected = [0xeeu8; 1024];
+    for row in 0..2 {
+        let (at, from) = ((1 + row) * 256 + 5 * 4, (1 + row) * 256 + 4);
+        expected[at..at + 8].copy_from_slice(&bytes[from..from + 8]);
+    }
+    let mut landed = [0u8; 1024];
+    for _ in 0..2000 {
+        // SAFETY: the buffer's 1024 bytes, which the landing writes.
+        unsafe { std::ptr::copy_nonoverlapping(landing.cast_const(), landed.as_mut_ptr(), 1024) };
+        if landed == expected {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(landed, expected);
 }
 
 /// A 16-bit depth texture the title also asks unordered access for gets
@@ -1612,4 +1655,29 @@ fn texels_widen_in_place_row_by_row() {
     // Formats without a conversion: left as they are.
     widen_texels(191, &mut short, 8, 2, 1, 1);
     assert_eq!(short, [1; 8]);
+}
+
+/// A read back lands the rows its copy wrote and leaves every other byte of
+/// the title's footprint as it was: a box or a smaller mip, at a corner, in a
+/// volume and in blocks (constructed sizes).
+#[test]
+fn a_read_back_lands_only_what_the_copy_wrote() {
+    // 8x4x2 RGBA8 pitched 64: 2x2x1 texels at (6, 1, 1).
+    let footprint = PlacedFootprint { offset: 0, format: 28, width: 8, height: 4, depth: 2, row_pitch: 64 };
+    let (ours, size, rows) = footprint.host_rows([6, 1, 1], [2, 2, 1]).unwrap();
+    assert_eq!((ours.width, ours.height, ours.depth, ours.row_pitch, size), (2, 2, 1, 256, 512));
+    assert_eq!(rows.row, 8);
+    assert_eq!(rows.offsets().collect::<Vec<_>>(), [(0, 344), (256, 408)]);
+    assert_eq!(rows.range(0x1000), (0x1000 + 344, 0x1000 + 416));
+    assert!(rows.range(0).1 as u64 <= footprint.bytes().unwrap());
+    // Past a side, or nothing.
+    for (corner, size) in [([7, 0, 0], [2, 1, 1]), ([0, 3, 0], [1, 2, 1]), ([0, 0, 1], [1, 1, 2]), ([0, 0, 0], [0, 1, 1])] {
+        assert!(footprint.host_rows(corner, size).is_none(), "{corner:?} {size:?}");
+    }
+    // BC1: blocks of 4 texels and 8 bytes; the size is in blocks.
+    let footprint = PlacedFootprint { offset: 0, format: 71, width: 16, height: 12, depth: 1, row_pitch: 48 };
+    let (ours, _, rows) = footprint.host_rows([4, 4, 0], [2, 2, 1]).unwrap();
+    assert_eq!((ours.width, ours.height), (8, 8));
+    assert_eq!(rows.offsets().collect::<Vec<_>>(), [(0, 56), (256, 104)]);
+    assert!(footprint.host_rows([2, 4, 0], [1, 1, 1]).is_none());
 }

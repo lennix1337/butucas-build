@@ -54,8 +54,14 @@ pub(crate) const WHOLE: u32 = 1 << 31;
 
 /// Whether programs were translated with marks (`VICTORY_STORE_MARKS=1`; the translations differ,
 /// so it is fixed for the run).
+///
+/// Kept here: it is asked several times a stage of every draw, and the shader crate's answer also
+/// notes the question for whatever recording of questions is open (a thread local looked at, 2 %
+/// of the list threads' samples in the list bench). The layer's own asks are under no recording:
+/// only a translation is recorded, and the translator asks for itself.
 pub(crate) fn loaded() -> bool {
-    victory_shader::emit::store_marks()
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(victory_shader::emit::store_marks)
 }
 
 /// Whether the compare leaves out the pieces nothing marked (`VICTORY_STORE_MARKS_USE`; on unless

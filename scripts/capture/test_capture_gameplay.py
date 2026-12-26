@@ -249,8 +249,10 @@ class CaptureGameplayTests(unittest.TestCase):
     def test_custom_census_filter_cannot_suppress_gameplay_frame_lines(self):
         code = section('    log_filter=${CAPTURE_LOG:-warn}', '    extra+=(VICTORY_FRAME_TIMES=1')
         for supplied, expected in [
-            ('warn,victory_gpu::memcensus=info', 'warn,victory_gpu::memcensus=info,victory_gpu::frames=info'),
-            ('warn,victory_gpu::frames=info', 'warn,victory_gpu::frames=info'),
+            ('warn,victory_gpu::memcensus=info',
+             'warn,victory_gpu::memcensus=info,victory_gpu::frames=info,victory_gpu::flight=info'),
+            ('warn,victory_gpu::frames=info', 'warn,victory_gpu::frames=info,victory_gpu::flight=info'),
+            ('warn,victory_gpu::flight=info', 'warn,victory_gpu::flight=info,victory_gpu::frames=info'),
         ]:
             actual = bash('log_filter=${CAPTURE_LOG:-warn}\n' + code + '\nprintf "%s" "$log_filter"',
                           env={'CAPTURE_LOG': supplied})

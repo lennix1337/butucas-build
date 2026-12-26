@@ -35,6 +35,9 @@ pub(super) mod intersect;
 /// Host ray queries in place of structure walks (`emit::sites`), a child module likewise.
 #[path = "rayquery.rs"]
 mod rayquery;
+/// What a query takes from the host beside its ray and getters (`emit::sites::hostdata`).
+#[path = "rayquery_hostdata.rs"]
+mod rayquery_hostdata;
 
 mod descriptor_data;
 mod geometry;
@@ -90,14 +93,14 @@ use signature::{half_outputs, input_packs, packed_half};
 #[cfg(test)]
 use switches::counted_loops_enabled;
 use switches::{
-    bfm64_on, f16_nearest_on, filter_3d_on, firstlane_fuse,
+    bfm64_on, f16_nearest_on, filter_3d_on, firstlane_fuse, geometry_view,
     is_first_half_pairs, is_idle_lds_reads, is_local_any, is_local_waves,
     is_mask_ops_on_numbers, is_pair_meetings, is_paired, meeting_mode, need, own_bits_on,
     push_paired_head, raw_cbv_diamond_on, restore_needs, self_mul, snapshot_needs, ticket_on,
 };
 pub use switches::{
     LowerDiagnostics, LowerMode, TranslateConfig, host_nvidia, host_settings, set_host_max_wave,
-    set_host_nvidia, set_host_rdna, with_lower_mode, with_translate_config,
+    set_host_nvidia, set_host_rdna, with_lower_mode,
 };
 pub(crate) use switches::{
     COUNTED_APPLIED, LANE_EXIT_APPLIED, SELF_MUL_APPLIED, bfm64_allowed, counted_loops,
@@ -106,7 +109,7 @@ pub(crate) use switches::{
 pub(super) use switches::{
     FIRST_HALF, host_max_wave, host_rdna, needs_every_lane, take_needs, take_paired_blame,
     with_first_half_pairs, with_idle_lds_reads, with_local_waves, with_local_waves_any,
-    with_mask_ops_on_numbers, with_pair_meetings, with_paired, with_early_exits,
+    with_mask_ops_on_numbers, with_pair_meetings, with_paired, with_early_exits, with_f16_nearest,
 };
 #[cfg(test)]
 pub(super) use switches::{
@@ -139,12 +142,18 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    /// [`super::bitcode::Module::writes_buffers`].
+    pub writes_buffers: bool,
+    /// [`super::bitcode::Module::stores_textures`].
+    pub stores_textures: bool,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
-    pub table_cbvs: Vec<(u8, u32)>,
+    /// Whether it picks a ray-tracing structure from the view heap.
+    pub heap_structures: bool,
+    pub table_cbvs: Vec<(u8, u32, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -470,12 +479,31 @@ struct Lower<'a> {
     // None: not considered; Some(None): no safe slot (also while loading
     // the zero itself); Some(Some(v)): an already bound, exact zero.
     user_zero: Option<Option<V>>,
+    /// The unprovable +0 of the listed programs' multiply ([`Lower::hidden_zero`]), once made.
+    hidden_zero: Option<V>,
+    /// The watch has noted that this program ran a legacy multiply ([`Lower::legacy_note`]).
+    #[cfg(feature = "diagnostics")]
+    watch_ran: bool,
+    /// `VICTORY_LEGACY_MUL_COUNT`: the lanes the instruction in hand writes (`None`: every lane that runs it), the
+    /// addend of its product, and the counters' view once made.
+    #[cfg(feature = "diagnostics")]
+    count: (Option<V>, Option<V>, Option<V>),
+    /// Of the same: the site that counts the lanes of each (IR block, lane mask).
+    #[cfg(feature = "diagnostics")]
+    count_groups: Vec<((usize, Option<V>), u32)>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    /// Table entries the program reads at computed offsets: never a root view
+    /// ([`Lower::find_constant_reads`]).
+    computed_constants: HashSet<(u8, u32)>,
+    /// Table entries it reads at fixed offsets, and the byte the furthest of those reads ends at.
+    constant_ends: HashMap<(u8, u32), u32>,
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// The query loops of the substituted sites with a candidate body.
+    query_loops: super::sites::bodies::QueryLoops,
     exports: HashMap<Site, &'a Export>,
     color_outputs: [Option<usize>; 8],
     interps: HashMap<Site, &'a Interp>,
@@ -528,6 +556,9 @@ struct Lower<'a> {
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
+    /// The first block of a ray query's loop a meeting of the host waves was asked in: each
+    /// lane is at its own candidate there, so the halves of a console wave cannot meet.
+    met_in_query_loop: Option<usize>,
     /// The instruction being lowered may read a lane mask as a number under
     /// `local` (a bit count, a first set bit, `v_mbcnt`).
     local_ok: bool,

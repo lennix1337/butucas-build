@@ -83,7 +83,7 @@ enum Made {
 }
 
 /// The host copy's serial number, its first level and the first one shown.
-type TextureStamp = (usize, u64, u32, u32);
+pub(crate) type TextureStamp = (usize, u64, u32, u32);
 
 struct Kept {
     key: u64,
@@ -444,7 +444,7 @@ impl Ready {
     }
 }
 
-fn texture_stamp(view: &View) -> Option<TextureStamp> {
+pub(crate) fn texture_stamp(view: &View) -> Option<TextureStamp> {
     let placed = crate::descriptor::host::placed_texture(view);
     let View::Shader(resource, _) = placed.as_ref().unwrap_or(view) else {
         return None;

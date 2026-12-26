@@ -3,7 +3,7 @@
 //! The title carves the tables of its draws (32-byte records the layer reads with the CPU) and its constants out of the
 //! same 128 KiB chunks of R2. With R2 in CPU-visible card memory a record read costs 0.5 to 1.6 microseconds, so the
 //! tables must stay in cached PC memory, and the constants (written once by the title's CPU, read by the card) must not.
-//! Two title places are hooked by the loader (`hooks::r2_tables`; the places and bytes are in the title folder):
+//! Three title places are hooked by the loader (`hooks::r2_tables`; the places and bytes are in the title folder):
 //!
 //! - the title's table allocation ([`tables`]) takes its bytes from a ring in the gap: the front of R2, which the layer
 //!   leaves as PC memory when it places the card's heap after it. The ring is sixteen slabs of bump memory; a slab is written
@@ -11,11 +11,21 @@
 //!   by then finished). A slab short of its three presents cannot become ready while the frame records, so the call goes to
 //!   the title's allocator at once; a slab whose lists have not run is waited for up to 16 ms, once a frame, and then the
 //!   rest of that frame goes to the title's allocator too ([`busy`] counts both, [`counts`] the wraps);
+//! - before the title sizes its graphics block ([`grow`]) its configured chunk count is raised by the gap's chunks, so
+//!   the gap is memory added to R2 and not taken from it;
 //! - after the title built its chunk records ([`trimmed`]) the records of the gap's chunks are marked taken, so the
-//!   title's chunk allocator never hands them out. The title's own bases are not moved: its card addresses, chunk
-//!   indices and offsets of R2 stay what they were.
+//!   title's chunk allocator never hands them out, and the configured count is put back. The title's bases are its own
+//!   (it lays R2 out itself): the chunk indices, card addresses and offsets follow from them as always.
 //!
-//! Until `trimmed` has run (and without the gap) [`tables`] makes the call the title made, so nothing changes.
+//! The configured count is what the title splits over its recording threads before each batch (the count less a few
+//! for the immediate context): a chunk kept from its allocator and left in that count is a chunk it promises and does
+//! not have. Recorders take chunks in parallel and are submitted in order, so the later ones then hold all there are
+//! while the first waits for one for ever (the freeze of 20/12: 88 chunks for a budget of 212). With the gap added, the
+//! title budgets and gets exactly what it would with no layer.
+//!
+//! Until `trimmed` has run (and without the gap) [`tables`] makes the call the title made, so nothing changes. Unless
+//! all three places are hooked ([`set_hooked`]) the count is not raised, the layer does not place its heap, and
+//! `trimmed` keeps nothing.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
@@ -69,11 +79,26 @@ static ON: AtomicBool = AtomicBool::new(false);
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static WRAPS: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the blocks the layer guards title memory by (`victory-gpu`'s `watch`).
+pub const OPEN_BLOCK: usize = 1 << 16;
+/// The layer's word to open `[from, to)` of the ring before the title writes it, a `fn(usize, usize)` (0: none).
+static OPENER: AtomicUsize = AtomicUsize::new(0);
+/// The block (address over [`OPEN_BLOCK`]) the last table handed out ends in, while an opener is set (0: none).
+static FILLING: AtomicUsize = AtomicUsize::new(0);
 static PASSED: AtomicU64 = AtomicU64::new(0);
 static TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// What `trimmed` found: 0 not run, 1 the gap's chunks are kept, 2 the title's records are not as expected, 3 a record is not
-/// where it should be.
+/// where it should be, 4 the chunk count was not raised for this gap.
 static STATUS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Whether all three places of the title are hooked.
+static HOOKED: AtomicBool = AtomicBool::new(false);
+/// Whether the loader saw that the image is the build the title facts describe.
+static KNOWN: AtomicBool = AtomicBool::new(false);
+/// The gap the layer laid its heap out for (0: none).
+static PLANNED: AtomicUsize = AtomicUsize::new(0);
+/// The bytes [`grow`] added to the title's R2 (0: it has not), and the count the title was configured with before.
+static GROWN: AtomicUsize = AtomicUsize::new(0);
+static CONFIGURED: AtomicU32 = AtomicU32::new(0);
 
 /// Where the title's image is mapped, and the title's places this module calls or reads. `false`: a fact is missing.
 pub fn set_image(base: usize) -> bool {
@@ -92,6 +117,83 @@ pub fn set_image(base: usize) -> bool {
     true
 }
 
+/// The loader saw the build the title facts describe: the title's R2 globals the layer reads (no bytes to compare)
+/// are where they say. With or without `VICTORY_NATIVE_R2`.
+pub fn confirm_build() {
+    KNOWN.store(true, Release);
+}
+
+/// Whether [`confirm_build`] ran.
+pub fn build_confirmed() -> bool {
+    KNOWN.load(Acquire)
+}
+
+/// The loader hooked all three places: from here [`grow`] may raise the count.
+pub fn set_hooked() {
+    HOOKED.store(true, Release);
+}
+
+/// The layer made its heap for a gap of `bytes` in front of it (at launch, before the title has a thread).
+pub fn plan(bytes: usize) {
+    PLANNED.store(bytes, Release);
+}
+
+/// The bytes added to the title's R2 for the gap (0: none, and the layer must not place its heap).
+pub fn grown() -> usize {
+    GROWN.load(Acquire)
+}
+
+/// The chunk count that keeps the title its `count` chunks of `chunk` bytes beside a gap of `gap` bytes; `None` when
+/// the gap is not a whole number of chunks, or a number is missing.
+fn grown_count(count: u32, chunk: u32, gap: usize) -> Option<u32> {
+    if count == 0 || chunk == 0 || gap == 0 || !gap.is_multiple_of(chunk as usize) {
+        return None;
+    }
+    count.checked_add(u32::try_from(gap / chunk as usize).ok()?)
+}
+
+/// Where the title keeps its configured chunk count and chunk size (both set before its graphics block is made).
+fn config() -> Option<(usize, usize)> {
+    let image = IMAGE.load(Relaxed);
+    let at = |key: &str| title::number(key).map(|rva| image + rva as usize);
+    (image != 0).then_some(())?;
+    Some((at("r2.config.count_global")?, at("r2.config.chunk_global")?))
+}
+
+/// Called right before the title sizes its graphics block (its start-up thread, before any recorder exists): the
+/// configured chunk count is raised by the gap's chunks. Does nothing without the hooks, the layer's heap or the
+/// title's numbers.
+pub extern "win64" fn grow() {
+    let gap = PLANNED.load(Acquire);
+    if !HOOKED.load(Acquire) || gap == 0 {
+        return;
+    }
+    let Some((count_at, chunk_at)) = config() else { return };
+    // SAFETY: the title's own globals at places its facts name, set before this call; no thread of the title reads them
+    // until its block builder, which runs after this returns.
+    unsafe {
+        let count = (count_at as *const u32).read_unaligned();
+        let chunk = (chunk_at as *const u32).read_unaligned();
+        if let Some(more) = grown_count(count, chunk, gap) {
+            (count_at as *mut u32).write_unaligned(more);
+            CONFIGURED.store(count, Relaxed);
+            GROWN.store(gap, Release);
+        }
+    }
+}
+
+/// Puts the configured count back, so that the title budgets its recorders with the chunks it can get. The records
+/// built from the raised count stay: without [`trimmed`] keeping the gap's, the title only has chunks it never counts.
+fn restore() {
+    let count = CONFIGURED.load(Relaxed);
+    if count != 0
+        && let Some((count_at, _)) = config()
+    {
+        // SAFETY: as in [`grow`]; the block and the records are built, and no recorder runs yet.
+        unsafe { (count_at as *mut u32).write_unaligned(count) };
+    }
+}
+
 /// The title's image base, as the loader gave it (0 before it did).
 pub fn image() -> usize {
     IMAGE.load(Relaxed)
@@ -102,6 +204,7 @@ pub fn set_gap(lo: usize, hi: usize) {
     SLAB.store(((hi - lo) / SLABS) & !31, Relaxed);
     CUR.store(0, Relaxed);
     CURSOR.store(lo, Relaxed);
+    FILLING.store(0, Relaxed);
     HI.store(hi, Relaxed);
     LO.store(lo, Relaxed);
 }
@@ -145,6 +248,38 @@ pub fn counts() -> (u64, u64, u64, u64, u64) {
 /// The layer's count of finished submissions, asked when a slab is to be reused.
 pub fn set_finished(f: fn() -> u64) {
     FINISHED.store(f as usize, Relaxed);
+}
+
+/// The layer's word to open memory of the ring: called on the title's recording thread, with no lock of this module
+/// held, when the ring comes into a block, with the bytes from the table just handed out to the end of the next block.
+pub fn set_opener(f: fn(usize, usize)) {
+    OPENER.store(f as usize, Relaxed);
+}
+
+/// The block (address over [`OPEN_BLOCK`]) the ring hands tables out of now; none without an opener. A hint of where
+/// the title is writing: any answer is safe for the write watch, which tells a block left open as written.
+pub fn filling() -> Option<usize> {
+    let block = FILLING.load(Relaxed);
+    (block != 0).then_some(block)
+}
+
+/// The layer's check of the ring (`victory-gpu`'s `watch`): tables of records of `*inc` bytes out of `[lo, hi)`, as
+/// after [`trimmed`], with no title. A call the ring cannot answer gets `spare`'s memory.
+#[doc(hidden)]
+pub fn arm_for_check(lo: usize, hi: usize, inc: &'static u32, spare: extern "win64" fn(usize, u32, u32) -> usize) {
+    INC_AT.store(std::ptr::from_ref(inc) as usize, Relaxed);
+    ORIG.store(spare as *const () as usize, Relaxed);
+    CTX.store(0, Relaxed);
+    set_gap(lo, hi);
+    ON.store(true, Release);
+}
+
+/// Ends [`arm_for_check`]: no ring, no opener.
+#[doc(hidden)]
+pub fn disarm_after_check() {
+    ON.store(false, Release);
+    OPENER.store(0, Relaxed);
+    set_gap(0, 0);
 }
 
 /// Called at each present of the title (its thread) with the number of submissions the host has begun so far. A slab left at
@@ -204,7 +339,8 @@ fn ready(s: usize) -> SlabReady {
 }
 
 enum Take {
-    Hit(usize),
+    /// The table's address, and the bytes to open before it is written (the ring came into another block).
+    Hit(usize, Option<(usize, usize)>),
     WaitFrames,
     WaitGpu,
 }
@@ -218,7 +354,7 @@ fn take(size: usize, lo: usize, slab: usize) -> Take {
     let mut pos = CURSOR.load(Relaxed);
     let res = if pos + size <= lo + (cur + 1) * slab {
         CURSOR.store(pos + size, Relaxed);
-        Take::Hit(pos)
+        Take::Hit(pos, entered(pos, size))
     } else {
         let next = (cur + 1) % SLABS;
         match ready(next) {
@@ -233,7 +369,7 @@ fn take(size: usize, lo: usize, slab: usize) -> Take {
                 pos = lo + cur * slab;
                 CUR.store(cur, Relaxed);
                 CURSOR.store(pos + size, Relaxed);
-                Take::Hit(pos)
+                Take::Hit(pos, entered(pos, size))
             }
             SlabReady::WaitFrames => Take::WaitFrames,
             SlabReady::WaitGpu => Take::WaitGpu,
@@ -241,6 +377,20 @@ fn take(size: usize, lo: usize, slab: usize) -> Take {
     };
     LOCK.store(false, Release);
     res
+}
+
+/// Under the ring's lock: whether the table at `[at, at + size)` brings the ring into another block, and if so the
+/// bytes to open: from the table's block to the end of the block after its last one.
+fn entered(at: usize, size: usize) -> Option<(usize, usize)> {
+    if OPENER.load(Relaxed) == 0 {
+        return None;
+    }
+    let last = (at + size - 1) / OPEN_BLOCK;
+    if FILLING.load(Relaxed) == last {
+        return None;
+    }
+    FILLING.store(last, Relaxed);
+    Some((at & !(OPEN_BLOCK - 1), ((last + 2) * OPEN_BLOCK).min(HI.load(Relaxed))))
 }
 
 /// The title's table allocation, replaced: `*out = alloc(count * descriptor size)`, any thread of the title.
@@ -273,7 +423,14 @@ unsafe fn put(allocator: usize, out: *mut u64, count: u32, orig: usize, ctx: usi
         let mut began: Option<std::time::Instant> = None;
         loop {
             match take(size, lo, slab) {
-                Take::Hit(at) => {
+                Take::Hit(at, open) => {
+                    let opener = OPENER.load(Relaxed);
+                    if let Some((from, to)) = open
+                        && opener != 0
+                    {
+                        // SAFETY: `set_opener` stored a `fn(usize, usize)`.
+                        unsafe { std::mem::transmute::<usize, fn(usize, usize)>(opener)(from, to) };
+                    }
                     if let Some(began) = began {
                         WAIT_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
                     }
@@ -334,11 +491,18 @@ unsafe fn put(allocator: usize, out: *mut u64, count: u32, orig: usize, ctx: usi
     unsafe { out.write_unaligned(made as u64) };
 }
 
-/// Called right after the title built its chunk records (single thread, nothing popped yet): the records of the gap's
-/// chunks are marked taken. Does nothing, and leaves [`tables`] passing, if the title's records are not as expected.
+/// Called right after the title built its chunk records (single thread, nothing popped yet): the configured count is
+/// put back and the records of the gap's chunks are marked taken. Keeps nothing, and leaves [`tables`] passing, if the
+/// title's records are not as expected.
 pub extern "win64" fn trimmed() {
+    restore();
     let (lo, hi, image) = (LO.load(Relaxed), HI.load(Relaxed), IMAGE.load(Relaxed));
     if lo == 0 || image == 0 {
+        return;
+    }
+    // A chunk is kept only when one was added for it.
+    if grown() != hi - lo {
+        STATUS.store(4, Relaxed);
         return;
     }
     let at = |key: &str| title::number(key).map(|rva| image + rva as usize);
@@ -378,6 +542,17 @@ pub extern "win64" fn trimmed() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The count is raised by whole chunks of the gap, so that what the title budgets with is what is left to it.
+    #[test]
+    fn the_gap_is_added_to_the_chunk_count() {
+        assert_eq!(grown_count(216, 0x2_0000, 16 << 20), Some(344));
+        assert_eq!(grown_count(216, 0x2_0000, 8 << 20), Some(280));
+        assert_eq!(grown_count(216, 0x3_0000, 1 << 20), None);
+        assert_eq!(grown_count(0, 0x2_0000, 1 << 20), None);
+        assert_eq!(grown_count(216, 0, 1 << 20), None);
+        assert_eq!(grown_count(216, 0x2_0000, 0), None);
+    }
 
     extern "win64" fn title_allocator(_: usize, _: u32, _: u32) -> usize {
         0x5555

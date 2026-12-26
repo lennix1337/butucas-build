@@ -61,6 +61,18 @@ impl Slots {
         out
     }
 
+    /// Those with `slot % parts == part`, in order, `parts` a divisor of 64: a mask a word, so that the fifteen
+    /// sixteenths that are not asked for cost nothing.
+    pub(super) fn part(&self, part: u32, parts: u32) -> Vec<u32> {
+        debug_assert!(parts > 0 && 64 % parts == 0 && part < parts);
+        let mask = (part..64).step_by(parts as usize).fold(0u64, |mask, bit| mask | 1 << bit);
+        let mut out = Vec::new();
+        for (n, bits) in self.0.iter().enumerate() {
+            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out, &|_| true);
+        }
+        out
+    }
+
     /// All of them, and none is left.
     pub(super) fn take(&self) -> Vec<u32> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -86,6 +98,14 @@ pub(super) struct Made {
     keys: SlotKeys,
     fixed_spread: Option<bool>,
     locks: [PaddedLock; Self::LOCKS],
+    /// Slots whose card descriptor is still to be written from one made aside
+    /// (`behind.rs`), as (slot, which making). Any publication of the slot
+    /// takes its entries out: what it wrote is newer, under the same record
+    /// too. A leaf lock, taken under the slot's.
+    aside: Mutex<std::collections::BTreeSet<(u32, u64)>>,
+    /// The entries of `aside`, so a publication looks only while there are
+    /// any. Relaxed: whoever added a slot's entry held the slot's lock.
+    asided: std::sync::atomic::AtomicUsize,
 }
 
 /// A lock on a cache line of its own. A mutex is 8 bytes, so eight of the
@@ -107,7 +127,13 @@ impl Made {
         // build the spread switch can change while another writer holds the
         // old shard: freeze its mapping for this heap, not for dense heaps.
         let fixed_spread = matches!(&keys, SlotKeys::Compact { .. }).then(spread_locks);
-        Made { keys, fixed_spread, locks: [const { PaddedLock(Mutex::new(())) }; Self::LOCKS] }
+        Made {
+            keys,
+            fixed_spread,
+            locks: [const { PaddedLock(Mutex::new(())) }; Self::LOCKS],
+            aside: Mutex::default(),
+            asided: Default::default(),
+        }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones
@@ -185,6 +211,7 @@ impl Made {
 
     /// Under the slot's lock.
     pub(super) fn set(&self, index: u32, key: u64) {
+        self.written_over(index);
         self.keys.set(index as usize, false, key);
     }
 
@@ -196,7 +223,44 @@ impl Made {
     /// The listed mirror has already copied the descriptor and retained its
     /// resource. Both words are ready to publish, under the slot lock.
     pub(super) fn publish(&self, index: u32, key: u64) {
+        self.written_over(index);
         self.keys.publish(index as usize, key);
+    }
+
+    /// [`Made::set`] for a descriptor made aside: the card's slot is written
+    /// later, by making `making`. Earlier ones still to be written stay: the
+    /// lists between their point and the later one read them. Under the
+    /// slot's lock.
+    pub(super) fn set_aside(&self, index: u32, key: u64, making: u64) {
+        let mut due: Vec<u64> = self.written_over(index);
+        self.set(index, key);
+        due.push(making);
+        let mut aside = self.aside.lock().unwrap_or_else(|e| e.into_inner());
+        aside.extend(due.into_iter().map(|m| (index, m)));
+        self.asided.store(aside.len(), Ordering::Relaxed);
+    }
+
+    /// Whether making `making` is still to write slot `index`, which it then
+    /// no longer is. Under the slot's lock.
+    pub(super) fn aside_due(&self, index: u32, making: u64) -> bool {
+        let mut aside = self.aside.lock().unwrap_or_else(|e| e.into_inner());
+        let due = aside.remove(&(index, making));
+        self.asided.store(aside.len(), Ordering::Relaxed);
+        due
+    }
+
+    /// Takes out what was still to be written to slot `index`, and returns it.
+    fn written_over(&self, index: u32) -> Vec<u64> {
+        if self.asided.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let mut aside = self.aside.lock().unwrap_or_else(|e| e.into_inner());
+        let due: Vec<u64> = aside.range((index, 0)..=(index, u64::MAX)).map(|&(_, m)| m).collect();
+        for &m in &due {
+            aside.remove(&(index, m));
+        }
+        self.asided.store(aside.len(), Ordering::Relaxed);
+        due
     }
 }
 
@@ -515,6 +579,23 @@ fn compact_keys_concurrent_promotion_and_ready_publication() {
     made.publish(1, 123);
     assert_eq!(made.quick(1), Some(123));
     assert_eq!(counts.promoted.load(Ordering::Relaxed), 2);
+}
+
+/// A slot written again under the same record must not be overwritten by the
+/// older descriptor made aside, and a second making must not cancel the first.
+#[test]
+fn a_descriptor_made_aside_is_due_until_the_slot_is_written_again() {
+    let made = Made::new(4, false);
+    made.set_aside(1, 7, 100);
+    made.set_aside(2, 7, 100);
+    made.set(1, 7);
+    assert!(!made.aside_due(1, 100));
+    assert!(made.aside_due(2, 100));
+    made.set_aside(3, 7, 101);
+    made.set_aside(3, 8, 102);
+    assert!(made.aside_due(3, 101));
+    assert!(made.aside_due(3, 102));
+    assert!(!made.aside_due(3, 102));
 }
 
 #[test]
@@ -1044,6 +1125,17 @@ pub(crate) fn sweep_free_slots() -> bool {
     sweep_free_slots_on() || sweep_free_slot_buffers_on()
 }
 
+/// `VICTORY_SWEEP_SLOT_CLAIM` (on; `0`: a look holds the lock that dynamic slots are taken under over
+/// a whole part of [`FREE_SLOTS_A_HOLD`] slots, as before), read once: [`HostHeap::let_go_free_slots`]
+/// holds that lock only to read which slots of a part are free, to mark the ones it lets go as taken,
+/// and to give them back. With the lock held over the whole part, every list thread that asked for a
+/// table waited, and the relay that gave one back, and the next part took the lock again at once: of
+/// 57 looks of the sampler at list threads standing 8 ms or more inside the once-a-second sweep, 48
+/// waited at this lock, and 3 of 637 outside it (31 openings of 24/12). Not run in the game.
+fn sweep_slot_claim() -> bool {
+    crate::toggled!("VICTORY_SWEEP_SLOT_CLAIM")
+}
+
 /// Since the start, for the memory line: looks of
 /// [`HostHeap::let_go_free_slots`], free slots they looked at, free slots
 /// seen holding a texture, slots let go, microseconds they took, the longest
@@ -1283,11 +1375,11 @@ impl HostHeap {
     /// were given back, `State::tables_gone`, reads nothing instead of a
     /// freed texture) and the host resource goes through
     /// [`crate::host::retire_resource`], which waits for the submissions that
-    /// may still read it. A window of the ring a look, in holds of
-    /// [`FREE_SLOTS_A_HOLD`] slots under the lock slots are taken under, so
-    /// a thread that records does not wait for the whole ring. Title slots
-    /// are not touched: nothing says whether a shader picks them. Runs on
-    /// the thread that runs the sweep. Returns the slots let go.
+    /// may still read it. A window of the ring a look, in parts of
+    /// [`FREE_SLOTS_A_HOLD`] slots ([`sweep_slot_claim`] says what of a part
+    /// is done under the lock slots are taken under). Title slots are not
+    /// touched: nothing says whether a shader picks them. Runs on the thread
+    /// that runs the sweep. Returns the slots let go.
     pub(crate) fn let_go_free_slots(&self) -> u64 {
         if self.sampler || self.dynamic == 0 {
             return 0;
@@ -1302,65 +1394,33 @@ impl HostHeap {
     }
 
     pub(super) fn let_go_free_slots_in(&self, look: &mut FreeLook, began: std::time::Instant) -> u64 {
-        use windows::core::Interface;
         use std::sync::atomic::Ordering::Relaxed;
         let (from, to, next) = ring_window(look.cursor, FREE_SLOTS_A_LOOK, self.dynamic);
         look.cursor = next;
         let (mut free_seen, mut gone) = (0u64, 0u64);
+        let claim = sweep_slot_claim();
         let mut at = from;
         while at < to {
             let (stripe, base) = self.stripe_of(at);
             let (_, stripe_end) = stripe_range(self.dynamic, self.next.len(), stripe);
             let end = (at + FREE_SLOTS_A_HOLD).min(to).min(stripe_end);
-            // Held while the slots of this part are looked at: a slot is taken
-            // under it, so a free one stays free until it is let go here.
-            let guard = self.next[stripe].lock().unwrap_or_else(|e| e.into_inner());
-            for k in at..end {
-                if guard.1.get((k - base) as usize).unwrap_or(true) {
-                    look.seen.remove(&k);
-                    continue;
-                }
-                let index = self.count + k;
-                // An unallocated page cannot own a resource. Do not allocate
-                // pages merely by sweeping free dynamic slots.
-                if self.kept.get(index as usize).is_none() && self.kept_free.get(index as usize).is_none() {
-                    look.seen.remove(&k);
-                    continue;
-                }
-                let Some(mut slot) = self.kept_guard(index) else {
-                    continue;
-                };
-                let Some(shown) = slot.as_ref() else {
-                    look.seen.remove(&k);
-                    continue;
-                };
-                let ptr = shown.as_raw() as usize;
-                // Unless `VICTORY_SWEEP_SLOT_BUFFERS=1`, only textures are
-                // released here; a known one is not asked again.
-                if !sweep_free_slot_buffers_on() {
-                    // SAFETY: a plain query on a resource the slot holds.
-                    let texture = look.seen.get(&k) == Some(&ptr)
-                        || unsafe { shown.GetDesc().Dimension } != D3D12_RESOURCE_DIMENSION_BUFFER;
-                    if !texture {
+            if claim {
+                gone += self.look_claiming(look, stripe, base, at..end, &mut free_seen);
+            } else {
+                // Held while the slots of this part are looked at: a slot is taken
+                // under it, so a free one stays free until it is let go here.
+                let guard = self.next[stripe].lock().unwrap_or_else(|e| e.into_inner());
+                for k in at..end {
+                    if guard.1.get((k - base) as usize).unwrap_or(true) {
                         look.seen.remove(&k);
                         continue;
                     }
-                }
-                free_seen += 1;
-                if seen_twice(&mut look.seen, k, ptr) {
-                    let old = slot.take();
-                    drop(slot);
-                    null_view(self.at(index));
-                    self.put(index);
-                    self.clear_twin(index);
-                    self.write_stride(index, 0, 0);
-                    if let Some(old) = old {
-                        crate::host::retire_resource(old);
+                    if let Some(ptr) = self.free_slot_due(look, k, &mut free_seen) {
+                        gone += u64::from(self.let_go_shown(k, ptr));
                     }
-                    gone += 1;
                 }
+                drop(guard);
             }
-            drop(guard);
             at = end;
         }
         let us = began.elapsed().as_micros() as u64;
@@ -1371,6 +1431,130 @@ impl HostHeap {
         FREE_SLOTS[4].fetch_add(us, Relaxed);
         FREE_SLOTS[5].fetch_max(us, Relaxed);
         gone
+    }
+
+    /// One part of a look ([`sweep_slot_claim`]). The lock that dynamic slots are taken under is held
+    /// three times, each for the part's bits or for the slots let go alone, and no descriptor is made
+    /// under it. The slots of `part` (at most [`FREE_SLOTS_A_HOLD`]) lie in stripe `stripe`, whose
+    /// first is `base`. Returns the slots let go.
+    fn look_claiming(
+        &self,
+        look: &mut FreeLook,
+        stripe: usize,
+        base: u32,
+        part: std::ops::Range<u32>,
+        free_seen: &mut u64,
+    ) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut free = [0u64; (FREE_SLOTS_A_HOLD / 64) as usize];
+        {
+            let guard = self.next[stripe].lock().unwrap_or_else(|e| e.into_inner());
+            for k in part.clone() {
+                if !guard.1.get((k - base) as usize).unwrap_or(true) {
+                    let bit = (k - part.start) as usize;
+                    free[bit / 64] |= 1 << (bit % 64);
+                }
+            }
+        }
+        // A slot free just now may be a list's already. What it shows is read under the slot's own
+        // lock, and whether it is still nobody's is asked again before anything is done to it.
+        let mut due: Vec<(u32, usize)> = Vec::new();
+        for k in part.clone() {
+            let bit = (k - part.start) as usize;
+            if free[bit / 64] & (1 << (bit % 64)) == 0 {
+                look.seen.remove(&k);
+            } else if let Some(ptr) = self.free_slot_due(look, k, free_seen) {
+                due.push((k, ptr));
+            }
+        }
+        if due.is_empty() {
+            return 0;
+        }
+        {
+            // Marked as taken: no list is given one of these until it is given back below, so
+            // nobody else writes it while it is let go.
+            let mut guard = self.next[stripe].lock().unwrap_or_else(|e| e.into_inner());
+            due.retain(|&(k, _)| {
+                let i = (k - base) as usize;
+                let free = guard.1.get(i) == Some(false);
+                if free {
+                    guard.1.set_range(i, 1);
+                }
+                free
+            });
+            self.free.fetch_sub(due.len() as u32, Relaxed);
+        }
+        let mut gone = 0;
+        for &(k, ptr) in &due {
+            gone += u64::from(self.let_go_shown(k, ptr));
+        }
+        let mut guard = self.next[stripe].lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = 0;
+        for &(k, _) in &due {
+            let i = (k - base) as usize;
+            given += guard.1.clear_range(i, i + 1);
+        }
+        self.free.fetch_add(given, Relaxed);
+        // A table refused while these were marked has to be searched for again.
+        self.too_long.store(u32::MAX, Relaxed);
+        gone
+    }
+
+    /// Whether free dynamic slot `k` (counted among the dynamic ones) is due to be let go, and then
+    /// what it shows (its address, only compared). `free_seen` counts the slots that show something
+    /// the sweep lets go.
+    fn free_slot_due(&self, look: &mut FreeLook, k: u32, free_seen: &mut u64) -> Option<usize> {
+        use windows::core::Interface;
+        let index = self.count + k;
+        // An unallocated page cannot own a resource. Do not allocate
+        // pages merely by sweeping free dynamic slots.
+        if self.kept.get(index as usize).is_none() && self.kept_free.get(index as usize).is_none() {
+            look.seen.remove(&k);
+            return None;
+        }
+        let slot = self.kept_guard(index)?;
+        let Some(shown) = slot.as_ref() else {
+            look.seen.remove(&k);
+            return None;
+        };
+        let ptr = shown.as_raw() as usize;
+        // Unless `VICTORY_SWEEP_SLOT_BUFFERS=1`, only textures are
+        // released here; a known one is not asked again.
+        if !sweep_free_slot_buffers_on() {
+            // SAFETY: a plain query on a resource the slot holds.
+            let texture = look.seen.get(&k) == Some(&ptr)
+                || unsafe { shown.GetDesc().Dimension } != D3D12_RESOURCE_DIMENSION_BUFFER;
+            if !texture {
+                look.seen.remove(&k);
+                return None;
+            }
+        }
+        *free_seen += 1;
+        seen_twice(&mut look.seen, k, ptr).then_some(ptr)
+    }
+
+    /// Lets go of what free dynamic slot `k` shows, if that is still `ptr`: its descriptor becomes
+    /// null and the resource is retired. The caller sees to it that no list is given the slot
+    /// meanwhile: it holds the lock slots are taken under, or has marked the slot as taken.
+    fn let_go_shown(&self, k: u32, ptr: usize) -> bool {
+        use windows::core::Interface;
+        let index = self.count + k;
+        let Some(mut slot) = self.kept_guard(index) else {
+            return false;
+        };
+        if slot.as_ref().map(|shown| shown.as_raw() as usize) != Some(ptr) {
+            return false;
+        }
+        let old = slot.take();
+        drop(slot);
+        null_view(self.at(index));
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, victory_shader::emit::VIEW_NOT_CONSTANT, 0);
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+        true
     }
 
     /// The dynamic slots free, and all of them.

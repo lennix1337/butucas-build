@@ -27,6 +27,8 @@ pub struct Remapping(
     #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
     /// When the lock was got; `Some` only with [`map_stats`] on.
     Option<std::time::Instant>,
+    /// Noted for the flight record's names ([`names`]).
+    #[allow(dead_code)] Option<names::Hold>,
 );
 
 /// Counters for what the title's remaps cost (`VICTORY_MAP_STATS=1`; always
@@ -191,6 +193,8 @@ pub(super) fn came_back(at: usize, write: bool) -> bool {
         open_faulted(at).0 != 0 || writable(at)
     };
     let before = changes();
+    // (A fault that finds its page gone for the moment waits for the change of mapping to be done.)
+    let _waiting = (before % 2 == 1).then(|| names::waiting(names::Lock::Mapping)).flatten();
     if there() || again_after_change(before, there) {
         MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
@@ -231,6 +235,7 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// memory: until what it returns is dropped, no read of title memory in
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
+#[track_caller]
 pub fn title_memory_remapping() -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
@@ -262,7 +267,7 @@ pub fn title_memory_remapping() -> Remapping {
         WAITED.set(Some(got.duration_since(asked).as_nanos() as u64));
         got
     });
-    Remapping(changing, got)
+    Remapping(changing, got, names::held(names::Lock::Mapping, true, std::panic::Location::caller()))
 }
 
 /// `VICTORY_MAPPING_SPIN` (off by default, live with `VICTORY_AB` in the
@@ -552,13 +557,13 @@ pub(super) fn forget_views(first: usize, last: usize) {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 #[allow(dead_code)]
-pub(super) fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+pub(super) fn title_memory_changed(at: usize, len: usize) -> GuardsAlone {
     title_memory_changed_batch(&[(at, len)])
 }
 
 /// Batched [`title_memory_changed`]: notifies descriptor spans, in-place views,
 /// and `GUARDS` once each for all `(at, len)` ranges without nesting locks.
-pub(super) fn title_memory_changed_batch(ranges: &[(usize, usize)]) -> std::sync::RwLockWriteGuard<'static, Guards> {
+pub(super) fn title_memory_changed_batch(ranges: &[(usize, usize)]) -> GuardsAlone {
     #[cfg(all(windows, feature = "diagnostics"))]
     for &(at, len) in ranges {
         crate::announce::gone(at, len);

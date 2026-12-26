@@ -837,19 +837,40 @@ pub(super) fn runs_merged() -> bool {
 /// the pages between costs less than a call.
 pub(super) const RUNS_MERGED_GAP: usize = (256 << 10) / PAGE;
 
+/// Whether a non-dominated interval map contains `[first, last)` in O(log n).
+/// Invariant: keys (`start`) and values (`end`) are both strictly increasing.
+pub(super) fn frontier_contains(frontier: &BTreeMap<usize, usize>, first: usize, last: usize) -> bool {
+    frontier.range(..=first).next_back().is_some_and(|(_, &end)| end >= last)
+}
+
+/// Inserts `[first, last)` into the non-dominated interval map when not already covered.
+pub(super) fn frontier_insert(frontier: &mut BTreeMap<usize, usize>, first: usize, last: usize) {
+    if frontier_contains(frontier, first, last) {
+        return;
+    }
+    let dominated: Vec<usize> = frontier
+        .range(first..)
+        .take_while(|&(_, &end)| end <= last)
+        .map(|(&start, _)| start)
+        .collect();
+    for start in dominated {
+        frontier.remove(&start);
+    }
+    frontier.insert(first, last);
+}
+
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 pub(super) fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
-    let mut ahead = {
+    let ahead = {
         let mut j = journal_mut();
         j.ahead.take()
     };
-    // What the first part asked, to look in by halves (with [`tight`] it
+    // What the first part asked, moved in without cloning (with [`tight`] it
     // asked a few hundred runs).
     let mut known = Ahead::new();
-    known.set(ahead.clone());
-    let before = ahead.len();
+    known.set(ahead);
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
@@ -858,6 +879,8 @@ pub(super) fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let mut written = Vec::new();
     let merged = runs_merged() || region_gap().is_some();
     let mut lone: Vec<(usize, usize)> = Vec::new();
+    let mut extra: Vec<(usize, usize)> = Vec::new();
+    let mut extra_frontier: BTreeMap<usize, usize> = BTreeMap::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) || refused_as_view(start, end) {
             continue;
@@ -867,14 +890,26 @@ pub(super) fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             if !known.holds(first, last) {
                 lone.push((first, last));
             }
-        } else if !known.holds(first, last)
-            && !ahead[before..].iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
-        {
-            written.extend(pages);
-            ahead.push((first, last));
+        } else if !known.holds(first, last) {
+            let seen = if !extra_frontier.is_empty() {
+                frontier_contains(&extra_frontier, first, last)
+            } else {
+                extra.iter().any(|&(a, b)| a <= first && last <= b)
+            };
+            if !seen && let Some(pages) = kernel_written(first, last) {
+                written.extend(pages);
+                extra.push((first, last));
+                if !extra_frontier.is_empty() {
+                    frontier_insert(&mut extra_frontier, first, last);
+                } else if extra.len() >= 16 {
+                    for &(a, b) in &extra {
+                        frontier_insert(&mut extra_frontier, a, b);
+                    }
+                }
+            }
         }
     }
+    let mut ahead = known.take();
     if merged {
         // Sorted, those that share pages as one, near ones as one asking
         // ([`joins`]), each run by halves if the kernel refuses it.
@@ -904,6 +939,8 @@ pub(super) fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             ahead.extend(asked);
             i = k;
         }
+    } else {
+        ahead.extend(extra);
     }
     note_hot(&written);
     // A number of its own, and the one this asking stands under: between
@@ -945,5 +982,78 @@ pub(crate) fn ask_once_end() {
     if j.kept {
         j.kept = false;
         j.ahead.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_respects_gap_and_tight_page_table_boundary() {
+        // Exactly at gap joins; one page past does not.
+        assert!(joins(10, 14, 4, false));
+        assert!(!joins(10, 15, 4, false));
+
+        // Inside the same 2 MiB kernel page table, tight=true joins even with gap=0.
+        const { assert!(KERNEL_TABLE >= 4) };
+        assert!(joins(2, 3, 0, true));
+        assert!(!joins(2, 3, 0, false));
+        // Crossing the page table boundary with a gap of 1 page does not join with gap=0.
+        assert!(joins(KERNEL_TABLE, KERNEL_TABLE, 0, true));
+        assert!(!joins(KERNEL_TABLE, KERNEL_TABLE + 1, 0, true));
+        // Ending at the last page of the table (exclusive end == KERNEL_TABLE) stays in table 0.
+        assert!(joins(KERNEL_TABLE, KERNEL_TABLE - 1, 0, true));
+    }
+
+    #[test]
+    fn ahead_holds_single_and_continuous_cover() {
+        let mut ahead = Ahead::new();
+        assert!(ahead.is_empty());
+        assert!(!ahead.holds_with_cover(0, 1, || false));
+        assert!(!ahead.holds_with_cover(0, 1, || true));
+
+        ahead.set(vec![(10, 14), (2, 5), (5, 8), (12, 16)]);
+        assert_eq!(ahead.ranges(), &[(2, 5), (5, 8), (10, 14), (12, 16)]);
+
+        // Single-interval containment.
+        assert!(ahead.holds_with_cover(2, 5, || false));
+        assert!(ahead.holds_with_cover(3, 4, || false));
+        assert!(!ahead.holds_with_cover(0, 2, || false));
+        assert!(!ahead.holds_with_cover(14, 17, || false));
+
+        // Adjacent/overlapping intervals without cover=true are rejected; with cover=true accepted.
+        assert!(!ahead.holds_with_cover(2, 8, || false));
+        assert!(ahead.holds_with_cover(2, 8, || true));
+        assert!(!ahead.holds_with_cover(10, 16, || false));
+        assert!(ahead.holds_with_cover(10, 16, || true));
+
+        // Straddling an uncovered gap [8, 10) must always be false.
+        assert!(!ahead.holds_with_cover(6, 12, || true));
+    }
+
+    #[test]
+    fn frontier_matches_exact_single_interval_containment() {
+        let inputs = [(5, 10), (20, 25), (10, 15), (7, 12), (4, 16), (12, 14), (20, 30)];
+        let mut seen = Vec::new();
+        let mut frontier = BTreeMap::new();
+        for (a, b) in inputs {
+            let brute = seen.iter().any(|&(x, y)| x <= a && b <= y);
+            assert_eq!(frontier_contains(&frontier, a, b), brute, "before inserting ({a}, {b})");
+            frontier_insert(&mut frontier, a, b);
+            seen.push((a, b));
+        }
+        // Invariant: keys and values strictly increase.
+        let pairs: Vec<(usize, usize)> = frontier.iter().map(|(&k, &v)| (k, v)).collect();
+        for w in pairs.windows(2) {
+            assert!(w[0].0 < w[1].0 && w[0].1 < w[1].1, "broken frontier invariant: {pairs:?}");
+        }
+        // Exhaustive small grid check against brute-force containment.
+        for first in 0..34 {
+            for last in (first + 1)..35 {
+                let brute = seen.iter().any(|&(x, y)| x <= first && last <= y);
+                assert_eq!(frontier_contains(&frontier, first, last), brute, "query [{first}, {last})");
+            }
+        }
     }
 }

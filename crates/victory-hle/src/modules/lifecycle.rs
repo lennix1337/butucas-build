@@ -528,6 +528,8 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     std::thread::spawn(move || {
         #[cfg(windows)]
         super::placement::title_thread();
+        // Before the routines: they may take as long as the deadline allows.
+        super::gameinput::stop_rumble();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
         finish("title suspended");
     });

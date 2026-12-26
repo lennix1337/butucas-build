@@ -13,9 +13,9 @@ fn user_zero_wanted(stage: HwStage) -> bool {
     if let Some((on, nvidia)) = TEST_USER_ZERO.get() {
         return user_zero_for(on, nvidia, stage);
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
     user_zero_for(
-        *ON.get_or_init(|| std::env::var_os("VICTORY_USER_ZERO").is_some_and(|v| v == "1")),
+        *ON.get(|| crate::asked::is_one("VICTORY_USER_ZERO")),
         host_nvidia(),
         stage,
     )

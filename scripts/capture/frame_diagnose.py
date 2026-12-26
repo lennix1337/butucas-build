@@ -1164,8 +1164,10 @@ def collect_flights(
     if not runner.is_dir():
         result["errors"].append("runner directory missing; no files copied")
         return result
-    # flight.rs uses flight-<pid>-<reason>-<sequence>.json for play-<pid> logs.
-    pattern = re.compile(rf"flight-{game_pid}-[A-Za-z0-9_-]+-\d+\.json\Z")
+    # flight.rs uses flight-<pid>-<reason>-<sequence>.json for play-<pid> logs, and
+    # flight-<pid>-whole-<n>.bin for the record written whole (VICTORY_FLIGHT_NAMES),
+    # a stream that may end in the middle of a record and has no size to hold it to.
+    pattern = re.compile(rf"flight-{game_pid}-(?:[A-Za-z0-9_-]+-\d+\.json|whole-\d+\.bin)\Z")
     now = time.time()
     for source in sorted(runner.iterdir()):
         if not pattern.fullmatch(source.name) or source.is_symlink() or not source.is_file():
@@ -1177,18 +1179,20 @@ def collect_flights(
                 continue
             # A killed game can leave an asynchronous JSON dump incomplete.
             # Validate it only after the source process has exited.
-            if info.st_size == 0 or info.st_size > 256 * 1024 * 1024:
+            whole = source.suffix == ".bin"
+            if info.st_size == 0 or (not whole and info.st_size > 256 * 1024 * 1024):
                 result["skipped_invalid_or_large"].append(source.name)
                 continue
-            try:
-                with source.open(encoding="utf-8") as stream:
-                    trace = json.load(stream)
-            except (ValueError, UnicodeError):
-                result["skipped_invalid_or_large"].append(source.name)
-                continue
-            if not isinstance(trace, dict) or not isinstance(trace.get("traceEvents"), list):
-                result["skipped_invalid_or_large"].append(source.name)
-                continue
+            if not whole:
+                try:
+                    with source.open(encoding="utf-8") as stream:
+                        trace = json.load(stream)
+                except (ValueError, UnicodeError):
+                    result["skipped_invalid_or_large"].append(source.name)
+                    continue
+                if not isinstance(trace, dict) or not isinstance(trace.get("traceEvents"), list):
+                    result["skipped_invalid_or_large"].append(source.name)
+                    continue
             target = capture / source.name
             if target.exists():
                 if target.is_file() and target.stat().st_size == info.st_size:

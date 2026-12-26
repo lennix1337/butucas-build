@@ -63,9 +63,11 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     pub(super) indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
-    /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
-    /// how many batches of this recording have a place in them.
-    pub(super) batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    /// Scratch buffers of the batched clamps (`crate::indirect::batch`), how
+    /// many batches of this recording have a place in them, and how many had
+    /// one when the open run of converted draws began
+    /// ([`HostList::batches_run_start`]).
+    pub(super) batch_args: Mutex<(Vec<ID3D12Resource>, u32, u32)>,
     /// Current D3D12 state of the unified BVH arena buffer if this list used it
     /// under `VICTORY_BVH_FAST_MEM=1` (returned to `COMMON` at `close`).
     pub(super) arena_state: Mutex<Option<(ID3D12Resource, D3D12_RESOURCE_STATES)>>,
@@ -98,6 +100,8 @@ pub(crate) struct HostList {
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     pub(super) indirect_run: crate::light::Light<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
+    /// What the runs of mesh work in compute passes have (`VICTORY_MESH_COMPUTE`, `super::mesh_compute`).
+    pub(super) mesh: Mutex<super::mesh_compute::Runs>,
     /// Whether an execution is held back.
     pub(super) holding: std::sync::atomic::AtomicBool,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
@@ -128,10 +132,10 @@ pub(crate) struct HostList {
     pub(super) resolved: std::sync::atomic::AtomicBool,
     /// With `VICTORY_GPU_TIMING_LISTS` (or either timing): the timestamps at
     /// the list's and its prelude's first and last command (`card_time`).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "ab")]
     pub(super) list_stamps: OnceLock<Option<card_time::ListStamps>>,
     /// Which of those the current recording holds (`card_time`'s bits).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "ab")]
     pub(super) list_stamped: std::sync::atomic::AtomicU8,
     /// An event of `VICTORY_MARKS` is open in the list.
     #[cfg(feature = "diagnostics")]
@@ -141,6 +145,7 @@ pub(crate) struct HostList {
 impl Drop for HostList {
     fn drop(&mut self) {
         crate::streamline::hudless_discarded(*self.hudless.get_mut());
+        self.give_budgets();
     }
 }
 
@@ -380,7 +385,7 @@ impl Host {
         let before = private_bytes();
         let list = self.make_list(engine);
         // A new list is open and empty: its first stamp (`card_time`).
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "ab")]
         if let Ok(list) = &list {
             list.stamp_start(true);
         }
@@ -496,6 +501,7 @@ impl Host {
                 twins_writing: std::sync::atomic::AtomicBool::new(false),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Default::default(),
+                mesh: Default::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
@@ -507,9 +513,9 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 resolved: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(feature = "diagnostics")]
+                #[cfg(feature = "ab")]
                 list_stamps: OnceLock::new(),
-                #[cfg(feature = "diagnostics")]
+                #[cfg(feature = "ab")]
                 list_stamped: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(feature = "diagnostics")]
                 marked: std::sync::atomic::AtomicBool::new(false),
@@ -536,6 +542,8 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
+        // (A run of mesh work in a compute pass ends with the list.)
+        self.list.end_compute();
         self.twins_to_depth();
         self.textures_back();
         self.own_back();
@@ -569,7 +577,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         self.close_mesh_stats();
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "ab")]
         self.stamp_end();
     }
 
@@ -622,6 +630,10 @@ impl HostList {
         false
     }
 
+    pub(crate) fn mesh(&self) -> std::sync::MutexGuard<'_, super::mesh_compute::Runs> {
+        self.mesh.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -633,12 +645,19 @@ impl HostList {
         if crate::fg_cam::warp_dispatch_receipts_enabled() { *self.warp_claim.lock().unwrap_or_else(|e| e.into_inner()) = None; }
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.mesh() = Default::default();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        let _resetting = crate::timeline::span("resetting a host list");
+        // In the flight record a reset of 5 ms or more says what its thread did,
+        // one that stands has its stack taken (`flight::sampler`), and its two
+        // parts that call the driver are spans of their own from 1 ms on. No
+        // allocator is reset here: that is at the list's next begin (`allocators`).
+        let _watched = crate::flight::sampler::watch();
+        let resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         crate::streamline::upscale_discarded(self.take_upscale());
         crate::streamline::hudless_discarded(self.take_hudless());
+        let releasing = crate::freeze::call("reset: what the list held, let go", 0);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         self.deferred().reset_with_storage(deferred_reuse::enabled() && !crate::residency::pressured());
         self.budget.reset();
@@ -654,6 +673,7 @@ impl HostList {
         *self.arena_state.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.card_fill.lock().unwrap_or_else(|e| e.into_inner()).reset(self.engine);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        drop(releasing);
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -695,14 +715,16 @@ impl HostList {
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
+            let _call = crate::freeze::call("reset: the list recycled", 0);
             // (The list is not executing.)
             self.list.recycle();
         }
         // Open and empty either way: its first stamp, or the one it has.
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "ab")]
         self.stamp_start(!left_open);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+        resetting.end();
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -831,6 +853,7 @@ impl HostList {
         &self,
         uploads: &[(crate::texture::PreludeUpload, bool)],
         later: &mut send_thread::Later,
+        touched: &mut Vec<usize>,
     ) -> (Option<ID3D12CommandList>, Option<ID3D12CommandList>) {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
@@ -993,6 +1016,11 @@ impl HostList {
             }
             alias_copies.push((alias, before, after));
         }
+        // With `VICTORY_ASYNC_READS`: what this prelude fills or moves for a copy of its own is not only sampled by
+        // the submission ([`two_queues::Probe::reading`]).
+        if async_compute::reads_on() {
+            touched.extend(copying.keys().copied());
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
@@ -1095,6 +1123,8 @@ impl HostList {
                 // the list's states).
                 prelude.recycle();
                 let list = prelude.begin();
+                // SAFETY: the prelude is not executing (held by this list's slot until reset after
+                // submission completes), and all referenced textures are live.
                 unsafe {
                         if !aliasing.is_empty() {
                             list.ResourceBarrier(&aliasing);
@@ -1129,9 +1159,11 @@ impl HostList {
         // for); the textures are live.
         prelude.recycle();
         let list = prelude.begin();
+        // SAFETY: the prelude is not executing (every submission is waited for) and all
+        // referenced textures are live.
         unsafe {
                 // Its first stamp (`card_time`).
-                #[cfg(feature = "diagnostics")]
+                #[cfg(feature = "ab")]
                 self.stamp_prelude(list, false, direct_prelude || !compute);
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
@@ -1157,7 +1189,7 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
-                #[cfg(feature = "diagnostics")]
+                #[cfg(feature = "ab")]
                 self.stamp_prelude(list, true, direct_prelude || !compute);
         }
         let recorded = prelude.close();

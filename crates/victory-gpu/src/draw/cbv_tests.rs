@@ -335,7 +335,7 @@ fn ordered(host: &Host, plan: &TablePlan, write: Write, other_handle: bool) -> [
         Write::Run => {
             let (dst, src) = (title.a() as usize, title.b() as usize);
             // This is the same deferred writer used by CopyMemoryToMemoryX.
-            list.defer(dst, SIZE, move || {
+            list.defer(dst, SIZE, None, move || {
                 // SAFETY: the fixture retains both disjoint title ranges.
                 unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, SIZE) };
             });

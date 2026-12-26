@@ -180,8 +180,8 @@ const CL_CCDIST1_VEC: u32 = 1 << 23;
 /// DEPTH_BEFORE_SHADER and Z_EXPORT_ENABLE, so bits 8-10 change no program.
 /// Not run in the game: compiled and unit tested only.
 pub fn public() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PIECES_PUBLIC").map_or(true, |v| v != "0"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::var("VICTORY_PIECES_PUBLIC").map_or(true, |v| v != "0"))
 }
 
 /// `VICTORY_PIECES_PHSO=1`, read once, off by default: the three readings
@@ -203,8 +203,8 @@ pub fn public() -> bool {
 /// colour (see `victory-gpu`'s `pipeline::pieces`). Unset, each of these is
 /// refused as before.
 pub fn phso() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PIECES_PHSO").is_ok_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::var("VICTORY_PIECES_PHSO").is_ok_and(|v| v == "1"))
 }
 
 /// `VICTORY_PIECES_HEAP_PAIR=1`, read once, off unless exactly 1: a program
@@ -214,8 +214,8 @@ pub fn phso() -> bool {
 /// adds translations, but what such a stage translates to depends on it, so
 /// the shader cache keys on it.
 pub fn heap_pair_retry() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIECES_HEAP_PAIR").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_PIECES_HEAP_PAIR"))
 }
 
 thread_local! {
@@ -254,8 +254,8 @@ fn heap_pair() -> bool {
 /// carries over as the same integer whatever the format. The packet has no
 /// back scale or offset, so polygon offset on one face only is refused.
 pub fn depth_bias() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PIECES_DEPTH_BIAS").map_or(true, |v| v != "0"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::var("VICTORY_PIECES_DEPTH_BIAS").map_or(true, |v| v != "0"))
 }
 
 /// `DB_ALPHA_TO_MASK` as the serializer wrote it for a pipeline with alpha to
@@ -502,8 +502,8 @@ const FP16_LOW: u32 = 0x0100_0000;
 /// title's compiler has confirmed it, hence the switch. ATTR1_VALID alone and
 /// neither bit stay refused.
 pub fn fp16_half() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PIECES_FP16_HALF").is_ok_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::var("VICTORY_PIECES_FP16_HALF").is_ok_and(|v| v == "1"))
 }
 /// The second 16-bit row of a parameter in 16-bit mode lies this many
 /// registers after the parameters (past the position, the front face and
@@ -572,8 +572,8 @@ pub const R10G10B10A2_UNORM: u32 = 24;
 /// `VICTORY_SHADER_PACKED_FETCH=1`: admit only matching 10/10/10/2 UNORM
 /// vertex loads, using the integer IA format to avoid host normalization rounding.
 pub fn packed_fetch() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PACKED_FETCH").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SHADER_PACKED_FETCH"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -682,8 +682,8 @@ pub(crate) struct Wide {
 /// for normalized, float and integer channels) or, for 32-bit channels, through dword loads.
 /// Off by default. Load-time; part of the translation (the shader cache keys on it).
 pub(crate) fn fetch_formats() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_FETCH_FORMATS").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SHADER_FETCH_FORMATS"))
 }
 
 /// The formats `VICTORY_SHADER_FETCH_FORMATS=1` adds to [`element_shape`], by DXGI number
@@ -966,8 +966,8 @@ const MAX_SEMANTIC_INDEX: u32 = 32;
 /// description; the slot to the vertex fetch and the host's `InputSlot`.
 /// Not run in the game: compiled and unit tested only.
 pub fn element_words() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PIECES_ELEMENT_WORDS").map_or(true, |v| v != "0"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::var("VICTORY_PIECES_ELEMENT_WORDS").map_or(true, |v| v != "0"))
 }
 
 /// The fixed-function registers of a graphics packet, as stored. What each
@@ -3597,7 +3597,7 @@ mod tests {
     #[test]
     fn captured_descriptions_parse_and_translate() {
         use std::collections::BTreeMap;
-        let Some(folder) = std::env::var_os("VICTORY_PIPELINE_DUMP").map(std::path::PathBuf::from)
+        let Some(folder) = crate::asked::diag_var("VICTORY_PIPELINE_DUMP").map(std::path::PathBuf::from)
         else {
             return;
         };

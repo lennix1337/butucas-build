@@ -34,6 +34,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows_sys::Win32::System::Memory as mem;
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
@@ -58,7 +59,8 @@ const MIN_HEAP: usize = 32 * MIB;
 
 /// The switch: 0 off, 1 the whole of R2 to R4 on the card (parked: the title's descriptor tables are in R2 and the layer
 /// reads them), 2 the same with the front of R2 left as PC memory for the tables (`victory_core::r2gap`: the title's table
-/// allocation takes a ring there, its chunk allocator never hands the front out), so that nothing the CPU reads is on the card.
+/// allocation takes a ring there, R2 is made that much longer and its chunk allocator never hands the front out), so that
+/// nothing the CPU reads is on the card.
 /// Read once, at launch (the heap is made then).
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -141,44 +143,81 @@ pub fn image(base: usize) {
     IMAGE.store(base, Relaxed);
 }
 
+/// The state of the title's chunk pool, for the stats line and the freeze's: every record's ticket (+0x18: -1 free, -2
+/// taken, else the fence of the submission that last held the chunk, passed or not), of them those the layer keeps for the
+/// ring, and the count the title budgets its recorders with (a few less than it). The taken ones that are not kept are in
+/// lists not yet submitted. Read where the title keeps them, with no lock: the numbers are of about one moment. `None`
+/// as [`area`] says, or if a record cannot be read. Any thread of ours; nothing on the title's threads.
+pub(crate) fn pool_state() -> Option<String> {
+    let a = area()?;
+    let base = IMAGE.load(Relaxed);
+    let configured = victory_core::title::number("r2.config.count_global")
+        .and_then(|rva| title_bytes(base + rva as usize))
+        .map(u32::from_le_bytes);
+    let (mut free, mut taken, mut fenced) = (0usize, 0usize, 0usize);
+    for i in 0..a.records {
+        // Record `i` of the title's array, which `area` walked (88 bytes each).
+        match u64::from_le_bytes(title_bytes(a.records_at + i * 88 + 0x18)?) {
+            u64::MAX => free += 1,
+            t if t == u64::MAX - 1 => taken += 1,
+            _ => fenced += 1,
+        }
+    }
+    let kept = victory_core::r2gap::counts().4 as usize;
+    Some(format!(
+        "title chunk pool: {} records, {kept} kept for the ring, {free} free, {fenced} with a fence (passed or not), {} in lists not submitted; the title budgets with {}; ring status {}",
+        a.records,
+        taken.saturating_sub(kept),
+        configured.map_or_else(|| "an unknown count".into(), |n| n.to_string()),
+        victory_core::r2gap::status(),
+    ))
+}
+
 /// The chunk area of the title's constant allocator: R2.
 pub(crate) struct Area {
     pub start: usize,
     pub end: usize,
     pub records: usize,
     pub chunk: usize,
+    /// Where the first record lies.
+    pub records_at: usize,
 }
 
-/// Reads the title's chunk globals (places from the title folder). The count of records is the run of records whose
-/// base lies in the area, as the title's allocator lays them out.
+/// `N` bytes of title memory, `None` where it is not mapped.
+fn title_bytes<const N: usize>(at: usize) -> Option<[u8; N]> {
+    let mut raw = [0u8; N];
+    crate::host::read_into(at as *const u8, &mut raw).then_some(raw)
+}
+
+/// Reads the title's chunk globals (places from the title facts). The count of records is the run of records whose
+/// base lies in the area, as the title's allocator lays them out. `None` unless the loader saw the build the facts
+/// describe, or before the title made its records. (`read_into` comes back here through [`read`] only one time in
+/// 4096, so the nesting ends.)
 pub(crate) fn area() -> Option<Area> {
     let base = IMAGE.load(Relaxed);
-    if base == 0 {
+    if base == 0 || !victory_core::r2gap::build_confirmed() {
         return None;
     }
     let at = |key: &str| victory_core::title::number(key).map(|rva| base + rva as usize);
     let (area_at, records_at, chunk_at) = (at("r2.area_global")?, at("r2.records_global")?, at("r2.chunk_global")?);
-    // SAFETY: the title is running; these are its own globals at places its facts name. Unaligned reads; the array
-    // is bounded below.
-    unsafe {
-        let area = (area_at as *const usize).read_unaligned();
-        let records = (records_at as *const usize).read_unaligned();
-        let size = (chunk_at as *const u32).read_unaligned() as usize;
-        if area == 0 || records == 0 || size == 0 || size > (16 << 20) {
-            return None;
-        }
-        let mut n = 0usize;
-        let mut top = area;
-        while n < 4096 {
-            let b = ((records + n * 88 + 0x10) as *const usize).read_unaligned();
-            if b < area || b >= area + (256 << 20) || !(b - area).is_multiple_of(size) {
-                break;
-            }
-            top = top.max(b + size);
-            n += 1;
-        }
-        (n > 0).then_some(Area { start: area, end: top, records: n, chunk: size })
+    let area = usize::from_le_bytes(title_bytes(area_at)?);
+    let records = usize::from_le_bytes(title_bytes(records_at)?);
+    let size = u32::from_le_bytes(title_bytes(chunk_at)?) as usize;
+    if area == 0 || records == 0 || size == 0 || size > (16 << 20) {
+        return None;
     }
+    let mut n = 0usize;
+    let mut top = area;
+    while n < 4096 {
+        let Some(at) = records.checked_add(n * 88 + 0x10).and_then(title_bytes) else { break };
+        let b = usize::from_le_bytes(at);
+        if b < area || b >= area.saturating_add(256 << 20) || !(b - area).is_multiple_of(size) {
+            break;
+        }
+        top = top.max(b + size);
+        n += 1;
+    }
+    (n > 0).then_some(Area { start: area, end: top, records: n, chunk: size, records_at: records })
 }
 
 static LO: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -354,7 +393,7 @@ pub(crate) fn copied(from: usize, len: usize) {
 fn pool_spans() -> Option<String> {
     let base = IMAGE.load(Relaxed);
     let a = arena()?;
-    if base == 0 {
+    if base == 0 || !victory_core::r2gap::build_confirmed() {
         return None;
     }
     let at = |key: &str| victory_core::title::number(key).map(|rva| base + rva as usize);
@@ -403,7 +442,7 @@ pub(crate) fn log(frames: f64) {
     let (lo, hi) = (LO.load(Relaxed), HI.load(Relaxed));
     let placed = if ACTIVE.load(Relaxed) {
         format!(
-            "; placed on the card at {:#x}+{:#x}: {} buffers or windows in it, {:.1} fills or copies a frame done on the card ({:.1} more answered by one made before in the list, VICTORY_CARD_FILL_ONCE; {:.3} MB a frame; {:.1} lists of fills and {:.1} chunk moves a frame, one barrier call a list, none inside the lists that read), {} title calls over it answered as done, {:.1} MB of it zeroed on decommits and releases",
+            "; placed on the card at {:#x}+{:#x}: {} buffers or windows in it, {:.1} fills or copies a frame done on the card ({:.1} more answered by one made before in the list, VICTORY_CARD_FILL_ONCE; {:.3} MB a frame; {:.1} lists of fills and {:.1} chunk moves a frame, one barrier call a list, none inside the lists that read; {:.1} a frame copied where read, the list having written their source), {} title calls over it answered as done, {:.1} MB of it zeroed on decommits and releases",
             BASE.load(Relaxed),
             SIZE.load(Relaxed),
             PLACED.load(Relaxed),
@@ -412,6 +451,7 @@ pub(crate) fn log(frames: f64) {
             CARD_BYTES.swap(0, Relaxed) as f64 / 1e6 / frames,
             CARD_LISTS.swap(0, Relaxed) as f64 / frames,
             CARD_CHUNKS.swap(0, Relaxed) as f64 / frames,
+            CARD_AT_READ.swap(0, Relaxed) as f64 / frames,
             ANSWERED.load(Relaxed),
             WIPED.load(Relaxed) as f64 / 1e6,
         )
@@ -490,6 +530,10 @@ pub(crate) fn log(frames: f64) {
         Some(said) => format!("{placed}; {said}"),
         None => placed,
     };
+    let placed = match pool_state() {
+        Some(state) => format!("{placed}; {state}"),
+        None => placed,
+    };
     if hi == 0 {
         // Without the title's facts the loader already said so once (E-TITLE-FACTS-MISSING): no line every second for it.
         if !victory_core::facts::lacks("native_r2") {
@@ -562,11 +606,14 @@ static WIPED: AtomicU64 = AtomicU64::new(0);
 static CARD_FILLS: AtomicU64 = AtomicU64::new(0);
 static CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 static CARD_SAME: AtomicU64 = AtomicU64::new(0);
+/// Of the fills, those made where they are read, the list having written their source (`host/card_order.rs`).
+static CARD_AT_READ: AtomicU64 = AtomicU64::new(0);
 
-/// A fill left out because the list made it already (`VICTORY_CARD_FILL_ONCE`).
-pub(crate) fn card_fill_same() {
-    CARD_SAME.fetch_add(1, Relaxed);
+/// One fill was made where it is read.
+pub(crate) fn card_filled_at_read() {
+    CARD_AT_READ.fetch_add(1, Relaxed);
 }
+
 static CARD_LISTS: AtomicU64 = AtomicU64::new(0);
 static CARD_CHUNKS: AtomicU64 = AtomicU64::new(0);
 
@@ -607,18 +654,22 @@ fn make() -> Option<Arena> {
         fall_back("the gap does not fit the heap");
         return None;
     }
+    // Level 2: the title's R2 is made longer by the gap (`r2gap::grow`), so that the ring takes none of its chunks.
+    // `r2.bytes`, `r2.heap_bytes` and the places of the wide layout are the title's own, without the gap: everything from
+    // R2's chunks on lies that much later.
+    let all = all + gap;
     // Level 2: the card's memory holds R2's chunk area and no more (a GPU upload heap under 32 MiB is not mapped in its hole,
     // so the area is padded with the first bytes of R3 up to that), and R3 and R4 stay ordinary cacheable memory: the
     // title's CPU reads there (culling records and their bitsets, sampled 3/12 at 72-76, 92-96, 108-116 and 172-176 MiB
     // from R2's first byte, none in 24-40 MiB) and a read of write-combined memory costs 0.5 to 1.6 microseconds.
     // The tail keeps its copy on the card (a device-local heap mapped into the same reserved buffer), refreshed from the
     // title's memory by the write watch as before. Without `r2.bytes` in the title folder the whole of R2 to R4 is on the card.
-    let r2_bytes = victory_core::title::number("r2.bytes").map(|n| n as usize).filter(|n| level() == 2 && n.is_multiple_of(GRAIN) && *n > gap);
+    let r2_bytes = victory_core::title::number("r2.bytes").map(|n| n as usize + gap).filter(|n| level() == 2 && n.is_multiple_of(GRAIN) && *n > gap);
     // `VICTORY_NATIVE_R2_LAYOUT=wide` (level 2, off by default): two mapped heaps, the title folder's `r2.wide.a_end_mb` (the first
     // reaches there from R2's first byte), `r2.wide.b_from_mb` and `r2.wide.b_to_mb` (the second); everything else, with the title's
     // CPU reads (the per-frame pools the culling reads, the allocator's last blocks), stays ordinary memory with a copy on the card.
     let wide = if level() == 2 && layout_wide() {
-        let at = |k: &str| victory_core::title::number(k).map(|n| n as usize * MIB / 2);
+        let at = |k: &str| victory_core::title::number(k).map(|n| n as usize * MIB / 2 + gap);
         // (The keys are in half MiB: 117.5 MiB is 235.)
         match (at("r2.wide.a_end_half_mb"), at("r2.wide.b_from_half_mb"), at("r2.wide.b_to_half_mb")) {
             (Some(a), Some(b0), Some(b1)) if gap < a && a - gap >= MIN_HEAP && b0 > a && b1 > b0 && b1 - b0 >= MIN_HEAP && b1 <= all && [a, b0, b1].iter().all(|n| n.is_multiple_of(GRAIN)) => {
@@ -658,6 +709,7 @@ fn make() -> Option<Arena> {
     for attempt in 1..=2 {
         match map_in_hole(host, bytes, gap, all - gap, second) {
             Ok(arena) => {
+                victory_core::r2gap::plan(gap);
                 tracing::info!(
                     mapped = format_args!("{:#x}", arena.base),
                     mb = bytes / MIB,
@@ -713,6 +765,7 @@ fn free_runs(lo: usize, hi: usize) -> Vec<(usize, usize)> {
     while at < hi {
         // SAFETY: a query of the address space; `info` is written.
         let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries virtual memory into a writable local struct of matching size.
         if unsafe { mem::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
             break;
         }
@@ -742,7 +795,9 @@ fn map_in_hole(host: &crate::host::Host, bytes: usize, gap: usize, span: usize, 
     // could fail.
     // SAFETY: fills `sys`.
     let top = {
+        // SAFETY: all-zero `SYSTEM_INFO` is valid and overwritten by `GetSystemInfo`.
         let mut sys: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: fills `sys` with the system's address-space bounds.
         unsafe { GetSystemInfo(&mut sys) };
         sys.lpMaximumApplicationAddress as usize + 1
     };
@@ -965,6 +1020,16 @@ fn map_in_hole(host: &crate::host::Host, bytes: usize, gap: usize, span: usize, 
 /// `None`: the block is made as before.
 pub fn block(size: usize) -> Option<(usize, usize)> {
     let a = arena()?;
+    // A gap is only the layer's when the title made R2 that much longer: without that the block is the title's own size,
+    // the heap would lie one gap off its R2, and the ring would have to come out of its chunks.
+    if a.gap != 0 && victory_core::r2gap::grown() != a.gap {
+        // (The block's own size without the raise; the title's much larger reservations made before say nothing of it.)
+        if (a.span - a.gap..=a.span + MARGIN).contains(&size) {
+            fall_back("the title's chunk count was not raised for the table ring (a place of the title not hooked, or its numbers not as expected)");
+            give_back(a);
+        }
+        return None;
+    }
     // Other 32-bit reservations of the title that are no bigger than the heap are not the block: no word about them.
     let below = size.checked_sub(a.span).filter(|b| *b > 0)?;
     if below > MARGIN || !below.is_multiple_of(GRAIN) {
@@ -1012,6 +1077,7 @@ pub fn block_placed() {
     if a.gap != 0 {
         victory_core::r2gap::set_gap(a.base - a.gap, a.base);
         victory_core::r2gap::set_finished(|| crate::host::submissions().1);
+        crate::watch::open_table_ring();
     }
     crate::tally!("native_r2.block_placed", a.size);
     tracing::info!(at = format_args!("{:#x}", a.base), mb = a.size / MIB, second_mb = a.second.as_ref().map_or(0, |s| s.size / MIB), tail_mb = a.tail / MIB, "VICTORY_NATIVE_R2: the title's R2 (and R3's first bytes, when the tail is ordinary memory) are the card's memory the CPU maps");
@@ -1020,6 +1086,30 @@ pub fn block_placed() {
 /// The block could not be reserved where [`block`] said: made as before; the heap stays unused.
 pub fn block_refused() {
     fall_back("the block could not be reserved below the heap");
+    if let Some(a) = arena() {
+        give_back(a);
+    }
+}
+
+/// The title's block is made without the arena, for the whole run: its heaps (about 170 MiB of the card's memory) are
+/// evicted. The objects and the mapping stay, since the arena is handed out as `&'static`; nothing of the card or of
+/// ours reads or writes them when [`ACTIVE`] is never set.
+fn give_back(a: &Arena) {
+    static GIVEN: AtomicBool = AtomicBool::new(false);
+    let Some(host) = crate::host::host() else { return };
+    if ACTIVE.load(Relaxed) || GIVEN.swap(true, Relaxed) {
+        return;
+    }
+    crate::memory::forget_tile_maps(&a.whole);
+    let heaps: Vec<Option<ID3D12Pageable>> = std::iter::once(&a.heap)
+        .chain(a.second.iter().map(|s| &s.heap))
+        .chain(&a._copies)
+        .filter_map(|heap| heap.cast().ok().map(Some))
+        .collect();
+    // SAFETY: live heaps of the device's, each made resident once (`map_in_hole`); no list names them.
+    if let Err(e) = unsafe { host.device.Evict(&heaps) } {
+        tracing::info!("VICTORY_NATIVE_R2: the unused heap stays in the card's memory: {e}");
+    }
 }
 
 /// The mapped heaps as (first byte, end): the second is (0, 0) without the wide layout.
@@ -1294,7 +1384,21 @@ pub(crate) fn mixed_card(start: u64, len: u64) -> Option<ID3D12Resource> {
 
 /// Whether `buffer` is the heap's one buffer (R2's tiles are the card's mapped memory).
 pub(crate) fn is_whole(buffer: &ID3D12Resource) -> bool {
-    arena().is_some_and(|a| a.whole == *buffer)
+    // By the pointer alone: `==` on two interfaces that are not one asks each for its `IUnknown` (two
+    // `QueryInterface`s and two `Release`s through the runtime's layers), at every refresh of every other buffer.
+    // A copy of `whole` is the one interface pointer.
+    arena().is_some_and(|a| a.whole.as_raw() == buffer.as_raw())
+}
+
+/// The title address of the first byte of `buffer` that has memory on the card, if the bytes in front of it have none:
+/// with a gap (level 2) the heap's one buffer is a reserved buffer whose first `gap` bytes are mapped to no tile
+/// ([`map_in_hole`]), so what a copy puts there is dropped by the card and no shader can read it back. 0 for every
+/// other buffer. The gap is the title's table ring (`r2gap`): the layer's CPU reads it in title memory, not in a copy.
+pub(crate) fn untiled_below(buffer: &ID3D12Resource) -> usize {
+    match arena() {
+        Some(a) if a.gap != 0 && a.whole.as_raw() == buffer.as_raw() => a.base,
+        _ => 0,
+    }
 }
 
 /// Reads of a descriptor record (the title's table, through a handle) that lay in the card's memory: the layer's CPU stalls
@@ -1323,11 +1427,22 @@ pub(crate) fn owns(start: u64, len: u64) -> bool {
     ACTIVE.load(Relaxed) && segs().iter().any(|&(b, e)| e > b && start >= b as u64 && start.saturating_add(len.max(1)) <= e as u64)
 }
 
+/// The heap's one buffer and the place in it of the `len` bytes at `address`, if they lie in the card's mapped memory
+/// ([`owns`]): what a copy on the card reads them from. Every buffer or window of the title's over them is this buffer
+/// at this place ([`place_for`]). `None` for an address of a piece (`crate::pieces`), which is its own buffer's.
+pub(crate) fn source(address: u64, len: u64) -> Option<(&'static ID3D12Resource, u64)> {
+    if !owns(address, len) || crate::pieces::holds(address, len) {
+        return None;
+    }
+    let a = arena()?;
+    Some((&a.whole, address - (a.base - a.gap) as u64))
+}
+
 /// A buffer or window over title memory `[start, start + len)` in the heap, placed in it: no copy of ours.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     // Level 2: also the one buffer that begins at R2's first byte and reaches into the card's memory (the title's heap
     // resource): the gap is PC memory the card never reads (tables), and what is there in the buffer is not mapped.
-    let from_r2 = arena().is_some_and(|a| a.gap != 0 && start == (a.base - a.gap) as u64 && start + len > a.base as u64 && start + len <= (a.base + a.size) as u64);
+    let from_r2 = ACTIVE.load(Relaxed) && arena().is_some_and(|a| a.gap != 0 && start == (a.base - a.gap) as u64 && start + len > a.base as u64 && start + len <= (a.base + a.size) as u64);
     if !owns(start, len) && !from_r2 {
         return None;
     }
@@ -1349,11 +1464,16 @@ pub(crate) fn card_list(barriers: u64) {
     crate::tally!("native_r2.card_fill_lists", barriers);
 }
 
-/// A fill or a copy of `len` bytes was done on the card out of the heap.
-pub(crate) fn card_filled(len: u64) {
-    CARD_FILLS.fetch_add(1, Relaxed);
-    CARD_BYTES.fetch_add(len, Relaxed);
-    crate::tally!("native_r2.card_fill_bytes", len);
+/// `made` fills or copies of `bytes` in all were done on the card out of the heap by one list, and `same` fills were
+/// left out because the list made them already (`VICTORY_CARD_FILL_ONCE`).
+pub(crate) fn card_filled_many(made: u64, bytes: u64, same: u64) {
+    CARD_FILLS.fetch_add(made, Relaxed);
+    CARD_BYTES.fetch_add(bytes, Relaxed);
+    CARD_SAME.fetch_add(same, Relaxed);
+    if made != 0 {
+        static FILLED: crate::flight::Counter = crate::flight::Counter::new("native_r2.card_fill_bytes");
+        FILLED.add_many(made, bytes);
+    }
 }
 
 #[cfg(test)]

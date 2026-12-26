@@ -15,7 +15,13 @@ use crate::dxbc::{Container, FourCC};
 
 pub struct Host {
     pub device: ID3D12Device,
+    /// The last to go: the software renderer is one test's at a time ([`WARP`]).
+    _turn: Option<std::sync::MutexGuard<'static, ()>>,
 }
+
+/// Several tests drawing on the system's software renderer at once end it: one of its own threads reads behind the end of
+/// its own list (two of four runs of the drawing tests; none of 84 with one test alone).
+static WARP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
@@ -66,6 +72,7 @@ impl Host {
     /// The high-performance adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        let turn = warp.then(|| WARP.lock().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
@@ -127,7 +134,7 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(Host { device, _turn: turn })
         }
     }
 
@@ -685,22 +692,27 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         })
         .collect();
     s.m.terminate(b, Term::Ret);
+    let (dxil, writes_buffers, stores_textures) = s.finish_noting();
     HostShader {
         stage: if pixel {
             crate::native::HwStage::Ps
         } else {
             crate::native::HwStage::Vs
         },
-        dxil: s.finish(),
+        dxil,
+        writes_buffers,
+        stores_textures,
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        heap_structures: false,
         table_cbvs: Vec::new(),
         root_indexed_views: Vec::new(),
         table_reads: Vec::new(),
+        mesh_compute: None,
     }
 }
 

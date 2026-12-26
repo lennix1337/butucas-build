@@ -1291,6 +1291,7 @@ static VTABLE: Methods<31> = Methods([
 ]);
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;

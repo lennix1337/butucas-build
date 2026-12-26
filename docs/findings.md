@@ -292,8 +292,8 @@ Runs at 60 without frame generation, `QUICK=1 AT=150 MEASURE=300 VICTORY_STALL_L
 ## Compute pieces against the console's serializer (2026-11-28, translator only, not run in the game)
 
 Question: why did compute pipelines made from pieces (`VICTORY_PIPELINE_PIECES=1`, device method 0x218) give a grey
-world, so that the launchers set `VICTORY_PIPELINE_PIECES_ONLY=graphics` and the title goes without them. The calls are
-not a handful: 2,048 to 4,095 per run (graphics, 0x1c8: about 25,000).
+world, so that the launchers set `VICTORY_PIPELINE_PIECES_ONLY=graphics` and the title builds them from their containers
+(read in its code, 22/12). The calls are not a handful: 2,048 to 4,095 per run (graphics, 0x1c8: about 25,000).
 
 What was checked. Compute shaders of our own (47 of them: 20 older ones of the compiler corpus and 27 built for this, over
 `numthreads` from 1x1x1 to 1024x1x1 and 1x1x64, group-shared memory of 4, 16 and 32 KiB, root constants first and last,
@@ -493,7 +493,7 @@ What gained, on in all launchers (p50 of pairs unless said; the number of runs i
 
 The bug behind half of the day's numbers: the pool of send memory was emptied by what was made ahead, so the submit thread made committed resources in the frame (11 % of it). Fixed in `send.rs` (6ed55325).
 
-Flat or worse, off or removed: `WIDE_CREW` (a crew of kept threads: +0.10 +-0.47 ms, removed), `WIDE_ADAPT` (submit +1.2), `WIDE_LAZY_WAKE` (submit +1.0: waking late loses the parallelism), `SWEEP_SPREAD`, `ASK_RUNS_MERGED`, `MAPPING_SPIN`, `SPAN_LIGHT`, `SPANS_BORROW`, `LIST_MORE` (+9 ms CPU), `SUBMIT_HIGH`, mimalloc (28.3 against 28.6 ms, mi1 and mi0), `INPLACE_CARD`, `LT_VIEW_CACHE`, `LT_FIRST_USE_MEMO`, `LT_RETIRE_COARSE`, `TITLE_RECORD_WIDE` (+1.2), `EARLY_QUICK`, `HEAP_BUFFERS_MEMO`, `CARD_GATHER`, `STEPS_INDEX`, `LIST_HIGH`. `LT_NO_CENSUS` takes 3.2 ms of list CPU out of an `ab` build only, so a release build is faster than the numbers here.
+Flat or worse, off or removed: `WIDE_CREW` (a crew of kept threads: +0.10 +-0.47 ms, removed), `WIDE_ADAPT` (submit +1.2), `WIDE_LAZY_WAKE` (submit +1.0: waking late loses the parallelism), `SWEEP_SPREAD`, `ASK_RUNS_MERGED`, `MAPPING_SPIN`, `SPAN_LIGHT`, `SPANS_BORROW`, `LIST_MORE` (+9 ms CPU), `SUBMIT_HIGH`, mimalloc (28.3 against 28.6 ms, mi1 and mi0), `INPLACE_CARD`, `LT_VIEW_CACHE`, `LT_FIRST_USE_MEMO`, `LT_RETIRE_COARSE`, `TITLE_RECORD_WIDE` (+1.2), `EARLY_QUICK` (on since 22/12: it changes no command, and cuts list-thread work the whole-frame A/B could not see; not measured in the title), `HEAP_BUFFERS_MEMO`, `CARD_GATHER`, `STEPS_INDEX`, `LIST_HIGH`. `LT_NO_CENSUS` takes 3.2 ms of list CPU out of an `ab` build only, so a release build is faster than the numbers here.
 
 What is wrong to do, learned here:
 
@@ -1808,8 +1808,13 @@ Run fl2-1203-1203-0058 (all switches stacked, `VICTORY_NATIVE_R2=1`): the heap w
 - **Card fills.** Not changed: main has the fills as copies in a prelude list, one barrier call a list (`6091ed2d`). The prelude variant of `2bff539e` (per chunk) conflicts in five files with main's version and was not taken.
 - **Gates.** Build quick (ab) and release, clippy -D warnings for core, loader and gpu with all targets, `r2gap` ring test (inside the gap, aligned, wraps), policy. Not verified: everything in the title (hooks, the pool's scan skipping the taken records, the reserved buffer, the splits). The stats line "native r2:" gains the gap's counters.
 
-Follow-up of `VICTORY_NATIVE_R2=2` (static, no run). (1) Bytes of the two hook places checked offline against the title image: the 15 bytes of the table entry match the expected ones, the displacement of its load of the descriptor size lands on the global the title folder names, the add of the context offset is the one named, the allocator call inside it reaches the allocator named, and the call that builds the chunk records reaches the init routine named. (2) Ring and lists: the ring is four slabs; a slab left at present F is written again only when two presents have passed and every submission counted at present F+2 has finished (a frame's lists are submitted before its present, the second present leaves a frame for other threads). If the next slab is not ready the call goes to the title's allocator (never waits: no title thread stalls) and `busy` counts it in the `native r2:` line. (3) Pool empty: when the chunk pool has no free chunk the title polls with a one-millisecond sleep on the recording thread until a fence frees one, a stall and not a deadlock. 216 chunks, about 100 popped a frame, 2 frames in flight: the pool is nearly full as it is. Tables are about 16 chunks a frame (2 MB); the gap takes 48 chunks out of the pool and takes about the same demand out of it (three frames of tables that lived in chunks), so the pool stays as full as before; 6 MB is the least that does that. A busy fallback adds demand: if `busy` is not near zero in the first run, raise `VICTORY_NATIVE_R2_GAP_MB` (each MB is 8 chunks) and read the standing time of the title's chunk wait.
-Follow-up of `VICTORY_NATIVE_R2=2` (static, no run). (1) Bytes of the two hook places checked offline against the title image: the 15 bytes of the table entry match the expected ones, the displacement of its load of the descriptor size lands on the global the title folder names, the add of the context offset is the one named, the allocator call inside it reaches the allocator named, and the call that builds the chunk records reaches the init routine named. (2) Ring and lists: the ring is four slabs; a slab left at present F is written again only when three presents have passed and every submission the host had begun at present F+3 has finished (see the live run below for why the count of submissions in the line is not used). If the next slab is not ready the call goes to the title's allocator (never waits: no title thread stalls) and `busy` counts it in the `native r2:` line. (3) Pool empty: when the chunk pool has no free chunk the title polls with a one-millisecond sleep on the recording thread until a fence frees one, a stall and not a deadlock. 216 chunks, about 100 popped a frame, 2 frames in flight: the pool is nearly full as it is. Tables are about 16 chunks a frame (2 MB); the gap takes 48 chunks out of the pool and takes about the same demand out of it (three frames of tables that lived in chunks), so the pool stays as full as before; 6 MB is the least that does that. A busy fallback adds demand: if `busy` is not near zero in the first run, raise `VICTORY_NATIVE_R2_GAP_MB` (each MB is 8 chunks) and read the standing time of the title's chunk wait.
+Follow-up of `VICTORY_NATIVE_R2=2` (static, no run). (1) Bytes of the two hook places checked offline against the title image: the 15 bytes of the table entry match the expected ones, the displacement of its load of the descriptor size lands on the global the title folder names, the add of the context offset is the one named, the allocator call inside it reaches the allocator named, and the call that builds the chunk records reaches the init routine named. (2) Ring and lists: the ring is four slabs; a slab left at present F is written again only when three presents have passed and every submission the host had begun at present F+3 has finished (see the live run below for why the count of submissions in the line is not used). If the next slab is not ready the call goes to the title's allocator (never waits: no title thread stalls) and `busy` counts it in the `native r2:` line. (3) Pool empty: the title polls with a one-millisecond sleep on the recording thread until a chunk comes back. This said "a stall and not a deadlock": wrong, see the entry of 22/12 below (the chunks taken for the ring must be added to R2, not taken from the pool).
+
+### Native R2's ring took chunks the title still budgeted: a deadlock (22/12, claude/r2-chunks, not run)
+
+The freeze of 20/12 (a player's session): one recording thread looping on the empty chunk pool, the others idle, the render thread waiting for that recorder's slot, the card and our path idle. Cause, read in the code and the title's decompiler: before each batch the title splits its configured chunk count, less 4 (212 of 216), over its recording slots; a slot that used up its share borrows from the reserve or sleeps on a semaphore until budget is passed to it, and a slot inside its budget that finds the pool empty sleeps 1 ms and asks again. Lists are recorded in parallel and submitted in slot order, so chunks of later slots come back only after the first one finishes. The budget is what keeps a chunk for it. `VICTORY_NATIVE_R2=2` marked 128 records taken on Series X (64 on Series S) and left the count: 88 chunks (152) for a budget of 212. Series S was overcommitted the same way. A smaller honest budget was not taken: nothing proves a slot with a smaller share (18 chunks of 84, against 46 of 212) always finishes.
+
+Fix: the ring is added to R2. A third hook, on the call that sizes and builds the graphics block, raises the configured count by the gap's chunks (216 to 344 on Series X, 280 on Series S); the title lays out R2, its records and its descriptor heap from that count; after the records are built the count goes back to 216 and the gap's records are marked taken. The title has its 216 chunks and budgets 212, as with no layer; with the tables out of the chunks it needs fewer of them than stock. Costs: the graphics block is 16 MiB longer (8 on Series S), the card's mapped heap too (in the wide layout everything behind R2 lies a gap later, so its places move with it), and the title's view heap has 524,288 more slots, past the host's cap, where the slots of R2's chunks already were. If any of the three places is not hooked, the count is not raised and the layer does not place its heap. The pool's state is in the `native r2:` line and in `E-GPU-FREEZE-CHUNK-POOL` when a freeze in the world goes on. Not verified in the title.
 
 Live run nr1-1203-1203-0656 (release PGO, `VICTORY_NATIVE_R2=2`, 18 fps: the street save at the title's heavy part). Prep model sections fell (head 0.23 ms from 1.83, refreshes 2.25 from 5.40, steps 2.11 from 3.82, send 1.15 from 3.00); CPU reads of R2 26 calls and 0.19 MB a frame; hooks applied, 48 chunks kept, status 1. Two faults of ours, both seen in its log:
 - The ring stopped being used at the 31st wrap (1,001,466 allocations in all), 0 allocations a frame after, and every call after went to the title's allocator (11.7 million). The slab test compared the finished count with the number of submissions begun plus the line's count of submissions not begun, a count that carries presents and joined parts and which a leak holds high for good; the finished count also could go back (a plain store by two landing paths). Now the test counts only submissions begun, three presents after the slab was left (the line returns a present only after the one before it was shown, so everything submitted before the slab was left has begun by then); the finished count only grows (`fetch_max`); the `native r2:` line says submissions begun, finished, in the line and presents, so the next run shows which one stood.
@@ -2754,945 +2759,9 @@ copies preserved with the census. No additional game run followed the capacity, 
 Paging, the base-frame target and the internal Streamline skip remain open; the latest census's eight WARN
 lines reconcile exactly with the offline ledger (six performance drops and two Streamline events).
 
-## stutter-confirm-1204-2025: full-card texture order and the remaining frame tail (4/12)
+## 4 to 7 December 2026: in a file of their own
 
-The player's previous eleven-minute run ended in `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`), with two
-completed frames of 1,556 and 890 ms, 0.4-0.9 GiB of free RAM in several windows, and 5,130 passes
-whose texture queue found no card room. The device-removed data named neither a stopped command nor a
-fault address. Streamline's lost-device lines followed the host's removal report; their cause is not
-established. The reported `VICTORY_RELAY=1` was a fixed string in the removal message, while the actual
-recorded configuration was relay stage 2; `host.rs` now prints that stage and no longer calls the card
-idle merely because the submitting CPU thread is between submissions.
-
-With `VICTORY_TEXTURE_FIRST_UPLOAD=1`, the bindless texture pass placed first uploads before rechecks
-even after `resource::room` refused new textures. A pass stops after its bounded refusals or time, so
-new textures it cannot allocate could delay reuploads of textures already on the card (including a
-material the title changed). `draw.rs` now uses first-upload priority only while `room` is true;
-otherwise the queue's existing recheck order and reupload-without-new-VRAM rule apply. This changes
-the order only and allocates no additional card memory. It does not identify or correct the night
-scene's indirect-light pass, and a later frame may still find `room` true with `blocks_room` false
-and have only holes for new textures. That edge remains unmeasured.
-
-The independent RAM census attributed 3,934 MiB of the 4,897 MiB "other untracked private" class
-directly to title-requested `XMemVirtualAllocWork` regions; the ledger accounted for a further
-596 MiB of the same class without a sampled allocation call. The eight private 1-GiB reservation
-chunks (5,159 MiB committed, 4,392 MiB valid at the last census) have no allocation creator stack.
-No safe large retention cut follows from those totals; virtual commitment is not physical RAM.
-
-The single subsequent confirmation used the installed PGO build, an isolated save, Series X at
-1440p, DLSS Performance, and Streamline frame generation 2x. The 600-second measured window
-(`profile/stutter-confirm-1204-2025`, 19,696 frames) had p50 29.7 ms (33.7 base fps), p95
-40.0 ms, p99 45.8 ms and max 205.7 ms. One world frame exceeded 100 ms, none 250 ms;
-completed freeze count and device removals were both zero. Average system available RAM was
-1,988 MiB and disk page-ins averaged 2,575.8/s; at the end the process held 21.5 GB in its
-working set and the card used 9.1 GB dedicated plus 3.8 GB shared. The only recorded warning
-kinds were 22 performance drops and two periodic summaries, with no card-room or Streamline
-warnings. The source of the night character's darkness is not proved by its single backlit screenshot.
-
-This is **not an A/B win**: the old run used a different executable and not a controlled identical
-scene, the no-card-room path was not encountered in the confirmation, and its time limit ended
-before the earlier run's time of removal. The p95 16.7 ms target and brief stutters remain open;
-the 22 performance-drop warnings were not suppressed. Gates: serial workspace tests, targeted
-and all-feature Clippy, asset policy for 512 files, and PGO build passed. The PGO compiler rejected
-outdated training counts for 54 functions (core 1, shader 1, GPU 52); this is not a warning-free
-training profile. The installed executable and PDB were hash-matched, with the preceding pair
-preserved outside the tree.
-
-## Player crash, black-skinned characters and blocky fog (4/12, 21:27 local)
-
-The player's later, longer run (archived outside the tree in
-`issues/gpu-crash-2026-12-04-2127`) showed faces and skin almost black in
-daylight/dusk scenes while pale hair and white clothing retained colour. The
-player also reported square-looking pixels in distant fog, although interior
-light improved somewhat. These are *visual observations*, not a diagnosis of
-the shaders or textures: the run has no `frame.bin` at those pixels. With the
-structure builder off, the diffuse stand-in has no rays' indirect light to
-use in dark areas; its `VICTORY_AMBIENT_BACK` bound is a multiple of local
-radiance, which can itself be zero. Separately, some new texture uploads were
-blocked by card admission and four host graphics pipelines were refused. A
-pixel replay of skin, hair, clothes and fog, checking the G-buffer and the
-volumetric/reconstruction writers, is needed before changing any of them.
-The stand-in's half-row gather and the title's froxel passes are plausible
-places to inspect for square-looking fog, not proven causes; no quality or
-resolution setting was lowered.
-
-The first reported device failure was an async Streamline present at
-21:27:40.354 local (`DXGI_ERROR_DEVICE_REMOVED`, `0x887A0005`); the host
-observed it about 1.4 ms later. The DRED data says device state unknown,
-without a page-fault address or command breadcrumbs, and the Windows event
-logs contain no matching driver reset. Therefore it does not identify the
-GPU command or attribute the removal to frame generation. The flight
-recorded a 2x Streamline frame-generation setting, 9,491 of 10,848 MiB of
-dedicated card budget in use and 7,750 MiB of shared memory in use. The
-last texture warning counted 5,808 *passes* without room (not that many
-textures); the run also reported a completed 657 ms frame. The offline WARN
-ledger classified 78 performance drops, 19 card-room notices, 43 missing
-depth tags, 43 missing motion-vector tags, four pipeline creation refusals
-(`E_INVALIDARG`) and their four dropped draws, plus earlier skipped presents.
-None of these live WARNs was suppressed or established as the crash's root.
-
-Code inspection found that `VICTORY_CARD_ACCOUNTING` was described as
-off by default but its `is_none_or(v != "0")` test ran the expensive
-descriptor enumeration unless explicitly turned off. The corrected
-opt-in test `is_some_and(v == "1")` avoids that enumeration in normal play;
-this is a source-level CPU work removal, with no measured frame-time gain.
-The no-room warning now includes `room_terms_mb` (budget, use, holes, kept
-buffers, kept targets, admission line) so a later run can distinguish
-reserved room from actual physical use without another full slot scan.
-
-An offline examination of the four refused vertex/pixel combinations also
-found a *diagnostic tool* fault, not a confirmed runtime shader fault:
-`victory translate`'s resource census indexed the program's root layout
-with the sentinel for a computed memory address. With the player's exact
-shader switches and just those eight archived containers, the original
-quick/release tool panicked in `tally_resources`; checking whether the
-parameter is an actual layout entry fixes this. The tool then completed
-without panicking: four pixel programs emitted validated DXIL, while four
-vertex programs still failed emission with a descriptor outside the heaps.
-That standalone failure does not yet explain the driver's live PSO refusal,
-nor show a connection to character shading. Shader containers and diagnostic
-logs remain outside the repository.
-
-For the next diagnostic run, `VICTORY_D3D12_DRED=light` is now accepted
-explicitly by release builds, rather than silently falling back to page-fault
-data without breadcrumbs. It requests automatic operation counters and disables
-breadcrumb context strings when the runtime supports the corresponding DRED
-settings interface; list names are still set once. This does **not** correct
-device removal and is intentionally not a launch default because breadcrumbs
-may add command overhead. A synthetic six-case switch test passed in both
-ordinary and diagnostics builds; a stopped GPU command is not yet available
-from the player's saved dump. None of the runtime rendering warnings above
-was reclassified as benign merely to make a clean log.
-
-Integration gates passed: the serial locked workspace test suite (including
-924 GPU tests passed, 50 ignored), the six-case DRED switch test in both
-ordinary and diagnostics GPU builds, `cargo clippy` for the changed packages
-with `-D warnings`, GPU all-features Clippy and the asset policy (512 files).
-The PGO release completed and its executable/PDB were installed in the main
-checkout after matching SHA-256 against the build outputs; the preceding
-pair was backed up outside Git. The reused training data reported 56 GPU
-control-flow hash mismatches, whose counts the compiler discarded. No new
-game run or frame-record replay was made for these changes. The 60-fps,
-stutter-free, accurate-night-lighting and zero-crash targets remain open.
-
-Follow-up offline lifetime check, same date: the default `Pool::reclaim`
-condition permits a returned placed-resource piece to become free after
-`REST` (2,500 ms) even when its `after` submission number is greater than
-`host::buried`. A synthetic regression first failed with `after=100`,
-`buried=99`, `now=REST`: the piece left the resting queue before that
-boundary. `VICTORY_POOL_FENCE_STRICT=1` now gates an alternate condition
-requiring `after <= buried` for submission-bound pieces, leaving `ONLY_REST`
-pieces on their original timer. The two modes are tested separately, and
-the default is unchanged. A longer GPU stand can keep more memory retained
-in strict mode, especially with the queue's front-first reclamation; no live
-pressure measurement or device-loss reproduction exists for this switch.
-It is a concrete allocator safety-policy risk, not a demonstrated root cause
-of either crash or proof that the driver's GPU ever read a reused address.
-The previously installed PGO executable was left untouched; this new opt-in
-switch exists in source and tested code, not yet in that installed executable.
-
-## Player p99 and stutter audit (4/12, offline follow-up; no new game run)
-
-The previously recorded 600-second world window in
-`profile/stutter-confirm-1204-2025` has 19,696 base-frame intervals:
-p50 29.7 ms, p95 40.0 ms, p99 45.8 ms, max 205.7 ms. The panel used
-Streamline frame generation 2x, so these frame intervals must not be
-presented as the displayed/generated frame percentile. At the time of
-this offline audit, no game log after the PGO installation at 21:47 local
-was available; the subsequent native confirmation is recorded below.
-
-An offline comparison matched each five-second frame-time line to the
-nearest one-second system paging sample. Under 500 page-ins/s, 10,831
-frames had p99 44.7 ms and 0.3% over 50 ms; above 5,000 page-ins/s,
-2,772 frames had p99 53.0 ms and 1.2% over 50 ms. When system available
-RAM was under 1 GiB, 884 frames had p99 57.8 ms; with 2 to 4 GiB
-available, 9,135 frames had p99 43.8 ms. These are **correlations**:
-scene work and memory pressure change together, and they are not
-on/off measurements of any switch or a predicted speedup.
-
-In the subsequent archived WARN-only run, 78 `E-GPU-PERF-DROP` lines
-classify as 37 paging, 27 `translating a list's calls` and 14 pipeline
-waits. The mean reported *window p95* in those categories is 55.4,
-46.3 and 57.6 ms respectively; it is not the run's p99. The 657 ms
-completed-frame freeze also included 555 ms in `refresh: copying changed
-pages` and occurred with little available RAM, but reported only one
-process hard fault in that freeze, so attributing the entire freeze to
-disk paging would be wrong. The current launchers already use the
-lean first-send memory and spare-pool limits; the tail has no justified
-single-knob memory fix in these logs.
-
-To make the next player's WARN-only log diagnostically useful,
-`frames.rs::percentiles` now includes p99 in the same five-second window
-sort that already computes p50, p95 and max, and `E-GPU-PERF-DROP` adds
-`p99` to its existing line. The warning threshold, cause classification
-and grouping remain p95-based and unchanged. A run of multiple windows
-reports the worst *window p99*, not a p99 for all frames in the run.
-The six frame-counter tests, GPU Clippy with ordinary and all-feature
-targets, and asset policy (512 files) passed. This changes logging only;
-there is **no demonstrated p99 improvement**, and no gameplay was run as
-part of that audit; no newly installed PGO build contains that logging.
-A controlled
-native-60, frame-generation-off capture with actual presented intervals,
-RAM paging and pipeline waits is needed before crediting a speedup.
-
-Independent offline reviews ruled out a speculative present/pipeline fix:
-the captured deadline counters show zero tick holds across 19,611
-presents, so moving the deadline or adding spin has no opportunity in
-that window. The archived crash's 23 printed pipeline-wait details total
-1,866 ms of **thread wait time**, not frame elapsed time (largest one is
-296 ms summed across threads over five seconds). The logger retains the
-detail of the worst-p95 window per cause and pipeline waits under 20 ms
-are not listed, so neither total describes all stalls. The pipeline
-queue already promotes requested work, and its current cache/warm state
-cannot prove that rebuilding or rescheduling one of these PSOs is
-avoidable. No runtime scheduling or resource-budget patch was made.
-
-## Native-60 p99 gameplay confirmation on installed PGO (4/12, 22:16-22:19 local)
-
-The owner explicitly authorized one measurement. A first capture attempt
-did not launch the executable because `MSYS2_ARG_CONV_EXCL=*` inhibited
-Git Bash's conversion of `cmd //c`; a command-only preflight proved the
-issue. Its misleading preload marker was archived, the invocation fixed,
-and one real gameplay run succeeded. The corrected folder is
-`D:/VIctory-data/profile/p99-native-pgo-1204-corrected-1204-2212`.
-It holds `game.log`, `report.md`, `paging.csv`, `gpu.txt`, `mem.txt`,
-`screen.png`, `errors.json` and `p99-analysis.json`, outside Git.
-
-The exact installed **PGO release** (SHA-256
-`2CB6AB25B82434DBB660BCA410CD48A83F9F075DBC11543357D6A8D2E840AE65`)
-was copied byte-for-byte into a separate release snapshot to let the
-capturer run that known player build. Its file timestamp was advanced
-for `capture.sh`'s source-newer preflight; the snapshot's manifest
-explicitly says the source's later `frames.rs` p99-WARN and allocator
-opt-in are **not** in the binary. No code was rebuilt or changed during
-measurement. `VICTORY_DATA_DIR` was isolated, with a copy of the saves
-and storage (the originals were not moved or modified). Config:
-Series X, native 1440p, DLSS Performance through Streamline
-(`VICTORY_DLSS=1`), `VICTORY_FRAME_GEN=0`, `VICTORY_FRAMEGEN=0`,
-`VICTORY_FRAMEGEN_X=0`, `VICTORY_FRAME_INTERVAL_MS=16.667`, texture
-room 80%, no DRED, no ETW/WPR or GPU timing stamps, no memory cleaning,
-and no extra runtime code switches. The measurement used `AT=210` and
-`MEASURE=180` after the world stabilized. Its intervals are the
-layer's **base frames**, not PresentMon's displayed-frame cadence.
-
-7,553 frames in 180 s: **p50 23.4 ms (42.7 fps), p95 34.9 ms,
-p99 42.4 ms, p99.9 61.5 ms**, max 101.4 ms. Of the frames, 6,784
-(89.82%) exceeded the 16.667 ms native-60 target, 534 (7.07%)
-exceeded 33.333 ms, 19 (0.25%) exceeded 50 ms and one exceeded
-100 ms. The frame cadence changed by a median 6.1 ms between adjacent
-intervals (p95 absolute change 22.1 ms). **Zero recorded freezes and
-zero device removals** in this run, but that does not establish the
-reason for earlier crashes. The first half's p99 was 39.9 ms, the
-second half's 45.8 ms (p95 33.5 -> 36.5 ms); the long tail grew.
-
-The PC's 177 one-second paging samples averaged 4,216 pages read/s
-and 5,123 MiB available RAM, with a 2,932 MiB minimum; first half
-averaged 2,317 pages/s with 5,536 MiB free, second half 6,093 pages/s
-with 4,715 MiB free. Matching each five-second frame-time group to an
-approximate nearby system paging sample gave p99 40.0-40.4 ms for
-groups below 2,000 pages/s, against 49.0 ms above 5,000 pages/s.
-The timestamp resolution, system-wide (not process-specific) paging,
-scene differences and concurrent PSO work make this **association**, not
-proof that paging caused the p99 regression or a speedup estimate.
-The process ended with 20.6 GiB working set (10.5 GiB private), 23.0
-GiB commit, 8.1 GiB local VRAM and 3.4 GiB shared GPU memory. NVIDIA
-dmon averaged 95.4% SM usage and 113.7 W, but without card timestamps
-this does not distinguish a CPU- or GPU-limited frame.
-
-The 17 `E-GPU-PERF-DROP` lines summarize 10 paging, five translating
-the title's list calls and two pipeline waits (52 and 72 ms total
-thread waits in their windows, zero draws dropped by those two waits).
-Four graphics PSOs were refused with `E_INVALIDARG` during startup,
-and three Streamline events were logged, including one about a missing
-`presentCommon()` observation; they remain unresolved correctness
-warnings, despite no crash. About 95 dropped draws per frame appeared
-in the release's separate draw counter at the window median; do not
-automatically equate them to the four refused PSOs without further
-attribution. The earlier 600-second 2x-FG capture (p99 45.8 ms) was a
-different length, build/settings and pressure regime, so this 42.4
-ms p99 is **not an A/B win** and cannot be credited to a code change.
-The 16.7 ms native p95 and low-stutter goals are still open.
-
-## Native p99 / RAM ownership audit (4/12, offline follow-up; no new gameplay)
-
-Sources: **raw** `p99-native-pgo-1204-corrected-1204-2212` FG-off
-capture; `warnings-memory-221322-1204-1913` census; allocation/fence
-code. The census is **another executable and scene**, not a measurement
-of the current PGO's reclaimable RAM. No runtime or graphics change.
-
-7,553 frames: p50/p95/p99/p99.9 **23.4/34.9/42.4/61.5 ms**,
-max 101.4; 6,784 (89.82%) >16.667 ms, 534 >33.333,
-19 >50 and one >100. First/last 90 s: p99 **39.9/45.8 ms**,
-1/18 frames >50, PC pages input/s **2,317/6,093**, free RAM
-**5,536/4,715 MiB**; last 30 s p99 50.2, 12 >50.
-Across 36 five-second windows Pearson(paging,p99)=+0.702
-(+0.585 removing time trend). **Correlation, not causation**:
-scene, work and pooled allocations change; PDH counts the whole PC.
-
-`E-GPU-PERF-DROP.hard_faults` is the **process's**
-`SystemProcessInformation.HardFaultCount` (`freeze.rs::look`);
-`disk_pages_read` counts the whole PC. The 101.4 ms window had
-3,340 process faults; another had 6,364 **plus** a 72 ms PSO wait.
-WARN timestamps lag/aggregate 5 s windows; summed thread phases
-are not per-frame time. Of 17 grouped WARNs: ten paging,
-five list translation, two PSO (52/72 ms aggregate thread waits).
-Cause priority is heuristic. NVIDIA dmon's 95.4% SM is not
-GPU-busy time per frame; no GPU/DXGI timestamps were captured.
-
-### Ownership and reclaim budget
-
-At run end: **20.61 GiB working set**, 10.46 GiB private WS,
-23.03 GiB process private commit, GPU dedicated 8.15 GiB and
-shared 3.39 GiB. **Do not add them** (BAR/mapped aliases).
-PC: RAM free average/min 5,123/2,932 MiB; system commit
-44.1-45.8 GiB of a 50.9 GiB initial limit.
-
-| Candidate | Prior census / source | Safe gain proven now |
-| --- | --- | --- |
-| Title sections | 447; 6,653 MiB owned **and shown**; zero freed/unshown; section sizing 1/4/16 MiB does not help | **0 MiB** |
-| STAGING + STAGING_LASTING | `Pool::sized(2,8MiB)` each, max 16 MiB empty each | **0 MiB** from `POOL_SPARES_LEAN` |
-| MAPPED copy pool | `Pool::sized(16,8MiB)`, max 128 MiB empty | **0 MiB** from `POOL_SPARES_LEAN` |
-| Two-sided shadows | 864 MiB, 160 MiB without hooked reads; `send::take` has unhooked reads | **0 MiB** safe discard proven |
-| BAR windows | 2,297 MiB GPU mappings; host GPU use not a host RAM leak | **0 MiB** host RAM proven |
-| Pipelines | 4,076, 2,259 idle >60 s, none >300 s; 5,159 MiB ambiguous reservations | **0 MiB** safe eviction proven |
-| Upload/slots/send | Previous `memcut3` saved memory; `STAGING_DROP_UPLOAD`, `SWEEP_SLOT_BUFFERS`, lean send already on | **No new measured gain** |
-
-The `POOL_SPARES_LEAN` comments describe a 32 MiB per-staging
-pool cap versus hundreds of MiB without the switch, but
-`STAGING_KEPT=2` at construction makes that larger number
-unreachable. At 8 MiB blocks the total **maximum empty-spare
-capacity** of these three PC pools is 16+16+128 = **160 MiB**,
-not a measured 160 MiB currently unused; under memory pressure
-their target cap is 8+8+64 = **80 MiB**. This is a correction
-to the *attribution* of the earlier bundled memory savings,
-**not** a reason to disable the current useful `STAGING_DROP_UPLOAD`
-and `SWEEP_SLOT_BUFFERS` switches.
-
-There is also a potentially misleading counter: `texture::STAGED[1]`
-adds each texture's original upload size when the `Staging`
-metadata is created and subtracts it **only when that metadata
-is dropped**. With `STAGING_DROP_UPLOAD=1`, `let_go_idle`
-can call `last.upload.take()` after two idle seconds while
-keeping the `Staging` alive. Consequently
-`texture::live_staging_bytes()` is **not** a current
-resident-upload-buffer measurement. The speculative heap pass
-uses this value in `residency::prefetch_limit`, which on a
-<=32 GiB PC caps its normal byte budget at 64 MiB when
-the logical count reaches 1 GiB. This is a demonstrable
-counter/metric mismatch in the source; **whether it crossed
-1 GiB, throttled this captured run, or hurt p99 is unknown**:
-the player's release log lacks the live/physical staging
-counter pair and the cap-hit count. Changing the threshold
-without those numbers may grow upload RAM and worsen paging
-or texture stalls. A future **diagnostic** `texture::memory()`
-logical-occupied vs `pool::memory()` committed/held,
-`HEAP_TEXTURE_FIRST[2]` cap-hit count, and
-`STAGING_DROP_UPLOAD` released-byte count can establish
-the false-positive rate before considering any patch.
-
-`residency.rs` already samples physical and commit headroom;
-pressure enters at physical <=3 GiB or commit headroom <=4 GiB
-and clears only at >=5/6 GiB. `host::sweep_part` already asks
-the pools and idle shadow/staging/texture owners to release
-their eligible holdings each second; `Pool::reclaim` frees
-**whole empty blocks only**, after its 2.5 s rest or
-completed/buried submission rule. Shortening the rest or
-retirement lag without a complete GPU lifetime proof risks
-use-after-free/device removal; keeping it longer increases
-pressure. Swapping GPU-hot buffers into system RAM was
-previously slower, not a safe RAM optimization.
-
-### Missing decisive evidence and the single next measurement
-
-No recovered MiB or reduced p99 can honestly be credited to
-this audit: **0 MiB proven safe to reclaim, 0 ms measured gain**.
-Even the groups with low page-in activity have p99 around
-40 ms; a memory-only fix is not shown to reach 16.667 ms.
-To choose an actual candidate, the **minimum additional
-observation** is simultaneous process hard-fault address +
-stack, live allocation attribution (`MEM_CENSUS`,
-`RAM_LEDGER` and `vmscan.py`) and per-frame CPU
-list/GPU busy timestamps, in a controlled world window
-with the same Series X / 1440p / DLSS Performance / FG-off
-settings and a save copy. The census walks can perturb
-frame time: use their run for ownership, not as the PGO
-performance arm. Only after that identifies a specific
-recoverable owner should an exact fence-safe switch/patch
-get a same-scene A/B with adequate pairs, independent
-p95/p99 and visual/stability checks.
-
-The installed `wpr`, `wpa`, `xperf` and the repository's
-`scripts/capture/cpu.wprp` were checked. The current WPRP
-samples CPU and ready/switch times, but **not HardFault**;
-there is no ETL for the above native capture. An offline,
-no-game trial WPRP with HardFault keyword/stackwalk was
-placed in `D:/VIctory-data/profile/ram-p99-hardfault-offline-1204`,
-but `wpr -start` failed with `0xc5585011` (medium-integrity
-session lacks privilege to profile system performance).
-`wpr -status` confirmed no trace was left running. The
-trial therefore **did not validate the trace definition**.
-An elevated preflight plus owner authorization for a
-subsequent in-game capture are prerequisites. No game was
-started, no release changed, and nothing was committed
-or pushed by this follow-up.
-
-The subsequent 04/12 QUICK/PGO 60 s comparison was **not controlled**:
-the player reported gameplay during the PGO window (weapon wheel visible),
-and builds/scenes differed. No FPS gain or regression is proven; see
-[native-frame-followup-2026-12-04.md](native-frame-followup-2026-12-04.md).
-
-See [the exact-preset FG2 measurement](native-fg2-baseline-2026-12-05.md) for the authorized 5/12 capture, limits, and follow-up gates.
-
-## Series X full-detail native-frame capture (2026-12-06; no frame generation)
-
-The player authorized a launcher run to test the current overnight fixes and
-asked for **60 native FPS at p95 <=16.667 ms without stutter**, keeping Series X
-and full visual fidelity. This is a **new baseline, not a verified
-optimization**. A release/PGO build with DLSS SDK was installed with the
-preceding binary/PDB backed up outside Git. The process log confirms Series X,
-1440p output, DLSS Performance/preset M, LOD scale 1, frame generation OFF,
-16.667 ms target, and the temporary allocator checker OFF. The WPF player's
-stored settings were not modified. The window was foreground at measurement
-start, but continuous foreground focus was not proved.
-
-**Methodological fault found after capture:** unlike the WPF panel, the
-standalone test launcher originally failed to request
-`VICTORY_STREAMLINE_PRESENT=1` with Streamline DLSS ON and FG OFF.
-The SDK emitted a real `presentCommon() was not observed` ERROR: its
-present hook therefore did not run for frame bookkeeping/retired-resource
-cleanup. This first run is valuable diagnostic evidence, but it is **not
-a definitive reference for a correctly integrated DLSS-only launch**.
-The private standalone scripts were corrected to set the switch; a
-second native-DLSS capture is documented below.
-
-The one-minute stable-gameplay window passed the gate for consecutive world
-samples (>1,000 draws/frame). **2,172 exact QPC frame intervals** gave p50
-27.3 ms, **p95 37.9 ms**, p99 44.9 ms, p99.9 63.2 ms, and max 248.1 ms.
-2,089/2,172 intervals (96.2%) exceeded 16.667 ms, 61 exceeded 40 ms and
-one exceeded 100 ms. There was no crash or device removal, but native 60 FPS
-at p95 and stutter-free presentation were **not achieved**. Scenes and
-settings differ from the previous FG2/LOD 0.75 measurement: do not interpret
-their numerical p95 difference as a causal performance gain.
-
-An elevated 17.042 s CPU/GPU ETW trace from the final measurement window
-has **zero lost events/buffers**. The title process accumulated 216.48 CPU
-seconds on an 8-core/16-thread PC (~12.7 logical CPUs occupied on average),
-and 2,230 hard faults covering 40.3 MiB. The sampled profile places
-substantial CPU work in the title image, the layer, the NVIDIA driver compiler
-module and the Windows kernel; module attribution is **not** proof that the
-compiler recompiled each frame. Mean system Pages Input/sec was ~4,082,
-peaking ~33,152; minimum available RAM was 420 MiB. NVIDIA SM utilization
-averaged ~90% over untimestamped 1 Hz samples. The post-window snapshot was
-about 21.4 GiB process working set, 12.4 GiB private working set, 25.1 GiB
-commit, 7.9 GiB dedicated GPU and 3.8 GiB shared GPU mapping: these overlap
-and **must not be summed**.
-
-The ETW has 495 DXGI Present API entries in its matching process. Their
-494 intercall intervals had p50 28.25 ms, p95 41.58 ms and p99 55.75 ms;
-the Present API call itself had p95 ~0.42 ms. The separate PresentMon v2
-helper exited 0 but wrote **no CSV**; neither DXGI intercall times nor QPC
-internal frames establish actual scanout/displayed-frame p95. ETW-sampled
-subwindow QPC p95 was ~38.3 ms versus ~38.0 ms before ETW, in slightly
-different scene windows, not a controlled estimate of profiler overhead.
-No GPU per-command timestamps were captured in release, so the 90% SM load
-and flight card spans cannot yet identify a dispensable shader/pass.
-
-The frame's first-scene PSO wait fix was found to be **diagnostically
-incomplete**: a worker finishing with `Some(None)` was called
-`made=yes` and could silently lose the draw without a scene warning.
-`pipeline/make.rs` now categorizes Ready/Refused/Failed/Pending and logs a
-reason when a scene/compute producer remains unavailable; a synthetic
-regression passed. This is a correctness-of-reporting fix, **0 ms/FPS gain
-demonstrated**. The visual screenshot in this particular scene shows skin
-with colour but does not reproduce the player's reported nocturnal black
-skin. Its pixel producer is still unknown without a diagnostic frame/replay.
-
-The offline flight recorder is **not** an exact GPU occupancy measurement.
-In the stable 240–265 s window (~866 frames), it attributes roughly 30.90
-ms/frame to direct-queue title lists/layer work and 1.61 ms to title compute
-(`VICTORY_ASYNC_COMPUTE=off` put compute on DIRECT). But these are sampled
-GPU-stamp **windows**, not proven serialized execution: in one segment
-their sum plus alleged idle time was *larger* than wall time between
-presents. The flight samples one in four frames, resolves stamps later and
-starts some windows at estimated CPU times. In particular, the ~5.45
-ms/frame labelled layer sends can include queue waits because
-`VICTORY_FLIGHT_SEND_START=1` was absent. ETW DMA timestamps covered only
-the paging/auxiliary engine, not 3D execution. Therefore **32.5 ms is not
-a legitimate GPU-busy lower bound**, and there is no valid identical-scene
-per-pass GPU timing or candidate with a demonstrated 15+ ms improvement
-while preserving all pixels.
-
-An older separately recorded frame was replayed offline with three detailed
-GPU timing loops under the current diagnostic executable, giving median
-17.79 ms on the card and the **same rendered picture bytes** as its recorded
-frame. It is not the above full-quality scene or an in-game performance
-comparison: detailed per-command timestamps add overhead, the recorded
-submissions omit another queue, and this older image has different work.
-Measured command categories there were 4.76 ms dispatches, 2.87 ms indirect
-mesh, 2.83 ms indirect dispatches, 1.95 ms draws, 0.39 ms layer argument
-clamps, 0.37 ms layer hash/compare passes, and 0.44 ms barriers. This
-provides no evidence for a safe 15+ ms removal. Loading 1,282 captured
-pipelines before the replay took ~93.9 s offline; that initial setup is
-**not** measured per-gameplay-frame pipeline creation.
-
-The performance re-review rejected speculative ports: upstream GPU-owned
-heapfeed/WC-ring paths require producer write and lifetime hooks not present
-here (17 coordinated event hooks in upstream), and prior GPU/CPU memory
-shortcuts caused missing geometry, black interiors or stutters. Existing
-pools already trim whole empty blocks only after safe retirement under
-memory pressure; the current trace did not prove >=1 GiB reclaimable.
-No hotpath optimization or p95 reduction is claimed by this run. The next
-actionable investigation is to correlate a **full-quality recorded GPU frame
-with per-pass timestamps** and owner-attributed hard-fault stacks, then
-implement a fence-safe reduction with an identical-scene A/B and a visual
-check. Never trade away scene passes or textures to make the number.
-
-## Corrected Streamline DLSS-only capture (2026-12-06; full-detail native p95)
-
-The first controlled launcher had accidentally omitted
-`VICTORY_STREAMLINE_PRESENT=1` after overriding the saved panel's FG2
-setting to FG0. The WPF panel already sets this flag for DLSS alone; the
-separate capture/player scripts now do too. Without the swap-chain proxy,
-the Streamline SDK logged `presentCommon() was not observed` and warned
-that per-frame bookkeeping and retired-resource cleanup do not run. A
-second real run used the **same PGO executable** and requested Series X,
-1440p output, DLSS Performance/preset M, LOD 1.0, FG0, native frame cap
-16.667 ms and Streamline present proxy. Its log had **zero ERRORs**, with
-only the expected unused Frame Generation plugin warning; crash/device
-removal: none.
-
-**2,700 bracketed QPC frame intervals** in verified world gameplay:
-**p50 21.5 ms**, **p95 32.5 ms**, p99 40.4 ms, p99.9 46.5 ms,
-max 136.6 ms; 2,348/2,700 (87.0%) exceed 16.667 ms, 29 exceed 40 ms,
-one exceeds 50 ms and one exceeds 100 ms. The 12 five-second samples
-have median 46.5 FPS (36.0–51.1). No >250 ms completed-frame freeze or
-device removal, but **the native p95 remains 15.83 ms above the goal**.
-
-NVIDIA SM utilization averaged 95.7% in untimestamped 1 Hz full-run
-samples; this cannot identify card-pass cost. Mean Pages Input/sec was
-1,767, and minimum available RAM was 573 MiB. A subsequent snapshot
-showed ~21.6 GiB working set, 12.2 GiB private, 24.7 GiB commit,
-7.8 GiB dedicated GPU and 3.9 GiB shared GPU mapping (overlapping,
-not additive).
-
-The 17.081 s elevated ETW trace again had **zero lost events/buffers**.
-The title process used 192.82 CPU-seconds (~11.29 logical cores on a
-16-thread PC) and incurred 1,038 hard faults covering ~15.54 MiB. The
-NVIDIA driver compiler module had 0.40 CPU-seconds in this second
-trace versus 36.57 in the previous trace (0.15% versus 13.41% of
-machine-profile samples). This large difference is consistent with
-shader/driver-cache warming or asynchronous work completing between
-runs. **It is not evidence that the Streamline present hook saved
-36 seconds of CPU or 5.4 ms/frame**: the scene, warmed state and hook
-differed; there was no controlled in-run A/B.
-
-The second ETW has 714 DXGI Present API starts (713 intercall intervals)
-over 15.487 s: p50 21.62 ms, p95 28.56 ms, p99 31.32 ms; Present
-call p95 ~0.35 ms. The separate PresentMon process again returned
-`NO_CSV`, so actual monitor-scanout/displayed-frame p95 remains
-**unmeasured**. Neither DXGI API cadence nor the layer's QPC measure
-is silently relabelled scanout. No live black-skin pixel was recorded
-in this new camera path, so the player's visual issue also remains open.
-
-**Verdict:** this is the correctly configured native-DLSS baseline,
-not a successful 60-FPS optimization. The first-to-second raw QPC p95
-decrease (37.9 to 32.5 ms) is **not causally attributable** to one
-change. New performance patches require actual GPU-engine/pass timing
-(`VICTORY_FLIGHT_SEND_START=1` and per-stage flight INFO or
-`VICTORY_GPU_TIMING_LITE` on a separate diagnostic run), owner-attributed
-RAM/fault lifetimes, and an identical-scene quality and no-TDR check.
-
-## Streamline present proxy across launchers (2026-12-06; offline correctness fix)
-
-The corrected native-DLSS capture required `VICTORY_STREAMLINE_PRESENT=1` so
-Streamline could observe Present and release retired DLSS resources. The WPF
-panel already supplied it, but the shared `play-defaults.txt` launch paths did
-not. The shared defaults now supply it for `Play-VIctory.cmd`, `victory play`
-and `play-foxhound.ps1`. The separate `play.ps1` supplies it when `-More`
-enables Streamline DLSS, unless the caller explicitly sets the flag. In the
-runtime, this path is used only when DLSS is ready and the Frame Generation
-factory has not already proxied the swap chain. A synthetic launcher test
-proves DLSS with FG unprepared defaults to the present hook and accepts `=0`.
-The installed PGO release's `upscaler-check --present` on the RTX 4070 SUPER,
-2560x1440, DLSS Performance preset M, verified **120** stand-in DLSS calls and
-presents through Streamline's swap-chain proxy, with a clean device and
-`slShutdown: ok (0)`. This is an SDK stand-in, not title gameplay or a frame
-benchmark. The change has no measured FPS improvement or live visual confirmation.
-
-## Queue suspend and stale pipeline-front correction (2026-12-07 follow-up)
-
-LARP `e428eb9` queue suspend/resume ABI was ported into `queue.rs`, using
-existing `host::settle_for_present()` for GPU completion; synthetic
-old/new vtable tests passed. This fixes a missing method at suspension,
-not a measured frame-time win. Separately, `pipeline/make.rs` excludes
-already completed queued pipelines from the optional `WAIT_ONCE` front
-backlog age and refreshes the hint after synchronous completion. Before,
-a stale completed head could cause an unrelated newly requested material
-draw to skip its first wait. A production failure/recovery test passed.
-No default queue scheduling, fence or compute wait timeout changed.
-
-The prior 0233 game capture terminated at the known title watchdog before
-qualified gameplay, so it does not supply a new base p95. Four compute
-pipeline waits reached the 10-second cap with `Pending` status, which
-does not prove that the worker was compiling, nor that the fatal title
-thread depended on it. DirectStorage measured retained-call p95 of
-0/23/17 us for lock/submit/wake, with 145 lost events in another batch;
-no material exclusive p95 cost or lock-change GO was established.
-
-Static gates passed: workspace Clippy `-D warnings`, policy (604 files),
-diff check and quick build. Parallel workspace Rust tests remain **not
-green** (GPU 1,023 passed, 3 failed, 50 ignored in this follow-up), but
-each failure passed alone and the bounded serial GPU suite passed
-1,026 / 0 / 50 ignored. Test shared-state interference is consistent
-with the evidence but not yet proven as the sole cause. The two prior
-intermittent test oracles were made scheduler-independent without changing
-production claims/dirty tracking semantics.
-
-The eight native private 1-GiB reservations still lack proven allocator
-ownership and GPU-reader/fence lifetimes. Bounded pager, send, staging
-and upload triage found **0 MiB safely reclaimable**, not a 10-GiB saving.
-Latest qualified base p95 stays 47.9 ms in capture 0214, versus the
-16.667-ms target; displayed scanout remains unmeasured. **IN_PROGRESS.**
-The next high-impact causal priority is per-Pending worker lifecycle,
-queue-to-build handoff and title heartbeat correlation before another
-potentially crashing controlled run.
-
-## Qualified native-base gameplay and integrated opt-in ports (2026-12-07, 0305)
-
-The latest integrated quick build adds three production changes without
-modifying renderer fidelity, GPU fences, watchdog thresholds or protected
-player binaries. `pipeline/make.rs:1019-1053` now invokes the existing
-extra-worker starvation notification for still-Pending scene/compute
-requests after 100ms. The LARP `1b3a83d` `texture_at` per-thread cache
-was adapted in `resource.rs:4195-4320` as `VICTORY_TEXTURE_AT_CACHE=1`
-(default OFF; 16,384 successful canonical lookups per thread, no cached
-failure, identical registry and diagnostics fallback). Finally,
-`mips.rs:1626-1713,2723-2763` introduces opt-in
-`VICTORY_MIPS_UNSENT_REAP=1` (default OFF) to retire completed upload
-COM holders after the exact existing submission-fence predicate, with
-the COM object deferred outside the MIPS mutex. A CPU `level_image`
-reader still uses the upload until its GPU submission finishes, then
-switches to the card copy. The retirement scans are bounded at 64 slots
-per submission. None of these patches proves an exclusive frame-time
-win or returns physical memory merely by releasing a reference.
-
-Current targeted tests (compute two-waiter refusal/recovery, placed
-texture fast-path and real WARP identity, MIPS fence/idempotence,
-failure/CPU fallback, COM-drop lock and handle generation) passed.
-`cargo test --workspace --locked` completed green, including
-**1,032/0/50 GPU** passed/failed/ignored and **248/0/3 HLE**;
-the previously observed three parallel journal/watch failures did not
-recur in this single run, and their inter-test interference remains a
-bounded concern. Clippy workspace `-D warnings`, asset policy
-(604 files), diff-check and quick build passed. This includes a test-
-only Clippy cleanup in `resource.rs`.
-
-One new authorized, exclusive, draw-gated quick-run confirmation,
-`native60-integ-reap-cache-1207-1207-0305`, used the *saved panel*
-Series X, 2560x1440, DLSS Performance E, LOD 0.3, FG 2x ON,
-Reflex Boost, ambient 1.5, frame interval 16.667ms and windowed.
-AT=90, MEASURE=60, GAME_MAX_S=175; the gameplay window had a median
-4,714 draws/frame. Of **2,363 QPC base-frame intervals** (no batch
-fallback), p50 **25.4ms**, p95 **33.2ms**, p99 **37.7ms**, p99.9
-**44.2ms**, max **45.9ms**, and **2,274 (96.2%) exceeded 16.667ms**.
-0 crash, 0 freezes, no device removal. FG overlay around 79fps is
-an SDK count, **not measured displayed/scanout cadence**. A single
-daylight screenshot showed no obvious missing geometry, but cannot
-verify nighttime skin/fog or full visual fidelity. GPU engine busy
-and displayed-frame p95/p99 remain **UNMEASURED**.
-
-The post-window snapshot was working set **16.93GiB**, private
-**11.06GiB**, process commit **23.07GiB**, dedicated GPU **8.23GiB**,
-shared GPU/PC **2.31GiB** (overlapping measures). In the *same* run,
-eight 1-GiB private reservations persisted across two census walks:
-**5,749MB committed/5,027MB valid** and one minute later
-**5,773MB committed/4,972MB valid**, with **52/128** positive mimalloc
-page probes in both. mimalloc v3's possible 1-GiB arena default
-does not identify the origin of each reserve, their CPU/GPU readers
-or safe decommit. **OS RAM reclaimed = 0MiB demonstrated**.
-
-MIPS eager retirement logged **14,550 cumulative holder references**
-retired by the later sample; an early scan counted 410 holders in only
-four unique 32-MiB COM buffers. Reference totals and unique identities
-within a partial scan **are not physical allocations returned**.
-Without matching OFF/ON memory, last-holder and driver-heap receipts,
-no ≥512MiB reclaim or paging win is claimed.
-
-This game's startup included a separate paging-heavy 32-42s warning
-(1,010 process hard faults; longest interval 1,677ms outside the accepted
-window). Its 42-102s warning identified sustained *aggregate*
-list-translation work with no pipeline waited for in that warning;
-two Streamline out-of-order-frame warnings and one queued memory-wait
-warning remain open. Three flight dumps permitted anchor-checked
-`flight_qpc_join.py` joins of 10,182 / 7,571 / 10,011 same-frame
-submit spans, with 3,624 / 5,954 / 3,706 unanchored/censored spans.
-Retained `submit: refreshes ahead of writes` spans had p95
-2.43 / 2.49 / 2.35ms and write-watch asks 0.86 / 0.86 / 0.82ms.
-These are **per-thread spans**, neither cross-thread additive nor
-exclusive base-frame critical-path cost; card GPU busy was not measured.
-
-Although the new **33.2ms p95** is numerically below 0214's 47.9ms
-and 0145's 40.6ms, scenes, windows, start state and opt-in overhead
-were not matched: **NO causal A/B improvement is established**.
-Highest-priority next work is a bounded causal list translation/submit
-refresh and GPU-busy attribution using the existing qualified window,
-then an in-run controlled OFF/ON equivalent if a material safe change
-is proven. 60 native FPS at base p95 <=16.667ms remains
-**IN_PROGRESS**, with no displayed scanout acceptance.
-
-## Anchored 0305 wall union and independent functional ports (2026-12-07 follow-up)
-
-Four genuine QPC/TSC Present marks from the retained 0305 flight at-5
-permit strict same-frame joins for selected phases in 192 accepted
-base-frame intervals. `translating a list's calls` had 60,733 fully
-contained spans, 338 crossing frame boundaries, and 59,295 unanchored
-in the censored ring tail. **Cross-thread union wall time** (no
-double-counting overlaps) was p50 18.638ms / p95 25.026ms; **summed
-parallel CPU activity** was p50 76.004ms / p95 103.186ms. Neither
-is proven exclusive, reducible frame latency. The same bounded frame
-intervals show `submit: refreshes ahead of writes` union p50 5.397ms /
-p95 8.281ms (1,087 spans) and `submit: asking the write watch` union
-p50 1.813ms / p95 2.471ms (1,093 spans). They overlap other work and
-must not be added or used to justify speculative guard/fence removal.
-GPU engine busy and displayed scanout remain UNMEASURED. Startup-only
-DirectStorage phase samples from 0233 had no qualified frame window;
-no serial mutex culprit or title-watchdog causality was proven.
-For the same 192 frames with all four selected phase categories,
-Pearson r of each phase's wall union with base-frame interval is
-0.741 (list translation), 0.564 (submit refresh), 0.559 (write-watch),
-and 0.681 (landing card-memory copies). Shared scene load, pipeline
-overlap and retained-tail selection can explain correlation without
-exclusive causality; do not infer a millisecond savings from r.
-
-Real LARP upstream commit `bd86052` was adapted into
-`victory-gpu/src/pipeline.rs::create_stream`: final BLEND and
-SAMPLE_DESC subobjects can omit exactly four trailing alignment bytes,
-but truncated data, missing internal padding, unknown kinds and offset
-overflow are rejected before reading host graphics or shader fields.
-A production-entrypoint test passed including error-to-recovery.
-
-Two earlier after-0305 changes were reviewed: the XMA packet-bit and
-frame-walker fast reads passed two bitwise differential tests, including
-malformed/short EOF; the `fread` path stages at most 1MiB in TLS scratch,
-then notifies and copies only actual bytes into title memory. The
-initial chunking lost the CRT's same-`FILE*` per-call ordering: another
-thread could interleave its own read or seek between chunks. One
-`_lock_file` now covers all chunks with `_fread_nolock` inside and
-RAII `_unlock_file`, without holding a GPU kernel-write guard during
-the CRT read. Three real CRT/Win32 tests passed for large reads/EOF,
-error-to-recovery and two same-stream concurrent 3MiB reads. These
-are functional correctness/compatibility changes with no p95 gain yet
-measured, and new global gates/quick and any game validation follow.
-
-An explicitly ignored local debug-build XMA microbenchmark using
-300,000 identical 15-bit synthetic reads matched checksums and measured
-56.8778ms (bit-by-bit) versus 4.6637ms (packed) on this machine.
-Do not substitute this parser-only throughput for title/game FPS.
-
-The eight 1GiB VADs persisted in 0305 (per-base 5,749 -> 5,773MiB
-committed, 5,027 -> 4,972MiB sampled valid); mimalloc page probes,
-14,550 mip COM reference retirements, and virtual-address slack do not
-identify last owner/alias/GPU readers/fence or OS decommit. **Proven
-recoverable memory remains 0MiB**. Native base p95 target <=16.667ms
-remains **IN_PROGRESS**; 0305 p95 33.2ms is not an A/B speedup.
-
-### Integrated verification and one draw-gated quick smoke: 0918
-
-The follow-up finished `cargo test --workspace --locked`, Clippy
-`--workspace --all-targets --locked -- -D warnings`, `cargo xtask policy`
-(604 files), and `git diff --check`, each exit 0. The dedicated new
-tests passed: real pipeline stream parser 1, XMA bit/next-frame 2,
-Win32/CRT fread large/error/concurrent 3, Python QPC join 4 and capture
-runner 18. An isolated quick executable was built successfully with
-SHA-256 `233867f610a333fce3fca67aa4db5b290445d9f63524aefd620eb68748fafd70`.
-
-The one subsequent permitted functional game run, private profile
-`native60-larp-pipeline-fread-1207-1207-0918` and identical quick
-hash, honored PANEL's saved Series X 1440p DLSS Performance E,
-LOD0.3, FG2x, Reflex Boost, ambient1.5 and windowed settings.
-`GAME_MAX_S=170` with exclusive PID/path/ticks runner and recent
-world-draw gate passed (median 4,539 draws/frame). The 60-second
-qualified window contained 2,215 QPC base intervals: p50 27.1ms,
-p95 34.8ms, p99 38.7ms, max 44.5ms; 2,178 exceeded 16.667ms.
-No crash, device loss or 250ms freeze was recorded. Two startup/steady
-perf drops included paging and list translation; two Streamline
-out-of-order-frame warnings persist, with no new error kinds. The
-daylight QA view had no obvious missing geometry or black character
-skin, but is not nighttime or full image-parity proof. GPU busy,
-scanout p95/p99 and DirectStorage exclusive serial cost are unmeasured.
-
-Post-window process WS 18.52GiB, private 12.64GiB, commit 23.86GiB,
-dedicated VRAM 7.40GiB and shared GPU 3.54GiB overlap and cannot be
-added. The higher numerical p95 than 0305 (33.2ms) is **not** an
-A/B regression: new scene/startup state, opt-in instrumentation and
-memory conditions were not controlled equivalently. Physical reclaim
-demonstrated remains 0MiB; title watchdog unchanged. Native base p95
-<=16.667ms remains **IN_PROGRESS**.
-
-After 0918, the Python report helper left one untracked
-`preset_audit.cpython-314.pyc` in the source tree. It was preserved
-outside Git in this capture's private folder. All four capture.sh
-Python calls now use `-B -I`, and an additional static runner
-regression checks this invariant. Final confirmation after the patch:
-19 capture tests passed; Git Bash syntax passed; policy 604 files
-passed; `git diff --check` passed. No further game was run, and
-the isolated quick executable hash is unchanged.
-
-## Long-session warning audit (2026-12-07)
-
-The player's approximately 108-minute session contained 119,163 warnings and
-one error. The warnings include 46,714 Streamline budget warnings and the
-same number of layer messages wrongly treating result 39 as a failed DLSS
-evaluation. Streamline 2.14.16 checks the budget after recording the work;
-the layer now recognizes that result as success without hiding the SDK's
-warning. The 11 out-of-order and five mutex-related FG skips are separate.
-
-The first host out-of-memory allocation was a 32 MiB upload. Available
-system commit fell from 11.7 GiB early in the run to 1.5 GiB before that
-failure and 0.8 GiB near the end, with 0.4 GiB physical memory free. The
-subsequent failures included 13,346 uploads, 11,800 shared buffers, 142 UAV
-buffers and two readbacks. The terminal error was a lazy landing that could
-not fetch the card's authoritative bytes; it is not safe to report those
-bytes as landed. A single unaligned host CBV warning also followed allocation
-failures. The WARN-only log does not establish which owner retained the
-memory, and no physical reclaim or new frame-time result is claimed.
-
-Corrections: a transient sparse-heap OOM backs off instead of disabling
-growth permanently; a zero-spare upload pool reuses a fence-retired fitting
-block before trimming; an indirect budget allocation may retry on the next
-recording. Mip diagnostics distinguish known upload refusal and detile
-failure from missing coverage, and an incomplete replacement does not
-displace a complete previously published texture. The original warning
-conditions remain visible. Actual upstream LARP revision 6410ff7e was
-compared with this tree. Ports include cancelled DirectStorage mip reads
-(21c1c03e), XAsync completion/wait (87e3ce90), bounded sparse span arithmetic
-(555f4531), borrowed whole mip layouts (8c337474), and raw/structured null
-buffer UAVs (eab4d218). The small-buffer slab and mip-cap proposals were
-not duplicated: this tree has its own buffer pool and opt-in idle mip cap.
-No setting that cuts image quality or changes fence order was introduced.
-The long-session memory owner and FG skips remain open; a live session of
-comparable length with memory attribution is needed to test recovery.
-
-Validation: the integrated workspace test suite, Clippy with
-`--workspace --all-targets --locked -- -D warnings`, the asset policy
-(608 files) and `git diff --check` all passed. No game run or player
-executable replacement was performed for this audit.
-
-### Follow-up: recovery, lifetimes and attribution
-
-The previous audit was pushed to the private main as cd4769a4. In the same
-108-minute log, 256 folded performance warnings have system commit samples.
-Free commit reached 0.6 GiB, later recovered to 7.3 GiB, and fell again. This
-does not establish a monotonic leak or attribute the charge to this process.
-The geometry heaps stayed at 1,152 MiB after minute five; the stream pager
-peaked at 2,387 MiB and ended at 2,382 MiB. Neither cumulative upload traffic
-nor the number of allocations ever made is retained memory.
-
-The demand readback keeps at most one completed 1 MiB buffer. If a larger
-allocation fails, the existing buffer and an exact remainder can be used
-in one GPU submission; failure before submission cannot publish any bytes.
-Initial geometry upload refusal now retires only the matching generation and
-returns to the caller's existing original-memory path. A permanent sparse
-heap failure concurrent with an OOM cooldown is no longer ignored.
-The Reflex frame table preserves pending present associations when abandoned
-simulations fill it. Dead weak descriptor span registrations are pruned;
-the opt-in allocator census preserves the original allocation record on
-failed realloc and does not erase a new allocation at a reused address.
-
-The existing paging warning now carries process commit and working set beside
-system commit and limit, with missing samples distinguished from zero.
-`VICTORY_FG_PRESENT_TRACE=1` adds last host marker and Present observations
-to the existing SDK skip warnings, not per-frame logs or proof of SDK frame
-identity. The terminal landing failure now includes requested bytes and range
-count. These changes do not establish a GiB-scale reclaim, a frame-time gain,
-or a cause for the five SDK mutex skips. No picture settings were changed.
-
-Also ported LARP a727d701: a refused target-page protection must not publish
-the detour trampoline or consume its relay slot. The Win32 mapping refusal
-and executable RIP-relative trampoline cases exercise the production path.
-Validation: GPU unit suite 1,054 passed, 50 ignored; workspace tests with
-four test threads passed, Clippy default and all features with warnings
-denied passed, asset policy 608 files passed, and 27 Python analyzer tests
-passed. No title run, release executable replacement or live memory/FPS
-measurement was performed.
-
-### Follow-up: LARP memory policies
-
-The four opt-in adaptations from upstream e15cd818, ed3d31d0, e1594294
-and 6308c71d, their exclusions, hardware API checks and validation status
-are in [the LARP parity notes](larp-parity-2026-12-05.md#long-session-ramvram-policy-follow-up-2026-12-07).
-The launcher defaults and picture settings are unchanged. Logical cache
-capacity and WDDM hints are not measurements of physical memory savings.
-
-### Follow-up: idle send storage, mapped pool and owned descriptor references
-
-Three opt-in paths (2026-12-07, no new gameplay):
-
-- `VICTORY_SEND_IDLE_TRIM=1`: the host-pressure sweep takes only returned
-  send buffers idle for at least five seconds, under the same spare-pool
-  mutex that a new submission takes them from. A take clears the idle age;
-  returning after completion starts it again. The sweep does not wait for
-  the mutex or inspect in-flight storage. Release is outside the mutex and
-  large buffers use the existing asynchronous destruction path. The
-  earlier census saw 248 MiB spare and 176 MiB peak in flight (above);
-  idle age is unknown, so 0–248 MiB is only a capacity bound for that
-  snapshot. Recreating a long-idle large buffer can cost driver time.
-  A distinct release log reports capacity removed, not OS RAM reclaimed.
-  Prewarm returns no longer subtract from another submission's in-flight
-  count; the spare count is also updated when a buffer is taken.
-- `VICTORY_POOL_MAPPED_PRESSURE_ZERO=1`: only fully empty PC-mapped copy
-  blocks are trimmed to zero under the existing hysteretic host-pressure
-  signal, both at demand allocation and sweep. The earlier ownership
-  audit bounds these spares at 64 MiB on the pressure sweep and up to
-  128 MiB before it. Fitting retired pieces are reused before trimming;
-  live/resting pieces, GPU/BAR pools and staging's warm spare are unchanged.
-  New heap creation can cost more if pressure persists; no physical gain
-  or stutter reduction is established.
-- `VICTORY_KEPT_MOVE=1`: transfer the owned COM reference passed to
-  `HostHeap::keep` directly into a changed non-null slot, avoiding exactly
-  one AddRef and one Release. Borrowed references, identity checks, pins,
-  ownership flags and old-resource retirement stay the same. Historical
-  descriptor counts do not identify eligible owned publications; the
-  actual frame-time saving is unmeasured.
-
-The three switches stay off in code and in the launcher. The historical
-CPU and shader audits did not reveal another proven above-noise cut;
-no new shader arithmetic, quality setting or barrier change was made.
-
-Validation: all three targeted regressions passed, including actual D3D12
-owned-reference replacement in all four storage modes and concurrent
-replacement during a pin. GPU diagnostics: 1,177 passed, 57 ignored;
-locked workspace: all suites passed (GPU 1,078, shaders 448, HLE 254).
-Both strict workspace Clippy modes, asset policy (609 files) and diff
-checks passed. Logs: local data directory `issues/pressure-idle-20261207`.
-The installed player and both external PGO executable hashes are unchanged.
-
-See [LARP memory activation and native frame validation](larp-memory-activation-2026-12-07.md) for the subsequent review, ports and capture results.
-
-See [audio deadlines and native frame tail](larp-audio-tail-2026-12-07.md)
-for the subsequent audio, RAM admission and streaming ports.
-
-See [long-session private commitment audit](memory-audit-2026-12-08.md)
-for the 40.1 GiB incident, two instrumented captures, exact retirement and
-cache-lifetime experiments, and the unmet 16 GiB PrivateUsage target.
-
-The [recording, descriptor and streaming review](larp-hotpaths-2026-12-07.md),
-[additional cache and translation hotpaths](larp-more-hotpaths-2026-12-07.md)
-and [water and reflection candidates](larp-water-2026-12-07.md) were integrated
-with the memory audit. The complete serial workspace run reported 2,196
-passing results (including the isolated child result), zero failures and 71
-ignored; strict workspace Clippy, asset policy (634 files), 20 capture-runner
-tests and diff checks passed. Experimental water restoration and memory
-policies remain opt-in; no new gameplay or frame-time result was obtained.
-The existing-profile PGO player built successfully; LLVM discarded stale
-control-flow counters. All 16 selected lighting shaders validated as DXIL
-in the new executable. The standalone pipeline creation check refused all
-16 with an invalid-parameter error, reproduced with the previous installed
-executable under the same test environment. This check does not establish
-live pipeline or visual parity.
-
-The next activation and open-PR review is recorded in
-[the 8 December activation review](larp-activation-2026-12-08.md).
+[findings-2026-12-04-to-07.md](findings-2026-12-04-to-07.md) holds: stutter-confirm-1204-2025: full-card texture order and the remaining frame tail (4/12); Player crash, black-skinned characters and blocky fog (4/12, 21:27 local); Player p99 and stutter audit (4/12, offline follow-up; no new game run); Native-60 p99 gameplay confirmation on installed PGO (4/12, 22:16-22:19 local); Native p99 / RAM ownership audit (4/12, offline follow-up; no new gameplay); Series X full-detail native-frame capture (2026-12-06; no frame generation); Corrected Streamline DLSS-only capture (2026-12-06; full-detail native p95); Streamline present proxy across launchers (2026-12-06; offline correctness fix); Queue suspend and stale pipeline-front correction (2026-12-07 follow-up); Qualified native-base gameplay and integrated opt-in ports (2026-12-07, 0305); Anchored 0305 wall union and independent functional ports (2026-12-07 follow-up); Long-session warning audit (2026-12-07).
 
 ## Cumulative native-frame architecture trial (9–10 December 2026)
 
@@ -3703,3 +2772,68 @@ See [current cumulative native-frame findings](findings-native-cumulative-2026-1
 In [findings-floors-2026-12-10.md](findings-floors-2026-12-10.md).
 
 Evening of 19/12 (recorded frames, the recorder, Reflex, the driver's store): `findings-lab-2026-12-19.md`.
+Pipeline waits and the title's watchdog (22/12): `findings-watchdog-2026-12-22.md`.
+
+## Host ray queries from the console code, without the replacement pack (RTX 4070 SUPER, driver 621.24, 24/12/2026, not run in the game)
+
+- A preload of the title's files with no replacement pack, `VICTORY_RT_HOST=1 VICTORY_RT_AUTO=1`: 64 programs walk
+  structures, 64 are translated with host queries, and the gate says every known walking program is covered. Covered
+  means translated, not proven (the harness, below).
+- Proof harness (`replace/proof.rs`, replacements built without fast math), 256 seeds: 48 of 64 write their
+  replacement's words, 16 differ. 16 seeds had shown a third of the differences; do not judge these programs on few seeds.
+  - 13 are the harness's made inputs (lanes or groups write one place, or one program's words waver from run to
+    run): 0 differ with one group or one lane a place.
+  - 2 are the walk's cap in a replacement: 0 differ against a copy of the replacement that tests it after the body.
+  - 1 is a fault of the replacement (a 64-lane shadow takes its tile's sum, minimum and ballot over 32 lanes): 0
+    differ against a copy that takes them over 64.
+- **The walk's cap is read from the program.** A walk counts its passes and compares the count before or after it
+  tests a node, so it runs `cap - 1` or `cap` candidates; which one does not follow from the wave size. The host loop
+  ran `cap` everywhere, and in many 32-lane walks the compare taken for the cap was one of a flag against -1, which
+  left no bound at all. Now the bound is read from the compare of the count: its relation, and whether it comes before
+  the triangle test. A walk that compares first also has the pass it counted and left in its count. The programs of
+  `rt_sites.toml` take it the same way: the table records no cap and gave the count as 0, so the one with a cap
+  register ran its five walks with none (103,086 of 471,992 dwords differ at caps 1 to 6; 0 now). The other listed
+  walks compare with constants of 0xfffe or more. The console counts node visits and the host counts candidates, as
+  before.
+- **What the cap tests show** (one counts only where the same build without the cap differs on the same inputs):
+  13 programs equal their replacements with the cap at 1 to 6 (two of them tell only at 1); one more equals the copy
+  that tests after the body on the second made scene alone; one only with a cap of 0, since no ray of the made scenes
+  needs a second candidate (at 1 to 6 it differs from the copy that tests before the body, as it should). Four of the
+  programs with a cap register have no candidate code: a host query commits their opaque hits itself and neither form
+  caps them, where the console stops at its node visits and marks the ray.
+- **The two deferred gathers: a fault of the driver's code.** The translation was reduced, against itself with one
+  store nothing reads, to 263 lines. The driver compiled wrong a module where a select takes a texture read's value,
+  the same condition guards every use of it, and what is made of it lives across a `TraceRayInline`: lanes past the
+  first lose the texel. Without the trace, without the select, with the choice made after the trace or with one
+  unguarded use it was right; a select against -1, an `and` with the condition's bits and a float select were wrong.
+  Where the condition comes from changed whether it showed (from a constant buffer or the same texture yes, from a
+  buffer load or the pixel coordinate no). The two had that form while their two host waves met (below); without the
+  meetings their modules hold no select of a texel, and they equal their replacements. A store of the chosen value to
+  unused group memory also made the old form right; no rule of it is in the translator, since no program shows the
+  fault without it. If the form comes back, these two differ on the harness again. Whether a module that traces
+  nothing can have the fault is not measured.
+- **Their halves no longer meet where nothing passes between them.** A branch the 64-lane wave decides as one (the
+  gathers' loops over lights) made the two host waves exchange the answer through group memory, with barriers, though
+  no lane operation, group memory or scalar written under it is seen outside. In a program with host queries each host
+  wave now decides such a branch itself (`lower/masks.rs`, `halves_alone`). Six of the nine 64-lane programs lose
+  every meeting; the gathers go from 0.0224 to 0.0208 ms, the other four do not change. Two 64-lane shadows keep
+  theirs: their regions count or sum over the wave.
+- NaN, infinity, denormal or largest floats in one input word of 16: two traced shadows and one screen-probe trace differ from
+  their replacements (a record the translation marks and the replacement does not). -0 alone: no difference. Which side
+  follows the console is not judged.
+- A second made scene: no new difference.
+- Card time against the shipped replacement, timed dispatches of at least 16,384 groups: one full adaptive sun shadow
+  +67 % and the 64-lane shadow with the faulty replacement +46 % (both faster than the same source built without fast
+  math, -18 and -21 %: the shipped programs are built with fast math), the two 64-lane gathers +25 % (+13 % strict,
+  cause not found), a half-rate sun shadow +19 % (+1 % strict), a screen-probe trace +15 % (+6 % strict, cause not
+  found), another sun shadow +10 %, a 64-lane shadow +8 %. The other 56 are at or below, up to -42 %.
+- The shipped pack (`shaders-replace/out`) is not what its `src/` builds to today: four of the heap-structure shadows
+  write other words from it (517 to 1050 dwords over 16 seeds) where a fresh build of `src/` and the translation
+  agree. `scripts/pgo.sh` embeds `out/`, so a player's build holds these. (Traced 24/12: `out/` is a build of VODKA v0.8.1's texts, whose shadow-mask byte has another layout than the console's; since that day it has mends and is built from `shaders-replace-v081` in the data folder: [page](findings-tq-translator-2026-12-24.md).)
+- `victory replay` cannot drive host queries: a recording made without host ray tracing has no structure and its root
+  signatures no structure slot (13 of 13 pipelines of the walking programs refused).
+- Fault found and fixed in the translator: a bit read with `s_bfe` in a section the wave skips, joined with a saved
+  EXEC, was compared as a lane mask, so only lane 0 ran a second trace. It reaches every build, host queries or not:
+  of the title's 25,985 programs it changes one, that shadow program, with the player's switches and with none.
+- Fault found and fixed: the shader cache kept the question about walks under a number read back as another one, so
+  a walking program's translation was never found again and was made anew at every start.

@@ -443,6 +443,7 @@ impl Host {
         }
         let mut plan = CardPlan {
             ranges: Vec::new(),
+            unread: Vec::new(),
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
@@ -472,6 +473,10 @@ impl Host {
             && !compute && !tail && !async_compute::on() && !two_queues::on()
             && picked.written.is_empty() && picked.looked.is_empty()
             && !crate::marks::check() && !torn::on() && subpage::mode() == subpage::Mode::Off;
+        // What no processor code can read is not compared (`lazy::unread`):
+        // only where the relay lands the flight, which looks at it again.
+        let leave_unread = flown && relay() && !crate::marks::check() && !torn::on()
+            && !async_compute::on() && !two_queues::on();
         let audit_on = crate::marks::blocker_audit();
         let mut blocker_audit = marks_plan::BlockerAudit::default();
         for (shadow, ranges) in &declared {
@@ -491,7 +496,17 @@ impl Host {
                 let full = full_of.get(&(std::sync::Arc::as_ptr(shadow) as usize)).map_or(&[][..], |v| &v[..]);
                 crate::marks::SplitInputs::new(full, &shared)
             });
-            for (from, to) in spans {
+            let before = plan.unread.len();
+            let parts: Vec<(usize, usize, bool)> = spans
+                .into_iter()
+                .flat_map(|(from, to)| crate::lazy::unread::parts(shadow, from, to, leave_unread, &mut plan.unread))
+                .collect();
+            // No compare will say what shaders write there: theirs, for the
+            // learned declarations.
+            for (copy, run) in plan.unread[before..].iter().map(|u| u.pieces()) {
+                hot::assumed(copy, run);
+            }
+            for (from, to, fetch) in parts {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -502,7 +517,7 @@ impl Host {
                         plan.ranges.last().filter(|p| p.compared && !p.picked && Arc::ptr_eq(&p.shadow, shadow))
                             .map(|p| (p.span, p.at))
                     } else { None };
-                    let allocation = if twin { card_work::compare_slots(previous, span, at, limit) } else { None };
+                    let allocation = if twin && !fetch { card_work::compare_slots(previous, span, at, limit) } else { None };
                     let compared = allocation.is_some();
                     let (slot, shared, end) = allocation.unwrap_or((at, 0, at));
                     #[cfg(feature = "diagnostics")]
@@ -690,6 +705,8 @@ impl Host {
                 });
                 sent
             } else {
+                // SAFETY: exclusive allocator/list reset after completion; live buffers and cached
+                // compare pipeline with valid GPU virtual addresses.
                 unsafe {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;

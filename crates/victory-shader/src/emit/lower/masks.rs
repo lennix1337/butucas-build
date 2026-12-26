@@ -4,12 +4,74 @@
 
 use super::*;
 
+fn is_side_effect_or_synthetic(inst: &Inst) -> bool {
+    let n = inst.name();
+    n.contains("_store") || n.contains("_atomic") || n.starts_with("ds_")
+        || crate::emit::sites::Synthetic::of(&inst.machine).is_some()
+}
+
+/// Single-pass def/use index over a program's IR blocks and instructions.
+/// Preserves program `(block, inst)` order and deduplicates repeated reads
+/// of the same value within one instruction.
+struct UseDefIndex {
+    defs: HashMap<Value, (usize, usize)>,
+    phis: HashMap<Value, (usize, usize)>,
+    inst_uses: HashMap<Value, Vec<(usize, usize)>>,
+    phi_uses: HashSet<Value>,
+    has_side_effect_or_synthetic: bool,
+}
+
+impl UseDefIndex {
+    fn build(p: &Program) -> Self {
+        let mut defs = HashMap::new();
+        let mut phis = HashMap::new();
+        let mut inst_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+        let mut phi_uses = HashSet::new();
+        let mut has_side_effect_or_synthetic = false;
+        for (q, bb) in p.blocks.iter().enumerate() {
+            for (pi, phi) in bb.phis.iter().enumerate() {
+                phis.insert(phi.value, (q, pi));
+                phi_uses.extend(phi.args.iter().copied());
+            }
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if !has_side_effect_or_synthetic && is_side_effect_or_synthetic(inst) {
+                    has_side_effect_or_synthetic = true;
+                }
+                for &(_, v) in &inst.writes {
+                    defs.insert(v, (q, ii));
+                }
+                for &(_, v) in &inst.reads {
+                    let list = inst_uses.entry(v).or_default();
+                    if list.last() != Some(&(q, ii)) {
+                        list.push((q, ii));
+                    }
+                }
+            }
+        }
+        Self {
+            defs,
+            phis,
+            inst_uses,
+            phi_uses,
+            has_side_effect_or_synthetic,
+        }
+    }
+
+    fn inst_uses(&self, v: Value) -> &[(usize, usize)] {
+        self.inst_uses.get(&v).map_or(&[], Vec::as_slice)
+    }
+
+    fn has_phi_use(&self, v: Value) -> bool {
+        self.phi_uses.contains(&v)
+    }
+}
+
 /// VICTORY_UNIFORM_HALF_SCC=1: numeric SCC of two scalar half-float
 /// comparisons in a native Wave32 pixel program. The same EXEC reaches
 /// both complete conversions, both comparisons and the scalar ANDs.
 pub(super) fn uniform_half_scc_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UNIFORM_HALF_SCC").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_UNIFORM_HALF_SCC"))
 }
 
 pub(super) fn uniform_half_scc(
@@ -96,40 +158,38 @@ pub(super) fn uniform_half_scc(
     // This is an SCC-as-data proof only. The exact raw SCC is copied once,
     // in this block, before EXEC changes. Ordinary scalar lowering still
     // handles its subsequent uses; no mask or branch is rewritten.
+    let index = UseDefIndex::build(p);
     let mut copied = None;
-    for (q, bb) in p.blocks.iter().enumerate() {
-        if bb.phis.iter().any(|phi| phi.args.contains(&scc)) { return None; }
-        for (i, inst) in bb.insts.iter().enumerate() {
-            if inst.read(Reg::Scc) != Some(scc) { continue; }
-            if q != b || i <= ai || inst.name() != "s_mov_b32"
-                || !matches!(&inst.fields, Fields::Sop {
-                    dst: Some(Operand::Scalar { code, dwords: 1 }), src, ..
-                } if *code < 106 && matches!(src.as_slice(), [Operand::Const(253)]))
-                || block.insts[ai + 1..i].iter().any(exec_write)
-            { return None; }
-            let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } = &inst.fields else { return None; };
-            let value = inst.write(Reg::S(*code))?;
-            if copied.replace((i, value, *code)).is_some() { return None; }
-        }
+    if index.has_phi_use(scc) { return None; }
+    for &(q, i) in index.inst_uses(scc) {
+        let inst = &p.blocks[q].insts[i];
+        if inst.read(Reg::Scc) != Some(scc) { continue; }
+        if q != b || i <= ai || inst.name() != "s_mov_b32"
+            || !matches!(&inst.fields, Fields::Sop {
+                dst: Some(Operand::Scalar { code, dwords: 1 }), src, ..
+            } if *code < 106 && matches!(src.as_slice(), [Operand::Const(253)]))
+            || block.insts[ai + 1..i].iter().any(exec_write)
+        { return None; }
+        let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } = &inst.fields else { return None; };
+        let value = inst.write(Reg::S(*code))?;
+        if copied.replace((i, value, *code)).is_some() { return None; }
     }
     let (copy_i, copy, copy_reg) = copied?;
     // The scalar copy must also stay within this live EXEC region: it
     // becomes one ordinary scalar comparison and then the closing branch.
     // No numeric live-out can be observed by a lane absent from this block.
     let mut comparison = None;
-    for (q, bb) in p.blocks.iter().enumerate() {
-        if bb.phis.iter().any(|phi| phi.args.contains(&copy)) { return None; }
-        for (i, inst) in bb.insts.iter().enumerate() {
-            if !inst.reads.iter().any(|&(_, v)| v == copy) { continue; }
-            if q != b || i <= copy_i || inst.name() != "s_cmp_lg_i32"
-                || !matches!(&inst.fields, Fields::Sop { src, .. }
-                    if matches!(src.as_slice(),
-                        [Operand::Scalar { code, dwords: 1 }, Operand::Const(128)]
-                        if *code == copy_reg))
-                || block.insts[copy_i + 1..i].iter().any(exec_write)
-            { return None; }
-            if comparison.replace((i, inst.write(Reg::Scc)?)).is_some() { return None; }
-        }
+    if index.has_phi_use(copy) { return None; }
+    for &(q, i) in index.inst_uses(copy) {
+        let inst = &p.blocks[q].insts[i];
+        if q != b || i <= copy_i || inst.name() != "s_cmp_lg_i32"
+            || !matches!(&inst.fields, Fields::Sop { src, .. }
+                if matches!(src.as_slice(),
+                    [Operand::Scalar { code, dwords: 1 }, Operand::Const(128)]
+                    if *code == copy_reg))
+            || block.insts[copy_i + 1..i].iter().any(exec_write)
+        { return None; }
+        if comparison.replace((i, inst.write(Reg::Scc)?)).is_some() { return None; }
     }
     let (cmp_i, cmp_scc) = comparison?;
     let branch_i = block.insts.len().checked_sub(1)?;
@@ -139,12 +199,9 @@ pub(super) fn uniform_half_scc(
         || !matches!(block.exit, Exit::Branch { .. })
         || block.insts[cmp_i + 1..branch_i].iter().any(exec_write)
     { return None; }
-    for (q, bb) in p.blocks.iter().enumerate() {
-        if bb.phis.iter().any(|phi| phi.args.contains(&cmp_scc))
-            || bb.insts.iter().enumerate().any(|(i, inst)|
-                (q != b || i != branch_i) && inst.reads.iter().any(|&(_, v)| v == cmp_scc))
-        { return None; }
-    }
+    if index.has_phi_use(cmp_scc)
+        || index.inst_uses(cmp_scc).iter().any(|&(q, i)| q != b || i != branch_i)
+    { return None; }
     Some(leaves)
 }
 
@@ -152,8 +209,8 @@ pub(super) fn uniform_half_scc(
 /// nonempty vertex EXEC. The native mask is either zero or all ones, not a
 /// ballot of unrelated lanes. Do not use this for branches or masked regions.
 pub(super) fn broadcast_scc_data_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BROADCAST_SCC_DATA").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_BROADCAST_SCC_DATA"))
 }
 
 pub(super) fn broadcast_scc_data(p: &Program, st: &Structured, scc: Value, b: usize) -> Option<Bool> {
@@ -178,24 +235,20 @@ pub(super) fn broadcast_scc_data(p: &Program, st: &Structured, scc: Value, b: us
     // Only the exact scalar multiply which converts SCC into float bits
     // zero/one. In particular no SCC branch or phi, and no later use after
     // changing EXEC. The AND result itself is not changed.
+    let index = UseDefIndex::build(p);
+    let defs = &index.defs;
+    let phis = &index.phis;
+    if index.has_phi_use(scc) { return None; }
     let mut use_count = 0;
-    let mut defs = HashMap::new();
-    let mut phis = HashMap::new();
-    for (q, bb) in p.blocks.iter().enumerate() {
-        for (pi, phi) in bb.phis.iter().enumerate() {
-            if phi.args.contains(&scc) { return None; }
-            phis.insert(phi.value, (q, pi));
-        }
-        for (ii, i) in bb.insts.iter().enumerate() {
-            for &(_, v) in &i.writes { defs.insert(v, (q, ii)); }
-            if i.read(Reg::Scc) != Some(scc) { continue; }
-            if q != b || ii <= ai || i.name() != "s_mul_i32"
-                || !matches!(&i.fields, Fields::Sop { src, .. }
-                    if matches!(src.as_slice(), [Operand::Const(242), Operand::Const(253)]))
-                || block.insts[ai + 1..ii].iter().any(exec_write)
-            { return None; }
-            use_count += 1;
-        }
+    for &(q, ii) in index.inst_uses(scc) {
+        let i = &p.blocks[q].insts[ii];
+        if i.read(Reg::Scc) != Some(scc) { continue; }
+        if q != b || ii <= ai || i.name() != "s_mul_i32"
+            || !matches!(&i.fields, Fields::Sop { src, .. }
+                if matches!(src.as_slice(), [Operand::Const(242), Operand::Const(253)]))
+            || block.insts[ai + 1..ii].iter().any(exec_write)
+        { return None; }
+        use_count += 1;
     }
     if use_count != 1 { return None; }
     let input = |r| p.inputs.iter().find(|(reg, _)| *reg == r).map(|(_, v)| *v);
@@ -329,8 +382,8 @@ pub(super) fn broadcast_scc_data(p: &Program, st: &Structured, scc: Value, b: us
 /// Off by default until the actual rejected vertex programs translate and
 /// pass the ordinary validation gates.
 pub(super) fn uniform_cbv_scc_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UNIFORM_CBV_SCC").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_UNIFORM_CBV_SCC"))
 }
 
 /// On a direct nonempty-EXEC edge, a compare of a fixed draw constant
@@ -340,8 +393,8 @@ pub(super) fn uniform_cbv_scc_on() -> bool {
 pub(super) fn uniform_cbv_scc(
     p: &Program, native: &NativeProgram, st: &Structured, res: &Resources, b: usize,
 ) -> Option<(Value, bool)> {
-    static REGION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let region = *REGION.get_or_init(|| std::env::var_os("VICTORY_UNIFORM_CBV_SCC_REGION").is_some_and(|v| v == "1"));
+    static REGION: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    let region = *REGION.get(|| crate::asked::is_one("VICTORY_UNIFORM_CBV_SCC_REGION"));
     uniform_cbv_scc_impl(p, native, st, res, b, region)
 }
 
@@ -411,11 +464,7 @@ fn uniform_cbv_scc_impl(
         // guard may dominate through a diamond, provided EXEC never changes.
         let li = block.insts[..ci].iter().position(|i| i.write(Reg::S(source)) == Some(value))?;
         if native.used.iter().any(|u| u.kind == crate::native::ResourceType::Uav)
-            || p.blocks.iter().flat_map(|block| &block.insts).any(|i| {
-                let name = i.name();
-                name.contains("_store") || name.contains("_atomic") || name.starts_with("ds_")
-                    || crate::emit::sites::Synthetic::of(&i.machine).is_some()
-            })
+            || p.blocks.iter().flat_map(|block| &block.insts).any(is_side_effect_or_synthetic)
             || !crate::resource::static_cbv_load_local(p, native, res, (b, li))
             || !nonempty_exec_region(p, st, b, e)
         { return None; }
@@ -446,8 +495,8 @@ fn nonempty_exec_edge(p: &Program, st: &Structured, q: usize, b: usize, e: (Valu
 /// VICTORY_LOCAL_MASK_SELECT_SCC=1: materialize a proven scalar SCC
 /// before lane-mask-only selects, whose normal SOP lowering skips them.
 pub(super) fn local_mask_select_scc_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LOCAL_MASK_SELECT_SCC").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_LOCAL_MASK_SELECT_SCC"))
 }
 
 pub(super) fn local_mask_select_scc(
@@ -474,10 +523,14 @@ pub(super) fn local_mask_select_scc(
     let [pred] = block.preds.as_slice() else { return None; };
     if !nonempty_exec_edge(p, st, *pred, b, e) { return None; }
     let (lo, hi) = pair(and, VCC)?;
-    let (cb, ci) = p.blocks.iter().enumerate().find_map(|(q, bb)|
-        bb.insts.iter().position(|i| i.write(Reg::S(VCC)) == Some(lo)
-            && i.write(Reg::S(VCC + 1)) == Some(hi)).map(|i| (q, i)))?;
+    let use_def = UseDefIndex::build(p);
+    if use_def.has_side_effect_or_synthetic { return None; }
+    let &(cb, ci) = use_def.defs.get(&lo)?;
+    if use_def.defs.get(&hi) != Some(&(cb, ci)) { return None; }
     let cmp = &p.blocks[cb].insts[ci];
+    if cmp.write(Reg::S(VCC)) != Some(lo) || cmp.write(Reg::S(VCC + 1)) != Some(hi) {
+        return None;
+    }
     let Fields::Valu(v) = &cmp.fields else { return None; };
     if cmp.name() != "v_cmp_lt_f32"
         || v.dst != Some(Operand::Scalar { code: VCC, dwords: 2 })
@@ -511,35 +564,29 @@ pub(super) fn local_mask_select_scc(
         d = next;
     }
     if cb == b && ci >= ai { return None; }
+    if use_def.has_phi_use(scc) { return None; }
     let mut selected = Vec::new();
-    for (q, bb) in p.blocks.iter().enumerate() {
-        if bb.phis.iter().any(|phi| phi.args.contains(&scc)) { return None; }
-        for (i, inst) in bb.insts.iter().enumerate() {
-            let n = inst.name();
-            if n.contains("_store") || n.contains("_atomic") || n.starts_with("ds_")
-                || crate::emit::sites::Synthetic::of(&inst.machine).is_some()
-            { return None; }
-            if inst.read(Reg::Scc) != Some(scc) { continue; }
-            if q != b || i <= ai || n != "s_cselect_b64"
-                || block.insts[ai + 1..i].iter().any(exec_write)
-            { return None; }
-            let Fields::Sop { dst: Some(Operand::Scalar { code, dwords: 2 }), src, .. } = &inst.fields else { return None; };
-            if *code >= 105 || !matches!(src.as_slice(),
-                [Operand::Scalar { dwords: 2, .. }, Operand::Scalar { dwords: 2, .. }])
-            { return None; }
-            let a = inst.write(Reg::S(*code))?;
-            let c = inst.write(Reg::S(*code + 1))?;
-            st.mask_bits(a, Some(c))?;
-            selected.push((a, c));
-        }
+    for &(q, i) in use_def.inst_uses(scc) {
+        let inst = &p.blocks[q].insts[i];
+        if inst.read(Reg::Scc) != Some(scc) { continue; }
+        if q != b || i <= ai || inst.name() != "s_cselect_b64"
+            || block.insts[ai + 1..i].iter().any(exec_write)
+        { return None; }
+        let Fields::Sop { dst: Some(Operand::Scalar { code, dwords: 2 }), src, .. } = &inst.fields else { return None; };
+        if *code >= 105 || !matches!(src.as_slice(),
+            [Operand::Scalar { dwords: 2, .. }, Operand::Scalar { dwords: 2, .. }])
+        { return None; }
+        let a = inst.write(Reg::S(*code))?;
+        let c = inst.write(Reg::S(*code + 1))?;
+        st.mask_bits(a, Some(c))?;
+        selected.push((a, c));
     }
     if selected.is_empty() { return None; }
-    for (q, bb) in p.blocks.iter().enumerate() {
-        if bb.phis.iter().any(|phi| phi.args.iter().any(|v|
-            selected.iter().any(|&(a, c)| *v == a || *v == c))) { return None; }
-        for inst in &bb.insts {
-            for &(a, c) in &selected {
-                if !inst.reads.iter().any(|&(_, v)| v == a || v == c) { continue; }
+    for &(a, c) in &selected {
+        if use_def.has_phi_use(a) || use_def.has_phi_use(c) { return None; }
+        for v in [a, c] {
+            for &(q, ii) in use_def.inst_uses(v) {
+                let inst = &p.blocks[q].insts[ii];
                 // Check operand roles as well as names: a cndmask can
                 // consume scalar numeric data in its first two operands.
                 if q != b { return None; }
@@ -610,6 +657,72 @@ pub(super) fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<boo
         }
     }
     Some(all)
+}
+
+/// Whether each host half of a console wave may take the branch closing block `b` by its
+/// own lanes, in a program whose walks are host queries: nothing under it is seen by the
+/// other half. Under it (the blocks some lanes of the wave run and others do not) nothing
+/// reads another lane or shares group memory with one, no other wave branch stands, and no
+/// scalar register or SCC written there is read outside. What a half that has left does not
+/// run again could then only have changed the state of lanes it has none left of.
+pub(super) fn halves_alone(p: &Program, st: &Structured, b: usize) -> bool {
+    let insts = || p.blocks.iter().flat_map(|block| &block.insts);
+    if !insts().any(|i| crate::emit::sites::Synthetic::of(&i.machine).is_some()) {
+        return false;
+    }
+    let Some((_, mut region)) = lane_regions_of(st, true).and_then(|all| all.into_iter().find(|r| r.0 == b)) else {
+        return false;
+    };
+    region[b] = true;
+    let mut scalars = HashSet::new();
+    for (k, block) in p.blocks.iter().enumerate().filter(|(k, _)| region[*k]) {
+        if k != b && (st.wide.contains(&k) || st.wave_scc.contains(&k)) {
+            return false;
+        }
+        let phis = block.phis.iter().map(|f| (f.reg, f.value));
+        for (reg, v) in phis.chain(block.insts.iter().flat_map(|i| i.writes.iter().copied())) {
+            if !matches!(reg, Reg::V(_)) {
+                scalars.insert(v);
+            }
+        }
+        let meets = |name: &str| {
+            ["ds_", "s_barrier", "s_wqm", "s_bcnt", "s_ff", "s_flbit", "v_readlane", "v_readfirstlane", "v_writelane", "v_mbcnt", "v_permlane"]
+                .iter()
+                .any(|op| name.starts_with(op))
+                || name.contains("atomic")
+        };
+        // (a mask or its SCC read as a number asks the whole wave where it stands; the
+        // branch in question is what is being decided)
+        let decided = block.insts.len() - usize::from(k == b);
+        if block.insts.iter().any(|i| meets(i.name()))
+            || block.insts[..decided]
+                .iter()
+                .any(|i| reads_mask_as_data(st, i) || i.reads.iter().any(|r| st.scc_some.contains_key(&r.1)))
+        {
+            return false;
+        }
+    }
+    // what an instruction outside reads, through the joins on the way
+    let joins: HashMap<Value, &[Value]> =
+        p.blocks.iter().flat_map(|block| &block.phis).map(|f| (f.value, f.args.as_slice())).collect();
+    let mut work: Vec<Value> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| !region[*k])
+        .flat_map(|(_, block)| block.insts.iter().flat_map(|i| i.reads.iter().map(|r| r.1)))
+        .collect();
+    let mut seen = HashSet::new();
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if scalars.contains(&v) {
+            return false;
+        }
+        work.extend(joins.get(&v).copied().into_iter().flatten().copied());
+    }
+    true
 }
 
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
@@ -903,8 +1016,8 @@ pub(in crate::emit) fn complement_ps_scc(
 pub(super) fn guarded_skip_on() -> bool {
     #[cfg(test)]
     if TEST_GUARDED_SKIP.get() { return true; }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GRAPHICS_GUARDED_SKIP").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_GRAPHICS_GUARDED_SKIP"))
 }
 
 /// A guest-wide branch that only skips a lane-local, guarded VALU block
@@ -1086,7 +1199,7 @@ mod corpus_tests {
     #[test]
     #[ignore = "offline external rejected-pieces corpus; VICTORY_REJECTED_CORPUS=<directory>"]
     fn rejected_wave_branch_shapes() {
-        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_REJECTED_CORPUS").expect("external corpus"));
+        let dir = std::path::PathBuf::from(crate::asked::var_os("VICTORY_REJECTED_CORPUS").expect("external corpus"));
         victory_core::policy::ensure_outside_repo(&dir).unwrap();
         let mut counts = std::collections::BTreeMap::<String, usize>::new();
         let mut count = |s: String| *counts.entry(s).or_default() += 1;

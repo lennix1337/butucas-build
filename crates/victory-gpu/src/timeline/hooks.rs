@@ -30,9 +30,8 @@ macro_rules! wrapped {
             use super::*;
             $(
                 pub(super) unsafe extern "system" fn $name($($arg: $type),*) $(-> $result)? {
-                    // SAFETY: the function of that name, as the system has it
-                    // (or the module the title imports it from).
                     let real: unsafe extern "system" fn($($type),*) $(-> $result)? =
+                        // SAFETY: TABLE[$index] is initialized with the resolved non-null address for $name before this wrapper is installed (0..ONLY_REAL match their system signatures).
                         unsafe { std::mem::transmute(TABLE[$index].1.load(Ordering::Relaxed)) };
                     if !on() {
                         // SAFETY: the caller's own call.
@@ -86,12 +85,16 @@ fn real(name: &str) -> usize {
 
 /// `take(lock)`, a try that does not wait, then `wait`.
 fn lock_of(name: &'static str, lock: Handle, take: &str, call: impl FnOnce()) {
-    let take = real(take);
-    if take != 0 {
-        // SAFETY: `TryEnterCriticalSection` or a `TryAcquireSRWLock` call:
-        // one pointer, a truth value (one byte of it for the latter).
-        let taken = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(Handle) -> u8>(take)(lock) };
-        if taken != 0 {
+    let take_fn = real(take);
+    if take_fn != 0 {
+        let taken = if take == "TryEnterCriticalSection" {
+            // SAFETY: Win32 TryEnterCriticalSection takes one PCRITICAL_SECTION and returns BOOL (i32).
+            unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(Handle) -> i32>(take_fn)(lock) != 0 }
+        } else {
+            // SAFETY: TryAcquireSRWLockExclusive/Shared take one PSRWLOCK and return BOOLEAN (u8).
+            unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(Handle) -> u8>(take_fn)(lock) != 0 }
+        };
+        if taken {
             return;
         }
     }
@@ -110,106 +113,143 @@ wrapped! {
         wait("WaitForSingleObject", object as u64, || unsafe { real(object, ms) })
     };
     1 WaitForSingleObjectEx(object: Handle, ms: u32, alertable: i32) -> u32 => |real: unsafe extern "system" fn(Handle, u32, i32) -> u32| {
+        // SAFETY: forwards the caller's arguments to the resolved WaitForSingleObjectEx.
         wait("WaitForSingleObjectEx", object as u64, || unsafe { real(object, ms, alertable) })
     };
     2 Sleep(ms: u32) => |real: unsafe extern "system" fn(u32)| {
+        // SAFETY: forwards the caller's arguments to the resolved Sleep.
         wait("Sleep", 0, || unsafe { real(ms) })
     };
     3 SleepEx(ms: u32, alertable: i32) -> u32 => |real: unsafe extern "system" fn(u32, i32) -> u32| {
+        // SAFETY: forwards the caller's arguments to the resolved SleepEx.
         wait("SleepEx", 0, || unsafe { real(ms, alertable) })
     };
     4 SetEvent(object: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
         woken("SetEvent", object as u64);
+        // SAFETY: forwards the caller's handle to the resolved SetEvent.
         unsafe { real(object) }
     };
     5 ReleaseSemaphore(object: Handle, count: i32, before: *mut i32) -> i32 => |real: unsafe extern "system" fn(Handle, i32, *mut i32) -> i32| {
         woken("ReleaseSemaphore", object as u64);
+        // SAFETY: forwards the caller's arguments to the resolved ReleaseSemaphore.
         unsafe { real(object, count, before) }
     };
     6 ReleaseMutex(object: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
         woken("ReleaseMutex", object as u64);
+        // SAFETY: forwards the caller's handle to the resolved ReleaseMutex.
         unsafe { real(object) }
     };
     7 EnterCriticalSection(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
+        // SAFETY: forwards the caller's lock pointer to the resolved EnterCriticalSection.
         lock_of("EnterCriticalSection", lock, "TryEnterCriticalSection", || unsafe { real(lock) })
     };
     8 LeaveCriticalSection(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
         released("LeaveCriticalSection", lock);
+        // SAFETY: forwards the caller's lock pointer to the resolved LeaveCriticalSection.
         unsafe { real(lock) }
     };
     9 AcquireSRWLockExclusive(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
+        // SAFETY: forwards the caller's lock pointer to the resolved AcquireSRWLockExclusive.
         lock_of("AcquireSRWLockExclusive", lock, "TryAcquireSRWLockExclusive", || unsafe { real(lock) })
     };
     10 ReleaseSRWLockExclusive(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
         released("ReleaseSRWLockExclusive", lock);
+        // SAFETY: forwards the caller's lock pointer to the resolved ReleaseSRWLockExclusive.
         unsafe { real(lock) }
     };
     11 AcquireSRWLockShared(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
+        // SAFETY: forwards the caller's lock pointer to the resolved AcquireSRWLockShared.
         lock_of("AcquireSRWLockShared", lock, "TryAcquireSRWLockShared", || unsafe { real(lock) })
     };
     12 ReleaseSRWLockShared(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
         released("ReleaseSRWLockShared", lock);
+        // SAFETY: forwards the caller's lock pointer to the resolved ReleaseSRWLockShared.
         unsafe { real(lock) }
     };
     13 WaitOnAddress(at: Handle, compare: Handle, size: usize, ms: u32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, usize, u32) -> i32| {
+        // SAFETY: forwards the caller's arguments to the resolved WaitOnAddress.
         wait("WaitOnAddress", at as u64, || unsafe { real(at, compare, size, ms) })
     };
     14 WakeByAddressSingle(at: Handle) => |real: unsafe extern "system" fn(Handle)| {
         released("WakeByAddressSingle", at);
+        // SAFETY: forwards the caller's address to the resolved WakeByAddressSingle.
         unsafe { real(at) }
     };
     15 WakeByAddressAll(at: Handle) => |real: unsafe extern "system" fn(Handle)| {
         released("WakeByAddressAll", at);
+        // SAFETY: forwards the caller's address to the resolved WakeByAddressAll.
         unsafe { real(at) }
     };
     16 SleepConditionVariableSRW(at: Handle, lock: Handle, ms: u32, flags: u32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, u32, u32) -> i32| {
+        // SAFETY: forwards the caller's arguments to the resolved SleepConditionVariableSRW.
         wait("SleepConditionVariableSRW", at as u64, || unsafe { real(at, lock, ms, flags) })
     };
     17 SleepConditionVariableCS(at: Handle, lock: Handle, ms: u32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, u32) -> i32| {
+        // SAFETY: forwards the caller's arguments to the resolved SleepConditionVariableCS.
         wait("SleepConditionVariableCS", at as u64, || unsafe { real(at, lock, ms) })
     };
     18 WakeConditionVariable(at: Handle) => |real: unsafe extern "system" fn(Handle)| {
         released("WakeConditionVariable", at);
+        // SAFETY: forwards the caller's pointer to the resolved WakeConditionVariable.
         unsafe { real(at) }
     };
     19 WakeAllConditionVariable(at: Handle) => |real: unsafe extern "system" fn(Handle)| {
         released("WakeAllConditionVariable", at);
+        // SAFETY: forwards the caller's pointer to the resolved WakeAllConditionVariable.
         unsafe { real(at) }
     };
     20 WaitForMultipleObjects(count: u32, objects: *const Handle, all: i32, ms: u32) -> u32 => |real: unsafe extern "system" fn(u32, *const Handle, i32, u32) -> u32| {
         // (Named by the first of them.)
         // SAFETY: the caller passes `count` handles.
         let first = if count > 0 && !objects.is_null() { (unsafe { *objects }) as u64 } else { 0 };
+        // SAFETY: forwards the caller's arguments to the resolved WaitForMultipleObjects.
         wait("WaitForMultipleObjects", first, || unsafe { real(count, objects, all, ms) })
     };
     21 GetWriteWatch(flags: u32, at: Handle, size: usize, found: Handle, count: Handle, granularity: Handle) -> u32 => |real: unsafe extern "system" fn(u32, Handle, usize, Handle, Handle, Handle) -> u32| {
+        // SAFETY: forwards the caller's arguments to the resolved GetWriteWatch.
         measured("GetWriteWatch", size, || unsafe { real(flags, at, size, found, count, granularity) })
     };
     22 VirtualProtect(at: Handle, size: usize, new: u32, old: Handle) -> i32 => |real: unsafe extern "system" fn(Handle, usize, u32, Handle) -> i32| {
+        // SAFETY: forwards the caller's arguments to the resolved VirtualProtect.
         measured("VirtualProtect", size, || unsafe { real(at, size, new, old) })
     };
     23 ReadProcessMemory(process: Handle, at: Handle, to: Handle, size: usize, done: Handle) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, Handle, usize, Handle) -> i32| {
+        // SAFETY: forwards the caller's arguments to the resolved ReadProcessMemory.
         measured("ReadProcessMemory", size, || unsafe { real(process, at, to, size, done) })
     };
     24 VirtualQuery(at: Handle, info: Handle, size: usize) -> usize => |real: unsafe extern "system" fn(Handle, Handle, usize) -> usize| {
+        // SAFETY: forwards the caller's arguments to the resolved VirtualQuery.
         measured("VirtualQuery", 0, || unsafe { real(at, info, size) })
     };
     25 VirtualAlloc(at: Handle, size: usize, kind: u32, protect: u32) -> Handle => |real: unsafe extern "system" fn(Handle, usize, u32, u32) -> Handle| {
+        // SAFETY: forwards the caller's arguments to the resolved VirtualAlloc.
         measured("VirtualAlloc", size, || unsafe { real(at, size, kind, protect) })
     };
     26 VirtualFree(at: Handle, size: usize, kind: u32) -> i32 => |real: unsafe extern "system" fn(Handle, usize, u32) -> i32| {
+        // SAFETY: forwards the caller's arguments to the resolved VirtualFree.
         measured("VirtualFree", size, || unsafe { real(at, size, kind) })
     };
     27 _Mtx_lock(lock: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
+        // SAFETY: forwards the caller's mutex pointer to the resolved _Mtx_lock.
         wait("_Mtx_lock", lock as u64, || unsafe { real(lock) })
     };
     28 _Mtx_unlock(lock: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
         released("_Mtx_unlock", lock);
+        // SAFETY: forwards the caller's mutex pointer to the resolved _Mtx_unlock.
         unsafe { real(lock) }
     };
-    29 TryEnterCriticalSection(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
-    30 TryAcquireSRWLockExclusive(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
-    31 TryAcquireSRWLockShared(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
+    29 TryEnterCriticalSection(lock: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
+        // SAFETY: forwards the caller's critical section pointer to the resolved TryEnterCriticalSection (returns BOOL).
+        unsafe { real(lock) }
+    };
+    30 TryAcquireSRWLockExclusive(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| {
+        // SAFETY: forwards the caller's lock pointer to the resolved TryAcquireSRWLockExclusive (returns BOOLEAN).
+        unsafe { real(lock) }
+    };
+    31 TryAcquireSRWLockShared(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| {
+        // SAFETY: forwards the caller's lock pointer to the resolved TryAcquireSRWLockShared (returns BOOLEAN).
+        unsafe { real(lock) }
+    };
 }
 
 /// The wrappers from here on are there for their real functions only.

@@ -8,6 +8,9 @@ does not. Attention did not prevent it, so this does. A run needs, all of them:
   a place in the day's budget               3 runs (`limit=<n>` in the ledger's file beside it, the owner's to change)
   nobody at the PC                          no key or mouse for 5 minutes: a run loses its window to whoever types
                                             (WAIT_IDLE=<minutes> waits that long for it)
+                                            The owner's word stands in for it until the time in `pc-free-until.txt` beside
+                                            the ledger (`YYYY-MM-DD HH:MM`, written when he says so): some programs make input
+                                            of their own once a minute and the five minutes never come
   the player's settings                     Reflex off, no frame generation, or WHY says the setting's name
 
 The ledger (`D:\\VIctory-data\\lab\\runs.csv`, not in Git) keeps the time, the name and the reason of each run let through.
@@ -21,6 +24,7 @@ import time
 LAB = os.environ.get('VICTORY_LAB', r'D:\VIctory-data\lab')
 LEDGER, LIMIT = os.path.join(LAB, 'runs.csv'), os.path.join(LAB, 'runs-limit.txt')
 IDLE_S = 300
+FREE = os.path.join(LAB, 'pc-free-until.txt')
 NOT_THE_PLAYERS = {'VICTORY_REFLEX': ('on', '1', 'boost'), 'VICTORY_FRAMEGEN': ('1',), 'VICTORY_FRAME_GEN': ('1',)}
 
 
@@ -55,6 +59,14 @@ def limit():
         return 3
 
 
+def owner_says_free():
+    try:
+        with open(FREE, encoding='utf-8') as f:
+            return datetime.datetime.now() < datetime.datetime.strptime(f.read().strip(), '%Y-%m-%d %H:%M')
+    except (FileNotFoundError, ValueError):
+        return False
+
+
 def refusal(why, settings, day):
     if len(why) < 20 or not any(c.isdigit() for c in why):
         return "WHY='<what is expected, with a number>' is missing: first the code, the logs and scripts/lab/frame.py"
@@ -74,7 +86,7 @@ def main():
     if no is None and not sees_the_desktop():
         no = 'this shell is not on the desktop and cannot tell whether somebody is at the PC: start it from there'
     until = time.time() + 60 * float(os.environ.get('WAIT_IDLE', '0') or 0)
-    while no is None and idle_seconds() < IDLE_S:
+    while no is None and idle_seconds() < IDLE_S and not owner_says_free():
         if time.time() >= until:
             no = f'somebody is at the PC ({idle_seconds():.0f} s since the last key or mouse, {IDLE_S} needed)'
         else:

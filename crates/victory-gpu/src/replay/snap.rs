@@ -12,14 +12,18 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+use crate::host::HostList;
+use crate::list::ValueWait;
+
 use super::gpu::{self, Seen, Worker};
+use super::rays;
 use super::record::{At, Heap, Ours, Recorder, Res, lock, not_recorded_calls, read};
 use super::states::{COMMON, COPY_SOURCE, Change, States};
 use super::wire::{
     self, ALL, Cmd, Content, Delta, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
 };
 
-type Fault = Box<dyn std::error::Error + Send + Sync>;
+pub(super) type Fault = Box<dyn std::error::Error + Send + Sync>;
 
 /// A read-back buffer contents go through, and how many there are.
 const STAGING: u64 = 256 << 20;
@@ -42,7 +46,7 @@ fn allocation_fits(bytes: u64, physical: u64, commit: u64) -> bool {
     bytes.checked_add(MEMORY_RESERVE).is_some_and(|needed| needed <= physical.min(commit))
 }
 
-fn memory_for(bytes: u64, what: &str) -> Result<(), Fault> {
+pub(super) fn memory_for(bytes: u64, what: &str) -> Result<(), Fault> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: the API fills a structure of the size declared in dwLength.
@@ -126,14 +130,87 @@ impl Phase {
     }
 }
 
-/// A submission to a queue other than the drawing one: left out.
-pub(super) fn other_queue(r: &Recorder, lists: u32) {
+/// What a capture keeps of a host list made from a list of the title's: the
+/// queue the title meant (the host lists do not show it, every list runs on
+/// the drawing queue), the memory values the list waits for before it runs,
+/// and the values it writes at the bottom of the pipe (address, value). The
+/// title's queues are ordered among themselves by these waits and writes; its
+/// queue waits for fences are not kept (none was seen in a frame, 2/12).
+pub(super) struct Note {
+    compute: bool,
+    waits: Vec<ValueWait>,
+    writes: Vec<(usize, u64)>,
+}
+
+/// Notes the host list of a list of the title's compute queue (`compute`) or
+/// another, that waits for `waits`, where a submission takes it. Kept with
+/// the list's recording until its reset. Nothing without a recording
+/// (`VICTORY_RECORD`), nor before lists are recorded. Thread: the one that
+/// takes the lists (`crate::list::detach`, mostly `victory-submit`).
+pub(crate) fn note_list(host: &HostList, compute: bool, waits: &[ValueWait]) {
+    let Some(r) = super::record::recorder().filter(|r| r.armed()) else {
+        return;
+    };
+    if let Some(list) = r.list(host.list.raw()) {
+        list.set_note(Note {
+            compute,
+            waits: waits.to_vec(),
+            writes: host.value_writes(),
+        });
+    }
+}
+
+/// The order between the title's queues in a capture. `queues.txt`: a line a
+/// submission, a character a list, `c` for the compute queue, `d` for the
+/// others (lists of ours among them). `deps.txt`: a line for each wait: the
+/// waiting list's submission and place in it, then, if an earlier write of the
+/// capture meets it, the writing list's.
+#[derive(Default)]
+struct Order {
+    queues: Vec<String>,
+    deps: Vec<String>,
+    /// The writes so far, by address: the value and the list.
+    written: HashMap<usize, Vec<(u64, (usize, usize))>>,
+}
+
+impl Order {
+    /// The next submission's lists.
+    fn submission(&mut self, notes: &[Option<Arc<Note>>]) {
+        let at = self.queues.len();
+        let mut tags = String::with_capacity(notes.len());
+        for (place, note) in notes.iter().enumerate() {
+            tags.push(if note.as_ref().is_some_and(|n| n.compute) { 'c' } else { 'd' });
+            let Some(note) = note else { continue };
+            for wait in &note.waits {
+                let writes = self.written.get(&wait.place().0);
+                // The latest write that meets it.
+                match writes.and_then(|w| w.iter().rev().find(|(v, _)| wait.holds_for(*v))) {
+                    Some(&(_, from)) => self.deps.push(format!("{at} {place} {} {}", from.0, from.1)),
+                    None => self.deps.push(format!("{at} {place}")),
+                }
+            }
+            for &(address, value) in &note.writes {
+                self.written.entry(address).or_default().push((value, (at, place)));
+            }
+        }
+        self.queues.push(tags);
+    }
+}
+
+/// A submission to a queue other than the drawing one: left out (what it builds is noted).
+pub(super) fn other_queue(r: &Recorder, lists: &[*mut std::ffi::c_void]) {
+    let now: Vec<_> = lists.iter().filter_map(|&p| r.list(p)).map(|l| l.built()).collect();
     if r.watching.load(Ordering::SeqCst) {
         r.problem_times(
             "lists sent to a queue other than the drawing one are not in the capture",
-            u64::from(lists),
+            lists.len() as u64,
         );
+        // Without their builds a replay would trace what stood before them.
+        if now.iter().any(|built| !built.is_empty()) {
+            rays::refuse(r, "structures are built on a queue other than the drawing one");
+        }
     }
+    built(r, &now);
 }
 
 /// A submission to the drawing queue, made by `go`.
@@ -145,10 +222,12 @@ pub(super) fn submit(
 ) {
     let mut phase = lock(&r.submits);
     type Closed = (Option<Arc<Vec<u8>>>, Arc<Vec<Change>>);
-    let closed: Vec<Option<Closed>> = lists
+    let states: Vec<_> = lists.iter().map(|&p| r.list(p)).collect();
+    let closed: Vec<Option<Closed>> = states
         .iter()
-        .map(|&p| r.list(p).and_then(|l| l.closed()))
+        .map(|l| l.as_ref().and_then(|l| l.closed()))
         .collect();
+    let built_now: Vec<_> = states.iter().flatten().map(|l| l.built()).collect();
     phase.submits += 1;
     let whole = |c: &Option<Closed>| c.as_ref().is_some_and(|c| c.0.is_some());
     phase.missing += lists
@@ -162,6 +241,8 @@ pub(super) fn submit(
             .map(|c| c.as_ref().and_then(|c| c.0.clone()))
             .collect();
         let _ours = Ours::new();
+        let notes: Vec<_> = states.iter().map(|l| l.as_ref().and_then(|l| l.note())).collect();
+        c.order.submission(&notes);
         if let Err(e) = c.submit(r, queue, &commands) {
             stop(r, &mut phase, &*e);
         }
@@ -172,6 +253,16 @@ pub(super) fn submit(
         states.change(change);
     }
     states.decay();
+    drop(states);
+    built(r, &built_now);
+}
+
+/// The structures the lists that were just sent build.
+fn built(r: &Recorder, lists: &[Arc<Vec<(u64, u64, bool)>>]) {
+    let mut standing = lock(&r.standing);
+    for &(va, size, top) in lists.iter().flat_map(|l| l.iter()) {
+        standing.built(va, size, top);
+    }
 }
 
 /// The capture failed.
@@ -287,6 +378,12 @@ impl Reads {
                 Cmd::Indirect { args, count, .. } => {
                     for res in [*args, *count] {
                         whole(&Va::At { res, offset: 0 });
+                    }
+                }
+                Cmd::BuildRays { build } => {
+                    whole(&build.instances);
+                    for g in &build.geometries {
+                        [&g.transform, &g.index, &g.vertex].into_iter().for_each(&mut whole);
                     }
                 }
                 Cmd::CopyResource { src, .. } => whole(&Va::At {
@@ -406,12 +503,15 @@ struct Capture {
     delta_at: AtomicU64,
     lists: Vec<Arc<Vec<u8>>>,
     submits: Vec<wire::Submit>,
+    order: Order,
     presents: Vec<wire::Present>,
     present_file: File,
     present_at: u64,
     calls: Vec<(String, u64)>,
     began: Instant,
     took: BTreeMap<&'static str, std::time::Duration>,
+    /// The structures that stood at the frame's start ([`rays::serialize`]).
+    structures: Vec<wire::RayStructure>,
 }
 
 impl Capture {
@@ -451,12 +551,14 @@ impl Capture {
             delta_at: AtomicU64::new(0),
             lists: Vec::new(),
             submits: Vec::new(),
+            order: Order::default(),
             presents: Vec::new(),
             present_file: File::create(r.folder.join("present.bin"))?,
             present_at: 0,
             calls: not_recorded_calls(),
             began: Instant::now(),
             took: BTreeMap::new(),
+            structures: Vec::new(),
         })
     }
 
@@ -511,6 +613,7 @@ impl Capture {
         self.states = lock(&r.states).clone();
         self.idle = self.find_idle(&all);
         self.timed("contents of the card's memory", |c| c.snapshot(r, &all))?;
+        self.structures = self.timed("ray tracing structures", |c| rays::serialize(r, &mut c.worker, &r.folder))?;
         Ok(())
     }
 
@@ -562,6 +665,10 @@ impl Capture {
         let mut pieces: Vec<Piece> = Vec::new();
         for res in all.iter().filter(|res| res.seen == Seen::No) {
             if matches!(res.place, Place::BackBuffer {}) || self.idle.contains(&res.id) {
+                continue;
+            }
+            // Structures are no bytes to copy ([`rays::serialize`] takes them).
+            if res.made_in as u32 == rays::STRUCTURES {
                 continue;
             }
             if res.is_buffer() {
@@ -1342,6 +1449,14 @@ impl Capture {
         }
         let (adapter, vendor, device) = gpu::adapter(&self.worker.device);
         let mut notes = r.problems();
+        // To hold against the layer's count of structures alive. A capture without rays has no such line.
+        if !self.structures.is_empty() {
+            let tops = self.structures.iter().filter(|s| s.top).count();
+            notes.push(format!(
+                "ray tracing: {tops} top levels and {} bottom levels stood at the frame's start",
+                self.structures.len() - tops
+            ));
+        }
         let bytes: u64 = self
             .contents
             .iter()
@@ -1407,8 +1522,33 @@ impl Capture {
             contents: std::mem::take(&mut self.contents),
             presents: std::mem::take(&mut self.presents),
         };
+        let buffers: Vec<wire::RayBuffer> = {
+            let of_structures: HashSet<u32> = frame
+                .resources
+                .iter()
+                .filter(|res| res.made_in as u32 == rays::STRUCTURES)
+                .map(|res| res.id)
+                .collect();
+            let widths: HashMap<u32, u64> = frame.resources.iter().map(|res| (res.id, res.desc.width)).collect();
+            read(&r.addresses)
+                .iter()
+                .filter(|(_, (_, res))| of_structures.contains(res))
+                .map(|(&va, &(_, res))| wire::RayBuffer { res, va, size: widths[&res] })
+                .collect()
+        };
+        if !buffers.is_empty() {
+            wire::Rays { buffers, structures: std::mem::take(&mut self.structures) }.write(&r.folder)?;
+        }
         frame.write(&r.folder.join("frame.bin"))?;
         std::fs::write(r.folder.join("notes.txt"), notes.join("\n"))?;
+        // (With lists held whole at their waits, a wait already met is not
+        // kept with its list: the order would be short of it.)
+        if crate::queue::cuts() {
+            std::fs::write(r.folder.join("queues.txt"), self.order.queues.join("\n"))?;
+            std::fs::write(r.folder.join("deps.txt"), self.order.deps.join("\n"))?;
+        } else {
+            tracing::warn!(id = "E-GPU-REPLAY-RECORD-NO-QUEUES", "frame recorder: lists are not cut at their waits, so the capture does not say which queue the title meant");
+        }
         tracing::info!(folder = %r.folder.display(), "frame recorder: the frame is captured");
         Ok(())
     }
@@ -1595,16 +1735,20 @@ pub(super) fn read_sub(
 /// A slot as it goes into the file: a constant buffer view's address as
 /// buffer and offset.
 fn resolved(r: &Recorder, mut s: Slot) -> Slot {
-    let kind = i32::from_le_bytes([s.desc[4], s.desc[5], s.desc[6], s.desc[7]]);
-    if s.kind == slot::SRV
-        && s.described != 0
-        && kind == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0
-    {
-        r.problem("views of acceleration structures are null in the capture");
-        return Slot {
-            kind: slot::SRV,
-            ..Slot::EMPTY
-        };
+    // A view of a structure names no resource but a card address: kept as the buffer and the offset in it.
+    if let Some(address) = s.structure() {
+        match r.va(address) {
+            Va::At { res, offset } => {
+                s.res = res;
+                s.set_structure(offset);
+            }
+            Va::Null {} => {}
+            Va::Unknown { .. } => {
+                // Its buffer is gone, or was never seen made. (Stale descriptors are ordinary: said, not refused.)
+                r.problem("a view of a structure in no known buffer is null in the capture");
+                s.set_structure(0);
+            }
+        }
     }
     if s.kind == slot::CBV && s.described != 0 {
         match r.va(s.address()) {

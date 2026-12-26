@@ -3,6 +3,7 @@
 //! Direct/immediate calls use HostList's production query primitives; held runs
 //! additionally pass through flush_indirect -> record_held. State::prepare and
 //! the title's shader/pipeline translator are outside this fixture's scope.
+#![allow(clippy::undocumented_unsafe_blocks)]
 
 use super::*;
 use crate::host::{Host, transition};

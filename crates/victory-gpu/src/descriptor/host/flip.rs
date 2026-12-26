@@ -515,24 +515,61 @@ impl HostHeap {
         });
     }
 
-    /// Whether any deferred slot flip or view remake for this heap requires
-    /// settling in-flight GPU submissions before exposing real textures to a
-    /// one-shot decoration bake draw.
+    /// Whether a slot flip or view remake for this heap waits for a submission
+    /// in the air, so that a settle before a decoration bake draw would apply
+    /// it. A flip still in a list not yet submitted is not one: a settle
+    /// sends nothing ([`HostHeap::take_pending_list_flips`] promotes those).
     pub(crate) fn needs_gpu_settle_for_bake(&self) -> bool {
         let own = std::ptr::from_ref(self) as usize;
         let finished = crate::host::submissions().1;
-        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
-            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.iter().any(|p| p.flip.heap == own) {
-                return true;
-            }
-        }
         {
             let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
             if flips.iter().any(|f| f.heap == own && f.after > finished) {
                 return true;
             }
         }
+        let after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+        after.iter().any(|&(at, _)| at > finished)
+    }
+
+    /// Slot `index` shows the record `key` once submission `after`, which
+    /// uploads what it views, has run ([`HostHeap::texture_slots_flip`]):
+    /// the lists on the queue before that upload keep what the slot shows.
+    pub(crate) fn flip_after(&self, after: u64, index: u32, handle: u64, key: u64) {
+        let heap = std::ptr::from_ref(self) as usize;
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip { after, heap, index, handle, key, late: None });
+    }
+
+    /// Whether a flip of slot `index` to the record `key` waits in [`FLIPS`]:
+    /// the upload of what it shows was submitted, or has run, and the slot
+    /// does not show it yet. A wait for the line that starts after this lands
+    /// that upload (the entry is made as its list is submitted, and the wait
+    /// takes the submission lock to count the line). `FLIPS` is taken alone.
+    pub(crate) fn flip_waits(&self, index: u32, key: u64) -> bool {
+        let own = std::ptr::from_ref(self) as usize;
+        let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        flips.iter().any(|f| f.heap == own && f.index == index && f.key == key)
+    }
+
+    /// The flips of this heap that wait for a submission after `finished`,
+    /// that [`HostHeap::texture_slots_flip`] would still make. `FLIPS` is
+    /// taken alone.
+    pub(super) fn flips_after(&self, finished: u64) -> Vec<(u32, u64, u64)> {
+        let own = std::ptr::from_ref(self) as usize;
+        let waiting: Vec<(u32, u64, u64, bool)> = {
+            let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let ours = flips.iter().filter(|f| f.heap == own && f.after > finished);
+            ours.map(|f| (f.index, f.handle, f.key, f.late.is_some())).collect()
+        };
+        // (A slot made null since is left: that write is in the queue.)
+        let shows = |&(index, _, _, late): &(u32, u64, u64, bool)| late || self.made.get(index).is_some_and(|k| k != 0);
+        waiting.into_iter().filter(shows).map(|(index, handle, key, _)| (index, handle, key)).collect()
+    }
+
+    /// Whether a view waits for submissions in the air to be made again
+    /// (levels on demand; `RESHOWN_AFTER` is empty without it).
+    pub(crate) fn remakes_wait(&self) -> bool {
+        let finished = crate::host::submissions().1;
         let after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
         after.iter().any(|&(at, _)| at > finished)
     }
@@ -659,26 +696,43 @@ impl HostHeap {
         // `VICTORY_FLIP_CHANGED_REQUEUE`.
         let mut changed_slots: Vec<(u32, u64, u64)> = Vec::new();
         let changed_requeue = flip_changed_requeue();
-        for f in ready {
-            if requeue && f.late.is_some() {
-                let asked = REQUEUED.lock().unwrap_or_else(|e| e.into_inner());
-                // Asked again this frame already: next frame.
-                if asked.get(&(f.heap, f.index, f.key)).is_some_and(|&(_, last)| last == frame_now) {
-                    drop(asked);
-                    again.push(f);
-                    continue;
+        enum RequeueOp {
+            Remove(RequeueKey),
+            Unmapped(Flip),
+        }
+        let mut asked_this_frame: std::collections::HashSet<RequeueKey> = std::collections::HashSet::new();
+        let mut requeue_ops: Vec<RequeueOp> = Vec::new();
+        if requeue && ready.iter().any(|f| f.late.is_some()) {
+            let asked = REQUEUED.lock().unwrap_or_else(|e| e.into_inner());
+            for f in &ready {
+                if f.late.is_some() {
+                    let id = (f.heap, f.index, f.key);
+                    if asked.get(&id).is_some_and(|&(_, last)| last == frame_now) {
+                        asked_this_frame.insert(id);
+                    }
                 }
+            }
+        }
+        for f in ready {
+            if requeue && f.late.is_some() && asked_this_frame.contains(&(f.heap, f.index, f.key)) {
+                // Asked again this frame already: next frame.
+                again.push(f);
+                continue;
             }
             let _made = self.made.lock_as(7, f.index);
             let Some(shown) = self.made.get(f.index) else {
                 if requeue {
-                    REQUEUED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(f.heap, f.index, f.key));
+                    let id = (f.heap, f.index, f.key);
+                    asked_this_frame.remove(&id);
+                    requeue_ops.push(RequeueOp::Remove(id));
                 }
                 continue;
             };
             if shown == f.key {
                 if requeue {
-                    REQUEUED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(f.heap, f.index, f.key));
+                    let id = (f.heap, f.index, f.key);
+                    asked_this_frame.remove(&id);
+                    requeue_ops.push(RequeueOp::Remove(id));
                 }
                 continue;
             }
@@ -693,8 +747,10 @@ impl HostHeap {
                     changed_slots.push((f.index, f.handle, f.key));
                 }
                 if requeue && f.late.is_some() {
-                    REQUEUED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(f.heap, f.index, f.key));
-                    changed.push((f.heap, f.index, f.key));
+                    let id = (f.heap, f.index, f.key);
+                    asked_this_frame.remove(&id);
+                    requeue_ops.push(RequeueOp::Remove(id));
+                    changed.push(id);
                 }
                 continue;
             };
@@ -707,24 +763,16 @@ impl HostHeap {
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[5].fetch_add(1, Relaxed);
                     if requeue {
-                        let id = (f.heap, f.index, f.key);
-                        let mut asked = REQUEUED.lock().unwrap_or_else(|e| e.into_inner());
-                        match requeue_decide(&mut asked, id, frame_now, REQUEUE_MAX) {
-                            Requeue::Again => {
-                                LATE[6].fetch_add(1, Relaxed);
-                                drop(asked);
-                                again.push(f);
-                            }
-                            Requeue::GiveUp => {
-                                LATE[7].fetch_add(1, Relaxed);
-                            }
-                        }
+                        asked_this_frame.insert((f.heap, f.index, f.key));
+                        requeue_ops.push(RequeueOp::Unmapped(f));
                     }
                     continue;
                 }
             }
             if requeue && f.late.is_some() {
-                REQUEUED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(f.heap, f.index, f.key));
+                let id = (f.heap, f.index, f.key);
+                asked_this_frame.remove(&id);
+                requeue_ops.push(RequeueOp::Remove(id));
             }
             if let Some(kept) = make(&view, self.at(f.index)) {
                 #[cfg(feature = "diagnostics")]
@@ -761,6 +809,28 @@ impl HostHeap {
                     }
                 } else {
                     flipped += 1;
+                }
+            }
+        }
+        if !requeue_ops.is_empty() {
+            let mut asked = REQUEUED.lock().unwrap_or_else(|e| e.into_inner());
+            for op in requeue_ops {
+                match op {
+                    RequeueOp::Remove(id) => {
+                        asked.remove(&id);
+                    }
+                    RequeueOp::Unmapped(f) => {
+                        let id = (f.heap, f.index, f.key);
+                        match requeue_decide(&mut asked, id, frame_now, REQUEUE_MAX) {
+                            Requeue::Again => {
+                                LATE[6].fetch_add(1, Relaxed);
+                                again.push(f);
+                            }
+                            Requeue::GiveUp => {
+                                LATE[7].fetch_add(1, Relaxed);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -801,21 +871,47 @@ impl HostHeap {
     /// consumed.
     fn requeue_changed(&self, slots: &[(u32, u64, u64)], frame: u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        let heap = std::ptr::from_ref(self) as usize;
+        if slots.is_empty() {
+            return;
+        }
+        if self.sampler {
+            LATE[10].fetch_add(slots.len() as u64, Relaxed);
+            return;
+        }
+        let mut candidates = Vec::new();
         for &(index, handle, old) in slots {
             let new = record_key(handle);
             let texture = new != 0 && view_at(new as u32, (new >> 32) as u32).is_some_and(|v| is_texture_view(&v));
-            if self.sampler || !texture || new == old || self.made.get(index) == Some(new) {
+            if !texture || new == old || self.made.get(index) == Some(new) {
                 LATE[10].fetch_add(1, Relaxed);
                 continue;
             }
-            let pending = FLIPS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|f| f.heap == heap && f.index == index && f.key == new)
-                || PENDING_LIST_FLIPS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .any(|p| p.flip.heap == heap && p.flip.index == index && p.flip.key == new);
-            if pending || self.tabled_lately(index, frame) {
+            candidates.push((index, new));
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let heap = std::ptr::from_ref(self) as usize;
+        // Collect pending keys with strictly unnested locks (FLIPS, then PENDING_LIST_FLIPS).
+        let mut pending: std::collections::HashSet<(u32, u64)> = std::collections::HashSet::new();
+        {
+            let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            for f in flips.iter() {
+                if f.heap == heap {
+                    pending.insert((f.index, f.key));
+                }
+            }
+        }
+        {
+            let lists = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            for p in lists.iter() {
+                if p.flip.heap == heap {
+                    pending.insert((p.flip.index, p.flip.key));
+                }
+            }
+        }
+        for (index, new) in candidates {
+            if pending.contains(&(index, new)) || self.tabled_lately(index, frame) {
                 LATE[10].fetch_add(1, Relaxed);
                 continue;
             }

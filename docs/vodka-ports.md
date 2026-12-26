@@ -103,6 +103,10 @@ host copies of targets against the distinct physical title pages under them.
   perhaps 670 MB on an 8 GB card by VODKA's Series S ratio): VODKA turns it off
   from 10 GiB up, and its proof rests on undefined-layout barriers that this
   tree does not keep. The census above decides; under 500 MB it is not worth it.
+  It was taken on 19/12 and read on 22/12: counted by 64 KiB title page, an estimate of up to about
+  1,000 MiB on Series X, 550 on Series S, which neither refutes it nor shows 500. Still wanted: overlaps
+  by byte range with the formats and lifetimes that allow sharing, then the proof of the barriers
+  ([findings-ram-2026-12-22.md](findings-ram-2026-12-22.md), row 1).
 - **Copy slabs, Bind spare caps, shared constant pool, least-memory placement,
   heap release outside the lock, optional-copy admission**: the pools here do it,
   or the waste they cure (constant slabs pinned per list) does not exist here.
@@ -168,8 +172,8 @@ this tree's own, in `main` too; VODKA has none.
 Own, found on the way: an unmap of sparse tiles waits for the send thread with async compute off too.
 
 Places in the title's image for the first, the sunlight and the PS5 Pro fields, and the programs the translator rules
-name, are not in the tree: they are keys of
-`more.toml` in the title folder (`victory_core::title`). Without them each feature is off and says so.
+name, are keys of the title facts
+(`victory_core::title`). Without them each feature is off and says so.
 
 Not taken: the 8 GB card tuning (it lowers the picture), descriptor stage reworks (no such stage here), the worker
 scheduling VODKA itself took back, live frame generation on RTX 20 and 30 (it needs a third party's patched DLL; on RTX 40

@@ -89,16 +89,24 @@ pub(crate) unsafe fn fence_park(base: usize, hash: &blake3::Hash) -> usize {
     usize::from(unsafe { apply(base, &patch) })
 }
 
-/// `VICTORY_NATIVE_R2=2`: the title's table allocation draws from a ring in the gap in front of R2, and its chunk records of
-/// the gap are kept taken (`victory_core::r2gap`). Two places of the title: the entry of the table allocation (replaced by a
-/// jump to `r2gap::tables`: all its instructions are replaced, none displaced) and the call that builds the chunk records
-/// (a call to a stub that makes that call and then `r2gap::trimmed`). Both are checked byte for byte; the table hook goes first
-/// so that a refusal of the second leaves it passing every call to the title's own allocator. Returns how many applied.
+/// `VICTORY_NATIVE_R2=2`: the title's table allocation draws from a ring in the gap in front of R2, its chunk count is raised
+/// by the gap's chunks before it sizes its graphics block, and its chunk records of the gap are kept taken
+/// (`victory_core::r2gap`). Three places of the title: the entry of the table allocation (replaced by a jump to
+/// `r2gap::tables`: all its instructions are replaced, none displaced), the call that builds the chunk records (a call to a
+/// stub that makes that call and then `r2gap::trimmed`) and the call of the block's sizing (a stub that calls `r2gap::grow`
+/// first). All are checked byte for byte; the table hook goes first so that a refusal of the others leaves it passing every
+/// call to the title's own allocator, and `r2gap::set_hooked` is said only when all three are in: without it the count is
+/// not raised and the layer places no heap. Returns how many applied.
 ///
 /// # Safety
 /// As `disarm_watchdog`.
 pub(crate) unsafe fn r2_tables(base: usize, hash: &blake3::Hash) -> usize {
-    if !std::env::var_os("VICTORY_NATIVE_R2").is_some_and(|v| v == "2") || !crate::prepare::known_build(hash) {
+    if !crate::prepare::known_build(hash) {
+        return 0;
+    }
+    // Also without the switch: diagnostics and the freeze's line read the title's chunk pool.
+    victory_core::r2gap::confirm_build();
+    if !std::env::var_os("VICTORY_NATIVE_R2").is_some_and(|v| v == "2") {
         return 0;
     }
     if !victory_core::r2gap::set_image(base) {
@@ -107,7 +115,13 @@ pub(crate) unsafe fn r2_tables(base: usize, hash: &blake3::Hash) -> usize {
     let Some(mut entry) = patch_at("r2 tables: the table allocation draws from the gap", "r2.tables", vec![]) else { return 0 };
     let Some(mut call) = patch_at("r2 chunks: the gap's chunk records are kept taken", "r2.init_call", vec![0; 5]) else { return 0 };
     let Some(init) = title::number("r2.init.rva").and_then(|n| usize::try_from(n).ok()) else { return 0 };
-    if entry.expect.len() < 14 || call.expect.len() != 5 || call.expect[0] != 0xE8 {
+    let Some(mut size) = patch_at("r2 chunks: the chunk count is raised by the gap's before the block is sized", "r2.grow_call", vec![0; 5]) else { return 0 };
+    let Some(build) = title::number("r2.build.rva").and_then(|n| usize::try_from(n).ok()) else { return 0 };
+    if title::number("r2.config.count_global").is_none() || title::number("r2.config.chunk_global").is_none() {
+        return 0;
+    }
+    let is_call = |p: &Patch| p.expect.len() == 5 && p.expect[0] == 0xE8;
+    if entry.expect.len() < 14 || !is_call(&call) || !is_call(&size) {
         return 0;
     }
     let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
@@ -120,13 +134,22 @@ pub(crate) unsafe fn r2_tables(base: usize, hash: &blake3::Hash) -> usize {
     code.extend([0xFF, 0xD0, 0x48, 0xB8]);
     code.extend((victory_core::r2gap::trimmed as *const () as usize as u64).to_le_bytes());
     code.extend([0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
-    let at = base + call.rva;
-    let Some(stub) = crate::fence_park::code_near(at, &code) else {
-        tracing::warn!("r2 chunks: no page within reach of the title's code");
-        return 0;
-    };
-    let rel = (stub as i64 - (at as i64 + 5)) as i32;
-    call.new = [&[0xE8][..], &rel.to_le_bytes()].concat();
+    // sub rsp, 0x28; mov rax, grow; call rax; mov rax, build; call rax; add rsp, 0x28; ret (the builder takes no argument,
+    // and its result in al is the stub's)
+    let mut sizing = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8];
+    sizing.extend((victory_core::r2gap::grow as *const () as usize as u64).to_le_bytes());
+    sizing.extend([0xFF, 0xD0, 0x48, 0xB8]);
+    sizing.extend(((base + build) as u64).to_le_bytes());
+    sizing.extend([0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    for (patch, code) in [(&mut call, &code), (&mut size, &sizing)] {
+        let at = base + patch.rva;
+        let Some(stub) = crate::fence_park::code_near(at, code) else {
+            tracing::warn!("r2 chunks: no page within reach of the title's code");
+            return 0;
+        };
+        let rel = (stub as i64 - (at as i64 + 5)) as i32;
+        patch.new = [&[0xE8][..], &rel.to_le_bytes()].concat();
+    }
     // SAFETY: forwarded from this function's contract.
     if !unsafe { apply(base, &entry) } {
         return 0;
@@ -140,7 +163,15 @@ pub(crate) unsafe fn r2_tables(base: usize, hash: &blake3::Hash) -> usize {
         p
     });
     // SAFETY: as above.
-    let mut applied = 1 + usize::from(unsafe { apply(base, &call) });
+    let records = unsafe { apply(base, &call) };
+    // SAFETY: as above.
+    let sized = records && unsafe { apply(base, &size) };
+    if sized {
+        victory_core::r2gap::set_hooked();
+    } else {
+        tracing::warn!(id = "E-LOADER-HOOK-NOT-APPLIED", feature = "native_r2", "native_r2 is off: not all of its places in the title took the hook");
+    }
+    let mut applied = 1 + usize::from(records) + usize::from(sized);
     if let Some(second) = second {
         // SAFETY: as above.
         applied += usize::from(unsafe { apply(base, &second) });

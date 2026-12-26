@@ -275,6 +275,76 @@ fn learn(rip: usize, same: bool, can_look: bool) {
     });
 }
 
+/// Why a faulting store opened its block instead of being done.
+#[derive(Clone, Copy)]
+enum Missed {
+    /// Its bytes could not be read, or are of an instruction [`decode`] does
+    /// not know.
+    Unknown = 1,
+    /// It runs over a block's end, or does not cover the byte that faulted.
+    Across = 2,
+    /// A locked one that is not aligned.
+    Unaligned = 3,
+}
+
+/// Diagnostics: those stores by their place: the place, how many, and the
+/// instruction's first seven bytes with why in the top one. A place that
+/// finds its four slots taken by others is not counted.
+#[cfg(feature = "diagnostics")]
+static MISSED: [(AtomicUsize, AtomicU64, AtomicU64); 1 << 8] =
+    [const { (AtomicUsize::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; 1 << 8];
+
+/// Counts a store at `rip`, of the bytes `code`, that was not done. On the
+/// faulting thread.
+fn missed(rip: usize, why: Missed, code: &[u8; 15]) {
+    add(4);
+    #[cfg(feature = "diagnostics")]
+    {
+        let first = (rip as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize >> 56;
+        for n in 0..4 {
+            let slot = &MISSED[(first + n) % MISSED.len()];
+            let there = slot.0.compare_exchange(0, rip, Relaxed, Relaxed).unwrap_or_else(|there| there);
+            if there != 0 && there != rip {
+                continue;
+            }
+            slot.1.fetch_add(1, Relaxed);
+            let mut bytes = [0; 8];
+            bytes[..7].copy_from_slice(&code[..7]);
+            bytes[7] = why as u8;
+            slot.2.store(u64::from_le_bytes(bytes), Relaxed);
+            return;
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (rip, why, code);
+}
+
+/// The places with the most stores not done, for the log: image and offset,
+/// why (1 unknown, 2 across a block, 3 unaligned), the first bytes, how many.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn not_done() -> String {
+    let mut all: Vec<(u64, usize, [u8; 8])> = MISSED
+        .iter()
+        .map(|(rip, n, what)| (n.load(Relaxed), rip.load(Relaxed), what.load(Relaxed).to_le_bytes()))
+        .filter(|s| s.1 != 0)
+        .collect();
+    all.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+    let of = |&(n, rip, what): &(u64, usize, [u8; 8])| {
+        let bytes: String = what[..7].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{} why {} {bytes} x{n}", named(rip), what[7])
+    };
+    all.iter().take(16).map(of).collect::<Vec<_>>().join(", ")
+}
+
+/// A place in an image's code, as the log names it: the title's image (whose
+/// file name carries a hash) as `title`.
+#[cfg(feature = "diagnostics")]
+fn named(rip: usize) -> String {
+    let (image, offset) = place(rip).unwrap_or_default();
+    let image = if image.starts_with("victory-image-") { "title" } else { image.as_str() };
+    format!("{image}+{offset:x}")
+}
+
 /// The file name of the image `address` is in, and where in it.
 fn place(address: usize) -> Option<(String, usize)> {
     use windows_sys::Win32::System::LibraryLoader::{
@@ -306,10 +376,7 @@ pub(crate) fn busiest() -> String {
         .map(|(counts, rip)| (counts & 0xffff_ffff, counts >> 32, rip))
         .collect();
     all.sort_unstable_by_key(|s| std::cmp::Reverse(s.0 + s.1));
-    let of = |&(stayed, changed, rip): &(u64, u64, usize)| {
-        let (image, offset) = place(rip).unwrap_or_default();
-        format!("{}+{offset:x} {stayed}/{changed}", image.chars().skip(14).take(4).collect::<String>())
-    };
+    let of = |&(stayed, changed, rip): &(u64, u64, usize)| format!("{} {stayed}/{changed}", named(rip));
     all.iter().take(16).map(of).collect::<Vec<_>>().join(", ")
 }
 
@@ -330,13 +397,13 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         n < 15 && crate::host::read_into(rip as *const u8, &mut code[..n])
     };
     let Some(store) = there.then(|| decode::store(&code, context)).flatten() else {
-        add(4);
+        missed(rip, Missed::Unknown, &code);
         return false;
     };
     const BLOCK: usize = crate::watch::PAGE;
     let end = store.at.wrapping_add(store.size);
     if !(store.at..end).contains(&at) || store.at / BLOCK != (end - 1) / BLOCK {
-        add(4);
+        missed(rip, Missed::Across, &code);
         return false;
     }
     // SAFETY: a guarded block's, which can be read.
@@ -370,7 +437,7 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
     }
     if !done {
         // (A locked one that is not aligned: told as written for nothing.)
-        add(4);
+        missed(rip, Missed::Unaligned, &code);
         return false;
     }
     context.Rip += store.len as u64;

@@ -10,7 +10,7 @@
 //!
 //! - `profile.ps5pro.detail`: always written;
 //! - `profile.ps5pro.rt`: the ray-tracing fields, written only when the title's structures are built
-//!   (`VICTORY_RT_HOST`, `VICTORY_BVH_BUILDER` or `VICTORY_RT_NATIVE` is 1): without it they ask the title for structures
+//!   (host ray tracing is on, or `VICTORY_BVH_BUILDER` or `VICTORY_RT_NATIVE` is 1): without it they ask the title for structures
 //!   that nothing here builds.
 //!
 //! Without the facts the profile is plain Series X and says so. Fields the user already put in
@@ -31,7 +31,11 @@ fn flag(name: &str) -> bool {
 fn fields() -> Option<String> {
     use victory_core::title::strict_list;
     let mut all: Vec<&str> = strict_list("profile.ps5pro.detail")?;
-    if flag("VICTORY_RT_HOST") || flag("VICTORY_BVH_BUILDER") || flag("VICTORY_RT_NATIVE") {
+    #[cfg(windows)]
+    let host_rays = victory_gpu::bvh::on();
+    #[cfg(not(windows))]
+    let host_rays = false;
+    if host_rays || flag("VICTORY_BVH_BUILDER") || flag("VICTORY_RT_NATIVE") {
         all.extend(strict_list("profile.ps5pro.rt").unwrap_or_default());
     }
     (!all.is_empty()).then(|| all.join(","))
@@ -41,7 +45,7 @@ fn fields() -> Option<String> {
 /// thread that starts the title.
 pub(crate) fn apply() {
     let Some(mut text) = fields() else {
-        println!("console        PS5 Pro profile: the title folder has no fields for it; this is a plain Series X");
+        println!("console        PS5 Pro profile: the title facts have no fields for it; this is a plain Series X");
         return;
     };
     let count = text.split(',').count();

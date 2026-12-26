@@ -1,5 +1,6 @@
 //! Tests with many threads writing and asking at once: no write is lost
 //! between askers, for ordinary pages and for views.
+#![allow(clippy::undocumented_unsafe_blocks)]
 
 use super::{PAGE, writes};
 use windows_sys::Win32::System::Memory::*;

@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR};
 
+use super::psocache::PsoCache;
 use super::wire::{Blob, Part};
 
 /// What a subobject holds, by its type: bytes, and whether it starts with a
@@ -54,9 +55,9 @@ pub(super) trait Keep {
 /// # Safety
 /// `at` points at a value of `size` bytes.
 unsafe fn plain(kind: i32, at: *const c_void, size: usize) -> Part {
-    // SAFETY: the caller's.
     Part::Plain {
         kind,
+        // SAFETY: `at` points to `size` readable bytes per caller contract.
         data: Blob(unsafe { std::slice::from_raw_parts(at.cast::<u8>(), size) }.to_vec()),
     }
 }
@@ -230,12 +231,49 @@ pub(super) unsafe fn stream(
     parts
 }
 
-/// A pipeline made again.
+/// What names a pipeline: all of its parts, with the hash of each shader's code where the parts have its number. Two
+/// descriptions of one key are one pipeline, so a resident replay makes each only once (`play.rs`).
+pub(super) fn key(parts: &[Part], code: impl Fn(u32) -> [u8; 32]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    let mut put = |bytes: &[u8]| {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    for part in parts {
+        match part {
+            Part::Root { root } => {
+                put(b"root");
+                put(&root.to_le_bytes());
+            }
+            Part::Code { kind, blob } => {
+                put(b"code");
+                put(&kind.to_le_bytes());
+                put(&code(*blob));
+            }
+            Part::Plain { kind, data } => {
+                put(b"plain");
+                put(&kind.to_le_bytes());
+                put(&data.0);
+            }
+            Part::Layout { elements } => {
+                put(b"layout");
+                for (name, rest) in elements {
+                    put(name.as_bytes());
+                    rest.iter().for_each(|r| put(&r.to_le_bytes()));
+                }
+            }
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// A pipeline made again, taken from `kept` where it is there.
 pub(super) fn make(
     device: &ID3D12Device2,
     parts: &[Part],
     root: impl Fn(u32) -> Option<ID3D12RootSignature>,
     code: impl Fn(u32) -> Option<Vec<u8>>,
+    kept: Option<&PsoCache>,
 ) -> Result<ID3D12PipelineState, String> {
     // Everything the stream points at, kept until the pipeline is made.
     let mut codes: Vec<Vec<u8>> = Vec::new();
@@ -243,6 +281,7 @@ pub(super) fn make(
     let mut elements: Vec<Vec<D3D12_INPUT_ELEMENT_DESC>> = Vec::new();
     let mut bytes: Vec<u8> = Vec::new();
     let mut roots = Vec::new();
+    let mut digests: Vec<(u32, [u8; 32])> = Vec::new();
     for part in parts {
         bytes.resize(bytes.len().next_multiple_of(8), 0);
         match part {
@@ -261,6 +300,9 @@ pub(super) fn make(
                 bytes.extend([0u8; 4]);
                 bytes.extend((c.as_ptr() as usize).to_le_bytes());
                 bytes.extend(c.len().to_le_bytes());
+                if kept.is_some() {
+                    digests.push((*blob, *blake3::hash(&c).as_bytes()));
+                }
                 codes.push(c);
             }
             Part::Plain { kind, data } => {
@@ -309,9 +351,17 @@ pub(super) fn make(
         SizeInBytes: words.len() * 8,
         pPipelineStateSubobjectStream: words.as_mut_ptr().cast(),
     };
-    // SAFETY: a stream of whole subobjects; all it points at is alive.
-    let made: windows::core::Result<ID3D12PipelineState> =
-        unsafe { device.CreatePipelineState(&desc) };
+    let create = || {
+        // SAFETY: a stream of whole subobjects; all it points at is alive.
+        unsafe { device.CreatePipelineState::<ID3D12PipelineState>(&desc) }
+    };
+    let name = kept.and_then(|k| {
+        Some((k, k.name(parts, |blob| digests.iter().find(|d| d.0 == blob).map(|d| d.1))?))
+    });
+    let made = match name {
+        Some((kept, name)) => kept.pipeline(name, &desc, create),
+        None => create(),
+    };
     made.map_err(|e| e.to_string())
 }
 
@@ -336,6 +386,17 @@ mod tests {
         fn lost(&mut self, what: &str) {
             self.lost.push(what.into());
         }
+    }
+
+    #[test]
+    fn a_key_is_of_the_code_and_the_description_not_of_the_blob_number() {
+        let parts = |blob, mask: u32| {
+            vec![Part::Root { root: 1 }, Part::Code { kind: 6, blob }, Part::Plain { kind: 9, data: Blob(mask.to_le_bytes().to_vec()) }]
+        };
+        let code = |i: u32| if i == 3 { [2; 32] } else { [1; 32] };
+        assert_eq!(key(&parts(0, 5), code), key(&parts(1, 5), code));
+        assert_ne!(key(&parts(0, 5), code), key(&parts(3, 5), code), "other code");
+        assert_ne!(key(&parts(0, 5), code), key(&parts(0, 6), code), "other description");
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! from earlier runs, which the list stores the reason of), and one line per
 //! reason goes to the log at the first world frame. The reasons are the
 //! translator's own words with offsets taken out, so one cause is one line.
-//! The list is keyed by the translator's identity (`shader_cache::build`): a
+//! The list is keyed by the translator's identity (`shader_cache::translation`): a
 //! changed translator never meets an old entry and retries every stage.
 //!
 //! Which thread: workers note failures, the title's thread notes refusals and

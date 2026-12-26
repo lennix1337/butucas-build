@@ -355,6 +355,9 @@ pub(crate) struct Probe {
     title: Option<(u32, u64)>,
     holds: u8,
     textures: Vec<usize>,
+    /// With `VICTORY_ASYNC_READS`: those of [`Probe::textures`] its lists only sample, sorted ([`Sampled`]); what a
+    /// prelude of the submission then moves or fills is taken out of them by who records it.
+    reading: Vec<usize>,
     tiles: u64,
     pub(super) rt_read: bool,
     pub(super) rt_write: bool,
@@ -376,6 +379,10 @@ impl Probe {
         &self.textures
     }
 
+    pub(crate) fn reading(&self) -> &[usize] {
+        &self.reading
+    }
+
     /// Tiles were mapped on the direct queue since the probe.
     pub(crate) fn tiles_changed(&self) -> bool {
         TILES.load(Relaxed) != self.tiles
@@ -386,6 +393,7 @@ impl Probe {
 pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     let mut holds = 0;
     let mut textures = Vec::new();
+    let mut sampled = super::async_compute::reads_on().then(Sampled::default);
     let mut rt_read = false;
     let mut rt_write = false;
     for list in runs {
@@ -393,11 +401,22 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
         for (key, (first, last, copy)) in states.iter() {
             textures.push(*key);
             holds |= holds_of(*first, *last);
-            if copy.state.load(Relaxed) & !COMPUTE_STATES != 0 {
+            let now = copy.state.load(Relaxed);
+            if now & !COMPUTE_STATES != 0 {
                 holds |= NOW;
+            }
+            if let Some(sampled) = &mut sampled {
+                // (A texture a shader may write, or one the layer moves by its own rules, is not judged.)
+                let plain = copy.flags() & TARGET_FLAGS == 0 && copy.rest.is_none();
+                sampled.see(*key, plain && *first == *last && now == *first && only_sampled(*first));
             }
         }
         drop(states);
+        if let Some(sampled) = &mut sampled {
+            for key in &list.deferred().moved {
+                sampled.see(*key, false);
+            }
+        }
         if !list.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             holds |= TWINS;
         }
@@ -411,9 +430,36 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
         title: TITLE.get(),
         holds,
         textures,
+        reading: sampled.map(Sampled::keys).unwrap_or_default(),
         tiles: TILES.load(Relaxed),
         rt_read,
         rt_write,
+    }
+}
+
+/// The resource flags of a texture something on the card may write besides a copy: render target, depth, unordered
+/// access.
+const TARGET_FLAGS: u32 = 0x1 | 0x2 | 0x4;
+
+/// Whether a texture in `state` is only read by whoever finds it there. The common state is not: a use may be promoted
+/// from it to any other.
+fn only_sampled(state: u32) -> bool {
+    state != 0 && !crate::copyskip::writes(state)
+}
+
+/// Which textures a submission's lists only sample: every list that names one has to.
+#[derive(Default)]
+struct Sampled(HashMap<usize, bool>);
+
+impl Sampled {
+    fn see(&mut self, key: usize, only: bool) {
+        *self.0.entry(key).or_insert(true) &= only;
+    }
+
+    fn keys(self) -> Vec<usize> {
+        let mut keys: Vec<usize> = self.0.into_iter().filter_map(|(k, only)| only.then_some(k)).collect();
+        keys.sort_unstable();
+        keys
     }
 }
 

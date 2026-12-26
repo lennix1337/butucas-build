@@ -450,7 +450,7 @@ pub(super) fn begin(exact: bool, list: &HostList, p: &HostPipeline) -> Option<Ac
         }
     }
     let promoted =
-        matches!(p.stages.as_slice(), [s] if matches!(s.table_cbvs.as_slice(), [(1,24,_)]));
+        matches!(p.stages.as_slice(), [s] if matches!(s.table_cbvs.as_slice(), [(1,24,_,_)]));
     let valid = cfg!(feature = "diagnostics")
         && list.engine == crate::host::two_queues::Engine::Direct
         && !crate::host::two_queues::on()
@@ -785,7 +785,9 @@ pub(super) fn cbv(
     if !tracking(slot, k) {
         return;
     }
+    // SAFETY: `buffer` is a live COM ID3D12Resource reference.
     let base = unsafe { buffer.GetGPUVirtualAddress() };
+    // SAFETY: `buffer` is a live COM ID3D12Resource reference.
     let width = unsafe { buffer.GetDesc() }.Width;
     let valid = (36..=65536).contains(&size)
         && size.is_multiple_of(4)
@@ -817,7 +819,9 @@ pub(super) fn root_source(
     if slot != 1 || off != 24 || !tracking(1, 3) {
         return;
     }
+    // SAFETY: `buffer` is a live COM ID3D12Resource reference.
     let base = unsafe { buffer.GetGPUVirtualAddress() };
+    // SAFETY: `buffer` is a live COM ID3D12Resource reference.
     let width = unsafe { buffer.GetDesc() }.Width;
     let valid = (36..=65536).contains(&size)
         && size.is_multiple_of(4)
@@ -984,6 +988,7 @@ fn gather_pass(host: &Host, promoted: bool, producer: bool) -> Option<&'static P
             windows::core::s!("cs_5_1"),
         )
         .ok()?;
+        // SAFETY: `host.device` is live, `code` is valid compiled bytecode, and `root` stays alive across `CreateComputePipelineState` while `transmute_copy` fills `ManuallyDrop<Option<_>>`.
         unsafe {
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
             let pso = host
@@ -1011,6 +1016,7 @@ fn gather_pass(host: &Host, promoted: bool, producer: bool) -> Option<&'static P
 #[cfg(feature = "diagnostics")]
 fn enhanced(host: &Host, list: &HostList) -> Option<ID3D12GraphicsCommandList7> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: `host.device` is live and `&raw mut options` matches `D3D12_FEATURE_D3D12_OPTIONS12` in type and size.
     unsafe {
         host.device
             .CheckFeatureSupport(
@@ -1037,6 +1043,7 @@ unsafe fn ordered(list: &ID3D12GraphicsCommandList7) {
         AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     }];
+    // SAFETY: `all` stays alive across `Barrier` and matches `NumBarriers == 1`; caller verified enhanced barrier support.
     unsafe {
         list.Barrier(&[D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -1131,6 +1138,7 @@ fn record(
         || first < actual.count()
         || first
             .checked_add(if b.promoted { 3 } else { 4 })
+            // SAFETY: `heap` is a live cloned ID3D12DescriptorHeap bound on `list`.
             .is_none_or(|end| end > unsafe { heap.GetDesc() }.NumDescriptors)
     {
         return Err("not the actual exclusive dynamic table");
@@ -1178,10 +1186,12 @@ fn record(
     // shared retirement fence is rescued. Cap whole backing sizes as well.
     let pinned = inputs
         .iter()
+        // SAFETY: each `v.resource` is a live ID3D12Resource.
         .map(|v| unsafe { v.resource.GetDesc() }.Width)
         .chain(
             b.root_source
                 .iter()
+                // SAFETY: `r` is a live ID3D12Resource.
                 .map(|(r, _)| unsafe { r.GetDesc() }.Width),
         )
         .try_fold(0u64, u64::checked_add)
@@ -1214,13 +1224,16 @@ fn record(
     let back = host
         .read_back_buffer(u64::from(total))
         .ok_or("no diagnostic readback")?;
+    // SAFETY: `host.device` is a live ID3D12Device creating an unshared fence.
     let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
         .map_err(|_| "no private completion fence")?;
     let (serial, ordinal) = list.indirect_trace_ordinal();
+    // SAFETY: `host.device` is live; plain descriptor increment size query.
     let step = unsafe {
         host.device
             .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
     };
+    // SAFETY: `heap` is the live shader-visible view heap bound on `list`.
     let start = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
     let ptr = start
         .ptr
@@ -1239,6 +1252,7 @@ fn record(
     }
     list.keep_resource(&output);
     list.keep_resource(&back);
+    // SAFETY: `heap`, inputs, `root_source`, `output`, and `back` are retained on `list` above; `pass` is `'static`, `enhanced` supports enhanced barriers, `ptr` is in bounds of `heap`, `sizes` is live across the constants call, and `total >= HEADER` fits `output`/`back`.
     unsafe {
         ordered(&enhanced);
         list.list.ResourceBarrier(&[transition(
@@ -1315,6 +1329,7 @@ fn record_producer(list: &HostList, b: Binding, command: ProducerCommand, state:
         .map(|&h| crate::descriptor::heap(h as This)).filter(|h| !h.samplers());
     let actual = bound.next().and_then(|h| h.host()).ok_or("producer actual heap absent")?;
     if bound.next().is_some() || actual.heap.as_raw() != heap.as_raw() || first < actual.count()
+        // SAFETY: `heap` is a live cloned ID3D12DescriptorHeap bound on `list`.
         || first.checked_add(9).is_none_or(|end| end > unsafe { heap.GetDesc() }.NumDescriptors) {
         return Err("producer table not exclusive dynamic range");
     }
@@ -1326,6 +1341,7 @@ fn record_producer(list: &HostList, b: Binding, command: ProducerCommand, state:
     let sizes = [input.bytes, cbv_len, 0, 0];
     let total = sizes.into_iter().try_fold(HEADER, u32::checked_add)
         .filter(|&n| n <= MAX_BYTES).ok_or("producer full view byte budget exceeded")?;
+    // SAFETY: `input.resource` and `cbv` are live ID3D12Resource references.
     if unsafe { input.resource.GetDesc() }.Width.checked_add(unsafe { cbv.GetDesc() }.Width)
         .is_none_or(|n| n > MAX_PINNED_SOURCE_BYTES) { return Err("producer source backing pin budget exceeded"); }
     // Reserve the entire diagnostic budget before allocating any private
@@ -1352,9 +1368,12 @@ fn record_producer(list: &HostList, b: Binding, command: ProducerCommand, state:
     let enhanced = enhanced(host, list).ok_or("producer ordered barrier unavailable")?;
     let output = host.uav_buffer(u64::from(total)).ok_or("no producer diagnostic UAV")?;
     let back = host.read_back_buffer(u64::from(total)).ok_or("no producer readback")?;
+    // SAFETY: `host.device` is a live ID3D12Device creating an unshared fence.
     let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
         .map_err(|_| "no producer private fence")?;
+    // SAFETY: `host.device` is live; plain descriptor increment size query.
     let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    // SAFETY: `heap` is the live shader-visible view heap bound on `list`.
     let ptr = unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr.checked_add(u64::from(first)*u64::from(step))
         .ok_or("producer host descriptor offset overflow")?;
     let (serial, ordinal) = list.indirect_trace_ordinal();
@@ -1365,6 +1384,7 @@ fn record_producer(list: &HostList, b: Binding, command: ProducerCommand, state:
     list.keep_resource(&back);
     // No title writes and no extra title dispatch. The producer's original
     // Dispatch was already recorded; the gather observes this position.
+    // SAFETY: `heap`, `input.resource`, `cbv`, `output`, and `back` are retained on `list` above; `pass` is `'static`, `enhanced` supports enhanced barriers, `ptr` is in bounds of `heap`, `sizes` is live across the constants call, and `total >= HEADER` fits `output`/`back`.
     unsafe {
         ordered(&enhanced);
         list.list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
@@ -1535,6 +1555,7 @@ impl Snapshot {
         if *receipt != Receipt::Reserved {
             return;
         }
+        // SAFETY: `queue` is a live direct command queue and `self.fence` is a live fence pinned with `self`.
         let ok = unsafe { queue.Signal(&self.fence, 1) }.is_ok();
         receipt.issue(submission, ok);
     }
@@ -1545,6 +1566,7 @@ impl Snapshot {
         if matches!(*receipt, Receipt::Done | Receipt::Revoked) {
             return;
         }
+        // SAFETY: `self.fence` is a live ID3D12Fence owned by `self`.
         let value = unsafe { self.fence.GetCompletedValue() };
         let Some(submission) = receipt.complete(value) else {
             tracing::warn!(
@@ -1559,6 +1581,7 @@ impl Snapshot {
         let mut p = std::ptr::null_mut();
         let len = self.total as usize;
         let read = D3D12_RANGE { Begin: 0, End: len };
+        // SAFETY: fence completion value 1 guarantees GPU writes to `self.back` are done; `read` covers `self.total` bytes within the buffer and `self.receipt` serializes mapping.
         if unsafe { self.back.Map(0, Some(&read), Some(&mut p)) }.is_err() {
             tracing::warn!(
                 id = "E-GPU-DECAL-CAPTURE-MAP",
@@ -1570,9 +1593,11 @@ impl Snapshot {
         let result = if p.is_null() {
             Err("null readback")
         } else {
+            // SAFETY: `Map` succeeded with non-null `p` for `0..len` bytes, GPU writes completed, and `self.receipt` is held until after `Unmap`.
             let bytes = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) };
             self.publish(bytes, submission, self.fence.as_raw() as usize)
         };
+        // SAFETY: pairs with the successful `Map(0, ...)` above; `bytes` is no longer borrowed and `End: 0` marks no CPU writes.
         unsafe {
             self.back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
         }

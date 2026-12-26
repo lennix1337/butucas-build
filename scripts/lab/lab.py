@@ -70,7 +70,11 @@ PHASE_LINE = re.compile(r'A/B phase (\d+) bits (\d+) on \[([^\]]*)\]: (\d+) fram
                         r'p90 ([\d.]+), p95 ([\d.]+), p99 ([\d.]+), ([\d.]+) draws a frame(?:, cpu ms a frame ([^;]*))?')
 PHASE_FRAMES = re.compile(r'A/B frames (\d+) bits (\d+): ([\d. ]*)')
 ENV_NAME = re.compile(r'(?:^| )(VICTORY_[A-Z0-9_]+)=')
-REPLACED = re.compile(r'shader replacements \(([^)]*)\): installed (\d+) files')
+# `pipeline/replace.rs`: how many replacement programs a run had and from where (the executable's pack, by its
+# digest, or a folder), and the line of an executable built without them, whose mark preflight reads in its bytes.
+REPLACED = re.compile(r'shader replacements \(([^)]*)\): installed (\d+) (?:files|programs)(?: from (.*))?')
+NO_PACK = 'this executable holds no replacement programs'
+NO_PACK_MARK = 'replacement pack none'
 
 # Variables that are a run's own paths and probes: never a difference between two sides.
 VOLATILE = {
@@ -121,7 +125,9 @@ class Log:
             if not m:
                 r = REPLACED.search(line)
                 if r:
-                    self.replaced = (r.group(1), int(r.group(2)))
+                    self.replaced = (r.group(1), int(r.group(2)), (r.group(3) or '').strip())
+                elif NO_PACK in line:
+                    self.replaced = ('no pack in the executable', 0, '')
                 if not started:
                     self._fact(line)
                 continue
@@ -316,7 +322,7 @@ def checks(run, expect=(), forbid=(), allow_empty_replace=False):
             if k in log.env or k in asked:
                 bad.append('%s gives its answer in a diagnostics build only; this is %s' % (k, profile))
     if log.replaced is not None and log.replaced[1] == 0 and not allow_empty_replace:
-        bad.append('a replacement set was asked for (%s) and 0 files were installed' % log.replaced[0])
+        bad.append('a replacement set was asked for (%s) and 0 programs were installed' % log.replaced[0])
     if run.window and world is not None:
         a, b = run.window
         inside = [r for r in log.rates if a - 5 <= r[0] <= b + 5]
@@ -355,7 +361,7 @@ def fingerprint(run):
     for k, v in log.facts.items():
         fp['start ' + k] = v
     if log.replaced is not None:
-        fp['start shader replacements'] = '%d files (%s)' % (log.replaced[1], log.replaced[0])
+        fp['start shader replacements'] = '%d programs from %s (%s)' % (log.replaced[1], log.replaced[2] or 'nowhere', log.replaced[0])
     fp['build'] = run.sha
     return fp
 
@@ -730,7 +736,28 @@ def exe_has(path, needles):
     return {n: (n.encode() in data) for n in needles}
 
 
-def preflight(profile, switches, settings, want_ab, want_diag=False):
+def pack_folder():
+    """The replacement programs' folder, as scripts/pgo.sh finds it."""
+    data = os.environ.get('VICTORY_DATA_DIR') or r'D:\VIctory-data\data'
+    return os.environ.get('VICTORY_REPLACE_PACK_DIR') or os.path.join(os.path.dirname(data.rstrip('\\/')), 'shaders-replace', 'out')
+
+
+def newer_source(built, packed):
+    """A file the executable is built from that is newer than it, or None: the sources, the title files it
+    embeds and, when it holds a pack, the folder of the replacement programs."""
+    def inputs():
+        for top in ('crates', 'apps'):
+            for folder, _, files in os.walk(os.path.join(REPO, top)):
+                yield from (os.path.join(folder, f) for f in files if f.endswith('.rs'))
+        yield from (os.path.join(REPO, f) for f in ('title.toml', 'bcpack-tables.bin'))
+        for root in [os.path.join(REPO, 'compat')] + ([pack_folder()] if packed else []):
+            for folder, _, files in os.walk(root):
+                yield folder
+                yield from (os.path.join(folder, f) for f in files)
+    return next((p for p in inputs() if os.path.exists(p) and os.path.getmtime(p) > built), None)
+
+
+def preflight(profile, switches, settings, want_ab, want_diag=False, allow_empty_replace=False):
     """Reasons not to start (empty: start). No process is started, nothing is written."""
     bad = []
     if not os.path.exists(os.path.join(REPO, 'local.cmd')):
@@ -739,19 +766,15 @@ def preflight(profile, switches, settings, want_ab, want_diag=False):
     if not os.path.exists(exe):
         bad.append('no %s: build it first (docs/lab.md has the command)' % exe)
     else:
-        built = os.path.getmtime(exe)
-        newer = None
-        for top in ('crates', 'apps'):
-            for folder, _, files in os.walk(os.path.join(REPO, top)):
-                for f in files:
-                    if f.endswith('.rs') and os.path.getmtime(os.path.join(folder, f)) > built:
-                        newer = os.path.join(folder, f)
-                        break
-                if newer:
-                    break
+        has = exe_has(exe, ['A/B phase', 'A/B frames', 'this build has no DLSS', 'frame recorder: the frame is captured', NO_PACK_MARK])
+        newer = newer_source(os.path.getmtime(exe), not has[NO_PACK_MARK])
         if newer:
-            bad.append('%s is older than %s: rebuild, or the run measures the old code' % (exe, os.path.relpath(newer, REPO)))
-        has = exe_has(exe, ['A/B phase', 'A/B frames', 'this build has no DLSS', 'frame recorder: the frame is captured'])
+            # (the pack's folder may lie on another drive, where there is no relative path)
+            bad.append('%s is older than %s: rebuild, or the run measures the old build' % (exe, newer))
+        own_folder = any(s.startswith('VICTORY_SHADER_REPLACE_DIR=') and s.split('=', 1)[1] for s in settings)
+        if has[NO_PACK_MARK] and not own_folder and not allow_empty_replace:
+            bad.append('the executable holds no replacement programs (built without VICTORY_REPLACE_PACK_DIR): build with it '
+                       '(docs/lab.md), or --allow-empty-replace if that is meant')
         if has['this build has no DLSS']:
             bad.append('the executable was built without the DLSS SDK (VICTORY_DLSS_SDK): the title dies some 50 s in')
         if want_ab and not has['A/B phase']:
@@ -809,7 +832,7 @@ def machine():
 
 def cmd_preflight(args):
     began = time.time()
-    bad = preflight(args.profile, args.switch, args.set, bool(args.switch), args.diagnostics)
+    bad = preflight(args.profile, args.switch, args.set, bool(args.switch), args.diagnostics, args.allow_empty_replace)
     notes = machine()
     result = {'valid': not bad, 'why': bad, 'notes': notes, 'seconds': round(time.time() - began, 2), 'exit': 2,
               'line': 'nothing stands against the run (%s)' % ('; '.join(notes) or 'the PC is quiet')}
@@ -857,7 +880,7 @@ def cmd_ab(args):
     base, inputs, bad = base_settings(args.base, name)
     names = {s.split('=')[0] for s in args.set}
     settings = [s for s in base if s.split('=')[0] not in names] + list(args.set)
-    bad += preflight('quick', switches, settings, True)
+    bad += preflight('quick', switches, settings, True, allow_empty_replace=args.allow_empty_replace)
     if bad:
         finish(args, 'ab', {'valid': False, 'why': bad, 'exit': 2})
     pairs = max(args.pairs or pairs_needed(args.sd, args.resolution), 12)
@@ -874,8 +897,10 @@ def cmd_ab(args):
     env.update(QUICK='1', RELEASE='1', LIVE_LADDER='1', LAB='ab', FRAME_DIAGNOSE='1', PRELOAD='1', MEASURE=str(window),
                CAMERA_SETTLE=str(args.settle), GAME_MAX_S=str(game), CAPTURE_LOG='warn,victory_gpu::flight=info')
     for k in ('KEYS', 'NAVIGATE', 'AT', 'PANEL', 'TIMING', 'PROFILE', 'TIMELINE', 'STRICT_PRELOAD', 'REFERENCE_SHA256', 'FRESH_PATH', 'HITCH_DIAG',
-              'DIAGNOSTIC_MOVE', 'ETW_HARDFAULT'):
+              'DIAGNOSTIC_MOVE', 'ETW_HARDFAULT', 'NO_PACK'):
         env.pop(k, None)
+    if args.allow_empty_replace:
+        env['NO_PACK'] = '1'  # (capture.sh refuses an executable without the pack otherwise)
     settings = settings + ['VICTORY_AB=%sr,%s' % (args.phase, '+'.join(switches)), 'VICTORY_AB_FRAMES=1']
     bash = os.environ.get('LAB_BASH', r'C:\Program Files\Git\bin\bash.exe')
     script = os.path.join(HERE, '..', 'capture', 'capture.sh').replace('\\', '/')
@@ -1099,6 +1124,7 @@ def main():
     s.add_argument('--switch', action='append', default=[])
     s.add_argument('--set', action='append', default=[])
     s.add_argument('--diagnostics', action='store_true', help='the run needs a diagnostics build (a frame recording)')
+    s.add_argument('--allow-empty-replace', action='store_true', help='an executable without the replacement programs is meant')
     common(s, False)
     s.set_defaults(func=cmd_preflight)
 

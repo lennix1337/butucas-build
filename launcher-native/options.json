@@ -480,6 +480,29 @@
     ]
   },
   {
+    "id": "pacer",
+    "tab": 1,
+    "label": "Ritmo dos quadros",
+    "label_en": "Frame pacing",
+    "first": null,
+    "values": [
+      {
+        "label": "Normal",
+        "label_en": "Normal",
+        "key": "",
+        "note": "Cada quadro aparece assim que fica pronto.",
+        "note_en": "Each frame shows as soon as it is ready."
+      },
+      {
+        "label": "Suavizado (+ atraso)",
+        "label_en": "Smoothed (+ delay)",
+        "key": "1",
+        "note": "!Segura o quadro que ficou pronto cedo, para as esperas longas entre uma imagem e outra ficarem mais raras. Soma em média uns 7 ms ao atraso do controle; 1 quadro em 20 espera mais de 15 ms, no máximo meio quadro (até uns 30 ms). Fica parado com geração de quadros, Reflex ou V-Sync, e na gravação do Medir.",
+        "note_en": "!Holds a frame that is ready early, so long gaps between pictures get rarer. Adds about 7 ms of input delay on average; 1 frame in 20 waits over 15 ms, at most half a frame (up to about 30 ms). Stands down with frame generation, Reflex or V-Sync, and while Measure records."
+      }
+    ]
+  },
+  {
     "id": "fg",
     "tab": 1,
     "label": "Geração de quadros",
@@ -504,15 +527,29 @@
         "label": "DLSS 3×",
         "label_en": "DLSS 3×",
         "key": "3",
-        "note": "!Precisa de RTX 50.",
-        "note_en": "!Needs an RTX 50."
+        "note": "!Precisa de FPS de base alto e aumenta o atraso. Na RTX 50 é da NVIDIA; na RTX 30/40 é não oficial.",
+        "note_en": "!Needs a high base frame rate and raises latency. NVIDIA's own on RTX 50; unofficial on RTX 30/40."
       },
       {
         "label": "DLSS 4×",
         "label_en": "DLSS 4×",
         "key": "4",
-        "note": "!Precisa de RTX 50.",
-        "note_en": "!Needs an RTX 50."
+        "note": "!Precisa de FPS de base alto e aumenta o atraso. Na RTX 50 é da NVIDIA; na RTX 30/40 é não oficial.",
+        "note_en": "!Needs a high base frame rate and raises latency. NVIDIA's own on RTX 50; unofficial on RTX 30/40."
+      },
+      {
+        "label": "DLSS 5×",
+        "label_en": "DLSS 5×",
+        "key": "5",
+        "note": "!Precisa de FPS de base alto e aumenta o atraso. Na RTX 50 é da NVIDIA; na RTX 30/40 é não oficial.",
+        "note_en": "!Needs a high base frame rate and raises latency. NVIDIA's own on RTX 50; unofficial on RTX 30/40."
+      },
+      {
+        "label": "DLSS 6×",
+        "label_en": "DLSS 6×",
+        "key": "6",
+        "note": "!Precisa de FPS de base alto e aumenta o atraso. Na RTX 50 é da NVIDIA; na RTX 30/40 é não oficial.",
+        "note_en": "!Needs a high base frame rate and raises latency. NVIDIA's own on RTX 50; unofficial on RTX 30/40."
       },
       {
         "label": "XeSS 2×",

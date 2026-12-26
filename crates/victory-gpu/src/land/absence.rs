@@ -351,6 +351,7 @@ impl Drop for Mutation<'_> {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

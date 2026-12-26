@@ -166,7 +166,7 @@ fn holds() -> bool {
 }
 
 /// A whole file mapped into memory to be read. Unmapped when dropped.
-pub(super) struct Mapped {
+pub(crate) struct Mapped {
     at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
     /// The file, for a mapping made by [`Mapped::open`] ([`holds`]): open
@@ -211,7 +211,7 @@ impl Mapped {
 
     /// Deny writes for the entire mapping lifetime. A replacement by rename
     /// is permitted, but cannot change the file this view refers to.
-    pub(super) fn open_immutable(path: &std::path::Path) -> Option<Mapped> {
+    pub(crate) fn open_immutable(path: &std::path::Path) -> Option<Mapped> {
         use std::os::windows::fs::OpenOptionsExt;
         const SHARE_READ_DELETE: u32 = 1 | 4;
         let file = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ_DELETE).open(path).ok()?;
@@ -235,7 +235,7 @@ impl Mapped {
         Some(mapped)
     }
 
-    pub(super) fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: the view holds `len` readable bytes until dropped.
         unsafe { std::slice::from_raw_parts(self.at.Value.cast(), self.len) }
     }
@@ -630,7 +630,7 @@ impl Library {
 /// wait for each other (the host's one exception to the library's thread
 /// safety: such a load may change that pipeline's entry). Names share 64
 /// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
+pub(crate) fn same_name(name: &str) -> MutexGuard<'static, ()> {
     static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
     let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
@@ -794,6 +794,23 @@ thread_local! {
     static STARTUP_CREATE_RESERVE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(feature = "ab")]
+thread_local! {
+    static WITHOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes what `f` makes on this thread without the library: nothing is loaded from it and nothing
+/// stored (`ab_shaders`: the second PSOs of a comparison are no pipelines of the player's).
+#[cfg(feature = "ab")]
+pub(super) fn without<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { WITHOUT.set(self.0); }
+    }
+    let _restore = Restore(WITHOUT.replace(true));
+    f()
+}
+
 /// Prepare a bounded set of live objects without allowing a driver compile
 /// on a library miss. This does not change the runtime sampler policy, the
 /// interner, or any other thread's library operations.
@@ -928,6 +945,10 @@ pub(super) fn pipeline(
             }
         });
         return Err(windows::core::Error::empty());
+    }
+    #[cfg(feature = "ab")]
+    if WITHOUT.get() {
+        return create().map(|pso| Pso { pso, loaded: false, workload_identity: None });
     }
     // An isolated real-driver test may use only immutable, explicitly named
     // library segments. A miss must not compile or modify the player's cache.
@@ -1151,7 +1172,7 @@ fn write_out(dir: &std::path::Path, bytes: usize) -> std::io::Result<()> {
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
 /// `slowly`: past the system's cache and 60 MB a second at most.
-pub(super) fn write_atomically(path: &std::path::Path, bytes: &[u8], slowly: bool) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &std::path::Path, bytes: &[u8], slowly: bool) -> std::io::Result<()> {
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);

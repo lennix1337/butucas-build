@@ -246,6 +246,14 @@ capacity instead of 1 GiB; this is a capacity bound, not a measured frame-time g
   the block (gives write access back), notes it written, and the block is
   guarded again at a later asking, after `rest()` (3 ms, `GUARD_REST`; hot
   blocks rest longer, `hot_rest`).
+- The title's ring of descriptor tables (the gap in front of R2,
+  `victory-core` `r2gap.rs`) is memory the layer hands out, so it is not
+  trapped (`ring_soft.rs::open_table_ring`, `VICTORY_TABLE_RING_OPEN`): when the
+  ring comes into a block, the allocator's hook opens it and the next on the
+  title's recording thread (no fault; the port 6 line tells the openings and
+  their time), and `Guards::rests` leaves both unguarded while the ring hands
+  out of the first. Both only make the watch answer "written": such a block is
+  told at every asking until it is guarded again, and a later write faults.
 - The title shows one physical page at several addresses. A block is clean only
   while every view of its page is read-only (`cover`, `protect_alias`); a
   fault opens the written view (`OPEN_ONE_VIEW` default on) and the others
@@ -268,15 +276,22 @@ capacity instead of 1 GiB; this is a capacity bound, not a measured frame-time g
 
 ### 4.4 The graphics heap fed by the title's statements: `heapfeed.rs`, `heap_events.rs`
 
-Built 10/12, **not run in the game** (docs/tried.md, "announcement-fed graphics heap"). `VICTORY_HEAP_FEED` (on unless
-`0`) takes effect only when all seventeen hooks of `heap_events.rs` are in (`apps/victory` `heap_feed_hooks`: every place
+Built 10/12, **off since 22/12** (`VICTORY_HEAP_FEED=1` turns it on, or `VICTORY_AB` naming it): it never fed. In 112 diagnostics runs with the hooks
+in, no region was asked of the kernel, so none was audited or became fed, while the title's threads made some 10,000
+statements a frame ([findings-cpu-hooks](../findings-cpu-hooks-2026-12-22.md)). It takes effect only when all seventeen
+hooks of `heap_events.rs` are in (`apps/victory` `heap_feed_hooks`: every place
 and structure offset is a title fact, `heapfeed.*`; missing or different bytes: "not hooked", the old path is untouched).
 
 What it replaces: only the kernel's answer for some regions of the heap. The title says, at seventeen of its own
 functions (a cache write-back of a range, the frame heaps' flip, transient pages released or kept at a kick or an
-enqueue, a material's constants, a record, a draw record, a view's instance lists), which byte ranges it has made final;
+enqueue, a material's constants, a record, a draw record, a view's instance lists and the argument records and counters
+the view's finish counts into), which byte ranges it has made final;
 `heapfeed::written` sets one bit per 4 KiB part of the 64 KiB page in the region the range lies in. The regions are the
-buffers of frame heaps 1, 2, 3 and 5 (`heapfeed.frame.fed`), the gpupool region and the transient pool, taken at each flip.
+buffers of frame heaps 1, 2, 3 and 5 (`heapfeed.frame.fed`) and the transient pool, taken at each flip. The gpupool region
+is not one: the title's write-back job states it whole every frame, so statements would copy all of it where the kernel
+names the pages written. With `VICTORY_NATIVE_R2=2` and `VICTORY_NATIVE_R2_LAYOUT=wide` (the launchers) the card's
+mapped memory holds the transient pool and most of frame heaps 3 and 5: those bytes are never asked about, are cut out of
+the regions, and their statements save nothing. Frame heaps 1 and 2 (43.5 MiB) lie outside it.
 Frame heap 4 is not among them (the title may place CPU-filled lists there; not shown otherwise), nor is anything else.
 
 `kernel_written(first, last)` calls `heapfeed::ask`, which answers in the kernel's own form, (page, 4 KiB parts):
@@ -313,6 +328,12 @@ page-table flushes over the fed regions, a bit swap a page instead. Counters (di
 frame" (statements and MB inside and outside the regions, pages answered without the kernel, audits, pages found and not
 named since the start, regions by stage).
 
+With the hooks in, every build says once a minute on stdout ("heap feed:"): the kernel's askings a frame of that minute
+that touch a region and those that touch none (count, ms, MB; a touching asking counts whole, so its ms is a ceiling for the regions together
+and says nothing of one heap), and per part of the heap, since the start, the stages, audit rounds, pages found, never
+named and named late, and 4 KiB parts found against named. The flight recorder has `heapfeed.kernel_us_regions`, `heapfeed.kernel_us_elsewhere`,
+`heapfeed.pages_from_statements` and `heapfeed.audit_pages_missed`.
+
 ## 5. Step by step
 
 ### 5.1 One submission (the lane, `host/submit.rs::Host::submit_cut`)
@@ -331,7 +352,10 @@ named since the start, regions by stage).
    that the title wrote since; `Shadow::merge_under_writes_with` puts the title's
    changed dwords in under the writes (compare with the snapshot, or with the CPU
    side for a card copy; at most 512 runs, 4096 with card steps) or, if it cannot,
-   the flights are settled first (`settle_stale`).
+   the flights are settled first (`settle_stale`). It leaves out what is left on
+   the card (`lazy::held_in`, as `update` does): title memory there holds what
+   the CPU's side holds, and a read would fault and fetch from the card
+   (`VICTORY_UNDER_SKIP_LEFT`, on).
 5. `Batch::refresh_front`: plan spans (`join_fronts`, spans end at a copy's
    first shader write of a part), `execute_refresh_batch`.
 6. `execute_refresh_batch`: drop spans known to copy nothing (`drop_known`:
@@ -364,7 +388,10 @@ named since the start, regions by stage).
 
 ### 5.2 One `Shadow::update(address, len)`
 
-1. In place: return 0.
+1. In place: return 0. The heap's one buffer with a gap (`NATIVE_R2=2`) has no
+   tile under its first bytes, the table ring: a refresh, and the looks that
+   tell it would copy nothing, begin after them (`Shadow::refreshed_from`,
+   `VICTORY_RING_UNSENT=0` takes them again; the card drops them).
 2. `busy = pending_cut(from, to)`: declared ranges not yet landed. With
    `DECLARE_LEARNED` (card copies) `learned_in` narrows `busy` to pieces found
    changed lately and their neighbours; with `DECLARE_BOUND` `declare::shader_writable`
@@ -528,7 +555,7 @@ and turned on by the launcher.
 | `VICTORY_COPY_BLOCK_MB`, `VICTORY_BAR_BLOCK_MB` | not set | 64 | MiB of a block of the pools windows and copies are cut from (1 to 64, a power of two; the BAR pool of windows in card memory is cut from it too; pieces over half a block are made on their own); smaller blocks empty and go back (`pool/mod.rs::block_for`) | once |
 | `VICTORY_WINDOWS_ROOM`, `CARD_WINDOWS_MB` | not set | off / by VRAM | room for windows' card sides | once |
 | `VICTORY_WINDOWS_BAR_MB` | 4096 | 0 | windows in BAR-mapped card memory | once (inferred) |
-| `VICTORY_HEAP_FEED` | not set | on (needs all hooks) | the heap's regions answered from the title's statements instead of the kernel (4.4) | live |
+| `VICTORY_HEAP_FEED` | not set | off (`1` needs all hooks) | the heap's regions answered from the title's statements instead of the kernel (4.4) | live (hooks go in at load: `1` or named in `VICTORY_AB`) |
 | `VICTORY_HEAP_FEED_AUDIT`, `_MISS`, `_PROBE` | not set | 16 frames, 8 pages, off | audit period; pages a window may leave unnamed; keep every region in the audit stage | once |
 | `VICTORY_HOT_ON_CARD` | not set | off | swap card sides by shader reads | live (`asked_for!`) |
 | `VICTORY_INPLACE` | 0 | 0 | windows (1) / buffers (2) in place | once |
@@ -566,11 +593,13 @@ and turned on by the launcher.
 | `VICTORY_VIEW_GUARD` | not set | on | views of one page guarded together; `0`: each address alone | once |
 | `VICTORY_OPEN_ONE_VIEW`, `GUARD_REST`, `GUARD_HOT` | not set | on, 3000 us, on | fault opens one view; rest time; hot rest | live |
 | `VICTORY_OPEN_RUNS` | 1 | off | one protect call for runs of blocks | live |
+| `VICTORY_TABLE_RING_OPEN` | not set | on | the table ring's blocks opened by its allocator; the one being filled and the next not guarded | live (`toggled!`) |
 | `VICTORY_CLEAN_FAST` | 1 | off | one journal look for all spans, memo first | live |
 | `VICTORY_REFRESH_MEMO` | 1 | off | span told known from the copy's last answer | live |
 | `VICTORY_REFRESH_SET` | 1 | off | one `RefreshSet` step for by-address copies | once |
 | `VICTORY_STALE_FROM_SPANS` | 1 | off | stale pass from the submission's spans | live |
 | `VICTORY_UNDER_SPREAD` | 1 | off | title bytes under writes, a copy per thread | live |
+| `VICTORY_UNDER_SKIP_LEFT` | not set | on | the stale pass does not read what is left on the card | live in ab |
 | `VICTORY_TITLE_WRITE_RANGE` | 1 | off | a title write drops only overlapping ahead refreshes | once |
 | `VICTORY_JOIN_PARTS` | 16 | 1 | parts of submissions prepared as one | once, live in AB |
 | `VICTORY_WIDE_MORE` | 1 | off | more threads in the wide pool | once, live in AB |
@@ -580,9 +609,11 @@ and turned on by the launcher.
 | `VICTORY_MEMORY_FRESH` | 1 | off | fresh arenas start taken | once |
 | `VICTORY_MEMORY_*` (DIRTY, LEAN, QUIET, LAND_SENT, ASK_RUNS, ARENAS_AHEAD, BUFFER_FAULTS, FAULT_PAGES) | 1 (`FAULT_PAGES` 40000) | mostly off | by-address memory paths | once |
 | `VICTORY_MARKS` | 0 | off | skip copies fresher than the group's stamp | live |
+| `VICTORY_RING_UNSENT` | not set | on | the table ring, mapped to no tile of the heap's buffer, is not copied into it | live (`toggled!`) |
 | `VICTORY_EARLY_SIGNAL` | 0 | off | fence signalled early (see 05) | live |
 | `VICTORY_DIRTY_PUMP`, `DIRTY_CHECK` | not set | off | write-behind pump and its check | live (`asked_for!`) |
-| `VICTORY_FILLS_BESIDE`, `WRITES_BESIDE`, `STALE_BESIDE` | not set | off | work handed to other threads | live || `VICTORY_UNDER_PARTS` | 1 | not read | nothing: no code reads it (see 8) | none || `VICTORY_REFRESH_CHECK` | not set | off | sample 256 bytes per block after a refresh | once |
+| `VICTORY_FILLS_BESIDE`, `WRITES_BESIDE`, `STALE_BESIDE` | not set | off | work handed to other threads | live |
+| `VICTORY_REFRESH_CHECK` | not set | off | sample 256 bytes per block after a refresh | once |
 | `VICTORY_UPCOPY_CHECK`, `FETCH_CHECK`, `REFRESH_SET_CHECK`, `TITLE_WRITE_RANGE_CHECK` | not set | off | the checks named in 6 | once |
 | `VICTORY_REFRESH_SPLIT` | 1 only with `diag` | off | the "host copies' refreshes" line | once |
 
@@ -630,12 +661,14 @@ Invariants (what must hold; what breaks):
    three. A piece noted read-only and left between an opening's two steps went
    back read-only when it landed, with no guard in the books to open it: the
    title's next write there was an access violation (run `am-6-1219-0549`).
-5. **Kernel writes must not hit a guarded block.** `kernel_writing` opens the
-   blocks and keeps them open; `lazy` pieces fail kernel reads (shortcut). For
-   pieces left through views the kernel's and the section window's writes land
-   them first (`kernel_writing`, `aliased::pages_writing`, listed in
-   `KERNEL_WRITES` so that none is made meanwhile); a kernel-mode read of such
-   memory still fails (the shortcut, open).
+5. **Kernel writes must not hit a guarded block, or a piece left on the card.**
+   `kernel_writing` opens the blocks and keeps them open, and lands what is left
+   on the card there first, in private memory or through views
+   (`lazy::land_for_kernel`; the section window's writes do the same in
+   `aliased::pages_writing`). The write is listed in `KERNEL_WRITES` so that no
+   piece is left there meanwhile. Until 22/12 only the pieces left through views
+   landed: a file read into a private piece failed (`ERROR_NOACCESS`). A
+   kernel-mode **read** of such memory still fails (the shortcut, open).
 6. **Relay merges leave bytes the card has not received.** `card_merge_relay`
    skips `Card::dirty` and `Card::sent` offsets newer than the fetch; else a
    title byte the card had not yet got would be taken for a shader write.
@@ -654,7 +687,7 @@ Known faults and open questions (heading in the doc named):
   and `MARKS` were the two that made it worse; both are 0 in the launcher since
   1/12 (tried.md). `WC_NO_BACK=1 WC_NO_BACK_MIN_KB=1024` removed the added
   flicker (wcn1-1201-1256) but is not a fix: hair and plants were gone for
-  whole stretches (so2). The added flicker is still open (the four switches stay off). The
+  whole stretches (so2). The added flicker is still open (`EARLY_SIGNAL` and `MARKS` stay off). The
   launcher's own vanishings are solved: the title writes descriptor records again
   between a list's translation and its submission; `VICTORY_THIN_VERIFY` looks
   again at the submission (02, section 5.2; findings.md, vf3).

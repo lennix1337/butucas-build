@@ -189,6 +189,7 @@ fn lower_cs(native: &NativeProgram) -> HostShader {
     .expect("lower");
 
     let shader = HostShader {
+        heap_structures: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -200,6 +201,9 @@ fn lower_cs(native: &NativeProgram) -> HostShader {
         table_cbvs: lowered.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
+        writes_buffers: false,
+        stores_textures: false,
+        mesh_compute: None,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -2204,6 +2208,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
     .expect("lower");
 
     let shader = HostShader {
+        heap_structures: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2215,6 +2220,9 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         table_cbvs: lowered.table_cbvs,
         root_indexed_views: Vec::new(),
         table_reads: Vec::new(),
+        writes_buffers: false,
+        stores_textures: false,
+        mesh_compute: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -2418,6 +2426,7 @@ fn build_table_typed_cs(
         mesh_stride: 0,
     })?;
     let shader = HostShader {
+        heap_structures: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2429,6 +2438,9 @@ fn build_table_typed_cs(
         table_cbvs: lowered.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
+        writes_buffers: false,
+        stores_textures: false,
+        mesh_compute: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();

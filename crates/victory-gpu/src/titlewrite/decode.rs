@@ -1,7 +1,8 @@
 //! The stores of x86-64 code that [`super::store`] does in the title's place:
 //! moves from a register or a constant, arithmetic of those with memory
 //! (locked or not), exchanges, and the 4, 8, 16 and 32 byte stores of the
-//! vector registers. Everything else is `None`.
+//! vector registers (the non-temporal ones too: a store of ours through our
+//! view is ordered more strictly than they ask). Everything else is `None`.
 
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::SeqCst};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
@@ -266,7 +267,7 @@ pub(super) fn store(code: &[u8], c: &CONTEXT) -> Option<Store> {
         _ => None,
     };
     let (op, size) = if long {
-        if !matches!((byte, narrow, repeat), (0x11 | 0x29, _, 0) | (0x7f, true, 0) | (0x7f, false, 0xf3) | (0xe7, true, 0)) {
+        if !matches!((byte, narrow, repeat), (0x11 | 0x29 | 0x2b, _, 0) | (0x7f, true, 0) | (0x7f, false, 0xf3) | (0xe7, true, 0)) {
             return None;
         }
         let mut bytes = vector_bytes();
@@ -274,7 +275,7 @@ pub(super) fn store(code: &[u8], c: &CONTEXT) -> Option<Store> {
         (Op::Put(bytes), 32)
     } else if two {
         match (byte, narrow, repeat) {
-            (0x11, _, 0) | (0x29, _, 0) | (0x7f, true, 0) | (0x7f, false, 0xf3) | (0xe7, true, 0) => (Op::Put(vector_bytes()), 16),
+            (0x11, _, 0) | (0x29 | 0x2b, _, 0) | (0x7f, true, 0) | (0x7f, false, 0xf3) | (0xe7, true, 0) => (Op::Put(vector_bytes()), 16),
             (0x11, false, 0xf3) => (Op::Put(vector_bytes()), 4),
             (0x11, false, 0xf2) | (0x13, _, 0) | (0xd6, true, 0) => (Op::Put(vector_bytes()), 8),
             (0x17, _, 0) => {
@@ -389,16 +390,17 @@ fn arithmetic(alu: Alu, a: u64, b: u64, size: usize, keeps: bool, flags: u32) ->
 unsafe fn change(at: usize, size: usize, locked: bool, f: impl Fn(u64) -> u64) -> Option<u64> {
     if !locked {
         let mut bytes = [0u8; 8];
-        // SAFETY (both): by the caller.
+        // SAFETY: `size` bytes are readable at `at` per caller contract (`store` limits unlocked `change` to `1 | 2 | 4 | 8`).
         unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), size) };
         let was = u64::from_le_bytes(bytes);
+        // SAFETY: `size` bytes are writable at `at` per caller contract.
         unsafe { std::ptr::copy_nonoverlapping(f(was).to_le_bytes().as_ptr(), at as *mut u8, size) };
         return Some(was);
     }
     if !at.is_multiple_of(size) {
         return None;
     }
-    // SAFETY (all): by the caller, and aligned.
+    // SAFETY: `at` is aligned to `size` and valid for atomic read/write per caller contract (`size` in `1 | 2 | 4 | 8`).
     Some(unsafe {
         match size {
             1 => u64::from(AtomicU8::from_ptr(at as *mut _).fetch_update(SeqCst, SeqCst, |v| Some(f(v.into()) as u8)).ok()?),
@@ -456,11 +458,10 @@ impl Store {
     /// [`Store::size`] bytes can be read and written at `to`.
     pub(super) unsafe fn run(&self, c: &mut CONTEXT, to: usize) -> bool {
         let (size, locked, m) = (self.size, self.locked, mask(self.size));
-        // SAFETY (all `change`s): by the caller.
         match self.op {
             Op::Put(bytes) => {
                 // As one, for those the processor stores as one.
-                // SAFETY (all): by the caller, aligned where it must be.
+                // SAFETY: `to` is valid for `size` writable bytes per caller contract and aligned for the volatile store arms.
                 unsafe {
                     let low = u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
                     match size {
@@ -474,6 +475,7 @@ impl Store {
             }
             Op::Alu { alu, with, keeps } => {
                 let flags = c.EFlags;
+                // SAFETY: `size` bytes are readable and writable at `to` per caller contract.
                 let Some(was) = (unsafe { change(to, size, locked, |v| arithmetic(alu, v, with, size, keeps, flags).0) }) else {
                     return false;
                 };
@@ -481,6 +483,7 @@ impl Store {
             }
             Op::Xchg(register) => {
                 let value = register.get(c) & m;
+                // SAFETY: `size` bytes are readable and writable at `to` per caller contract.
                 let Some(was) = (unsafe { change(to, size, true, |_| value) }) else {
                     return false;
                 };
@@ -488,6 +491,7 @@ impl Store {
             }
             Op::Xadd(register) => {
                 let value = register.get(c);
+                // SAFETY: `size` bytes are readable and writable at `to` per caller contract.
                 let Some(was) = (unsafe { change(to, size, locked, |v| v.wrapping_add(value) & m) }) else {
                     return false;
                 };
@@ -496,6 +500,7 @@ impl Store {
             }
             Op::Cmpxchg(register) => {
                 let (value, expected) = (register.get(c) & m, c.Rax & m);
+                // SAFETY: `size` bytes are readable and writable at `to` per caller contract.
                 let Some(was) = (unsafe { change(to, size, locked, |v| if v & m == expected { value } else { v }) }) else {
                     return false;
                 };
@@ -560,6 +565,12 @@ mod tests {
         assert_eq!(decoded(&[0x0f, 0x13, 0x00]), Some((0, 8, 3)));
         assert_eq!(decoded(&[0xc5, 0xf9, 0xd6, 0x00]), Some((0, 8, 4)));
         assert_eq!(decoded(&[0x66, 0x0f, 0x7e, 0x00]), Some((0, 4, 4)));
+        // Non-temporal: movntps, movntpd, vmovntps (the 32 byte forms need
+        // the processor's state: `watch::tests`); not the SSE4a one of 4.
+        assert_eq!(decoded(&[0x0f, 0x2b, 0x00]), Some((0, 16, 3)));
+        assert_eq!(decoded(&[0x66, 0x0f, 0x2b, 0x00]), Some((0, 16, 4)));
+        assert_eq!(decoded(&[0xc5, 0xf8, 0x2b, 0x08]), Some((0, 16, 4)));
+        assert_eq!(decoded(&[0xf3, 0x0f, 0x2b, 0x00]), None);
         // Not stores of these: a load, a register's, a string instruction, a
         // thread's own memory, a compare, adc.
         assert_eq!(decoded(&[0x48, 0x8b, 0x13]), None);

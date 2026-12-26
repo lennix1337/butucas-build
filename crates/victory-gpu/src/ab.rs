@@ -13,6 +13,11 @@
 //! first 0.3 s of such a phase are left out. Phases with a world frame's draws
 //! only, so the load spends none of them.
 //!
+//! `VICTORY_AB_SHADERS=<folder>` (`pipeline/ab_shaders.rs`) is a switch of
+//! these too: with `VICTORY_AB` unset it alone changes, as `2.2r`; with it set it
+//! has to be named there. While such a switch is among them and the set's
+//! pipelines are not made, every switch reads off and no phase is counted.
+//!
 //! `VICTORY_AB_FRAMES=1` (off by default): after each phase's line, a line with
 //! every frame time the phase counted (`A/B frames <n> bits <b>: ..`), so that
 //! `scripts/lab/lab.py` can give p95 and p99 over all the frames of a side and
@@ -55,10 +60,29 @@ fn parse(text: &str) -> Option<Asked> {
     (!switches.is_empty() && switches.len() <= if random { 24 } else { 8 }).then_some(Asked { seconds, random, switches })
 }
 
+/// The phase length of a comparison of shader sets asked for by itself: a whole turn of the
+/// capture's camera (above).
+#[cfg(windows)]
+const SHADERS_ALONE: f64 = 2.2;
+
+/// What a run with `VICTORY_AB` unset compares: the shader sets, if a folder of them is given.
+fn unasked() -> Option<Asked> {
+    #[cfg(windows)]
+    if crate::pipeline::ab_shaders::on() {
+        let switches = vec![crate::pipeline::ab_shaders::SWITCH.to_string()];
+        return Some(Asked { seconds: SHADERS_ALONE, random: true, switches });
+    }
+    None
+}
+
 fn asked() -> Option<&'static Asked> {
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
     ASKED.get_or_init(|| {
-        let text = std::env::var("VICTORY_AB").ok()?;
+        let Ok(text) = std::env::var("VICTORY_AB") else { return unasked() };
+        #[cfg(windows)]
+        if crate::pipeline::ab_shaders::on() && !text.contains(crate::pipeline::ab_shaders::SWITCH) {
+            println!("shader A/B: VICTORY_AB does not name VICTORY_AB_SHADERS: the set is not compared (unset VICTORY_AB, or name it)");
+        }
         if let Some(name) = fixed_mip_switch(&text) {
             tracing::warn!(name, "A/B disabled: switch requires a fresh process; compare matched independent runs");
             return None;
@@ -132,6 +156,10 @@ fn bits_of(asked: &Asked, number: u64) -> u32 {
 struct Phase {
     started: std::time::Instant,
     number: u64,
+    /// The number of the first phase since `started`: a whole pair, or cycle of all switches.
+    base: u64,
+    /// Held: a shader set is compared and its pipelines are not made yet.
+    held: bool,
     began: std::time::Instant,
     last: std::time::Instant,
     drawn: u64,
@@ -242,6 +270,8 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let p = phase.get_or_insert_with(|| Phase {
         started: now,
         number: 0,
+        base: 0,
+        held: false,
         began: now,
         last: now,
         drawn,
@@ -249,7 +279,32 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         draws: 0,
         cpu: None,
     });
+    // A shader set not ready: every switch off, and the phases begin after those counted so far.
+    #[cfg(windows)]
+    let shaders = asked.switches.iter().position(|s| s == crate::pipeline::ab_shaders::SWITCH);
+    #[cfg(windows)]
+    if shaders.is_some() {
+        if !crate::pipeline::ab_shaders::settled() {
+            if p.number > p.base {
+                let cycle = if asked.random { 2 } else { 1 << asked.switches.len() };
+                p.base = (p.number / cycle + 1) * cycle;
+            }
+            (p.number, p.held, p.cpu, p.draws) = (p.base, true, None, 0);
+            p.frames.clear();
+            apply(asked, BITS.load(Relaxed), 0, &change);
+            (p.last, p.drawn) = (now, drawn);
+            return;
+        }
+        if p.held {
+            (p.held, p.started, p.began) = (false, now, now);
+            apply(asked, 0, bits_of(asked, p.number), &change);
+        }
+    }
     if (now - p.began).as_secs_f64() > if asked.random { 0.3 } else { 1.0 } {
+        #[cfg(windows)]
+        if shaders.is_some() && p.frames.is_empty() {
+            crate::pipeline::ab_shaders::count_from();
+        }
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
         p.draws += drawn.saturating_sub(p.drawn);
         if p.cpu.is_none() && p.number > 0 {
@@ -258,7 +313,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         }
     }
     (p.last, p.drawn) = (now, drawn);
-    let number = ((now - p.started).as_secs_f64() / asked.seconds) as u64;
+    let number = p.base + ((now - p.started).as_secs_f64() / asked.seconds) as u64;
     if number == p.number {
         return;
     }
@@ -305,12 +360,24 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         let text = p.frames.iter().map(|ms| format!("{ms:.2}")).collect::<Vec<_>>().join(" ");
         tracing::info!(target: "victory_gpu::frames", "A/B frames {} bits {was}: {text}", p.number);
     }
-    for (n, switch) in asked.switches.iter().enumerate() {
-        change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
+    #[cfg(windows)]
+    if let Some(n) = shaders {
+        let draws = p.draws as f64 / p.frames.len().max(1) as f64;
+        crate::pipeline::ab_shaders::phase(p.number, was >> n & 1 != 0, &p.frames, draws);
     }
-    BITS.store(will, Relaxed);
+    apply(asked, was, will, &change);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
+}
+
+/// The switches go from `was` to `will`.
+fn apply(asked: &Asked, was: u32, will: u32, change: &impl Fn(&str, bool, bool)) {
+    if was != will {
+        for (n, switch) in asked.switches.iter().enumerate() {
+            change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
+        }
+    }
+    BITS.store(will, Relaxed);
 }
 
 #[cfg(test)]

@@ -417,6 +417,99 @@ pub(super) fn host_texture_as(
     texture
 }
 
+/// Names a texture [`cast_texture`] made (private data of the object, so it goes with it).
+#[cfg(windows)]
+const CAST: windows::core::GUID = windows::core::GUID::from_u128(0x6d1a7a52_0b3e_4c55_9a57_1f0e6c2b8d31);
+
+/// Whether `texture` is one [`cast_texture`] made: R32_UINT that R9G9B9E5 views may show.
+#[cfg(windows)]
+pub(crate) fn is_cast(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    let mut size = 1u32;
+    let mut there = 0u8;
+    // SAFETY: a live object; one byte of ours for the one that was stored.
+    unsafe { texture.GetPrivateData(&CAST, &mut size, Some((&raw mut there).cast())) }.is_ok() && there == 1
+}
+
+/// The host texture of a view the title placed, as R9G9B9E5, in the memory of `source`, an R32_UINT texture the host writes
+/// ([`alias_of`]): R32_UINT too, castable to the view's format, so that what was written comes over in one copy between two
+/// textures of one format ([`crate::texture::alias`]) and not through a buffer. Each such view cost five barrier calls and two
+/// copies a time, some 110 levels a frame in the recorded street: -0.96 ms of the card (22/12, replay, picture the same). In the common state, which
+/// is where a texture made by layout and moved by the older barriers has to begin.
+///
+/// `None`, and the view is made as any other: another pair of formats, a card or runtime without relaxed casts, a written texture
+/// that is not hosted as R32_UINT, and while the frame recorder is on (it does not know textures made this way).
+/// `VICTORY_ALIAS_CAST=0`: never.
+#[cfg(windows)]
+pub(super) fn cast_texture(desc: &ResourceDesc, source: This) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    use windows::core::Interface;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ALIAS_CAST").is_none_or(|v| v != "0") && std::env::var_os("VICTORY_RECORD").is_none();
+        crate::flight::read("VICTORY_ALIAS_CAST", if on { "on" } else { "off" });
+        on
+    });
+    const WRITABLE: u32 = 0x7;
+    let mut d = host_desc(desc);
+    if !on
+        || d.format != DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32
+        || host_desc(&resource(source).desc).format != DXGI_FORMAT_R32_UINT.0 as u32
+        || d.flags & WRITABLE != 0
+        || d.sample_count > 1
+        || !check_texture_bounds(desc)
+        || !casting_support().1
+    {
+        return None;
+    }
+    d.format = DXGI_FORMAT_R32_UINT.0 as u32;
+    let host = crate::host::host()?;
+    let device: ID3D12Device10 = host.device.cast().ok()?;
+    // SAFETY: the description has the host layout (as in `host_texture_as`).
+    let d0 = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
+    let d1 = D3D12_RESOURCE_DESC1 {
+        Dimension: d0.Dimension,
+        Alignment: d0.Alignment,
+        Width: d0.Width,
+        Height: d0.Height,
+        DepthOrArraySize: d0.DepthOrArraySize,
+        MipLevels: d0.MipLevels,
+        Format: d0.Format,
+        SampleDesc: d0.SampleDesc,
+        Layout: d0.Layout,
+        Flags: d0.Flags,
+        SamplerFeedbackMipRegion: Default::default(),
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation; the out pointer is ours.
+    let made = unsafe {
+        device.CreateCommittedResource3(
+            &heap,
+            crate::host::not_resident(),
+            &d1,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            None,
+            None::<&ID3D12ProtectedResourceSession>,
+            Some(&[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP]),
+            &mut texture,
+        )
+    };
+    let texture = made
+        .ok()
+        .and(texture)
+        .filter(|t| crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device)).is_ok())
+        // SAFETY: a live object; the byte is copied.
+        .filter(|t| unsafe { t.SetPrivateData(&CAST, 1, Some(std::ptr::from_ref(&1u8).cast())) }.is_ok());
+    let Some(texture) = texture else {
+        // (The older way asks for its memory itself, and says it if there is none.)
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(desc = ?d, "no castable texture for a view in another format: copied through a buffer"));
+        return None;
+    };
+    crate::host::name(&texture, || format!("texture {}x{} f{} flags {:#x} (castable to f67)", d.width, d.height, d.format, d.flags));
+    Some(texture)
+}
+
 /// The host copy of title texture `this` if it is made and was made
 /// without memory of its own (`crate::tiles`); it is not made here.
 #[cfg(windows)]

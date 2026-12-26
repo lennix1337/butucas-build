@@ -40,6 +40,7 @@ function Install-With-Winget([string]$id, [string]$extra = '') {
 }
 Refresh-Path
 . (Join-Path $PSScriptRoot 'folders.ps1')
+. (Join-Path $PSScriptRoot 'replace-pack.ps1')
 if ($Diagnostico) {
     $d = Get-Diagnostic
     Write-Host $d
@@ -114,11 +115,29 @@ else {
 
 # 6. NVIDIA's run-time files (about 70 MB; the panel and the title use them): scripts/get-nvidia-sdks.ps1
 $rt = Join-Path $root 'nvidia-sdk\Streamline\bin\x64\sl.dlss.dll'
-if (Test-Path $rt) { Ok (T 'Arquivos de execucao da NVIDIA' 'NVIDIA run-time files') }
+# RTX 30 and 20: DLSS frame generation also needs one file that is not NVIDIA's (gpu-arch.ps1).
+. (Join-Path $PSScriptRoot 'gpu-arch.ps1')
+$arch = @(Get-CimInstance Win32_VideoController | ForEach-Object { Get-GpuArch $_.PNPDeviceID } | Where-Object { $_ -ne 'other' }) | Select-Object -First 1
+$unlocker = $arch -in 'ampere', 'turing' -and (Get-MfgUnlock) -ne '0' -and -not (Test-MfgUnlockerFile (Get-MfgUnlockerPath)) -and -not (Test-Path -LiteralPath (Get-MfgDeclinedPath))
+$unlockerLine = T 'Nesta RTX 30/20 a geracao de quadros precisa tambem do MFG Unlocker, de dashdogy (MIT, nao oficial, nao e da NVIDIA), baixado do GitHub dele (6 MB).' 'On this RTX 30/20 card frame generation also needs MFG Unlocker, by dashdogy (MIT, unofficial, not NVIDIA''s), from its GitHub (6 MB).'
+if (Test-Path $rt) {
+    Ok (T 'Arquivos de execucao da NVIDIA' 'NVIDIA run-time files')
+    if ($unlocker) {
+        Miss $unlockerLine
+        if (AskNo (T 'Baixar o MFG Unlocker agora?' 'Download MFG Unlocker now?')) {
+            try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') -UnlockerOnly -Unlocker } catch { Say (T 'Nao baixou; o jogo abre sem geracao de quadros.' 'Not downloaded; the title opens without frame generation.') 'Yellow' }
+        } elseif (-not $Check) { Set-MfgDeclined }
+    }
+}
 else {
     Miss (T 'Faltam os arquivos de execucao da NVIDIA (uns 70 MB, do GitHub da NVIDIA).' 'NVIDIA''s run-time files are missing (some 70 MB, from NVIDIA''s GitHub).')
     if (Ask (T 'Baixar agora?' 'Download now?')) {
-        try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') } catch { Say (T 'Nao baixou; o jogo abre sem eles, com a ampliacao propria.' 'Not downloaded; the title still opens, with its own upscaling.') 'Yellow' }
+        $with = @{}
+        if ($unlocker) {
+            Say $unlockerLine 'Yellow'
+            if (AskNo (T 'Baixar tambem o MFG Unlocker?' 'Download MFG Unlocker too?')) { $with.Unlocker = $true } else { Set-MfgDeclined }
+        }
+        try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') @with } catch { Say (T 'Nao baixou; o jogo abre sem eles, com a ampliacao propria.' 'Not downloaded; the title still opens, with its own upscaling.') 'Yellow' }
     }
 }
 
@@ -138,7 +157,6 @@ function Ask-Folder([hashtable]$f, [string]$prompt) {
     return $false
 }
 $gameF = $script:Folders | Where-Object { $_.kind -eq 'game' }
-$titleF = $script:Folders | Where-Object { $_.kind -eq 'title' }
 
 $c = Folder-Check $gameF (Folder-Value $gameF)
 if ($c.ok) { Ok ($gameF.label + ': ' + (Folder-Value $gameF)) }
@@ -148,12 +166,8 @@ else {
     if (-not (Folder-Check $gameF (Folder-Value $gameF)).ok) { $stop += (T 'pasta do jogo' 'game folder') }
 }
 
-# Default compatibility data is compiled into the executable; a local override is optional.
-$c = Folder-Check $titleF (Folder-Value $titleF)
-Ok ($titleF.label + ': ' + $c.msg)
-
 # A run with everything set can still change a folder: one question, No by default.
-if (-not $Check -and $stop.Count -eq 0 -and (AskNo (T 'Quer trocar alguma pasta (jogo, titulo, dados ou cache)?' 'Do you want to change a folder (game, title, data or cache)?'))) {
+if (-not $Check -and $stop.Count -eq 0 -and (AskNo (T 'Quer trocar alguma pasta (jogo, dados ou cache)?' 'Do you want to change a folder (game, data or cache)?'))) {
     foreach ($f in $script:Folders) {
         Say ('')
         Say ($f.label + ': ' + (Folder-Value $f))
@@ -177,31 +191,36 @@ function Build-Stale {
     if (-not (Test-Path $exe)) { return $true }
     $t = (Get-Item $exe).LastWriteTime
     $src = @(Get-ChildItem -Path (Join-Path $root 'crates'), (Join-Path $root 'apps') -Recurse -File -Include *.rs, *.toml, build.rs)
-    $locks = @('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') | ForEach-Object { Get-Item (Join-Path $root $_) }
+    # What the program embeds: the title files of the tree and, where this PC has them, the replacement programs.
+    $src += @(Get-ChildItem -Path (Join-Path $root 'compat') -File)
+    if ($env:VICTORY_REPLACE_PACK_DIR) { $src += @(Get-ChildItem -LiteralPath $env:VICTORY_REPLACE_PACK_DIR -Recurse -File -ErrorAction SilentlyContinue) }
+    $locks = @('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'title.toml', 'bcpack-tables.bin') | ForEach-Object { Get-Item (Join-Path $root $_) }
     $latest = ($src + $locks | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime
     return $latest -gt $t
 }
 $canBuild = (Get-Command cargo -ErrorAction SilentlyContinue) -and (Has-Cpp)
+$packSays = if ($prebuilt) { '' } else { Set-ReplacePack (Local-Get 'VICTORY_DATA_DIR') }
 if (-not (Build-Stale)) { Ok (T 'O programa ja esta compilado e em dia.' 'The program is built and up to date.') }
 elseif ($Check) { Miss (T 'Falta compilar (ou esta velho): cargo build --release --locked -p victory' 'Needs a build (or is out of date): cargo build --release --locked -p victory') }
 elseif (-not $canBuild) { Say (T 'Nao da para compilar antes de resolver o que falta acima.' 'Cannot build before what is missing above is fixed.') 'Yellow' }
 else {
     Say (T 'Compilando. Na primeira vez leva de 10 a 30 minutos; o Rust baixa o que precisa. Nao feche a janela.' 'Building. The first time takes 10 to 30 minutes; Rust fetches what it needs. Do not close this window.') 'Cyan'
     if (-not $env:VICTORY_DLSS_SDK -and (Test-Path $sdkLib)) { $env:VICTORY_DLSS_SDK = $sdk }
+    Say $packSays
     & cargo build --release --locked -p victory
     if ($LASTEXITCODE -ne 0) { Say (T 'A compilacao falhou: leia o erro acima.' 'The build failed: read the error above.') 'Red'; $stop += (T 'compilacao' 'build') }
     else { Ok (T 'Compilado.' 'Built.') }
 }
 
-# Check the actual local inputs with the production TOML and BCPack parsers before opening the launcher.
+# Check the game's executable against the title facts the program holds before opening the launcher.
 if ($stop.Count -eq 0 -and -not (Build-Stale)) {
     $game = Folder-Value $gameF
     $gameExe = Join-Path $game 'game_scarlett_master.exe'
     if (-not (Test-Path -LiteralPath $gameExe -PathType Leaf)) { $gameExe = Join-Path $game 'gta6.exe' }
-    & $exe check-title (Folder-Value $titleF) $gameExe
+    & $exe check-title $gameExe
     if ($LASTEXITCODE -ne 0) {
-        Miss (T 'Os arquivos locais do titulo nao passaram na verificacao. Confira se pertencem a sua copia.' 'The local title files failed validation. Check that they belong to your copy.')
-        $stop += (T 'arquivos do titulo' 'title files')
+        Miss (T 'O executavel do jogo nao passou na verificacao: o programa conhece outra versao dele.' 'The game''s executable failed validation: the program knows another build of it.')
+        $stop += (T 'versao do jogo' 'game build')
     }
 }
 

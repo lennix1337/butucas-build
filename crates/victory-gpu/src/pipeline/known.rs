@@ -499,6 +499,27 @@ fn read_stock(
     Ok(StockRead::Heap(bytes))
 }
 
+static SHADERS_FILE: std::sync::Mutex<Option<(std::path::PathBuf, std::sync::Arc<std::fs::File>)>> =
+    std::sync::Mutex::new(None);
+
+fn open_shaders_cached(path: &Path) -> Result<std::sync::Arc<std::fs::File>, &'static str> {
+    if let Some((cached_path, file)) = SHADERS_FILE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && cached_path == path
+    {
+        return Ok(std::sync::Arc::clone(file));
+    }
+    let file = std::sync::Arc::new(std::fs::File::open(path).map_err(|_| "stock book open failed")?);
+    *SHADERS_FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_path_buf(), std::sync::Arc::clone(&file)));
+    Ok(file)
+}
+
+fn invalidate_shaders_cached(file: &std::sync::Arc<std::fs::File>) {
+    let mut slot = SHADERS_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|(_, cached)| std::sync::Arc::ptr_eq(cached, file)) {
+        *slot = None;
+    }
+}
+
 /// The title's own first container of `program` for `stage` (a number of
 /// `STAGES`), verified against the live book. Used by mesh descriptions
 /// from pieces whose own pieces lack the mesh stage's limits.
@@ -516,9 +537,17 @@ pub(super) fn stock_container_result(
     let Some(known) = map.get(program) else { return Ok(None) };
     let Some(&(_, digest, at, len)) = known.places.iter().find(|p| p.0 == stage) else { return Ok(None) };
     let dir = super::library::folder().ok_or("stock book folder unavailable")?;
-    let file = std::fs::File::open(dir.join(SHADERS)).map_err(|_| "stock book open failed")?;
+    let path = dir.join(SHADERS);
     let backing = if stock_scratch_on() { CONTAINER_BACKING.get().and_then(Option::as_ref) } else { None };
-    read_stock(len as usize, &digest, backing, |bytes| file.seek_read(bytes, at)).map(Some)
+    let file = open_shaders_cached(&path)?;
+    match read_stock(len as usize, &digest, backing, |bytes| file.seek_read(bytes, at)) {
+        Ok(read) => Ok(Some(read)),
+        Err(_) => {
+            invalidate_shaders_cached(&file);
+            let file = open_shaders_cached(&path)?;
+            read_stock(len as usize, &digest, backing, |bytes| file.seek_read(bytes, at)).map(Some)
+        }
+    }
 }
 
 /// Whether a title container of `program` carries the name `name` (one of
@@ -571,10 +600,13 @@ fn count(dir: &Path) -> usize {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// translator with its settings, the replacement programs inside this
+/// executable (their pipelines are made with their code, not the translator's)
+/// and the driver.
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
+    h.update(super::replace::pack_identity().unwrap_or_default().as_bytes());
     h.update(&driver().to_le_bytes());
     h.finalize().to_hex()[..16].to_owned()
 }
@@ -834,6 +866,12 @@ pub enum CachedOutcome {
 /// The process's private bytes (a worker's memory, the compiler's with it).
 pub fn held() -> u64 {
     crate::host::private_bytes()
+}
+
+/// Waits until the driver has compiled again, better, what this process made or loaded: `crate::host::wait_driver_quiet`.
+#[cfg(windows)]
+pub fn wait_driver_quiet(limit: std::time::Duration, tell: impl FnMut(f64)) -> bool {
+    crate::host::wait_driver_quiet(limit, tell)
 }
 
 /// Lets go of the containers and translations kept since the start.

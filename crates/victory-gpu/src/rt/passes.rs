@@ -83,12 +83,22 @@ pub(super) fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &Root
         })
     };
     match pso {
-        Ok(pso) => Some(Pass { root, pso }),
+        Ok(pso) => {
+            // (the name a capture and its replay time the pass by)
+            crate::host::name(&pso, || format!("host ray tracing: {what}"));
+            Some(Pass { root, pso })
+        }
         Err(e) => {
             tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no pipeline");
             None
         }
     }
+}
+
+/// The instance pass alone, for the constructed scene that checks its tables in a replay (`tests/replay_rays.rs`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn instance_pass(device: &ID3D12Device) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT).map(|p| (p.root, p.pso))
 }
 
 /// The bytes [`DECODE`] writes for `triangles` triangles, on 256 bytes: 12 a pair.

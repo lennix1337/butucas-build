@@ -1,6 +1,6 @@
 //! More room in the title's pool of draw records, and an end that does not crash when it is full.
 //! Ported from the fork VODKA (record_room.rs, @sanleesam, PR #3802; GPL-3.0-or-later), facts read from the title
-//! folder (`record_room.*` in `title.toml`), nothing of the title in the tree.
+//! facts (`record_room.*`), nothing of the title in the tree.
 //!
 //! The title keeps a 48-byte record for each set of resources a draw names, in a pool made once at its start. When
 //! every record is in use its allocator looks once more under a lock, returns null and writes the record there: an
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Records the pool is made for: twice the title's, and the most the title's code is safe with.
 const RECORDS: usize = 40_000;
 
-/// What the title folder says about the pool (`record_room.*`), offsets in the image.
+/// What the title facts say about the pool (`record_room.*`), offsets in the image.
 struct Room {
     /// The call of the function that lays the frame heaps out; the pool is made from the extent after it returns.
     laid_out: (usize, [u8; 5]),
@@ -156,16 +156,42 @@ fn laid_out(_: usize, _: usize) {
     }
 }
 
-/// Raises the pool of the image at `base` and catches its end, if the title folder describes the build. Call before
-/// the title runs.
-pub fn install(base: usize) {
+/// Whether every place the facts name lies inside an image of `size` bytes, and the record has a size.
+fn inside(room: &Room, size: usize) -> bool {
+    let places = [
+        (room.laid_out.0, room.laid_out.1.len()),
+        (room.taken.0, room.taken.1.len()),
+        (room.records, 8),
+        (room.bytes, 4),
+        (room.region, 8),
+        (room.region_size, 8),
+        (room.none, 4),
+    ];
+    room.record != 0 && places.into_iter().all(|(at, len)| at.checked_add(len).is_some_and(|end| end <= size))
+}
+
+/// Raises the pool of the image of `size` bytes at `base` and catches its end, for the build the title facts
+/// describe (`hash`: the file's): only five bytes are compared at each of the two places, and the globals have
+/// nothing to compare. Call before the title runs.
+///
+/// The two places stand each on their own: the end's stub only turns a null record into one that can be written,
+/// whatever the pool's size, so it goes in also where the size was left as it was.
+pub fn install(base: usize, size: usize, hash: &blake3::Hash) {
     let Some(records) = asked(std::env::var("VICTORY_RECORD_POOL").ok().as_deref()) else {
         return;
     };
+    if !victory_loader::prepare::known_build(hash) {
+        println!("record pool: not the build the title facts describe; the title's pool is kept");
+        return;
+    }
     let Some(room) = Room::load() else {
-        println!("record pool: no facts of it in the title folder; the title's pool is kept");
+        println!("record pool: no facts of it in the title facts; the title's pool is kept");
         return;
     };
+    if !inside(&room, size) {
+        println!("record pool: the title facts name places outside the image; the title's pool is kept");
+        return;
+    }
     let (laid, taken, none) = (room.laid_out, room.taken, base + room.none);
     if ROOM.set(Placed { base, room, records }).is_err() {
         return;

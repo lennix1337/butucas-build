@@ -30,6 +30,16 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
 }
 
 pub(super) fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
+    #[cfg(feature = "ab")]
+    let text = {
+        let mut text = Some(text);
+        let kept = crate::replay::passes::on().then(|| {
+            let kept = (text.take().expect("taken once"))();
+            crate::replay::passes::named(object.as_raw(), &kept);
+            kept
+        });
+        move || kept.unwrap_or_else(|| (text.expect("not taken"))())
+    };
     #[cfg(feature = "diagnostics")]
     if crate::replay::record::on() {
         let text = text();

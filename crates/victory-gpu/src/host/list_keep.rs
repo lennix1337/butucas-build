@@ -215,6 +215,12 @@ impl HostList {
         self.deferred().textures.contains(&key)
     }
 
+    /// [`HostList::used`] for the keys `ask` asks about, under one lock.
+    pub(crate) fn used_among<R>(&self, ask: impl FnOnce(&dyn Fn(usize) -> bool) -> R) -> R {
+        let held = self.deferred();
+        ask(&|key| held.textures.contains(&key))
+    }
+
     /// The list recorded upscaling `id` (`crate::streamline`).
     pub(crate) fn mark_upscale(&self, id: u64) {
         self.upscale.store(id, Ordering::Relaxed);

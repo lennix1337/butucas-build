@@ -73,6 +73,12 @@ pub(crate) fn target_us() -> u64 {
     asked().map_or(16_667, |d| (d.as_micros() as u64).max(16_667))
 }
 
+/// The title's frame interval on our clock now: what was asked for, else the title's own, else a
+/// sixtieth of a second; zero without a wait.
+pub(crate) fn interval() -> Duration {
+    clock().as_ref().map_or_else(|| asked().or_else(interval_override).unwrap_or(SIXTIETH), |c| c.interval)
+}
+
 /// `16.667` → 16,667 us; 0 → zero; negative, more than a second or not a
 /// number → `None`.
 fn parse_ms(spec: &str) -> Option<Duration> {
@@ -381,7 +387,7 @@ fn lead() -> Duration {
 /// high-resolution timer at time-critical priority wakes 0.5 ms late at the
 /// median for waits up to 2 ms, p99 0.58 ms, max 0.62 ms (probe outside the
 /// game, 12 busy threads), so the timer is set 0.6 ms short and the rest is a spin.
-fn spin() -> Duration {
+pub(crate) fn spin() -> Duration {
     static SPIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     // `VICTORY_ADAPT` (off): a third of it while the processors are nearly all busy (the spin runs at time-critical).
     let spin = *SPIN.get_or_init(|| env_us("VICTORY_PRESENT_SPIN_US", 600));
@@ -489,11 +495,11 @@ pub(crate) fn hold_present(deadline: Option<Instant>, card: Option<&dyn Fn(Durat
 }
 
 /// The calling thread at time-critical priority until dropped.
-struct Boost(i32);
+pub(crate) struct Boost(i32);
 
 impl Boost {
     #[cfg(windows)]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
         // SAFETY: plain calls on the calling thread's pseudo handle.
         unsafe {
@@ -503,7 +509,7 @@ impl Boost {
         }
     }
     #[cfg(not(windows))]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Boost(0)
     }
 }

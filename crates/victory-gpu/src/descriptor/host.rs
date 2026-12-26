@@ -34,6 +34,7 @@ mod slots;
 mod mirror;
 mod listed;
 mod flip;
+mod behind;
 mod spans;
 mod queue;
 mod texture_slots;
@@ -41,8 +42,11 @@ mod view_words;
 mod desc;
 mod buffers;
 mod keep;
+mod source_count;
+pub(crate) use source_count::line as source_line;
 mod nulls;
 mod make_views;
+mod window;
 pub(crate) use slots::*;
 pub(crate) use mirror::*;
 pub(crate) use listed::*;
@@ -246,6 +250,23 @@ fn view_heap_layout(reported: u32, want_twins: bool, mut fits: impl FnMut(u32) -
     (views, false)
 }
 
+/// Whether this run's view heaps on `device` are the ones the replacement programs' sources are written
+/// for: the portable size (their null slot) and no raw twins. [`probe_view_limit`]'s answer, asked of a
+/// device before the host side is there.
+pub(crate) fn portable_heaps(device: &ID3D12Device) -> bool {
+    view_heap_layout(reported_views(device), raw_twins(), |_| true) == (PORTABLE_VIEWS, false)
+}
+
+/// The largest shader-visible view heap `device` says it takes, 0 where the runtime does not say.
+fn reported_views(device: &ID3D12Device) -> u32 {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: the feature query writes the structure of the given size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, (&raw mut options).cast(), size_of_val(&options) as u32)
+    };
+    if asked.is_ok() { options.MaxViewDescriptorHeapSize } else { 0 }
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -263,17 +284,7 @@ pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        let reported = if unsafe {
-            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, (&raw mut options).cast(), size_of_val(&options) as u32)
-        }
-        .is_ok()
-        {
-            options.MaxViewDescriptorHeapSize
-        } else {
-            0
-        };
+        let reported = reported_views(&host.device);
         let fits = |count: u32| {
             // SAFETY: plain heap creation; the heap is released at once.
             let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
@@ -342,7 +353,10 @@ impl HostHeap {
         // (With `VICTORY_NATIVE_DRAW` the slot before the null one shows the index buffer.)
         let native = if sampler { 0 } else { crate::draw::native::slot() };
         let null_slots = if native == 0 { null } else { native };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null_slots) };
+        // The slots `VICTORY_NATIVE_R2=2` added to the title's count for its table ring (32 bytes each, 0 without) are
+        // not room taken from ours: only the top chunk slots of R2 are clipped, as without the ring.
+        let ring = (victory_core::r2gap::grown() / 32) as u32;
+        let extra = if sampler { 0 } else { dynamic_slots(count.saturating_sub(ring), null_slots) };
         let (heap, count, size) = if null == 0 {
             // a sampler heap gets room after the title's slots for the tables the pipeline
             // layer writes there (`pipeline::host::sampler_tail`, 0 unless
@@ -405,6 +419,10 @@ impl HostHeap {
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
+                    // (no slot shows a constant buffer view before one is made there:
+                    // `fill_null`'s null views must not be read as one)
+                    std::slice::from_raw_parts_mut(data.cast::<u32>(), victory_shader::emit::SLOT_STRIDES_COUNT as usize)
+                        .fill(victory_shader::emit::VIEW_NOT_CONSTANT);
                     buffer.GetGPUVirtualAddress()
                 };
                 crate::host::name(&buffer, || "element strides by view heap slot".to_owned());

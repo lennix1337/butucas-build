@@ -3,6 +3,7 @@
 //! (the title's own view heap is 1,245,184 slots; the layer's host heap is capped at what is reported).
 //!
 //!     cargo run --release -p victory-gpu --example heap_limits
+#![allow(clippy::undocumented_unsafe_blocks)]
 use std::time::Instant;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;

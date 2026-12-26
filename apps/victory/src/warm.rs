@@ -667,6 +667,85 @@ pub fn into_library(jobs: Option<usize>) -> Result<bool> {
     store_all(jobs, &dir, &book, &wanted, began, forgotten(&book, &wanted))
 }
 
+/// Lets the driver finish the code of the library's pipelines, at most `limit` ([`known::wait_driver_quiet`]): it hands out
+/// a quickly compiled one first and compiles it again behind, which a preload that ends right after the last pipeline
+/// threw away. What it did is kept in its own store for this executable, so only names not finished before are loaded
+/// here (`driver-done-*.bin`), the early ones first; a wait that was cut short goes on at the next preload, from where
+/// the driver was. 1,425 pipelines took it 96 to 137 s on four threads; loaded again after that, 4.5 s in all.
+pub fn finish_driver(limit: Duration) -> Result<()> {
+    let dir = folder()?;
+    let Some(book) = known::Kept::open(&dir) else { return Ok(()) };
+    let file = dir.join(format!("driver-done-{}.bin", driver_store_under()));
+    let mut done: HashSet<Name> = std::fs::read(&file).unwrap_or_default().as_chunks::<16>().0.iter().copied().collect();
+    let indices: Vec<_> = wanted(&dir, &book).into_iter().map(|(_, n)| n).collect();
+    let named = names(&book, &indices);
+    let (groups, _) = group_names(&indices, &named);
+    let left: Vec<(Name, usize)> = groups.into_iter().filter(|g| !done.contains(&g.0)).map(|g| (g.0, g.1)).collect();
+    if left.is_empty() || limit.is_zero() {
+        return Ok(());
+    }
+    println!(
+        "The driver is making the best code of {} pipelines (up to {} s; the game may start before it is over, it goes on the next time).",
+        left.len(),
+        limit.as_secs()
+    );
+    let began = Instant::now();
+    let next = AtomicUsize::new(0);
+    let loaded = Mutex::new(Vec::<Name>::new());
+    std::thread::scope(|s| {
+        for _ in 0..cores().max(1) {
+            crate::translate::worker().spawn_scoped(s, || {
+                while let Some(&(name, n)) = left.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if began.elapsed() >= limit {
+                        return;
+                    }
+                    // (As a run makes it: from the library, or by the driver where the library does not take it. One the
+                    // driver refuses has no better code to wait for either.)
+                    let _ = book.make(n);
+                    lock(&loaded).push(name);
+                }
+            }).expect("a translation worker thread");
+        }
+    });
+    known::forget();
+    let mut told = Instant::now();
+    let finished = known::wait_driver_quiet(limit.saturating_sub(began.elapsed()), |spent| {
+        if told.elapsed() >= Duration::from_secs(15) {
+            told = Instant::now();
+            println!("the driver still works: {:.0} s, {spent:.0} s of processor", began.elapsed().as_secs_f64());
+            let _ = std::io::stdout().flush();
+        }
+    });
+    let loaded = loaded.into_inner().unwrap_or_else(|e| e.into_inner());
+    println!(
+        "{} of {} pipelines with the driver, {} after {:.0} s",
+        loaded.len(),
+        left.len(),
+        if finished { "all finished" } else { "not finished yet" },
+        began.elapsed().as_secs_f64()
+    );
+    if finished {
+        done.extend(loaded);
+        let mut names: Vec<Name> = done.into_iter().collect();
+        names.sort_unstable();
+        atomic_receipt(&file, names.as_flattened())?;
+    }
+    Ok(())
+}
+
+/// How long a preload lets the driver work ([`finish_driver`]): `VICTORY_DRIVER_WAIT` in seconds (0: not at all), else
+/// five minutes before a game (`--if-needed`) and an hour where the preload is what was asked for.
+pub fn driver_wait(before_a_game: bool) -> Duration {
+    let asked = std::env::var("VICTORY_DRIVER_WAIT").ok().and_then(|v| v.trim().parse().ok());
+    Duration::from_secs(asked.unwrap_or(if before_a_game { 300 } else { 3600 }))
+}
+
+/// What the driver's store of finished code goes by: the driver and the executable's path.
+fn driver_store_under() -> String {
+    let path = std::env::current_exe().unwrap_or_default();
+    hashed(&[b"driver-done1", &known::driver().to_le_bytes(), path.as_os_str().as_encoded_bytes()])
+}
+
 /// The start of a game whose preload is complete by its receipts: whether the driver still has the code of the
 /// library's pipelines ([`forgotten`]), and all of them loaded once more where it has not. `None`: it has.
 pub fn remind_driver() -> Result<Option<bool>> {
@@ -680,6 +759,8 @@ pub fn remind_driver() -> Result<Option<bool>> {
         return Ok(None);
     }
     println!("The driver no longer has the compiled pipelines of this program: loading them once more.");
+    // (nor what it had made of them behind)
+    let _ = std::fs::remove_file(dir.join(format!("driver-done-{}.bin", driver_store_under())));
     store_all(None, &dir, &book, &wanted, began, true).map(Some)
 }
 

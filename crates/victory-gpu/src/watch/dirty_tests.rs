@@ -1,5 +1,6 @@
 //! Tests of a copy taken as `Shadow::update` takes one (the asking, then the
 //! pages it names) against a title write that comes between.
+#![allow(clippy::undocumented_unsafe_blocks)]
 
 use super::tests::{drop_views, two_views};
 use super::*;

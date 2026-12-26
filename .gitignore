@@ -14,6 +14,9 @@
 /target-*/
 /target-*.log
 
+# What Python keeps beside the scripts it has run.
+__pycache__/
+
 # Vendor SDKs fetched by scripts (scripts/dlss/fetch.sh): never committed.
 /third_party/
 /tests/fixtures/*/target/

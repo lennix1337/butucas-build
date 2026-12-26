@@ -102,6 +102,8 @@ fn switches_once() {
             "VICTORY_UPSCALE_MIP_BIAS",
             "VICTORY_FORCE_ANISO",
             "VICTORY_PRESENT_DEADLINE",
+            "VICTORY_FRAME_PACER",
+            "VICTORY_FRAME_PACER_OFF",
             "VICTORY_FENCE_PARK",
             "VICTORY_FIXED_STATE_DEDUPE",
             "VICTORY_TEXTURE_READ_CAP",
@@ -711,6 +713,7 @@ fn window(times: &[u64], now: u64) -> Option<bool> {
         if let Some(memory) = crate::host::host().and_then(|h| h.video_memory()) {
             say_memory_at_drop(memory);
         }
+        crate::host::memory_owners_at_drop();
         crate::flight::dump_async("severe-drop");
     }
     // (Said outside the lock: the log's counting takes its own.)

@@ -32,6 +32,10 @@ $prebuilt = Test-Path (Join-Path $root 'target\release\PREBUILT')
 # Lossless Scaling (Steam app 993090) generates frames outside the game, on any card.
 $lossless = (Get-ItemProperty 'HKCU:\Software\Valve\Steam\Apps\993090' -ErrorAction SilentlyContinue).Installed -eq 1
 . (Join-Path $PSScriptRoot 'folders.ps1')
+. (Join-Path $PSScriptRoot 'gpu-arch.ps1')
+# Adapter names to their PnP ids (Get-FgCard).
+$script:cardPnp = @{}
+Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI*' } | ForEach-Object { $script:cardPnp[$_.Name] = $_.PNPDeviceID }
 . (Join-Path $PSScriptRoot 'memcheck.ps1')
 . (Join-Path $PSScriptRoot 'larp.ps1')
 . (Join-Path $PSScriptRoot 'trusted-path.ps1')
@@ -54,7 +58,8 @@ function Start-Recorder([string]$folder, [string[]]$arg) {
     if (Test-Path -LiteralPath $folder) {
         return (T "Medição NÃO gravada: a pasta de resultados já existe ($folder). O jogo abre sem medir; tente de novo." "Measurement NOT recorded: the results folder already exists ($folder). The game opens unmeasured; try again.")
     }
-    try { Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList $arg -ErrorAction Stop }
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    try { Start-Process -FilePath $psExe -Verb RunAs -WindowStyle Hidden -ArgumentList $arg -ErrorAction Stop }
     catch {
         [void](New-Item -ItemType Directory -Force -Path $folder)
         Set-Content -LiteralPath (Join-Path $folder 'measure-status.txt') -Value 'CANCELLED: Windows did not give administrator rights; nothing was recorded'
@@ -114,6 +119,7 @@ if ($prebuilt -and -not ($Print -or $Preset -or $Set -or $Shot)) {
 # --- the choices: id, tab, label, then value | name | what is known of it. The first value is the default, unless 'first' names another.
 # A note starting with '!' is amber: not proven here. One starting with '$' says what the choice costs in frame rate.
 # Tabs: 0 Imagem, 1 Desempenho, 2 Controles, 3 Experimental, 4 Diagnóstico, 5 Pastas (not made of options).
+$script:fgNote = T '!Precisa de FPS de base alto e aumenta o atraso. Na RTX 50 é da NVIDIA; na RTX 30/40 é não oficial.' '!Needs a high base frame rate and raises latency. NVIDIA''s own on RTX 50; unofficial on RTX 30/40.'
 $options = @(
     @{ id = 'engine'; tab = 0; label = (T 'Motor' 'Engine'); values = @(
         @('victory', 'VIctory', (T 'O motor padrão deste launcher.' 'This launcher''s default engine.')),
@@ -176,10 +182,13 @@ $options = @(
     @{ id = 'cap'; tab = 1; label = (T 'Limite de FPS' 'Frame rate cap'); values = @(
         @('16.667', '60', (T 'O ritmo medido.' 'The measured pace.')), @('33.333', '30', (T 'O ritmo do jogo no console.' 'The title''s own pace.')),
         @('8.333', '120', (T '!Sem ganho em cena pesada.' '!No gain in a heavy scene.'))) }
+    @{ id = 'pacer'; tab = 1; label = (T 'Ritmo dos quadros' 'Frame pacing'); values = @(
+        @('', 'Normal', (T 'Cada quadro aparece assim que fica pronto.' 'Each frame shows as soon as it is ready.')),
+        @('1', (T 'Suavizado (+ atraso)' 'Smoothed (+ delay)'), (T '!Segura o quadro que ficou pronto cedo, para as esperas longas entre uma imagem e outra ficarem mais raras. Soma em média uns 7 ms ao atraso do controle; 1 quadro em 20 espera mais de 15 ms, no máximo meio quadro (até uns 30 ms). Fica parado com geração de quadros, Reflex ou V-Sync, e na gravação do Medir.' '!Holds a frame that is ready early, so long gaps between pictures get rarer. Adds about 7 ms of input delay on average; 1 frame in 20 waits over 15 ms, at most half a frame (up to about 30 ms). Stands down with frame generation, Reflex or V-Sync, and while Measure records.'))) }
     @{ id = 'fg'; tab = 1; label = (T 'Geração de quadros' 'Frame generation'); values = @(
         @('0', (T 'Desligada' 'Off'), (T 'Só quadros de verdade.' 'Rendered frames only.')),
         @('2', 'DLSS 2×', (T '$Dobra os quadros mostrados com o jogo em foco; a resposta do controle não melhora.' '$Shows twice the frames while the game has the focus; the response does not improve.')),
-        @('3', 'DLSS 3×', (T '!Precisa de RTX 50.' '!Needs an RTX 50.')), @('4', 'DLSS 4×', (T '!Precisa de RTX 50.' '!Needs an RTX 50.')),
+        @('3', 'DLSS 3×', $script:fgNote), @('4', 'DLSS 4×', $script:fgNote), @('5', 'DLSS 5×', $script:fgNote), @('6', 'DLSS 6×', $script:fgNote),
         @('xess', 'XeSS 2×', (T '!Intel XeSS-FG 3.0.2. Use XeSS SR ou DLSS via NGX. O Reflex fica desligado.' '!Intel XeSS-FG 3.0.2. Use XeSS SR or DLSS via NGX. Reflex is off.')),
         @('xess-adaptive', (T 'XeSS adaptativo' 'XeSS adaptive'), (T '!Modo adaptativo do SDK, experimental; mede os quadros efetivamente apresentados.' '!Experimental SDK adaptive mode; counts frames actually presented.'))) }
     @{ id = 'lsfg'; tab = 1; label = 'Lossless Scaling'; values = @(
@@ -257,6 +266,7 @@ $tips = @{
     vsync = (T 'Sincronização vertical na próxima partida; indisponível com geração de quadros.' 'Vertical sync on the next start; unavailable with frame generation.')
     aspect = (T 'Manter evita imagem esticada em monitor largo (aparecem barras pretas).' 'Keep avoids a stretched picture on a wide monitor (black bars show).')
     cap = (T 'Máximo de quadros por segundo. 60 é o ritmo medido.' 'Most frames a second. 60 is the measured pace.')
+    pacer = (T 'Segura quadros adiantados: menos esperas longas. Soma atraso ao controle.' 'Holds early frames: fewer long gaps. Adds input delay.')
     fg = (T 'Cria quadros extras com DLSS FG ou XeSS-FG. Não melhora a resposta do controle.' 'Makes extra frames with DLSS FG or XeSS-FG. Does not improve control response.')
     fgui = (T 'Como a interface é desenhada com a geração de quadros ligada.' 'How the interface is drawn with frame generation on.')
     xessui = (T 'Auto preserva os planos de interface quando disponíveis; interpolar desativa essa composição.' 'Auto preserves UI planes when available; interpolate disables that composition.')
@@ -421,9 +431,19 @@ function Why([string]$id, [string]$v) {
             }
             if ($now.sr -eq 'xess') { return (T 'FG NVIDIA exige DLSS.' 'NVIDIA FG needs DLSS.') }
             if ($now.dlss -eq 'off') { return (T 'Precisa do DLSS ligado.' 'Needs DLSS on.') }
-            if ($card -notmatch 'RTX (PRO )?[45]0') { return (T 'Precisa de RTX 40 ou mais nova.' 'Needs an RTX 40 or newer.') }
+            $fgCard = Get-FgCard $card
+            if ($fgCard.most -lt 2) {
+                if ($fgCard.arch -in 'ampere', 'turing') {
+                    if ((Get-MfgUnlock) -eq '0') { return (T 'Em RTX 30/20 exige o desbloqueio; VICTORY_MFG_UNLOCK=0 o desliga.' 'On RTX 30/20 it needs the unlock; VICTORY_MFG_UNLOCK=0 turns it off.') }
+                    return (T 'Falta o MFG Unlocker: Ajuda, Baixar arquivos da NVIDIA.' 'MFG Unlocker is missing: Help, Download NVIDIA files.')
+                }
+                return (T 'Precisa de uma RTX com geração de quadros.' 'Needs an RTX card with frame generation.')
+            }
             if (-not $hags) { return (T 'Ligue o agendamento de GPU por hardware no Windows.' 'Turn on hardware-accelerated GPU scheduling in Windows.') }
-            if ($v -gt '2' -and $card -notmatch 'RTX 50') { return (T 'Precisa de RTX 50.' 'Needs an RTX 50.') }
+            if ([int]$v -gt $fgCard.most) {
+                $held = if ($fgCard.held) { " $($fgCard.held)" } else { '' }
+                return (T "Nesta placa o máximo é $($fgCard.most)×.$held" "The highest on this card is $($fgCard.most)×.$held")
+            }
         }
         'fgui' {
             if ($now.fg -like 'xess*') { return (T 'Ajuste do DLSS FG.' 'DLSS FG setting.') }
@@ -454,6 +474,23 @@ function Why([string]$id, [string]$v) {
 # Skipped while Larp is selected so VIctory-only choices stay untouched in panel.json.
 function Settle {
     if ($now.engine -eq 'larp') { return }
+    # A saved factor the card cannot do falls to its highest, said once (it is saved as that).
+    if ($now.fg -match '^\d$') {
+        $card = if ($now.card) { $now.card } else { @($cards | Where-Object { $_ -like 'NVIDIA*' }) + $cards | Select-Object -First 1 }
+        $fgCard = Get-FgCard $card
+        # A factor above 2 saved before the unlock existed is not a choice of it: 2, said once (it is saved as that).
+        if ([int]$now.fg -gt 2 -and (Test-FgUnofficial $fgCard.arch $now.fg) -and -not (Test-MfgChosen $now.fg)) {
+            $said = T "Geração de quadros $($now.fg)× salva antes do desbloqueio; ficou em 2×. Escolha de novo para usar (não oficial)." "Frame generation $($now.fg)× was saved before the unlock; 2× is used. Pick it again to use it (unofficial)."
+            $now.fg = '2'
+            try { Notice $said } catch { Write-Host $said }
+        }
+        $most = $fgCard.most
+        if ($most -ge 2 -and [int]$now.fg -gt $most) {
+            $said = T "Geração de quadros $($now.fg)× não é possível nesta placa; ficou em $most×." "Frame generation $($now.fg)× is not possible on this card; $most× is used."
+            $now.fg = "$most"
+            try { Notice $said } catch { Write-Host $said }
+        }
+    }
     foreach ($o in $options) {
         if (Why $o.id $now[$o.id]) {
             $ok = @($o.values | Where-Object { -not (Why $o.id $_[0]) })
@@ -478,6 +515,9 @@ function Vars {
     if ($now.card) { $e.VICTORY_ADAPTER = $now.card }
     if ($now.monitor) { $e.VICTORY_MONITOR = $now.monitor }
     if ($now.vsync -eq '1' -and $now.fg -eq '0') { $e.VICTORY_VSYNC = '1' }
+    # Steady frame pacing adds delay: the player's choice. A recorded run (Measure) judges the frames as they are ready.
+    if ($now.pacer -eq '1') { $e.VICTORY_FRAME_PACER = '1' }
+    if ($now.measure -eq '1') { $e.VICTORY_FRAME_PACER_OFF = '1' }
     if ($now.hdr) { $e.VICTORY_HDR = '1' }
     if ($now.water -eq '1') { $e.VICTORY_WATER_LIGHT = '1'; $e.VICTORY_SHADER_PATCH = '1' }
     # texture quality (claude/quality-free, sampler.rs): auto takes the bias from VICTORY_DLSS_MODE; the anisotropy is a sample count
@@ -823,6 +863,12 @@ function Update {
         $def = Def $o
         foreach ($b in $r.buttons) {
             $why = if ($isLarp -and $o.id -in 'engine', 'console') { '' } else { Why $o.id $b.Tag[1] }
+            if ($o.id -eq 'fg') {
+                $label = @($o.values | Where-Object { $_[0] -eq $b.Tag[1] })[0][1]
+                $card = if ($now.card) { $now.card } else { @($cards | Where-Object { $_ -like 'NVIDIA*' }) + $cards | Select-Object -First 1 }
+                if (Test-FgUnofficial (Get-FgCard $card).arch $b.Tag[1]) { $label += T ' (não oficial)' ' (unofficial)' }
+                $b.Content.Children[0].Text = $label
+            }
             $b.IsEnabled = -not $why
             $b.ToolTip = if ($why) { $why } else { $null }
             $b.IsChecked = $now[$o.id] -eq $b.Tag[1]
@@ -831,6 +877,12 @@ function Update {
         $note = "$($v[2])"
         if ($o.id -eq 'reflex' -and ($now.fg -like 'xess*' -or $now.sr -eq 'xess')) { $note = T 'Indisponível com XeSS; o ajuste fica salvo para o DLSS.' 'Unavailable with XeSS; the setting stays saved for DLSS.' }
         $r.note.Text = $note.TrimStart('!', '$')
+        if ($o.id -eq 'fg') {
+            $card = if ($now.card) { $now.card } else { @($cards | Where-Object { $_ -like 'NVIDIA*' }) + $cards | Select-Object -First 1 }
+            $held = (Get-FgCard $card).held
+            if ($held -like 'external MFG Unlocker not loaded*') { $r.note.Text += T " Sem geração de quadros DLSS nesta placa: $held" " No DLSS frame generation on this card: $held" }
+            elseif ($held) { $r.note.Text += T " Travado em 2× nesta placa: $held" " Held at 2× on this card: $held" }
+        }
         $r.note.Foreground = Brush $(if ($note.StartsWith('!')) { '#FFB067' } elseif ($note.StartsWith('$')) { '#FF9DB4' } else { '#A89FC0' })
         $r.note.Visibility = if ($note) { 'Visible' } else { 'Collapsed' }
         # a choice off the default says so, beside the label, with what the default is
@@ -904,7 +956,7 @@ function Update {
     $ui.Warn.Text = $w -join ' '
     $ui.Warn.Visibility = if ($w) { 'Visible' } else { 'Collapsed' }
 }
-function Pick($id, $v) { $now[$id] = $v; if ($controlVars.ContainsKey($id)) { Write-Controls }; Update; if ($id -eq 'engine') { State } }
+function Pick($id, $v) { if ($id -eq 'fg') { Set-MfgChosen $v }; $now[$id] = $v; if ($controlVars.ContainsKey($id)) { Write-Controls }; Update; if ($id -eq 'engine') { State } }
 function Save {
     if ($Shot) { return }
     $out = [ordered]@{}
@@ -1187,7 +1239,14 @@ function Change-Folder($f) {
 function Open-Path([string]$path) { if ($path) { Start-Process explorer.exe -ArgumentList ('"' + $path + '"') } }
 function Start-NvidiaDownload {
     $s = "$root\scripts\get-nvidia-sdks.ps1" -replace "'", "''"
-    [void](Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "& '$s'; Read-Host 'Enter'")
+    # The unlocker is not NVIDIA's: only a yes that names it fetches it.
+    $more = ''
+    $card = if ($now.card) { $now.card } else { @($cards | Where-Object { $_ -like 'NVIDIA*' }) + $cards | Select-Object -First 1 }
+    if ((Get-FgCard $card).arch -in 'ampere', 'turing' -and (Get-MfgUnlock) -ne '0' -and -not (Test-MfgUnlockerFile (Get-MfgUnlockerPath))) {
+        $ask = T 'Para a geração de quadros nesta RTX 30/20 falta também o MFG Unlocker 1.7.3, de dashdogy (licença MIT, não oficial, não é da NVIDIA), do GitHub dele (6 MB). Baixar o MFG Unlocker?' 'Frame generation on this RTX 30/20 card also needs MFG Unlocker 1.7.3, by dashdogy (MIT licence, unofficial, not NVIDIA''s), from its GitHub (6 MB). Download MFG Unlocker?'
+        if ([Windows.MessageBox]::Show($ask, "Butuca's Build", 'YesNo', 'Question', 'No') -eq 'Yes') { $more = ' -Unlocker' } else { Set-MfgDeclined }
+    }
+    [void](Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "& '$s'$more; Read-Host 'Enter'")
     Notice (T 'Baixando os arquivos da NVIDIA numa janela. Quando ela terminar, volte aqui.' 'Downloading NVIDIA''s files in a window. When it ends, come back here.')
 }
 function Start-XessDownload {
@@ -1296,8 +1355,8 @@ function Get-RamNote {
     try { $c = Get-MemoryCheck; if (-not $c.ok) { $script:ramText = $c.text } } catch { }
     $script:ramText
 }
-# The first thing that stops the game or is worth saying, as @{ text; label; act; folders }, or $null. Only a missing exe or an unfit game or
-# title folder stops the PLAY button; the rest is said and a button offers the fix.
+# The first thing that stops the game or is worth saying, as @{ text; label; act; folders }, or $null. Only a missing exe or an unfit game
+# folder stops the PLAY button; the rest is said and a button offers the fix.
 function Get-Problem {
     if ($now.engine -eq 'larp') {
         $hasLarpGameDir = [bool](@($script:larpInstalled | Where-Object { Test-Path -LiteralPath (Join-Path $_.path 'game-dir.txt') -PathType Leaf }).Count -gt 0)
@@ -1316,7 +1375,7 @@ function Get-Problem {
         return @{ text = $(if ($prebuilt) { T 'Faltam arquivos do programa (target\release\victory.exe). O antivírus pode tê-lo removido: descompacte o zip de novo.' 'Program files are missing (target\release\victory.exe). An antivirus may have removed it: unzip the package again.' } else { T 'Falta compilar: cargo build --release --locked -p victory' 'Not built: cargo build --release --locked -p victory' }) }
     }
     foreach ($f in $script:Folders) {
-        if ($f.kind -notin 'game', 'title') { continue }
+        if ($f.kind -ne 'game') { continue }
         $c = Folder-Check $f (Folder-Value $f)
         if (-not $c.ok) { return @{ folders = $true; text = $f.label + ': ' + $c.msg; label = (T 'Abrir a aba Pastas' 'Open the Folders tab'); act = { $ui.Tabs.Children[5].IsChecked = $true } } }
     }
@@ -1484,6 +1543,10 @@ function Start-Update {
     $lines = @('@echo off', 'chcp 65001 >nul', 'title Butuca''s Build', ('cd /d "' + $root + '"'))
     $sdkDir = Local 'VICTORY_DLSS_SDK'
     if ($sdkDir) { $lines += 'set "VICTORY_DLSS_SDK=' + $sdkDir + '"' }
+    . (Join-Path $PSScriptRoot 'replace-pack.ps1')
+    $packSays = Set-ReplacePack (Local 'VICTORY_DATA_DIR')
+    if ($env:VICTORY_REPLACE_PACK_DIR) { $lines += 'set "VICTORY_REPLACE_PACK_DIR=' + $env:VICTORY_REPLACE_PACK_DIR + '"' }
+    $lines += ('echo ' + $packSays)
     $lines += 'git pull --ff-only || goto fail', 'cargo build --release --locked -p victory || goto fail'
     $lines += ('echo ' + (T 'Pronto: pode fechar esta janela.' 'Done: you may close this window.')), 'pause', 'exit /b 0'
     $lines += ':fail', ('echo ' + (T 'A atualização falhou: veja acima.' 'The update failed: see above.')), 'pause', 'exit /b 1'

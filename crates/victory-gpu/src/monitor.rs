@@ -57,14 +57,25 @@ fn pick<'a>(all: &'a [Monitor], asked: &str) -> Option<&'a Monitor> {
 
 /// The selected (or primary) monitor's current mode in physical pixels.
 pub fn current_mode() -> Option<(u32, u32)> {
+    mode()
+        .map(|m| (m.dmPelsWidth, m.dmPelsHeight))
+        .filter(|&(w, h)| w >= 640 && h >= 360)
+}
+
+/// The selected (or primary) monitor's time between two refreshes at its current mode (the most
+/// it shows, with a variable refresh); `None` if Windows does not say (0 and 1 mean the
+/// hardware's default).
+pub(crate) fn refresh_interval() -> Option<std::time::Duration> {
+    let hz = mode()?.dmDisplayFrequency;
+    (hz > 1).then(|| std::time::Duration::from_secs(1) / hz)
+}
+
+fn mode() -> Option<DEVMODEW> {
     let name: Vec<u16> = chosen().map_or_else(Vec::new, |m| m.device.encode_utf16().chain(Some(0)).collect());
     let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-    // SAFETY: a terminated device name (or null for the primary) and a mode structure of the size it says.
     let device = if name.is_empty() { PCWSTR::null() } else { PCWSTR(name.as_ptr()) };
-    unsafe { EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut mode) }
-        .as_bool()
-        .then_some((mode.dmPelsWidth, mode.dmPelsHeight))
-        .filter(|&(w, h)| w >= 640 && h >= 360)
+    // SAFETY: NUL-terminated device name (or null for primary) and a sized `DEVMODEW`.
+    unsafe { EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool().then_some(mode)
 }
 
 /// Every monitor of the desktop, in Windows' order.

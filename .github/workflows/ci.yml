@@ -26,6 +26,10 @@ jobs:
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            .
+            launcher-native -> launcher-native/target
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
@@ -36,9 +40,26 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked -- --skip lds_sub_ --skip wave_local_tests --skip med3_clamp_matches --skip minmax_nonzero_matches --skip parked_waiters_get_the_claim_after_release
       - name: Native launcher lint
-        run: cargo clippy --release --locked --manifest-path launcher-native/Cargo.toml --target-dir launcher-native/target --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path launcher-native/Cargo.toml --target-dir launcher-native/target --all-targets -- -D warnings
       - name: Native launcher tests
-        run: cargo test --release --locked --manifest-path launcher-native/Cargo.toml --target-dir launcher-native/target
+        run: cargo test --locked --manifest-path launcher-native/Cargo.toml --target-dir launcher-native/target
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      # Installed from crates.io with --locked rather than an unpinned third-party action.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit root lockfile
+        run: cargo audit --file Cargo.lock
+      - name: Audit native launcher lockfile
+        run: cargo audit --file launcher-native/Cargo.lock
 
   script-tests:
     runs-on: windows-latest
@@ -70,4 +91,6 @@ jobs:
           python -B -m unittest scripts/test-compile-replace-shaders.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B -m unittest discover -s scripts/capture -p 'test_*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s scripts/lab -p 'test_*.py'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

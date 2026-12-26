@@ -32,15 +32,25 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Source kinds where a quoted hex string of 16, 32 or 64 digits is taken for a hash of the title's.
-const HEX_CHECKED: &[&str] = &["rs", "ps1", "cmd", "toml", "rn"];
+const HEX_CHECKED: &[&str] = &["rs", "ps1", "cmd", "toml"];
 /// Quoted hex strings that are fine: placeholders and public test vectors, by exact value.
 const HEX_ALLOWED: &[&str] = &["0123456789abcdef", "fedcba9876543210", "0011223344556677",
-    // Digests of the two approved compatibility inputs, not executable identities.
-    "28e0f581934120795c206995899d3a847e04e40c014bb08e43519c4d193d4094",
-    "4945f5c501dd4b9524f980a1568c2bfce26ebd30748dc0225160f68ec346ae05",
     // rpcrt4.rs: a made-up GUID of a test; PLAY.cmd: the checksum of Microsoft's Agility SDK package
     "1234abcd00ef4a5b80123456789abcde",
     "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0", "900150983cd24fb0d6963f7d28e17f72"];
+
+/// The compatibility inputs the owner approved, each by its exact path and the BLAKE3 digest of its exact content:
+/// nothing else in the tree is exempt from the checks below. `title.toml` was extended and the files of `compat/` were
+/// approved on 22/12/2026; the facts of the job pool and the node lock were added to it on 24/12/2026. (The digests are of files, not identities of the title's executable.)
+const APPROVED: &[(&str, &str)] = &[
+    ("title.toml", "d178b2ab373934f90e6e3cf4822a9eff1a96f9637efb8ebdf2393ad01faeba7b"),
+    ("bcpack-tables.bin", "4945f5c501dd4b9524f980a1568c2bfce26ebd30748dc0225160f68ec346ae05"),
+    ("compat/rt_sites.toml", "5e8f7e8a483bcbf07279b309cd8df6bf8e45e9fdcc9a5cb096139ecab149bb13"),
+    ("compat/rt_walkers.txt", "a84ef04cc925c68f8ee3f0b939a73e0ac31ffb3a8bd4d9d155d5de99e9cb8bdf"),
+    ("compat/subrender.toml", "f87b6f0d7343e636edb952aead2f59bb83bbd3c79703c507113b7ce100500af9"),
+    ("compat/xess-camera-trace.txt", "c7d2e3c3c101ff2f8e18ba70c6caec4b096777ef155cd1577a8391e1ba03261a"),
+    ("compat/xess-serial-trace.txt", "bb8c37f7b767ea39f78d45c53dde73ba34a808fb1fde4ff8616b9ef3693edabc"),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
@@ -80,6 +90,12 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
             violations.push(format!("{path}: {problem}"));
         }
     }
+    if !staged {
+        let pages: String = INDEX_PAGES.iter().filter_map(|p| std::fs::read_to_string(root.join(p)).ok()).collect();
+        for path in unlinked_findings(&files, &pages) {
+            violations.push(format!("{path}: linked from none of {INDEX_PAGES:?}: nobody will find it, and it will be done again"));
+        }
+    }
     if violations.is_empty() {
         println!("asset policy: {} files ok", files.len());
         return Ok(());
@@ -92,6 +108,22 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
          see docs/asset-policy.md",
         violations.len()
     )
+}
+
+/// The pages a session reads to learn what was already tried.
+const INDEX_PAGES: [&str; 2] = ["docs/start-here.md", "docs/tried.md"];
+
+/// The findings pages that no index page (`pages`, their text) links.
+fn unlinked_findings<'a>(files: &'a [String], pages: &str) -> Vec<&'a str> {
+    files
+        .iter()
+        .filter(|path| {
+            path.strip_prefix("docs/").is_some_and(|name| {
+                name.starts_with("findings-") && name.ends_with(".md") && !pages.contains(&format!("({name})"))
+            })
+        })
+        .map(String::as_str)
+        .collect()
 }
 
 fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
@@ -150,14 +182,9 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
 
 /// All problems with one file. Pure, for testing.
 pub fn check(path: &str, content: &[u8]) -> Vec<String> {
-    // Exact root paths and exact content: no exemption for arbitrary files, names or updated blobs.
-    let approved = match path {
-        "title.toml" => Some(HEX_ALLOWED[3]),
-        "bcpack-tables.bin" => Some(HEX_ALLOWED[4]),
-        _ => None,
-    };
-    if let Some(digest) = approved {
-        return if blake3::hash(content).to_hex().as_str() == digest {
+    // Exact paths and exact content: no exemption for arbitrary files, names or updated blobs.
+    if let Some((_, digest)) = APPROVED.iter().find(|(approved, _)| *approved == path) {
+        return if blake3::hash(content).to_hex().as_str() == *digest {
             Vec::new()
         } else {
             vec!["compatibility input differs from the approved digest".to_owned()]
@@ -166,10 +193,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    // Only the authored launcher policy script is admitted as Rune source.
-    // All ordinary size, binary and embedded-data checks still apply.
-    let allowed = path == "launcher-native/src/launch.rn"
-        || ALLOWED_NAMES.contains(&name)
+    let allowed = ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
@@ -217,6 +241,7 @@ fn quoted_hash(content: &[u8]) -> Option<String> {
                 && quoted.bytes().all(|b| b.is_ascii_hexdigit())
                 && !same
                 && !HEX_ALLOWED.contains(&quoted)
+                && !APPROVED.iter().any(|(_, digest)| *digest == quoted)
             {
                 return Some(quoted.to_owned());
             }
@@ -265,7 +290,7 @@ fn longest_hex_literal_run(content: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::check;
+    use super::{APPROVED, check};
 
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
@@ -279,16 +304,6 @@ mod tests {
         assert!(check("scripts/capture/report.py", b"print('ok')\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
-    }
-
-    #[test]
-    fn rune_launcher_source_has_no_data_exemption() {
-        let path = "launcher-native/src/launch.rn";
-        assert!(check(path, b"pub fn main() {}").is_empty());
-        assert!(!check("other/launch.rn", b"pub fn main() {}").is_empty());
-        assert!(!check(path, b"MZ\0").is_empty());
-        let hash = "ab12".repeat(8);
-        assert!(!check(path, format!("let h = \"{hash}\";").as_bytes()).is_empty());
     }
 
     #[test]
@@ -318,6 +333,20 @@ mod tests {
         assert!(!check("bcpack-tables.bin", b"other").is_empty());
         assert!(!check("other/bcpack-tables.bin", tables).is_empty());
         assert!(!check("other/title.toml", facts).is_empty());
+    }
+
+    #[test]
+    fn every_approved_input_is_held_to_its_path_and_content() {
+        for (path, _) in APPROVED {
+            let content = std::fs::read(crate::workspace_root().join(path)).unwrap();
+            assert!(check(path, &content).is_empty(), "{path}");
+            let mut changed = content.clone();
+            changed.push(b'\n');
+            assert!(!check(path, &changed).is_empty(), "a changed {path} passed");
+            assert!(!check(&format!("other/{path}"), b"other").iter().any(|p| p.contains("approved digest")), "{path}");
+        }
+        // Nothing else in the folder of the inputs is exempt.
+        assert!(!check("compat/more.bin", b"other").is_empty());
     }
 
     #[test]

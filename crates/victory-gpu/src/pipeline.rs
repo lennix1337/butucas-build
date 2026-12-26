@@ -166,6 +166,11 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// The table entries `host` reads through root views, as the table plan leaves them out.
+fn root_cbv_entries(host: &victory_shader::emit::HostShader) -> Vec<(u8, u32)> {
+    host.table_cbvs.iter().map(|&(slot, at, _)| (slot, at)).collect()
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_of(stage, std::borrow::Cow::Borrowed(bytes))
@@ -382,12 +387,13 @@ impl Shader {
                     if replace::accept(&self.hash, self.stage, &mut t.host, || self.programs()) {
                         t.marked = false;
                         // (the plan made with the translation leaves out the constant buffers it
-                        // promoted to root views, which this code reads through the view heap)
+                        // promoted to root views; a file without them reads those through the view
+                        // heap, and has none here)
                         t.tables = crate::draw::TablePlan::new_with_root_cbvs(
                             &t.used,
                             &t.host.root_indexed_views,
                             &t.host.table_reads,
-                            &t.host.table_cbvs,
+                            &root_cbv_entries(&t.host),
                         );
                     }
                 }
@@ -427,6 +433,11 @@ impl Shader {
     /// pipeline reads it again (from the cache, or translated as at first).
     pub(crate) fn dxil(&self) -> Option<Arc<Vec<u8>>> {
         self.translated()?;
+        // `VICTORY_AB_SHADERS`: the set's code, on the thread that makes a second PSO with it.
+        #[cfg(feature = "ab")]
+        if let Some(swapped) = ab_shaders::overridden(&self.hash) {
+            return Some(swapped);
+        }
         // `VICTORY_NATIVE_PASSES`: hand-made code for this program, if the folder has it (`native`).
         if let Some(native) = native::code(&self.hash) {
             return Some(native);
@@ -450,6 +461,29 @@ impl Shader {
         }
         // The original path lets two workers read the same bytes at once.
         self.reload_dxil()
+    }
+
+    /// `VICTORY_MESH_COMPUTE`: the other forms of a listed mesh program, where the code [`Shader::dxil`] gives is the
+    /// translation's own, which then reads the outputs. `None` for every other program, and where a code is put in
+    /// its place (that one reads no outputs, and is used as it is).
+    pub(crate) fn mesh_forms(&self) -> Option<&victory_shader::emit::MeshCompute> {
+        let forms = self.translated()?.host.mesh_compute.as_ref()?;
+        #[cfg(feature = "ab")]
+        if ab_shaders::overridden(&self.hash).is_some() {
+            return None;
+        }
+        (native::code(&self.hash).is_none() && replace::code(&self.hash).is_none()).then_some(forms)
+    }
+
+    /// Whether the code [`Shader::dxil`] gives may write anything but textures by plain stores: what the translator
+    /// says of its own, and true wherever it cannot say (no translation, or a code put in its place).
+    pub(crate) fn may_write_buffers(&self) -> bool {
+        let Some(t) = self.translated() else { return true };
+        #[cfg(feature = "ab")]
+        if ab_shaders::overridden(&self.hash).is_some() {
+            return true;
+        }
+        t.host.writes_buffers || native::code(&self.hash).is_some() || replace::code(&self.hash).is_some()
     }
 
     fn reload_dxil(&self) -> Option<Arc<Vec<u8>>> {
@@ -783,7 +817,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         &used,
         &host.root_indexed_views,
         &host.table_reads,
-        &host.table_cbvs,
+        &root_cbv_entries(&host),
     );
     let marked = host
         .user_data
@@ -1708,21 +1742,27 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
-mod library;
+pub(crate) mod library;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
-pub(crate) use make::{Lease, waits_text};
+pub(crate) use make::{Lease, host_made_count, waits_text};
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
-mod replace;
+pub(crate) mod replace;
+#[cfg(all(windows, feature = "ab"))]
+pub(crate) mod ab_shaders;
+#[cfg(windows)]
+pub(crate) use replace::covers as replace_covers;
 #[cfg(windows)]
 pub(crate) mod failures;
 #[cfg(windows)]
 pub(crate) mod pieces;
 #[cfg(windows)]
 mod packed_provenance;
+#[cfg(all(test, windows))]
+pub(crate) mod bench_support;
 
 /// Actual title draw call, independent of host admission or diagnostic ticket.
 #[cfg(windows)]

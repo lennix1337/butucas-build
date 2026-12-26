@@ -253,8 +253,8 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 fn cfg_unspill_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_CFG_UNSPILL.get() { return on; }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CFG_UNSPILL").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_CFG_UNSPILL"))
 }
 
 #[cfg(test)]
@@ -1067,8 +1067,8 @@ pub(crate) fn wave_recover() -> bool {
     if let Some(on) = TEST_RECOVER.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_RECOVER").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_WAVE_RECOVER"))
 }
 
 #[cfg(test)]

@@ -238,6 +238,10 @@ impl<B: Clone> Pool<B> {
         self.size
     }
 
+    pub(super) fn most(&self) -> usize {
+        self.most
+    }
+
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
     pub(super) fn take(

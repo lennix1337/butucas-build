@@ -198,14 +198,15 @@ oldest head goes forced (counted as "waits not met at a present").
 |---|---|---|
 | title writes constants, vertices, records | title memory | title threads |
 | refresh (front, ahead of steps, last refreshes) | title memory to CPU side of a copy | Batch (host/refresh.rs), pool threads, or victory-submit |
-| copy at its place in a list | card side of the destination copy, in list order | the card; title memory takes the copy at submission too (place.rs::Placed::prepare) |
+| copy at its place in a list | card side of the destination copy, in list order | the card; title memory takes the copy at submission too (place.rs::Placed::prepare), except a source the title's CPU wrote into the card's memory (`VICTORY_PLACED_NO_BAR_READ`): then only if a later step of the submission reads or writes there (`VICTORY_PLACED_OWED`, deferred_work.rs::pay_owed), else at the landing |
 | fills and copies taken by card_steps | host copy on the card to our buffer to the destination copy, in a list of ours before the submission's lists | the card |
 | send of changed ranges | CPU side to card side, by a list of ours (card_before) | card_before inline, or the send thread in the Tail |
 | upload of a texture decided at submission | staging to host copy in the prelude (VICTORY_PRELUDE_UPLOADS) | HostList::prelude |
 
 "One move per byte" is kept by the order rule: the refresh brings a range up
-to date once for the submission (or once for a joined group), and the send
-takes what changed since the last send.
+to date once for the submission (or once for a joined group; each half of a
+job that was cut asks for itself, and finds what the front brought up to date
+clean), and the send takes what changed since the last send.
 
 The card steps' private 4 MiB `between` buffers and lists return to their
 own pool only after the relay has completed the flight. With
@@ -254,7 +255,11 @@ the detached private buffer capacity, not a measured change in OS commit.
 
 8. Lane::serve loops: waits on the work condvar, or 1 ms when entries stand
    but none is free (the title may write a fence or value with no call of
-   ours); then Lane::look(limit) which repeats Lane::step.
+   ours); then Lane::look(limit) which repeats Lane::step. With
+   VICTORY_LINE_SPIN (on in the launcher) it looks every 20 us for the first
+   1.5 ms of a stand in which a head waits for a fence or a memory value; a
+   stand at translations alone sleeps, and the list thread that ends the
+   translation wakes it (queue::line_moved).
 9. Lane::step: collects each queue's head; asks Work::ready of the heads in
    line order; takes the oldest ready one (or forces, see section 4).
 10. A folded head (Job::Lists) is unfolded in place when its recordings are
@@ -297,9 +302,22 @@ the detached private buffer capacity, not a measured change in OS commit.
     (a copy at its place in an earlier list writes what a later list's step
     reads; VICTORY_PLACED_ORDER). If so, split (host/joins.rs::split) runs the front
     and the back as two submissions, recursively.
-15. send_late calls submit_cut(runs, parts, late = true, &mut cut). It returns
+15. send_late calls submit_cut(runs, parts, late = true, &mut cut, ...). It returns
     (submission lock guard, Sent). A cut asked by group_reads in submit_cut
-    comes back through cut and send_late splits the same way.
+    comes back through cut and send_late splits the same way. So does the
+    front of a job for a card about to run dry (VICTORY_SEND_FIRST_PART, on):
+    admit_submission, after group_reads and before anything of the submission
+    is done, asks of a joined job whether at most one flight of ours is
+    unfinished (the fence's value + 1 reaches the last value signalled). If so
+    it cuts in front of the part that begins nearest the middle of the lists
+    (host/joins.rs::first_part_cut), unless a list stands on both sides or
+    joinable says the rest may not be prepared behind the front (a title buffer
+    copy or a step of ours in it, or a read of what the front writes that is no
+    fill the card does). Once a job: neither piece is cut again for this (the
+    rest would find the card at most one flight behind, its front, and go a
+    part at a time). The piece group_reads left in front, and its rest, may
+    still take the job's one cut. The cut costs one more asking of the write
+    watch, one more pass of the steps and one flight more.
 16. submit_cut, in order (the stage names are the timeline spans; grep them in
     a timeline):
     - "submit: the submission lock": Host::hold(HOLD_SUBMIT). With
@@ -442,9 +460,41 @@ Host::settle(why) and relay_wait(why) take a reason (consts of host/line.rs):
 
 With the relay on (the shipped case), Host::settle does not settle:
 relay_wait(why, |line| line.line.is_empty() && !line.settling) waits on
-LINE_LANDED until the landing thread has landed everything in the air. Only
-host/settle.rs::settle_now with VICTORY_SETTLE_UNLOCKED counts things put in line and
-waits without the submission lock. Timeline span names for relay_wait are
+LINE_LANDED until the landing thread has landed everything in the air.
+host/settle.rs::settle_now (every settle from outside a submission) takes the
+lock only to count the things put in line, lets it go and waits for those
+(VICTORY_SETTLE_UNLOCKED, on; 0 holds it through the wait). A list thread's
+texture bake (execute_sync_internal) sends its upload list as a flight
+(execute_own) and waits for the landing of everything up to it, also without
+the lock (VICTORY_SYNC_FLOWN, on; 0 is the old settle and card wait under it).
+A bake that moves no slot and remakes no view does not wait at all
+(execute_unwaited, docs/render/07 case 10): the flight's order on the queue is
+what its readers need. That is the direct queue's order: with
+VICTORY_ASYNC_COMPUTE execute_unwaited waits for the landing itself.
+Before that the bake settles once (draw/bake.rs flush_for_bake), never in a
+loop: a settle cannot clear flips of lists not yet submitted, and without the
+lock each further one would wait for what was submitted during the last. A
+source whose upload is on a list submitted meanwhile is published after the
+bake's wait (HostHeap::flip_waits).
+Where a slot does have to be pointed elsewhere, nobody stands either
+(VICTORY_BAKE_BEHIND, on; 0 is the wait above): the descriptor is made aside
+(HostHeap::show_later_than_the_card) and copied to its slot at a point of the
+drawing queue (Host::behind_the_card: the queue signals a fence and waits on
+another; `victory-behind-card` waits for the first, writes, signals the
+second). The lists sent before have run and read what the slot held; the
+bake's list and all after it start when it is written, after the upload. The
+flips still in the air are shown the same way, so the settle goes too. A slot
+written again before the point, from the same record too, is left as that write
+made it (Made::set_aside: any publication cancels what was made aside). Left
+waiting: views to be made again (levels on demand), a slot that shows no
+texture now, whose old view the title released, or with a raw twin, a view that
+could not be made, and, with VICTORY_BAKE_LISTS_GROW=0 only, all 8 upload lists
+in the air (bake.lists_full; unset, one more is made: bake.lists_past_the_kept). The work
+behind the card takes no lock that is held while somebody waits for the card.
+What still waits under the lock is the submitting thread's own: title memory it
+must read or refresh (WHY_READ, WHY_STALE), lists in the air (WHY_MOST), card
+results (card_results_low) and the old synchronous submission (host.execute,
+execute_sync_internal without the relay). Timeline span names for relay_wait are
 "waiting for landings: ..." with the reasons above. LATE_WAITED[why] gets the
 microseconds; each holder of the lock is counted in LOCK_HELD by kind
 (HOLD_SUBMIT, HOLD_SYNC, HOLD_VALUE, HOLD_FENCE, HOLD_OTHER, HOLD_CARD_DONE).
@@ -503,6 +553,7 @@ that is read once in the shipped build (the macros say so in switch.rs).
 | VICTORY_JOIN_PARTS | set 16 | most parts in one group (code default 1); only with ahead_of_writes | once (ab: live through JOIN_PARTS and JOIN_MORE) |
 | VICTORY_JOIN_LISTS | set 96 | most lists in one group (code default 48) | once |
 | VICTORY_JOIN_MORE | not set | ab only: 32 parts and 256 lists while on | live |
+| VICTORY_SEND_FIRST_PART | not set (on) | =0: a job of the line is prepared whole and sent once; on: with at most one flight unfinished the first submissions of a joined job are prepared and sent first, once a job (step 15) | once (live in ab) |
 | VICTORY_JOIN_READS | set 1 | a part that only fills what the parts before write can join (needs CARD_STEPS and relay_exact) | live |
 | VICTORY_REFRESH_AHEAD | not set (on) | =0: refreshes of copies shaders write are not done together ahead of the steps; also turns joins to (1,1) | live |
 | VICTORY_REFRESH_FRONT | not set | refresh everything in front in one go (also on when JOIN_PARTS > 1) | live |
@@ -514,7 +565,11 @@ that is read once in the shipped build (the macros say so in switch.rs).
 | VICTORY_RELAY_COPY | set 1 | the relay fetches over the copy queue (needed for RECORD_BEHIND) | once |
 | VICTORY_LATE_WAIT_LISTS | not set (256) | host lists in the air before WHY_MOST | once |
 | VICTORY_LATE_WAIT_WRITES | not set (on) | =0: a submission with bottom-of-pipe writes settles at once (WHY_WRITES) | once |
-| VICTORY_SETTLE_UNLOCKED | not set (off) | a settle outside a submission waits without the lock | live |
+| VICTORY_SETTLE_UNLOCKED | not set (on) | =0: a settle outside a submission holds the lock through its wait | live in ab |
+| VICTORY_BAKE_WAIT_SOURCES | not set (off) | =1: a bake waits for the card only where one of its own source slots moves; the flush settles nothing | once |
+| VICTORY_BAKE_BEHIND | not set (on) | =0: a bake that moves a slot stands for the card instead of writing it behind the lists in the air | live in ab |
+| VICTORY_BAKE_LISTS_GROW | not set (on) | =0: with 8 bake upload lists in the air a list thread waits for the whole line | live in ab |
+| VICTORY_SYNC_FLOWN | not set (on) | =0: execute_sync_internal (bake uploads) settles all and waits for the card under the lock | live in ab |
 | VICTORY_LAND_EARLY | not set (off) | the landing tells title-memory waiters early | live |
 | VICTORY_HOST_READ_WAIT | set 1 | a host read of title memory waits for flights (WHY_READ) | once (asked_for) |
 | VICTORY_EARLY_SIGNAL | set 0 | 1: title fences set at the send, 2: bottom-of-pipe writes too | live |
@@ -587,7 +642,10 @@ What must hold:
    (fence.rs::set_event_on_completion), then poll up to 250 ms.
 8. A CPU thread must never wait for the line from inside the line:
    no_drain_here sets OURS for victory-submit, and sync submissions of ours
-   from worker threads use execute_sync_internal (no drain).
+   from worker threads use execute_sync_internal (no drain). It returns when
+   its list and everything given to the card before it have landed; the card
+   order it needs (bake uploads ahead of the title list that samples them) is
+   the queue's, not the lock's.
 9. behind.rs const assertion: NJ_VALUE, NJ_FENCE, NJ_OTHER must equal
    prep::STOP_VALUE, STOP_FENCE, STOP_OTHER. Add a new NJ_ value only after
    those.
@@ -655,7 +713,15 @@ the frame-rate line in host/meter_window.rs):
   title waits for room / at presents / in drains, "waits not met at a present",
   parts prepared together.
 - "that thread stood": ms with nothing in the line and ms with entries not free.
+- "submit line: since the world began, ...": a plain line on stdout once a minute, in every build and past the log's
+  filter. The stands for a list translation by where the first list not translated was (ready queue, being translated,
+  parked at its close, no translator), apart for frames the present held (its job took 10 ms or more) and did not;
+  since the world began, ms a frame. The flight dumps hold the same per second (`line.list_*`, `line.frames_*`). How
+  to read it and why it is there: [findings-list-next-2026-12-22.md](../findings-list-next-2026-12-22.md).
+- A thread that waits for the line (`drain`, `before_sync`, a submit's or a present's wait) holds no lock of the layer.
+  Nothing checks it; a translation on the line would turn a breach into a deadlock (same file, step 4).
 - "submissions that took nothing more along, per frame, by why": the NJ_* list.
+- "jobs cut so that their front goes to a card about to run dry, per frame (VICTORY_SEND_FIRST_PART)": cuts made, and jobs left whole by joinable, by why.
 - "submissions sent ahead per frame": sends, settles by WHY_ reason.
 - "of the waiting for the card in settles, per frame, by what settled": ms by
   reason.
@@ -759,9 +825,10 @@ findings.md. A pair of runs is worth +-1 ms; an in-run A/B of 60 pairs
 - Waits of the submitting thread in the long frames: 9.7 ms more than in the
   short ones, 7.1 of it in relay_wait at submit_cut for title memory read and
   2.6 in a settle for card_results_low (f60tr16, findings.md 1/12 morning).
-- Settles outside the lock (VICTORY_SETTLE_UNLOCKED): noise (lock1-1127-1716);
-  only submissions hold the lock (16 a frame, 33.7 ms) and settles 0.0 ms, so
-  it stays off.
+- Settles outside the lock (VICTORY_SETTLE_UNLOCKED): noise in lock1-1127-1716,
+  where only submissions held the lock. The flight records of 20/12 have list
+  threads holding it across their waits (547 of 550 ms of the line's waits of
+  2 ms or more), so it is on since 22/12 (findings-line-spikes-2026-12-22.md).
 - The calls to the host queue: the title makes about 2 ExecuteCommandLists a
   frame; the host 3.9 with parts joined plus 1 of the send list (2026-11-27,
   "Calls to the queues, counted and joined"). Not a wall.

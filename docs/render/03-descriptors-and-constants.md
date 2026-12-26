@@ -79,7 +79,7 @@ Entry points by job:
 - The texture pass thread flips slots (`texture_slots_flip`) and sets `IN_TEXTURE_PASS` so lock waits are counted apart (part 07).
 
 Locks, outermost to innermost as far as the code shows (inferred order; no document states it):
-- `SHADER_HEAPS` (std RwLock): shared while a registered heap is used (title writes, `sync_heaps`, `constant_slot(s)`); exclusive only when a heap is made or dropped. `Heap::drop` takes it, so a heap cannot go while a round uses it. After unregistering, it forgets the exact host generation's native free-slot pool. At `HostHeap` drop the diagnostic GPU range moves from the live registry to a bounded history of 64 scalar records; no COM object is held by the history. DRED prefers a containing live range and explicitly labels historical ranges as wrapper dropped, COM lifetime unknown. The pending write vector is relinquished on terminal host initialization, including failure.
+- `SHADER_HEAPS` (`sharded::RwLock`: every view the title makes looks here, some 17,000 a frame from several threads at once): shared while a registered heap is used (title writes, `sync_heaps`, `constant_slot(s)`); exclusive only when a heap is made or dropped. `Heap::drop` takes it, so a heap cannot go while a round uses it. After unregistering, it forgets the exact host generation's native free-slot pool. At `HostHeap` drop the diagnostic GPU range moves from the live registry to a bounded history of 64 scalar records; no COM object is held by the history. DRED prefers a containing live range and explicitly labels historical ranges as wrapper dropped, COM lifetime unknown. The pending write vector is relinquished on terminal host initialization, including failure.
 - `VIEWS` (`sharded::RwLock`): shared for every lookup (`view_at`), exclusive for a new entry or a released resource (`forget`). Waits are counted in `LOCK_WAITS` (the "views" half).
 - `HostHeap::made`: 512 padded mutexes, one per slot hash (`Made::lock_as`; `VICTORY_MADE_SPREAD` picks the hash). A slot is made under its lock.
 - `HostHeap::textures` (queue of textures picked by index) and its `deferred` side queue (`VICTORY_QUEUE_DEFER`). Counted by `queue_site` in `QUEUE_LOCK`.
@@ -99,7 +99,7 @@ Who waits for whom:
 - View slot: 32 bytes. Our record is the first 12 bytes: `[VIEW_TAG, i, generation]` (`VIEW_TAG` is the bytes "vVIE"). The title copies the whole 32 bytes as bytes, so the record survives title-side copies. The other 20 bytes are not ours, except with `VICTORY_NATIVE_DRAW` (off in the launcher), which adds 5 words (`record` in `descriptor.rs`).
 - Sampler slot: 16 bytes, same idea (`View::Sampler` 13 words, `View::ConsoleSampler` 27 words).
 - Render target and depth views: our own `RtvRecord` with tags "vRTV" and "vDSV"; stride 112 by default (`rtv_stride`; `VICTORY_RTV_STRIDE_128` asks for 128). Not mirrored on the host heap here (inferred: parts 02 and 09 read them for targets).
-- The top two bits of `generation` say what the 62 bits are (`KIND_SHIFT` = 30): 0, an entry `i` of the views table at that generation; `CONSTANT` (1), a constant buffer view named whole (47 address bits, 15 size bits); `PLACED` (2), a view of placed memory (40 address bits, 22 bits for the shape number). With `VICTORY_VIEW_INLINE=0` every view is a table entry again.
+- The top two bits of `generation` say what the 62 bits are (`KIND_SHIFT` = 30): 0, an entry `i` of the views table at that generation; `CONSTANT` (1), a constant buffer view named whole (47 address bits, 15 size bits); `PLACED` (2), a view of placed memory (40 address bits, 22 bits for the shape number). The thread that makes a placed view remembers the numbers of the shapes it made (`descriptor/seen.rs`, 2,048 places a thread: a shape keeps its number for the run), and asks `VIEWS` only for one it does not. With `VICTORY_VIEW_INLINE=0` every view is a table entry again.
 - Heap memory: a placed heap (the title's own memory, address and size in the extended description) has `Heap::start` in title memory and no `memory`. A plain heap gets zeroed memory (`Memory::zeroed`). Only placed shader-visible heaps get a write watch (`Heap::written`, `watch::track`).
 
 ### 4.2 The views table (our PC memory)
@@ -117,15 +117,30 @@ Who waits for whom:
   With `VICTORY_HEAP_KEEP_SPARSE=1`, stable 64-slot pages are allocated lazily on a nonempty write or explicit guard. Missing-page reads, clears, sweep and prefetch do not allocate. The existing mutex/atomic-pin and retirement protocols are unchanged; returning a dynamic slot still retains its resource until rewrite or the two-pass null sweep. Pages never shrink until heap destruction. Backing storage is the page directory plus actual allocated slot pages, not GPU descriptor memory; at full occupancy it is larger than dense storage.
 - `copied` (PC memory, `count × step` bytes, made on first use): the records as the last round saw them, to find the changed ones (`Copied::changes`, `changes_in_place`). Inferred size: 32 bytes × title slots, tens of MB.
 - `tabled` (atomic per slot, frame stamps): a draw read this slot through a table in that frame. `waiting`: new records that wait COPIED_GRACE = 4 frames for a draw. `textures`, `buffers`, `placed`: the queue and sets for texture and buffer slots that shaders may pick by index (part 07).
-- `strides`: an upload buffer with the bytes per element of each buffer view, for shaders that pick buffers by a computed index.
+- `strides`: an upload buffer with a dword a title slot, for shaders that pick buffers by a computed index: a buffer view's bytes per element and format kind, 0 for a constant buffer view, `VIEW_NOT_CONSTANT` for anything else (a texture, a null view, a slot nothing was made in). A shader loads constants from a picked slot only where the dword is 0, so every write of a slot writes its dword, and a path that makes a constant buffer view writes 0.
 
 ### 4.4 Per-thread staging (`ListViews`)
 
-`LIST_VIEWS` is a thread-local non-shader-visible heap of 8,192 slots (two per entry: view and raw twin), keyed by the 12-byte record, with the view, the kept resource and what is known of it in this recording (`Listed`: ready epoch, depth tested, tabled). A draw's table slot is then a descriptor copy from that heap into the shader-visible slot (`CopyBatch` → `CopyDescriptors`). With `VICTORY_VIEWS_PERSIST` (or `VICTORY_TABLES_FAST`) entries of buffer views outlive their recording. `staged()` is a second, per-thread slot used as the place where a descriptor is made before it is copied (`HostHeap::at` and `put`).
+`LIST_VIEWS` is a thread-local non-shader-visible heap of 8,192 slots (two per entry: view and raw twin), keyed by the 12-byte record, with the view, the kept resource and what is known of it in this recording (`Listed`: ready epoch, depth tested, tabled). A draw's table slot is then a descriptor copy from that heap into the shader-visible slot (`CopyBatch` → `CopyDescriptors`). With `VICTORY_VIEWS_PERSIST` (or `VICTORY_TABLES_FAST`) entries of buffer views outlive their recording. Every path that takes an entry of an earlier recording checks it first (`ListViews::persisted`), the direct path's too. A raw view of bytes in the card's memory does not pass through it (`window.rs`, section 5.3 step 7). `staged()` is a second, per-thread slot used as the place where a descriptor is made before it is copied (`HostHeap::at` and `put`).
 
 ### 4.5 Constants: where the bytes are
 
-For a constant buffer in a table (the common case, `VICTORY_PORT_CBV` off):
+With `VICTORY_NATIVE_R2` (the player: 2) nearly every constant lies in the card's mapped heap and is not filled by the
+CPU: `State::tables` asks `HostList::card_fill_at_based`, which names the source from the address alone
+(`native_r2::source`: the heap is one buffer, and every copy over that memory is it, at that place), records a
+`CopyBufferRegion` into a chunk of the list's own on a list of copies that runs in front of the list
+(`HostList::card_copies`), and makes the slot's constant buffer view over the chunk, which the list lends and does not
+clone. The same bytes asked again at the same list epoch take the same place (`VICTORY_CARD_FILL_ONCE`).
+
+**A copy in front of the list is right only for bytes the list does not write itself.** `HostList::card_fill_any` takes
+constants from a host copy, and the title has some of them copied there by the very list that reads them: in front of the
+list the copy read the frame before's. `host/card_order.rs` keeps the ranges the list's copies and shaders write on the card
+(noted in `Shadow::gpu_writes`), and a constant in one of them is copied at the place of the read
+(`HostList::fill_at_place`, `VICTORY_CARD_FILL_ORDER=0` off; [findings](../findings-probe-life-2026-12-24.md)). It leaves
+the source in the state the list's writes put it in (`HostList::note_card_copy` after a copy, unordered access else). The two
+other card fills (`card_fill_at_based`, `fill_scratch` over the card's heap) are still made in front.
+
+For a constant buffer in a table outside the card's heap (`VICTORY_PORT_CBV` off):
 1. The title's CPU writes the bytes into its ring in title memory (16-byte aligned).
 2. `State::tables` takes scratch from the list: `HostList::scratch_cached` gives GPU address, CPU pointer and chunk base in a `Chunk` of 4 MiB (`SCRATCH_CHUNK`; the first chunk of a list is 256 KiB with `VICTORY_SCRATCH_POOL`). The chunk is upload memory, or card memory the CPU maps (resizable BAR), up to `VICTORY_SCRATCH_BAR_MB` (1,024 in the launcher) while a fifth of the card's budget stays free (`scratch_on_card`). A request over 4 MiB gets an upload buffer of its own.
 3. `defer_constants` records `Step::Fill(dst = scratch CPU pointer, src = title address, len, FillTo::Slot(heap, slot))`. Nothing is copied at recording.
@@ -154,7 +169,7 @@ For a constant buffer in a table (the common case, `VICTORY_PORT_CBV` off):
 
 ### 5.2 Raw writes (the title's frame allocator fills tables as bytes)
 
-1. No call. The write watch marks 64 KiB pages (or, with port 2, patched stores mark slots in `port_descriptors::MARKS`).
+1. No call. The write watch marks 64 KiB pages (or, with port 2, patched stores mark slots in `port_descriptors::MARKS`). The blocks of the table ring (`r2gap`) that are being filled are open and told as written at every asking, with no write fault (part 04, section 4.3).
 2. At each submission (and every 4 ms when idle) the records thread runs `sync_heaps`. For each registered placed heap with a host heap:
    a. `copied_before(frame)`: records found some frames ago that no draw read since get mirrored now (`COPIED_GRACE` 4 frames).
    b. Take the changed ranges: `written.take(start, end)` (the watch), or the marks plus a few pages "asked" for check (port 2; `ask_due`, `to_check`).
@@ -165,10 +180,14 @@ For a constant buffer in a table (the common case, `VICTORY_PORT_CBV` off):
 
 Renderer port 2 replaces the page scan only if all six known title store sites were patched. Missing facts or a partial
 installation leave the ordinary write-watch scan in charge. Its native stores load one immutable `(start, len, slots,
-chunks)` snapshot, even if the placed heap is released and replaced during a store. The imported `memcpy`/`memmove`
-wrappers mark every descriptor slot touched by their destination range, including partial writes and overwrites with
-non-view records; a periodic page check still catches writers not named by the hooks. If that check finds an actual
-unmarked view, subsequent frames ask the write watch every frame and inspect every pending changed page, even with
+chunks)` snapshot, even if the placed heap is released and replaced during a store. The imported `memcpy`, `memmove`
+and `memset` wrappers mark every descriptor slot touched by their destination range, including partial writes and
+overwrites with non-view records, and so do the landing and lazy landing for card writes they put into the heap (`land.rs`, `lazy.rs`; not
+the `VICTORY_LAND=0` path). The map is a
+byte a slot, taken eight slots to a locked exchange. The writer list is not known to be complete
+([findings-up-records](../findings-up-records-2026-12-23.md)); a periodic page check catches writers not named by the hooks. A view it finds with no mark is
+judged two frames later (a mark is set after its store, and the check runs beside the recording); if none told of it,
+subsequent frames ask the write watch every frame and inspect every pending changed page, even with
 `VICTORY_PORT_DESCRIPTORS_CHECK=0`. This is a correctness fallback and can cost more than the marked-slot path.
 
 ### 5.3 A draw's tables (list thread)
@@ -184,6 +203,7 @@ For each root table group of the draw's plan (`State::tables`):
 5. Not known: `host.dynamic_waiting(n)` takes n dynamic slots from the ring (`HostHeap::dynamic`: a run found in a bitmap from a rotating cursor, `free` and `too_long` skip hopeless searches). No slots: the table's offset is `u32::MAX` and `bind` drops the draw (counted in `DYNAMIC_STATS[3]`).
 6. Tell the title's own slots of this table that a draw owns them (`slot_tabled`) so the texture pass leaves them.
 7. For each slot k to make: 
+   - A raw view of bytes that lie in the card's memory (a draw's constants, `VICTORY_NATIVE_R2`): made from the words of its record alone (`HostHeap::window_at`, `descriptor/host/window.rs`). No view is looked up in the views table, no host copy is looked for and nothing is brought up to date. The thread keeps 1,024 such descriptors by place and size, which never go stale.
    - With `VICTORY_LIST_VIEWS` (on): `make_listed_with` finds or builds the descriptor in the thread's staging heap and queues a copy into the slot (`CopyBatch`, flushed once per table by `flush_copies` as `CopyDescriptors` runs). A record not seen before in this recording is built (`ListViews::build`). With `VICTORY_TABLE_REST` (off), a table whose non-constant slots equal an earlier table's copies those descriptors as one run (`listed_run_write`).
    - A constant buffer view (`View::Constant`): take scratch (step 4.5), `defer_constants`, make the CBV and raw twin over the scratch range. With port 5 in place: no scratch, a raw twin over the title's bytes (`constant_raw_at_known`).
    - Any other view: `make_at` or the listed path; texture views are told to the queue (`texture_slot_tabled`) and made in place for shaders that pick by index (`mirror_after`, which may defer the show with `VICTORY_SHOW_AFTER`).
@@ -199,6 +219,10 @@ For each root table group of the draw's plan (`State::tables`):
 3. `SyncedHeaps::on_card` turns the wait into a queue wait on `ROUNDS_FENCE` (with `VICTORY_HEAPS_ON_CARD`), else the thread waits (`drop`).
 4. `descriptor::make_waiting` makes the slots that waited for a texture's host copy, before the lists that may read them run.
 5. Slots queued by `show_after` / `show_new_later` are flipped (made from the new record) by `texture_slots_flip` once their submission has finished (`crate::host::submissions().1`).
+
+### 5.5 The buffer views picked by index
+
+Shaders that index the heap read a buffer through whatever host descriptor the slot holds, so the host copy under it has to be refreshed though no draw's table names it (`draw/heap_buffers.rs::heap_buffer_pass`, once a frame on `victory-aside`). The pass looks at the slots written since the last one and, with `VICTORY_HEAP_SPREAD`, a sixteenth of all buffer slots. A slot of that sixteenth is left as it stands (`heap_verdicts`) when its record is the one its range was found from and its host slot was made from, the view lives, no table holds it and the range's copy is not dead; what the look would find again is what the slot shows. A written slot, and every sixteenth look of a slot (so every 256th pass), is looked at in full. `draw/heap_buffers/pass_bench.rs` compares the two (refreshes, and thread time).
 
 ## 6. Switches
 
@@ -270,11 +294,11 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 | VICTORY_PLACED_ORDER | not set (on) | a placed copy only blocks card steps that stand behind it | toggled |
 | VICTORY_COPIES_IN_PLACE | not set (on) | title buffer copies done on the card at their place | once |
 | VICTORY_PLACED_FORWARD | not set (off) | fills behind a placed copy read the copy's source | toggled_off |
-| VICTORY_RESULTS_RING | not set (off) | results of the card compare go round their area | toggled_off |
+| VICTORY_RESULTS_RING | 1 (code default off) | results of the card compare go round their area | toggled_off |
 | VICTORY_WIDE_FILLS | not set (on) | fills done on several threads | toggled |
 | VICTORY_PIPELINE_SAMPLER_TABLE, VICTORY_SAMPLER_TAIL, VICTORY_SAMPLER_SUBRUN | 1, 1024, 1 | static samplers as a table in a tail of the bound sampler heap (part 08) | once |
 | VICTORY_SAMPLER_MODES_FULL | 1 | console address modes 7 and 8 as MIRROR_ONCE | asked_for |
-| VICTORY_RTV_STRIDE_128 | not set (112) | stride of render target views. The launcher sets `VICTORY_RTV_STRIDE_112`, which nothing reads | asked_for |
+| VICTORY_RTV_STRIDE_128 | not set (112) | stride of render target views; 112 is the console's | asked_for |
 | VICTORY_UPLOAD_LOW | not set (on) | list upload memory placed in [4 GiB, 2^37) so address reads work | once |
 | VICTORY_SWEEP_SLOT_SHOWN | not set (off) | the sweep also lets go of what free dynamic slots show | once |
 | VICTORY_LT_VIEW_CACHE | not set (off) | per-thread cache of the views a record names | asked_for |
@@ -286,7 +310,7 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 ## 7. Invariants and races
 
 - A shader may pick any slot by a computed index, and nothing on the CPU sees that read. So every title slot must show the right view whether or not a draw read it. This is why buffer and texture slots are not left null for ever: the buffer pass, the texture pass, `make_waiting` and the "left to the draws" grace all exist (`HostHeap::buffers`, `textures`). docs/field-notes.md says: never null a shown slot (its section on texture copies shown by slots).
-- A host resource shown by a slot is kept alive by the slot (`kept`). A freed resource read there is a page fault. A dynamic slot is made by the list that takes it and given back once the list's submissions have run (`tables_done`); the resource it showed stays held until some later list takes the slot (`let_go_free_slots` only with `VICTORY_SWEEP_SLOT_SHOWN`).
+- A host resource shown by a slot is kept alive by the slot (`kept`). A freed resource read there is a page fault. A dynamic slot is made by the list that takes it and given back once the list's submissions have run (`tables_done`); the resource it showed stays held until some later list takes the slot (`let_go_free_slots` only with `VICTORY_SWEEP_SLOT_SHOWN` or `VICTORY_SWEEP_SLOT_BUFFERS`, the second on in the launcher). A slot the sweep is letting go is marked as taken meanwhile, so the lock slots are taken under is not held while its descriptor is made (`VICTORY_SWEEP_SLOT_CLAIM`, on).
 - A list that runs again after its slots were given back reads slots others may have taken. `E-GPU-DRAW-LIST-RAN-AGAIN-AFTER` says it once. The code calls it a known shortcut.
 - A record read at translation is not final until the title has submitted the list. `VICTORY_THIN_VERIFY` reads the records again at the submission and translates anew if one changed; a recording is done only after that (02, 05).
 - The records round of a submission must be complete before the lists that read its slots run. The submitting thread waits, or the queue waits on `ROUNDS_FENCE`. If signalling that fence fails the process aborts (`round_over`).
@@ -297,9 +321,10 @@ Read styles (`switch.rs`): "toggled!" is on unless the variable is `0`; "toggled
 - Scratch chunks are pooled. A chunk given back must not be freed while a slot still shows it; that was a page fault in session n02 (doc of `constant_at`), and why `VICTORY_SLOT_HOLDS` exists.
 - Views table growth must be bounded: before views without a resource were named whole, 2,450,139 entries and 1,047 MB after four minutes (run 65 in the `Views` doc), and 16.7 GB after 70 minutes before the cap (doc of `ownerless_cap`). A record naming an entry freed under the cap reads as stale, which is a null slot.
 - Sampler tables: a draw whose stage needs a block that does not fit the tail is dropped and counted (`sampler_refused`).
-- PLACED_FORWARD and RESULTS_RING raised the rate of the flicker when on with EARLY_SIGNAL: docs/findings.md, "1/12, morning: what made one frame in four long, and what is left" (fct2: on/off per 1,000 frames 10.4 / 3.8 and 11.2 / 3.6). They stay off. The cause found there is a landing that writes an earlier flight's results over ring memory the title gave to a new frame; `WC_NO_BACK` took the added flicker away (wcn1-1201-1256). That is part 06's subject; this part only supplies the fills the flights race with.
+- PLACED_FORWARD and RESULTS_RING raised the rate of the flicker when on with EARLY_SIGNAL: docs/findings.md, "1/12, morning: what made one frame in four long, and what is left" (fct2: on/off per 1,000 frames 10.4 / 3.8 and 11.2 / 3.6). That was before `THIN_VERIFY`: with it on, the two without `EARLY_SIGNAL` and `MARKS` showed no vanishing (fr1, 0 of 4,749 frames); the launcher has `RESULTS_RING` on since 5/12 and `PLACED_FORWARD` off. The cause found there is a landing that writes an earlier flight's results over ring memory the title gave to a new frame; `WC_NO_BACK` took the added flicker away (wcn1-1201-1256). That is part 06's subject; this part only supplies the fills the flights race with.
 - Known data race that is accepted: `VICTORY_MADE_SPREAD` flipped inside a run lets two threads hold different locks for one slot for an instant; the doc says such a run is for measuring only. `VICTORY_HEAP_KEEP_FREE` cannot flip live because a heap's slots live in one kind of store.
 - The show-late paths exist because of faults: a device loss about every 16 minutes (a page fault inside a texture made in the same tenth of a second) fixed, not proven, by `VICTORY_SHOW_AFTER` (docs/findings.md, "Faults found, and what they were"); the Belobug reports behind `VICTORY_SHOW_NEW_LATER` are in its doc comment.
+- The ring of tables of `VICTORY_NATIVE_R2=2` (`victory_core::r2gap`, the front of the title's R2) is memory added to R2, never chunks taken from it: before the title sizes its graphics block its configured chunk count is raised by the ring's chunks, and it is put back once the records are built, those of the ring marked taken. The title splits that count over its recording threads and counts on getting every chunk of it: lists are recorded in parallel and submitted in order, so a count larger than the chunks there are is a deadlock (all held by later lists, the first one sleeping for one), not a stall. All three hooks or no heap (`r2gap::set_hooked`). The title's view heap is longer by the ring's slots; they lie past the host's cap, as the chunks' did.
 - Heap size: a title slot at or past the host heap's count reads the null slot; `E-GPU-DESCRIPTOR-HOST-TITLE-SLOT-PAST-HOST` warns the first time a draw reaches one.
 - Dynamic slots ran out at 2^16, 2^17 and 2^18 in the world (doc of `DYNAMIC` and `dynamic_slots`). A table with no slots means a dropped draw, a visible hole.
 - docs/tried.md has the switches that did not pay (`DESCRIPTOR_FAST`, `TABLES_FAST`, `TABLE_REST`, `LISTED_LEAN`, `HOLD_LATE`, `REST_LEAN` and others under "Draws and tables"). Read it before adding a cache of descriptors. docs/findings.md, "Measured and not worth it", has port 5's card variant (`PORT_CBV_CARD`: +0.55 ms median, 10 pairs better of 36, run nv6).
@@ -330,6 +355,8 @@ Probes and switches to compare:
 Tests that cover it (existing; run only those the change touches):
 - `descriptor.rs` tests: records copied as bytes made at next sync, ownerless cap, constant views fit their records, placed views share resources, views die with their resource, the card waits for the heaps' round, three RTV copies.
 - `descriptor/host.rs` tests (many; GPU needed for some): dynamic slots are held until released and given back only to the heap that took them, free-slot look, copy runs split at gaps, a slot shows what stands for its new texture, raw twins show the view's bytes, an oversized CBV leaves the device alive, the texture queue's orders and flips (`bake_flip_tests`).
+- `draw/tables_bench.rs` (ignored; `scripts/lab/listbench.py`): what a list thread pays for a frame's tables
+  ([findings-list-cpu](../findings-list-cpu-2026-12-22.md)).
 - `draw/cbv_tests.rs`: real `State::tables` path with a GPU: the constant bytes of a table that the list wrote over between readers, and across a cut.
 - `port_cbv.rs`: alignment of raw views. `host/refresh_tests.rs`, `host/tests.rs` may touch fills and steps (inferred from names; not read).
 
@@ -345,7 +372,7 @@ Measured, each from the run named in docs/findings.md (all RTX 4070 SUPER, the s
 - `VICTORY_CBV_SNAPSHOTS`: +0.05 ms (44 and 48 pairs). A correctness switch.
 - `VICTORY_SCRATCH_BAR_MB=1024`: 3.1 GB less PC memory, no paging (docs/tried.md); the doc says 280 MB a frame were read over the bus at 89 W of 220 W (m5-1129-1426).
 - `VICTORY_FILL_BATCH`: -0.28 ms, p90 -0.7 (launcher comment, gp1). `VICTORY_CARD_STEPS`: the waits it removes were 25-30 ms of a 105 ms frame in the world (run record-1, doc of `stage`).
-- `VICTORY_PLACED_FORWARD`: mean -0.70 ms, p90 -3.87 (g5fwd, 77 phases), with RESULTS_RING p95 31.17 to 25.00; both off for the flicker (docs/findings.md, 1/12 morning).
+- `VICTORY_PLACED_FORWARD`: mean -0.70 ms, p90 -3.87 (g5fwd, 77 phases), with RESULTS_RING p95 31.17 to 25.00 (measured 1/12 with `EARLY_SIGNAL` and `MARKS` on). `PLACED_FORWARD` is off; `RESULTS_RING` is on in the launcher (tried.md, 5/12).
 - `VICTORY_PORT_CBV_CARD`: +0.55 ms median (nv6), off.
 - Dynamic slots: no ms measured. Counts: up to 16,000 tables a frame in the opening cutscene, 27,000 to 35,000 in the bigger places (docs in `dynamic_slots`).
 - Not measured: `DESCRIPTOR_FAST`, `HEAP_KEEP_FREE` (not run in the game), the ring search cost per table beyond the 0.33 ms per refused table with 131,072 slots (doc of `too_long`, run 45), the host heap's memory placement, and the CPU shadow `copied`'s size.

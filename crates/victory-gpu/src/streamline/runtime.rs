@@ -141,13 +141,15 @@ pub(crate) fn acquire_frame_token(
 }
 
 /// Warnings of Streamline that tell of no fault of ours or of the PC, seen in
-/// a play session of 14 minutes (124 lines): the plugin we do not use, which it
-/// skips; advice on how the host should call it; what it corrects itself (a
+/// a play session of 14 minutes (124 lines): a plugin of its folder that we did
+/// not ask for, which it skips (the features we load are a list of ours, and one
+/// asked for and not there is reported on its own; `sl.dlss_g` and `sl.reflex`
+/// were warnings in every run with frame generation or Reflex off); advice on how the host should call it; what it corrects itself (a
 /// backbuffer extent we do not give, the alignment of a clone it makes); and
 /// its own timer reset after a long frame, which the freeze watchdog reports
 /// with its cause. A warning not listed here stays a warning.
 const HARMLESS: [&str; 5] = [
-    "Ignoring plugin 'sl.dlss' since it is was not requested",
+    "since it is was not requested by the host",
     "must be synchronized with the present thread",
     "Invalid backbuffer resource extent, IF optionally specified",
     "unsupported alignment that is being overridden",
@@ -161,6 +163,22 @@ pub(crate) enum Told {
     Warn,
     /// A line of no fault.
     Debug,
+}
+
+/// Warnings that tell of a state, which Streamline says again at every evaluation while it holds
+/// ("Exceeded VRAM budget": 93 lines in one run). Every other warning is an event (a present
+/// skipped is one frame), and each of its lines is said.
+const STATES: [&str; 1] = ["Exceeded VRAM budget"];
+
+/// Whether this Streamline warning is said now: `None` if not. An event always is (`Some(None)`);
+/// a state at the first time and each power of two after, with the time it is (`Some(Some(n))`).
+pub(crate) fn said(line: &str) -> Option<Option<u64>> {
+    static SEEN: [AtomicU64; STATES.len()] = [const { AtomicU64::new(0) }; STATES.len()];
+    let Some(state) = STATES.iter().position(|s| line.contains(s)) else {
+        return Some(None);
+    };
+    let times = SEEN[state].fetch_add(1, Ordering::Relaxed) + 1;
+    times.is_power_of_two().then_some(Some(times))
 }
 
 pub(crate) fn told(kind: u32, line: &str) -> Told {
@@ -179,8 +197,19 @@ mod tests {
     #[test]
     fn only_streamlines_real_faults_are_warnings() {
         assert_eq!(told(abi::LOG_WARN, "Ignoring plugin 'sl.dlss' since it is was not requested by the host"), Told::Debug);
+        assert_eq!(told(abi::LOG_WARN, "Ignoring plugin 'sl.dlss_g' since it is was not requested by the host"), Told::Debug);
         assert_eq!(told(abi::LOG_WARN, "Out of order frame - will skip the present."), Told::Warn);
         assert_eq!(told(abi::LOG_ERROR, "Frame rate over 100.00ms, reseting frame timer"), Told::Error);
+    }
+
+    #[test]
+    fn a_state_is_said_at_each_doubling_and_every_event_is_said() {
+        let state = |time: u32| format!("[{time}us]a.cpp:1[f] Exceeded VRAM budget, stuttering can be expected");
+        let told: Vec<Option<Option<u64>>> = (0..5).map(|t| said(&state(t))).collect();
+        assert_eq!(told, [Some(Some(1)), Some(Some(2)), None, Some(Some(4)), None]);
+        for _ in 0..5 {
+            assert_eq!(said("Out of order frame - will skip the present."), Some(None));
+        }
     }
 
     #[test]

@@ -25,6 +25,71 @@ pub(super) fn card_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
 }
 
+/// **A stock of budget buffers** (`VICTORY_BUDGET_STOCK`, on by default; `0`: each list makes its own at its first
+/// indirect execution, and lets them go with it). Each is a committed resource of 256 bytes, and making one is a driver
+/// call that stands when the driver does: 33 ms and 9 ms of a list thread in the first 7 s of play of
+/// set1224-1224-1110. The thread that makes host lists ahead keeps [`STOCK`] of each ready ([`Host::stock_budgets`]),
+/// and a list that ends gives its own back. A used one is as a new one: the mapped words are zeroed by the list's step at
+/// each submission, the card's by the list itself before its first clamp.
+const STOCK: usize = 16;
+/// Kept at most.
+const STOCK_MOST: usize = 64;
+
+struct Stock {
+    /// The mapped words, each with where the CPU reads them.
+    words: Vec<(ID3D12Resource, usize)>,
+    /// The words in the card's memory.
+    card: Vec<ID3D12Resource>,
+}
+
+// SAFETY: D3D12 objects are free-threaded, and a mapping is used by the one list that holds its buffer.
+unsafe impl Send for Stock {}
+
+static BUDGETS: std::sync::Mutex<Stock> = std::sync::Mutex::new(Stock { words: Vec::new(), card: Vec::new() });
+
+fn budgets() -> std::sync::MutexGuard<'static, Stock> {
+    BUDGETS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn budget_stock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_STOCK").is_none_or(|v| v != "0"))
+}
+
+/// One of `from`, and the thread that fills the stock woken when it runs low.
+fn from_stock<T>(from: impl FnOnce(&mut Stock) -> &mut Vec<T>) -> Option<T> {
+    if !budget_stock() {
+        return None;
+    }
+    let (taken, left) = {
+        let mut stock = budgets();
+        let list = from(&mut stock);
+        (list.pop(), list.len())
+    };
+    if left < STOCK / 2 {
+        crate::list::top_up();
+    }
+    taken
+}
+
+impl Host {
+    /// Fills the stock of budget buffers, with no lock held over a creation. On `victory-lists-ahead`.
+    pub(crate) fn stock_budgets(&self) {
+        if !budget_stock() {
+            return;
+        }
+        while budgets().words.len() < STOCK {
+            let Some((buffer, data)) = self.shared_buffer_listed(256) else { break };
+            budgets().words.push((buffer, data as usize));
+        }
+        while card_budget() && budgets().card.len() < STOCK {
+            let Some(buffer) = self.uav_buffer_queued(256) else { break };
+            name(&buffer, || "indirect budget".to_owned());
+            budgets().card.push(buffer);
+        }
+    }
+}
+
 fn batch_slot(cursor: u32, reuse: bool) -> (usize, u32, D3D12_RESOURCE_STATES) {
     let i = cursor % BATCHES;
     let buffer = if reuse { 0 } else { (cursor / BATCHES) as usize };
@@ -34,6 +99,13 @@ fn batch_slot(cursor: u32, reuse: bool) -> (usize, u32, D3D12_RESOURCE_STATES) {
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
     };
     (buffer, i, state)
+}
+
+/// Whether the place batch `cursor` takes is read by nothing inside a run of converted draws that began with
+/// `at_start` batches opened. The run reads the batch opened last before it and those opened since; with the places
+/// used again, batch `cursor` has the place of batch `cursor - BATCHES`.
+fn batch_unread(cursor: u32, at_start: u32, reuse: bool) -> bool {
+    !reuse || cursor - at_start.saturating_sub(1) < BATCHES
 }
 
 fn batch_buffers(count: u32, reuse: bool) -> usize {
@@ -57,6 +129,28 @@ fn scratch_wrap_keeps_state_across_passes_and_resets_only_at_close() {
 }
 
 impl HostList {
+    /// The list ends: its budget buffers go back to the stock. (Its submissions have run, or it could not go at all.)
+    pub(super) fn give_budgets(&mut self) {
+        if !budget_stock() {
+            return;
+        }
+        let words = self.budget.take();
+        let card = self.card_budget.take().flatten();
+        let mut stock = budgets();
+        if let Some(words) = words
+            && stock.words.len() < STOCK_MOST
+            && references(&words.0) == 1
+        {
+            stock.words.push(words);
+        }
+        if let Some(card) = card
+            && stock.card.len() < STOCK_MOST
+            && references(&card) == 1
+        {
+            stock.card.push(card);
+        }
+    }
+
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
@@ -194,12 +288,20 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
+    /// Whether [`HostList::budget`] records nothing more: the budget's zeroing is on the list already.
+    pub(crate) fn budget_zeroed(&self) -> bool {
+        self.deferred().budget_zeroed
+    }
+
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
         let (buffer, data) = self
             .budget
             .get_or_make(|| {
+                if let Some(kept) = from_stock(|s| &mut s.words) {
+                    return Some(kept);
+                }
                 let (b, d) = host()?.shared_buffer_listed(256)?;
                 Some((b, d as usize))
             })?;
@@ -241,6 +343,9 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        if let Some(kept) = from_stock(|s| &mut s.card) {
+            return Some(kept);
+        }
         let buffer = host()?.uav_buffer_queued(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -259,13 +364,17 @@ impl HostList {
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            // (Held where the list joins barriers: with the title's own wait
+            // before, and with the first clamp's after.)
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
+            // What is held goes before the write through the other interface.
+            let _: &ID3D12GraphicsCommandList = &self.list;
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -288,13 +397,13 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             self.list.CopyBufferRegion(mapped, 4, card, 4, crate::indirect::noted_bytes());
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -336,7 +445,9 @@ impl HostList {
     /// and the state the buffer is in. With reuse a new batch overwrites old
     /// slots: State::batched discards the previous batch and flushes its held
     /// execution before open_batch, and record_after's full INDIRECT_ARGUMENT
-    /// -> UAV transition orders every preceding read. The table remains
+    /// -> UAV transition orders every preceding read (a pass recorded ahead of
+    /// a run of converted draws takes no slot the run reads,
+    /// [`HostList::next_batch_unread_by_run`]). The table remains
     /// unique in upload memory and the resource stays list-owned until
     /// completion/reset. No title memory moves here.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
@@ -356,6 +467,19 @@ impl HostList {
         Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
     }
 
+    /// A run of converted mesh draws begins (`Rec::cut`): what [`HostList::next_batch_unread_by_run`] counts from.
+    pub(crate) fn batches_run_start(&self) {
+        let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        args.2 = args.1;
+    }
+
+    /// With a run open: whether nothing inside it reads the place the next batch of clamped records takes, so that
+    /// its pass may be recorded ahead of the run ([`batch_unread`]).
+    pub(crate) fn next_batch_unread_by_run(&self) -> bool {
+        let args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        batch_unread(args.1, args.2, crate::indirect::batch::reuse_scratch())
+    }
+
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
     pub(super) fn batches_common(&self) {
@@ -370,7 +494,7 @@ impl HostList {
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            unsafe { self.list.barriers(&barriers) };
         }
     }
 
@@ -415,7 +539,7 @@ impl HostList {
         };
         let b = transition(&res, state, D3D12_RESOURCE_STATE_COMMON);
         // SAFETY: an open list and live arena buffer leaving UAV/SRV state back to COMMON.
-        unsafe { self.list.ResourceBarrier(&[b]) };
+        unsafe { self.list.barriers(&[b]) };
     }
 
     /// Moves `scratch` back to the common state if a clamp left it readable
@@ -439,7 +563,7 @@ impl HostList {
         );
         // SAFETY: an open list and a live buffer this recording left in
         // `INDIRECT_ARGUMENT`.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        unsafe { self.list.barriers(&[barrier]) };
     }
 
     /// The state the list's indirect scratch buffer `scratch` is in at this

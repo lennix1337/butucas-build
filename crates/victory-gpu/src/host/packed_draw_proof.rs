@@ -446,6 +446,7 @@ fn settle(ticket: u64, recording: usize, host: &ID3D12Fence, fence: u64, device:
     if p.settled || !p.normal_signal || !p.matches(host.as_raw() as usize, fence) { return; }
     // SAFETY: live host fence and device. A removed device is not completion.
     let complete = unsafe { host.GetCompletedValue() };
+    // SAFETY: live device; plain device-removed status query.
     if !p.can_settle(host.as_raw() as usize, fence, complete) || unsafe { device.GetDeviceRemovedReason() }.is_err() { return; }
     p.settled = true;
     let recovered = recovered_ticket(ticket);
@@ -512,6 +513,7 @@ fn read_query(ticket: u64) -> Option<D3D12_QUERY_DATA_PIPELINE_STATISTICS> {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 
@@ -556,9 +558,10 @@ mod tests {
                 (root, pso)
             };
             crate::pipeline::host::HostPipeline {
-                compute: false, mesh: false, root, pso, loaded: false, _pso_lease: None, workload_identity: None,
+                compute: false,
+                mesh_compute: None, writes_buffers: false, stores_textures: false, mesh: false, root, pso, loaded: false, _pso_lease: None, workload_identity: None,
                 stages: Vec::new(), slots: 0, inputs: Vec::new(), rects: false, over: false,
-                packed_vertex: false, packed_proof: Some(index), recovered_proof: 0, rect_inputs: Default::default(),
+                packed_vertex: false, packed_proof: Some(index), recovered_proof: 0, rect_inputs: Default::default(), recorded: Default::default(),
                 name: format!("synthetic query VS {index}").into(), state: String::new(),
                 bake_shader: Default::default(), stamp: None,
             }

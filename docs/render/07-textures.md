@@ -205,6 +205,10 @@ E_OUTOFMEMORY), `AVAILABLE_COMMIT` (sampled at most every 32 ms).
   targets (`targets_room_kept`: 3,072 MB, 15 % of the budget on a card under
   10 GiB) and the by-address arena. `room_line` is 90 % of the budget (launcher:
   80 %). `blocks_room` is the same test for making a new 64 MiB block.
+- The title's own: a pool budget it sets at start (6,236 MB on Series X, 3,977 on S), with mip levels picked against
+  what is free in it and low-priority ones lowered when short (that the list lowered is the texture streamer's is an
+  inference): not a cache size we may lower (docs/findings-session-growth-2026-12-22.md). The pager's line says used and
+  budget; used less its `MB handed out` is the mip levels at the console's sizes.
 - PC: `residency.rs` admission. `admit_texture_pass`: commit >= 512 MiB (256 for a
   bake). `allow_staging_growth`: commit >= 1 GiB (256 for a bake), for new
   upload blocks of speculative work. `critical_commit`: < 1.5 GiB or a recent
@@ -291,8 +295,11 @@ With it off the code in `upload_from` (`on_demand`, `waiting`), `card_writes` an
    in `READY_VIEWS`) -> `readable_now`. For an SRV of a title texture:
    `resource::alias_of` finds a host-written twin in the same memory -> step 2;
    else `texture::upload_from(list, texture, first_level)`.
-2. `texture::alias`: gets or makes a `Through` buffer (layouts of both formats per
-   level and layer, at most 54 parts, `ALIAS_PARTS`); with `VICTORY_COPY_SKIP` the
+2. `texture::alias`: an R9G9B9E5 view of an R32_UINT texture has a host copy that is
+   R32_UINT and castable to the view's format (`resource::cast_texture`,
+   `VICTORY_ALIAS_CAST`), so one `CopyResource` brings it up to date. Any other pair, or
+   a card without relaxed casts, gets or makes a `Through` buffer (layouts of both formats per
+   level and layer, at most 54 parts, `ALIAS_PARTS`). With `VICTORY_COPY_SKIP` the
    copy is deferred to the list's prelude (`defer_alias`, `AliasCopy::due`, left
    out if neither texture's stamp changed); else it records transitions and
    `record_alias_copy` in the list. It returns false if the layouts do not
@@ -508,6 +515,7 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
 | VICTORY_KEEP_FREED | not set (on) | keep empty blocks, windows and staging while there is room | once, on unless 0 |
 | VICTORY_SWEEP / VICTORY_TEXTURE_SWEEP | not set (on) | the once-a-second sweep / the host copy sweep; TEXTURE_SWEEP=whole looks at all each time | once |
 | VICTORY_TEXTURE_KEEP | not set (on) | 0 = old 5 s rule, 1 = old rule with two longer times | once |
+| VICTORY_SWEEP_SLOT_CLAIM | not set (on) | the sweep's look at free dynamic slots marks the ones it lets go as taken and holds the allocation lock for the bits alone; 0: held over each 2,048 slots looked at | toggled! |
 | VICTORY_SWEEP_SPREAD / SWEEP_SLOT_SHOWN | not set (off) | spread the six sweep parts; let go of free dynamic slots' textures | toggled_off! / once |
 | VICTORY_SWEEP_WORKER | not set (off) | the whole once-a-second sweep on the `victory-sweep` thread, off the submitting thread (`host/sweep_worker.rs`) | toggled_off! |
 | VICTORY_BURY_LAG | not set (64, 16 limited RAM) | submissions to wait after the last that could read | once |
@@ -522,6 +530,7 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
 | VICTORY_REMAP_LAND_LATER | 1 | texback keeps texels while title memory is remapping | asked_for! |
 | VICTORY_TARGET_NO_MAPPING | 1 | no mapping lock when making a texback target | toggled_off! |
 | VICTORY_ALIAS_COPY | not set (all levels and layers) | 0 none, 1 only one level and one layer | once |
+| VICTORY_ALIAS_CAST | not set; **on in code**, off while `VICTORY_RECORD` is set | 0: every alias copy goes through a buffer | once |
 | VICTORY_COPY_SKIP | not set; **on in code** | leave out alias and twin copies when unwritten | once, on unless 0 |
 | VICTORY_STALL_LOG | not set | times each alias or twin copy call | asked_for! |
 | VICTORY_LEVELS_ON_DEMAND / _MIN_KB / TEXTURE_MAX_DIM | 0 / 256 / not set | levels on demand (tiles.rs); level cap in texels | once |
@@ -584,7 +593,15 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
     room (`bring_bake_sources`, `VICTORY_BAKE_SOURCES`), uploads ahead are drained
     first (`ahead::drain`), and its staging is `exact`. A bake of a
     `neutral()` stand-in is permanent in a ped texture (comment at
-    `is_bake_draw`).
+    `is_bake_draw`). The upload list goes to the queue ahead of the bake's list
+    and is waited for only where a slot it publishes shows something else, a source
+    of the bake has a flip still waiting, or a view is to be made again
+    (`execute_unwaited`; always with a compute queue): the card reads a descriptor
+    when it runs, so a list in the air would read the new texture before the
+    upload behind it. With `VICTORY_BAKE_WAIT_SOURCES=1` (off) only the bake's
+    own sources count and the other slots are shown when the upload has run.
+    Each upload in the air keeps its own list, and one is made when none is free (`VICTORY_BAKE_LISTS_GROW`, on; 0:
+    8 at most, and with all of them in the air the line is waited for).
 11. **Partly mapped textures are stale for up to 30 frames** (`shortcut`) when read
     from the table path; the pass looks again at 1, 2, 4, ... frames. A guarded
     texture written through another view of its pages is found by the hash within
@@ -615,6 +632,13 @@ unless set and not 0, `asked_for!` = off unless 1; all three flip live under
 
 Log lines (grep the exact words; the log is in %LOCALAPPDATA%\victory\logs):
 
+- `memory owners` (`E-GPU-MEMORY-OWNERS`, `host/owners.rs`, every build: every
+  three minutes and at a severe drop): the card's use and budget by owner (for
+  each pool of blocks its capacity and what its pieces hold: the difference is
+  memory in use that nothing holds; for the heaps of reserved buffers, by heap
+  size, their bytes and free bytes), the texture queue's line and what is
+  reserved against it, commit, and the counts of textures, pipelines and
+  objects. The first to read for a long session that grew.
 - `texture refreshes per frame, all threads:` (ms waiting for the texture's
   own lock, the write watch, the mapping lock; needs >= 1 ms).
 - `texture refreshes that did not wait for title memory to hold still` and
@@ -756,14 +780,20 @@ modified because a reachable 3D runtime misuse there was not demonstrated.
 ## 12. Recovery after allocation and streaming failure (2026-12-07)
 
 `heaps.rs::take` can retry growth after a temporary out-of-memory result;
-existing free pieces are still available during the backoff. The zero-spare
+existing free pieces are still available during the backoff. No heap is made or
+released under the reserved buffers' lock (`sparse.rs::span`), and an emptied
+one is released by `victory-bury`. The zero-spare
 path of `pool/allocator.rs` chooses a usable retired block before trimming
 other spare blocks. Neither change makes an unfinished allocation reusable.
 Cancelled DirectStorage mip requests finish with failure outside the scheduler
 lock. `mips.rs` counts failed upload allocations, failed detiling and missing
 coverage separately, and keeps a previously complete published texture when
-its replacement is incomplete. This does not guarantee recovery of a first
-load or restore missing bytes under sustained memory exhaustion. See the
+its replacement is incomplete. The next growth the title asks of that handle
+reads the missing levels again with the new ones (`mips::set_levels` says where
+its reads stop, and the front end's `commit_levels` reads down to there); the
+layer makes no attempt of its own, so this adds no work per frame. Until then
+the texture stays at its coarser levels: a title that asks for nothing more
+gets no repair, and sustained memory exhaustion restores nothing. See the
 long-session audit in `docs/findings.md`.
 
 The D3D12 resource description 1 ABI uses a 64-byte stride with the mip

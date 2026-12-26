@@ -33,9 +33,13 @@ fn probe() {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            heap_structures: false,
             table_cbvs: Vec::new(),
             root_indexed_views: Vec::new(),
             table_reads: Vec::new(),
+            writes_buffers: false,
+            stores_textures: false,
+            mesh_compute: None,
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(made) => made,

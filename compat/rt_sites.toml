@@ -1,0 +1,614 @@
+[[program]]
+hash = "0xf607780aa8e502d0"
+
+[[program.site]]
+entry = 0x438
+exit = 0xb38
+test = 0x688
+ray = [14, 16, 47, 17, 19, 21, 5]
+view = 0x5c
+roots = [0x384]
+flags = 0x5
+mask = 0x40
+tmin = 0.0
+outputs = [[7, "Hit"]]
+loads = []
+
+[[program.site]]
+entry = 0xc30
+exit = 0x1340
+test = 0xe80
+ray = [46, 14, 15, 9, 17, 18, 13]
+view = 0xb58
+roots = [0xbc4]
+flags = 0x25
+mask = 0x40
+tmin = 0.0
+outputs = [[7, "Hit"]]
+loads = []
+
+[[program]]
+hash = "0x0873f80dd84a3c5c"
+
+[[program.site]]
+entry = 0x6e0
+exit = 0xde0
+test = 0x930
+ray = [18, 21, 23, 26, 19, 22, 24]
+view = 0x62c
+roots = [0x6b0]
+flags = 0x5
+mask = 0x80
+tmin_reg = 7
+tmin_test = 0xc80
+outputs = [[15, "Hit"]]
+loads = []
+
+[[program.site]]
+entry = 0xf30
+exit = 0x1630
+test = 0x1180
+ray = [8, 18, 20, 12, 44, 19, 25]
+view = 0x5dc
+roots = [0xec0]
+flags = 0x15
+mask = 0x40
+tmin_reg = 7
+tmin_test = 0x14d0
+outputs = [[14, "Hit"]]
+loads = []
+
+[[program.site]]
+entry = 0x1660
+exit = 0x1d70
+test = 0x18b0
+ray = [8, 21, 22, 23, 24, 25, 44]
+view = 0x5dc
+roots = [0xe30]
+flags = 0x15
+mask = 0x40
+tmin_reg = 7
+tmin_test = 0x1c10
+outputs = [[14, "Hit"]]
+loads = []
+
+[[program]]
+hash = "0x32ed072b9f845048"
+
+[[program.site]]
+entry = 0x170
+exit = 0xcc8
+test = 0x1c8
+bottom = 0x880
+ray = [4, 1, 2, 3, 6, 9, 11]
+view = 0x74
+roots = [0xc4]
+flags = 0x11
+mask = 0xd5
+tmin = 0.0
+outputs = [[7, "Hit"], [14, "Zero"], [4, "CommittedTOrEntry"]]
+loads = []
+
+[[program]]
+hash = "0x36f04a4ed0ad1d9b"
+
+[[program.site]]
+entry = 0x518
+exit = 0xef0
+test = 0x780
+ray = [11, 25, 27, 30, 24, 26, 28]
+view = 0x260
+roots = [0x470]
+flags = 0x2
+mask = 0x48
+tmin = 0.0
+outputs = [[18, "Hit"], [15, "Instance"], [11, "CommittedTOrEntry"], [16, "HitKind"], [6, "BaryI"], [5, "BaryJ"], [39, "Zero"]]
+loads = [[0xf84, "Contribution"], [0xfb0, "Base"], [0xfe0, "Geometry"], [0x1028, "Base"], [0x1058, "Geometry"], [0x109c, "InstanceIndex"], [0x10cc, "Base"], [0x1114, "Primitive"]]
+[program.site.body]
+c = 0xb4c
+j = 0xd7c
+decision = 53
+commit_eq = 0xffffffff
+candidates = [[37, "T"], [48, "HitKind"], [19, "Hit"], [21, "Instance"]]
+loads = [[0xb84, "Contribution"], [0xbb0, "Base"], [0xbe0, "Geometry"], [0xce4, "InstanceId"]]
+
+[[program.site]]
+entry = 0x1418
+exit = 0x1ee8
+test = 0x1670
+ray = [28, 33, 35, 37, 31, 34, 36]
+view = 0x248
+roots = [0x1360]
+flags = 0x2
+mask = 0x48
+tmin = 0.0
+outputs = [[22, "Hit"], [23, "Instance"], [28, "CommittedTOrEntry"], [20, "HitKind"], [6, "BaryI"], [5, "BaryJ"], [25, "Zero"]]
+loads = [[0x2aa0, "Contribution"], [0x2acc, "Base"], [0x2afc, "Geometry"], [0x2b44, "Base"], [0x2b74, "Geometry"], [0x2bc4, "InstanceIndex"], [0x2bf0, "Base"], [0x2c38, "Primitive"]]
+pair = 2
+[program.site.body]
+c = 0x1a3c
+j = 0x1d74
+decision = 62
+commit_eq = 0xffffffff
+candidates = [[45, "T"], [55, "HitKind"], [10, "Hit"], [29, "Instance"]]
+loads = [[0x1a74, "Contribution"], [0x1aa0, "Base"], [0x1ad0, "Geometry"], [0x1bd4, "InstanceId"], [0x1c54, "Base"], [0x1ca0, "Primitive"], [0x1d0c, "InstanceId"]]
+
+[[program.site]]
+entry = 0x2020
+exit = 0x29e0
+test = 0x2278
+ray = [27, 37, 38, 39, 40, 41, 42]
+view = 0x260
+roots = [0x1fb0]
+flags = 0x2
+mask = 0x48
+tmin = 0.0
+outputs = [[22, "Hit"], [23, "Instance"], [27, "CommittedTOrEntry"], [20, "HitKind"], [6, "BaryI"], [5, "BaryJ"], [25, "Zero"]]
+loads = []
+pair = 1
+[program.site.body]
+c = 0x2644
+j = 0x286c
+decision = 57
+commit_eq = 0xffffffff
+candidates = [[45, "T"], [55, "HitKind"], [31, "Hit"], [32, "Instance"]]
+loads = [[0x267c, "Contribution"], [0x26a8, "Base"], [0x26d8, "Geometry"], [0x281c, "InstanceId"]]
+
+[[program.site]]
+entry = 0x3a58
+exit = 0x4348
+test = 0x3cb8
+ray = [4, 26, 27, 29, 13, 8, 28]
+view = 0x248
+roots = [0x39cc]
+flags = 0x10
+mask = 0x58
+tmin = 0.0
+outputs = [[23, "Hit"], [4, "CommittedTOrEntry"]]
+loads = []
+[program.site.body]
+c = 0x4040
+j = 0x41f4
+decision = 48
+commit_eq = 0xffffffff
+candidates = [[37, "T"], [7, "Hit"], [12, "Instance"]]
+loads = [[0x4074, "Contribution"], [0x40a0, "Base"], [0x40d0, "Geometry"], [0x416c, "InstanceId"]]
+
+[[program]]
+hash = "0x3592426e3e9142d8"
+
+[[program.site]]
+entry = 0xe60
+exit = 0x1940
+test = 0x10c8
+ray = [20, 30, 32, 35, 29, 31, 33]
+view = 0x34c
+roots = [0x8d8]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[22, "Hit"], [21, "Instance"], [20, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [44, "Zero"]]
+loads = [[0x19ec, "Contribution"], [0x1a18, "Base"], [0x1a48, "Geometry"], [0x1a90, "Base"], [0x1ac0, "Geometry"], [0x1b08, "InstanceIndex"], [0x1b3c, "Base"], [0x1b80, "Primitive"]]
+[program.site.body]
+c = 0x1494
+j = 0x17cc
+decision = 60
+commit_eq = 0xffffffff
+candidates = [[42, "T"], [53, "HitKind"], [10, "Hit"], [27, "Instance"]]
+loads = [[0x14cc, "Contribution"], [0x14f8, "Base"], [0x1528, "Geometry"], [0x162c, "InstanceId"], [0x16ac, "Base"], [0x16f8, "Primitive"], [0x1764, "InstanceId"]]
+
+[[program.site]]
+entry = 0x1c18
+exit = 0x25f0
+test = 0x1e80
+ray = [20, 26, 28, 31, 25, 27, 29]
+view = 0x344
+roots = [0xb38]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[11, "Hit"], [16, "Instance"], [20, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [40, "Zero"]]
+loads = [[0x2684, "Contribution"], [0x26b0, "Base"], [0x26e0, "Geometry"], [0x2728, "Base"], [0x2758, "Geometry"], [0x27a0, "InstanceIndex"], [0x27d0, "Base"], [0x2814, "Primitive"]]
+[program.site.body]
+c = 0x224c
+j = 0x247c
+decision = 54
+commit_eq = 0xffffffff
+candidates = [[38, "T"], [49, "HitKind"], [19, "Hit"], [22, "Instance"]]
+loads = [[0x2284, "Contribution"], [0x22b0, "Base"], [0x22e0, "Geometry"], [0x23e4, "InstanceId"]]
+
+[[program.site]]
+entry = 0x2b48
+exit = 0x3520
+test = 0x2db0
+ray = [17, 32, 34, 41, 31, 33, 35]
+view = 0x344
+roots = [0x2ab4]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[20, "Hit"], [21, "Instance"], [17, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [46, "Zero"]]
+loads = [[0x35b4, "Contribution"], [0x35e0, "Base"], [0x3610, "Geometry"], [0x3658, "Base"], [0x3688, "Geometry"], [0x36cc, "InstanceIndex"], [0x36f8, "Base"], [0x3744, "Primitive"]]
+[program.site.body]
+c = 0x317c
+j = 0x33ac
+decision = 60
+commit_eq = 0xffffffff
+candidates = [[44, "T"], [55, "HitKind"], [23, "Hit"], [26, "Instance"]]
+loads = [[0x31b4, "Contribution"], [0x31e0, "Base"], [0x3210, "Geometry"], [0x3314, "InstanceId"]]
+
+[[program.site]]
+entry = 0x3a50
+exit = 0x4520
+test = 0x3ca8
+ray = [36, 40, 43, 46, 39, 41, 45]
+view = 0x34c
+roots = [0x39a8]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[20, "Hit"], [30, "Instance"], [36, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [32, "Zero"]]
+loads = [[0x5cd8, "Contribution"], [0x5d04, "Base"], [0x5d34, "Geometry"], [0x5d7c, "Base"], [0x5dac, "Geometry"], [0x5df8, "InstanceIndex"], [0x5e2c, "Base"], [0x5e70, "Primitive"]]
+pair = 5
+[program.site.body]
+c = 0x4074
+j = 0x43ac
+decision = 70
+commit_eq = 0xffffffff
+candidates = [[53, "T"], [63, "HitKind"], [22, "Hit"], [34, "Instance"]]
+loads = [[0x40ac, "Contribution"], [0x40d8, "Base"], [0x4108, "Geometry"], [0x420c, "InstanceId"], [0x4290, "Base"], [0x42d8, "Primitive"], [0x4344, "InstanceId"]]
+
+[[program.site]]
+entry = 0x4650
+exit = 0x5120
+test = 0x48a8
+ray = [28, 33, 36, 39, 32, 35, 37]
+view = 0x34c
+roots = [0xd48]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[20, "Hit"], [25, "Instance"], [28, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [27, "Zero"]]
+loads = [[0x97a8, "Contribution"], [0x97d4, "Base"], [0x9804, "Geometry"], [0x984c, "Base"], [0x987c, "Geometry"], [0x98c8, "InstanceIndex"], [0x98f4, "Base"], [0x9940, "Primitive"]]
+pair = 7
+[program.site.body]
+c = 0x4c74
+j = 0x4fac
+decision = 63
+commit_eq = 0xffffffff
+candidates = [[46, "T"], [56, "HitKind"], [10, "Hit"], [30, "Instance"]]
+loads = [[0x4cac, "Contribution"], [0x4cd8, "Base"], [0x4d08, "Geometry"], [0x4e0c, "InstanceId"], [0x4e90, "Base"], [0x4ed8, "Primitive"], [0x4f44, "InstanceId"]]
+
+[[program.site]]
+entry = 0x5258
+exit = 0x5c18
+test = 0x54b0
+ray = [17, 36, 38, 39, 40, 41, 42]
+view = 0x344
+roots = [0x45d4]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[20, "Hit"], [30, "Instance"], [17, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [32, "Zero"]]
+loads = []
+pair = 3
+[program.site.body]
+c = 0x587c
+j = 0x5aa4
+decision = 61
+commit_eq = 0xffffffff
+candidates = [[49, "T"], [59, "HitKind"], [22, "Hit"], [35, "Instance"]]
+loads = [[0x58b4, "Contribution"], [0x58e0, "Base"], [0x5910, "Geometry"], [0x5a54, "InstanceId"]]
+
+[[program.site]]
+entry = 0x77e8
+exit = 0x7f68
+test = 0x7a50
+ray = [14, 31, 33, 40, 30, 32, 35]
+view = 0x7724
+roots = [0x779c]
+flags = 0x2
+mask = 0xff
+tmin = 0.0
+outputs = [[19, "Hit"], [14, "CommittedTOrEntry"], [46, "Zero"]]
+loads = []
+[program.site.body]
+c = 0x7e04
+j = 0x7e18
+decision = 47
+commit_ne = 0xfe
+candidates = [[43, "T"], [47, "HitKind"], [49, "Zero"], [18, "Hit"]]
+loads = []
+
+[[program.site]]
+entry = 0x8d28
+exit = 0x96e8
+test = 0x8f80
+ray = [29, 34, 35, 36, 37, 38, 39]
+view = 0x344
+roots = [0x51d8]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[20, "Hit"], [25, "Instance"], [29, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [27, "Zero"]]
+loads = []
+pair = 4
+[program.site.body]
+c = 0x934c
+j = 0x9574
+decision = 58
+commit_eq = 0xffffffff
+candidates = [[46, "T"], [56, "HitKind"], [32, "Hit"], [33, "Instance"]]
+loads = [[0x9384, "Contribution"], [0x93b0, "Base"], [0x93e0, "Geometry"], [0x9524, "InstanceId"]]
+
+[[program]]
+hash = "0xb58eb3ca6ee46427"
+
+[[program.site]]
+entry = 0xd80
+exit = 0x1860
+test = 0xfe8
+ray = [21, 31, 33, 36, 30, 32, 34]
+view = 0x98
+roots = [0x7f0]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[23, "Hit"], [22, "Instance"], [21, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [45, "Zero"]]
+loads = [[0x190c, "Contribution"], [0x1938, "Base"], [0x1968, "Geometry"], [0x19b0, "Base"], [0x19e0, "Geometry"], [0x1a28, "InstanceIndex"], [0x1a50, "Base"], [0x1aa0, "Primitive"]]
+[program.site.body]
+c = 0x13b4
+j = 0x16ec
+decision = 61
+commit_eq = 0xffffffff
+candidates = [[43, "T"], [54, "HitKind"], [15, "Hit"], [28, "Instance"]]
+loads = [[0x13ec, "Contribution"], [0x1418, "Base"], [0x1448, "Geometry"], [0x154c, "InstanceId"], [0x15cc, "Base"], [0x1618, "Primitive"], [0x1684, "InstanceId"]]
+
+[[program.site]]
+entry = 0x1b38
+exit = 0x2510
+test = 0x1da0
+ray = [21, 27, 29, 32, 26, 28, 30]
+view = 0x7c
+roots = [0xa54]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[15, "Hit"], [17, "Instance"], [21, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [41, "Zero"]]
+loads = [[0x25a4, "Contribution"], [0x25d0, "Base"], [0x2600, "Geometry"], [0x2648, "Base"], [0x2678, "Geometry"], [0x26c0, "InstanceIndex"], [0x26f0, "Base"], [0x2734, "Primitive"]]
+[program.site.body]
+c = 0x216c
+j = 0x239c
+decision = 55
+commit_eq = 0xffffffff
+candidates = [[39, "T"], [50, "HitKind"], [20, "Hit"], [24, "Instance"]]
+loads = [[0x21a4, "Contribution"], [0x21d0, "Base"], [0x2200, "Geometry"], [0x2304, "InstanceId"]]
+
+[[program.site]]
+entry = 0x2a68
+exit = 0x3440
+test = 0x2cd0
+ray = [18, 33, 35, 42, 32, 34, 36]
+view = 0x7c
+roots = [0x29d4]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[21, "Hit"], [22, "Instance"], [18, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [47, "Zero"]]
+loads = [[0x34d4, "Contribution"], [0x3500, "Base"], [0x3530, "Geometry"], [0x3578, "Base"], [0x35a8, "Geometry"], [0x35ec, "InstanceIndex"], [0x3618, "Base"], [0x3664, "Primitive"]]
+[program.site.body]
+c = 0x309c
+j = 0x32cc
+decision = 61
+commit_eq = 0xffffffff
+candidates = [[45, "T"], [56, "HitKind"], [24, "Hit"], [27, "Instance"]]
+loads = [[0x30d4, "Contribution"], [0x3100, "Base"], [0x3130, "Geometry"], [0x3234, "InstanceId"]]
+
+[[program.site]]
+entry = 0x3970
+exit = 0x4440
+test = 0x3bc8
+ray = [37, 41, 43, 47, 40, 42, 45]
+view = 0x98
+roots = [0x38c8]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[21, "Hit"], [31, "Instance"], [37, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [33, "Zero"]]
+loads = [[0x5bf8, "Contribution"], [0x5c24, "Base"], [0x5c54, "Geometry"], [0x5c9c, "Base"], [0x5ccc, "Geometry"], [0x5d18, "InstanceIndex"], [0x5d48, "Base"], [0x5d90, "Primitive"]]
+pair = 5
+[program.site.body]
+c = 0x3f94
+j = 0x42cc
+decision = 72
+commit_eq = 0xffffffff
+candidates = [[54, "T"], [64, "HitKind"], [23, "Hit"], [38, "Instance"]]
+loads = [[0x3fcc, "Contribution"], [0x3ff8, "Base"], [0x4028, "Geometry"], [0x412c, "InstanceId"], [0x41ac, "Base"], [0x41f8, "Primitive"], [0x4264, "InstanceId"]]
+
+[[program.site]]
+entry = 0x4570
+exit = 0x5040
+test = 0x47c8
+ray = [29, 34, 37, 40, 33, 35, 39]
+view = 0x98
+roots = [0xc64]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[21, "Hit"], [26, "Instance"], [29, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [28, "Zero"]]
+loads = [[0x8f70, "Contribution"], [0x8f9c, "Base"], [0x8fcc, "Geometry"], [0x9014, "Base"], [0x9044, "Geometry"], [0x9090, "InstanceIndex"], [0x90c4, "Base"], [0x9108, "Primitive"]]
+pair = 7
+[program.site.body]
+c = 0x4b94
+j = 0x4ecc
+decision = 64
+commit_eq = 0xffffffff
+candidates = [[47, "T"], [57, "HitKind"], [11, "Hit"], [17, "Instance"]]
+loads = [[0x4bcc, "Contribution"], [0x4bf8, "Base"], [0x4c28, "Geometry"], [0x4d2c, "InstanceId"], [0x4dac, "Base"], [0x4df8, "Primitive"], [0x4e64, "InstanceId"]]
+
+[[program.site]]
+entry = 0x5178
+exit = 0x5b38
+test = 0x53d0
+ray = [18, 37, 39, 40, 41, 42, 43]
+view = 0x7c
+roots = [0x44f4]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[21, "Hit"], [31, "Instance"], [18, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [33, "Zero"]]
+loads = []
+pair = 3
+[program.site.body]
+c = 0x579c
+j = 0x59c4
+decision = 62
+commit_eq = 0xffffffff
+candidates = [[50, "T"], [60, "HitKind"], [23, "Hit"], [36, "Instance"]]
+loads = [[0x57d4, "Contribution"], [0x5800, "Base"], [0x5830, "Geometry"], [0x5974, "InstanceId"]]
+
+[[program.site]]
+entry = 0x7050
+exit = 0x77d0
+test = 0x72b8
+ray = [18, 33, 35, 42, 32, 34, 37]
+view = 0x6f90
+roots = [0x7010]
+flags = 0x2
+mask = 0xff
+tmin = 0.0
+outputs = [[29, "Hit"], [18, "CommittedTOrEntry"], [48, "Zero"]]
+loads = []
+[program.site.body]
+c = 0x766c
+j = 0x7680
+decision = 49
+commit_ne = 0xfe
+candidates = [[45, "T"], [49, "HitKind"], [51, "Zero"], [20, "Hit"]]
+loads = []
+
+[[program.site]]
+entry = 0x84f0
+exit = 0x8eb0
+test = 0x8748
+ray = [30, 35, 36, 37, 38, 39, 40]
+view = 0x7c
+roots = [0x50f8]
+flags = 0x2
+mask = 0x58
+tmin = 0.0
+outputs = [[21, "Hit"], [26, "Instance"], [30, "CommittedTOrEntry"], [12, "HitKind"], [13, "BaryI"], [14, "BaryJ"], [28, "Zero"]]
+loads = []
+pair = 4
+[program.site.body]
+c = 0x8b14
+j = 0x8d3c
+decision = 59
+commit_eq = 0xffffffff
+candidates = [[47, "T"], [57, "HitKind"], [33, "Hit"], [34, "Instance"]]
+loads = [[0x8b4c, "Contribution"], [0x8b78, "Base"], [0x8ba8, "Geometry"], [0x8cec, "InstanceId"]]
+
+[[program]]
+hash = "0xf22a76fcb967ee59"
+
+[[program.site]]
+entry = 0x8b0
+exit = 0x1210
+test = 0xb1c
+ray = [28, 33, 35, 41, 26, 32, 36]
+view = 0x600
+roots = [0x7e8]
+flags = 0x10
+mask = 0xda
+tmin = 0.0
+outputs = [[30, "Hit"], [31, "Instance"], [28, "CommittedTOrEntry"], [29, "HitKind"], [17, "BaryI"], [27, "BaryJ"], [45, "Zero"]]
+loads = [[0x12ac, "Contribution"], [0x12d8, "Base"], [0x1308, "Geometry"], [0x1354, "Base"], [0x1384, "Geometry"], [0x13d0, "InstanceIndex"], [0x1404, "Base"], [0x1444, "Primitive"]]
+[program.site.body]
+c = 0xee4
+j = 0x109c
+decision = 59
+commit_eq = 0xffffffff
+candidates = [[44, "T"], [20, "Hit"], [22, "Instance"]]
+loads = [[0xf1c, "Contribution"], [0xf48, "Base"], [0xf78, "Geometry"], [0x1014, "InstanceId"]]
+
+[[program.site]]
+entry = 0x1738
+exit = 0x21b0
+test = 0x1994
+ray = [37, 29, 42, 43, 44, 45, 46]
+view = 0x1620
+roots = [0x16c4]
+flags = 0x10
+mask = 0xda
+tmin = 0.0
+outputs = [[35, "Hit"], [36, "Instance"], [37, "CommittedTOrEntry"], [30, "HitKind"], [33, "BaryI"], [34, "BaryJ"], [25, "Zero"]]
+loads = [[0x2d10, "Contribution"], [0x2d3c, "Base"], [0x2d70, "Geometry"], [0x2db8, "Base"], [0x2dec, "Geometry"], [0x2e38, "InstanceIndex"], [0x2e6c, "Base"], [0x2eac, "Primitive"]]
+pair = 2
+[program.site.body]
+c = 0x1d64
+j = 0x203c
+decision = 68
+commit_eq = 0xffffffff
+candidates = [[52, "T"], [17, "Hit"], [26, "Instance"]]
+loads = [[0x1d9c, "Contribution"], [0x1dc8, "Base"], [0x1df8, "Geometry"], [0x1e94, "InstanceId"], [0x1f14, "Base"], [0x1f60, "Primitive"], [0x1fdc, "InstanceId"]]
+
+[[program.site]]
+entry = 0x22e8
+exit = 0x2c40
+test = 0x2544
+ray = [26, 29, 37, 43, 44, 45, 46]
+view = 0x600
+roots = [0x2280]
+flags = 0x10
+mask = 0xda
+tmin = 0.0
+outputs = [[35, "Hit"], [36, "Instance"], [26, "CommittedTOrEntry"], [30, "HitKind"], [33, "BaryI"], [34, "BaryJ"], [25, "Zero"]]
+loads = []
+pair = 1
+[program.site.body]
+c = 0x2914
+j = 0x2acc
+decision = 60
+commit_eq = 0xffffffff
+candidates = [[49, "T"], [27, "Hit"], [28, "Instance"]]
+loads = [[0x294c, "Contribution"], [0x2978, "Base"], [0x29a8, "Geometry"], [0x2a84, "InstanceId"]]
+
+[[program.site]]
+entry = 0x2ff0
+exit = 0x3818
+test = 0x329c
+ray = [16, 34, 36, 43, 33, 35, 38]
+view = 0x2ef4
+roots = [0x2f6c]
+flags = 0x2
+mask = 0xff
+tmin = 0.0
+outputs = [[31, "Hit"], [16, "CommittedTOrEntry"], [49, "Zero"]]
+loads = []
+[program.site.body]
+c = 0x3694
+j = 0x36b0
+decision = 50
+commit_ne = 0xfe
+candidates = [[46, "T"], [50, "HitKind"], [52, "Zero"], [29, "Hit"]]
+loads = []
+
+[[program.site]]
+entry = 0x39f8
+exit = 0x4220
+test = 0x3ca4
+ray = [28, 36, 38, 45, 35, 37, 40]
+view = 0x2ef4
+roots = [0x3974]
+flags = 0x2
+mask = 0xff
+tmin = 0.0
+outputs = [[33, "Hit"], [28, "CommittedTOrEntry"], [51, "Zero"]]
+loads = []
+[program.site.body]
+c = 0x409c
+j = 0x40b8
+decision = 52
+commit_ne = 0xfe
+candidates = [[48, "T"], [52, "HitKind"], [54, "Zero"], [31, "Hit"]]
+loads = []

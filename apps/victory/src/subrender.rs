@@ -1,6 +1,6 @@
 //! More recording threads than the title's build has (`VICTORY_SUBRENDER_WORKERS=6|7|8`, off unless
 //! set; 5 or 0 leaves the title as it is). Ported from the fork CNF-Larp (NOTICE.md); the title's
-//! tables are in the title folder.
+//! tables are the embedded `subrender.toml`.
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -52,9 +52,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use facts::{Act, By, Fill, Site, Subrender, Table};
 
-/// The tables and places of one build, from `subrender.toml` in the title folder
-/// (`victory_core::title`): facts of the title, never in the tree. Without the file, or for another
-/// build, nothing is done.
+/// The tables and places of one build, from `subrender.toml` (`victory_core::title`, embedded from
+/// `compat/`). For another build nothing is done.
 mod facts {
     use serde::Deserialize;
 
@@ -205,7 +204,7 @@ mod facts {
 
     /// The facts, kept for the life of the process, if they are of this build.
     pub fn load(blake3_hex: &str) -> Result<&'static Subrender, String> {
-        let bytes = victory_core::title::file("subrender.toml").ok_or("no subrender.toml in the title folder")?;
+        let bytes = victory_core::title::file("subrender.toml").ok_or("there is no subrender.toml")?;
         let text = String::from_utf8(bytes).map_err(|e| format!("subrender.toml: {e}"))?;
         let s: Subrender = toml::from_str(&text).map_err(|e| format!("subrender.toml: {e}"))?;
         if !s.blake3.eq_ignore_ascii_case(blake3_hex) {
@@ -375,11 +374,26 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
         slot.set((key, view));
         view
     });
+    // SAFETY: `row` holds the title's target-table pointer whose `index` entry
+    // points to the first thread's 32-byte view; `view` is a distinct heap
+    // `View` allocated for this `(row, thread, index)`.
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
     }
     view
+}
+
+#[cfg(test)]
+mod embedded_facts_tests {
+    /// The embedded `subrender.toml` through the reader the run uses, for the build it names itself.
+    #[test]
+    fn the_embedded_tables_read_whole() {
+        let text = String::from_utf8(victory_core::title::file("subrender.toml").unwrap()).unwrap();
+        let top: toml::Table = text.parse().unwrap();
+        let t = super::facts::load(top["blake3"].as_str().unwrap()).unwrap();
+        assert_eq!((t.tables.len(), t.built.len(), t.replay.len(), t.added.len()), (52, 18, 100, 5));
+    }
 }
 
 #[cfg(test)]
@@ -694,7 +708,11 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         // SAFETY: the title's own maker of these semaphores, on its render
         // thread; the table of handles is ours, 16 long.
         let create: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(live.base + s.semaphore_create) };
-        live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
+        live.added_elements(s.wait_semaphores, |element, _| {
+            // SAFETY: `element` is an added `usize` handle slot in our moved
+            // wait-semaphore table, initialized before recording threads start.
+            unsafe { (element as *mut usize).write(create(0)) }
+        });
         victory_loader::replay_for(live.added);
     });
     // SAFETY: the address the detour stored, of the function's moved start.
@@ -901,6 +919,7 @@ fn asked(most: usize) -> Option<usize> {
 fn check(s: &Subrender, base: usize) -> Result<(), String> {
     // SAFETY (every read below): offsets of the facts for this exact image (its hash), mapped at `base`.
     let same = |rva: usize, old: &[u8]| {
+        // SAFETY: `rva` comes from the hash-matched facts table for the image mapped at `base`.
         if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, old.len()) } == old {
             Ok(())
         } else {
@@ -1044,11 +1063,15 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
     // runs yet.
-    let patch = |what: &str, rva: usize, old: &[u8], new: &[u8]| unsafe {
-        victory_loader::patch(base + rva, old, new).map_err(|e| format!("{what} at title+{rva:#x} not patched: {e}"))
+    let patch = |what: &str, rva: usize, old: &[u8], new: &[u8]| {
+        // SAFETY: hash-matched facts offset in the mapped image at `base`, verified against `old` before any title code runs.
+        unsafe {
+            victory_loader::patch(base + rva, old, new).map_err(|e| format!("{what} at title+{rva:#x} not patched: {e}"))
+        }
     };
     let ends = |starts: &[usize]| -> Result<Vec<(usize, usize)>, String> {
         let rvas: Vec<u32> = starts.iter().map(|&f| f as u32).collect();
+        // SAFETY: `rvas` are function starts from the hash-matched facts table for the mapped image at `base`.
         unsafe { victory_loader::function_ends(base, &rvas) }
             .iter()
             .zip(starts)
@@ -1057,6 +1080,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     };
     let detour = |what: &str, rva: usize, hook: usize, original: &AtomicUsize| -> Result<(), String> {
         let (start, end) = ends(&[rva])?[0];
+        // SAFETY: `start..end` is a valid function range from `ends`, `hook` matches its ABI, and no title code runs yet.
         unsafe { victory_loader::detour_found(start, end, hook, original) }.map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
     };
     let with_last = |site: &Site, last: &[u8]| -> Vec<u8> {
@@ -1072,6 +1096,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     victory_loader::replay_dirty(std::array::from_fn(|row| dirty + s.tables[s.dirty_words].rows[row]));
     let starts: Vec<usize> = s.replay.iter().map(|&(start, _)| start).collect();
     let functions: Vec<(usize, usize, u32)> = ends(&starts)?.iter().zip(&s.replay).map(|(&(start, end), &(_, dirty))| (start, end, dirty)).collect();
+    // SAFETY: `functions` holds valid `(start, end, dirty)` ranges from `ends` for this image, before any title code runs.
     let failed = unsafe { victory_loader::replay_install(&functions) };
     if let Some((at, e)) = failed.first() {
         return Err(format!("{} of {} setters not detoured, the first at {at:#x}: {e}", failed.len(), s.replay.len()));
@@ -1090,9 +1115,11 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     let size = (async_queue_size(s) as u32).to_le_bytes();
     patch("the async queue's size", q.alloc.rva, &q.alloc.old, &with_last(&q.alloc, &size))?;
     patch("the async queue's size", q.free.rva, &q.free.old, &with_last(&q.free, &size))?;
+    // SAFETY: `q.construct` is a checked call site in the mapped image; `async_queue` matches its ABI and no title code runs yet.
     unsafe { victory_loader::call_site(base + q.construct.rva, &q.construct.bytes, async_queue as *const () as usize) }
         .map_err(|e| format!("the async queue's constructor call not replaced: {e}"))?;
     for (k, b) in s.built.iter().enumerate() {
+        // SAFETY: `b.call` is a checked call site in the mapped image, patched before any title code runs.
         unsafe { victory_loader::call_after(base + b.call.rva, &b.call.bytes, built, k) }
             .map_err(|e| format!("the call at title+{:#x} not replaced: {e}", b.call.rva))?;
     }
@@ -1105,8 +1132,10 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     detour("the reset of an array", s.reset.0, reset as *const () as usize, &RESET)?;
 
     // 4. Counted or encoded by thread.
+    // SAFETY: `s.tag_index` is a checked site in the mapped image; `tag_stub` matches its register contract before title code runs.
     unsafe { victory_loader::call_stub(base + s.tag_index.rva, &s.tag_index.old, &tag_stub(s)) }
         .map_err(|e| format!("the waiter's tag at title+{:#x} not patched: {e}", s.tag_index.rva))?;
+    // SAFETY: `s.index_store` is a checked site in the mapped image; `index_store_stub` matches its register contract before title code runs.
     unsafe { victory_loader::call_stub(base + s.index_store.rva, &s.index_store.old, &index_store_stub(s)) }
         .map_err(|e| format!("the index byte's store at title+{:#x} not patched: {e}", s.index_store.rva))?;
     // Every rank the table of ours has an entry for; the title fills as
@@ -1128,6 +1157,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         // stub goes on into the routine, which returns to the title.
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
+        // SAFETY: `site` is a checked state-record slot site in the mapped image; `stub` jumps to `routine` before title code runs.
         unsafe { victory_loader::call_stub(base + site.rva, &site.old, &stub) }
             .map_err(|e| format!("a state record's slot at title+{:#x} not patched: {e}", site.rva))?;
     }
@@ -1135,9 +1165,11 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     for (site, routine) in s.shadow_views.iter().zip(views) {
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
+        // SAFETY: `site` is a checked shadow-view site in the mapped image; `stub` jumps to `routine` before title code runs.
         unsafe { victory_loader::call_stub(base + site.rva, &site.old, &stub) }
             .map_err(|e| format!("a shadow map's view at title+{:#x} not patched: {e}", site.rva))?;
     }
+    // SAFETY: `s.track_made` is a checked call site in the mapped image, patched before any title code runs.
     unsafe { victory_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, &s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;

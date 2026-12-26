@@ -37,7 +37,17 @@ Write-Host 'PASS: only administrators, SYSTEM and the installer may change a pro
 if ($IsWindows -or $env:OS -eq 'Windows_NT') {
     $why = Test-TrustedExecutable (Join-Path $env:windir 'System32\cmd.exe')
     if ($why) { throw "a stock Windows program must be trusted: $why" }
-    Write-Host 'PASS: the walk up the folders trusts a stock Windows program.'
+    # An unreadable/empty ACL owner must fail closed in Test-TrustedExecutable.
+    try {
+        function Get-Acl { param([string]$LiteralPath) [pscustomobject]@{} }
+        $unknownWhy = Test-TrustedExecutable (Join-Path $env:windir 'System32\cmd.exe')
+        if (-not $unknownWhy -or $unknownWhy -notmatch 'owner.*unknown') {
+            throw "an unknown ACL owner must fail closed, got: $unknownWhy"
+        }
+    } finally {
+        Remove-Item Function:\Get-Acl -ErrorAction SilentlyContinue
+    }
+    Write-Host 'PASS: the walk up the folders trusts a stock Windows program and fails closed on unknown owner.'
 }
 
 # The folder that runs the copy: only SYSTEM and Administrators may change it, and an ordinary account cannot put a file in it.

@@ -73,6 +73,7 @@ struct TopDependencies {
 
 // SAFETY: all retained D3D12 objects are free-threaded; mutable state is locked.
 unsafe impl Send for TopBacking {}
+// SAFETY: all retained D3D12 objects are free-threaded; mutable state is locked.
 unsafe impl Sync for TopBacking {}
 
 static TOP_BACKINGS: Mutex<Option<HashMap<(usize, u64), std::sync::Weak<TopBacking>>>> = Mutex::new(None);
@@ -463,6 +464,7 @@ pub(super) type TopSource = (Arc<TopBacking>, (u64, (u64, u64)));
 
 // SAFETY: immutable D3D12 objects and shared locked backing state.
 unsafe impl Send for TopBuild {}
+// SAFETY: immutable D3D12 objects and shared locked backing state.
 unsafe impl Sync for TopBuild {}
 
 impl TopBuild {

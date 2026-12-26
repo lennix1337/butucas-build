@@ -5,10 +5,15 @@ graphics calls a program makes, so that a program its owner already has can run 
 interoperability, graphics and shader recompilation.
 
 **What is not here.** No playable game: no game executable, code, shader, texture, model, sound, save or
-screenshot. No console firmware or keys. Except for the two approved compatibility inputs described below, no development kit files.
+screenshot. No console firmware or keys. Except for the approved compatibility inputs described below, no development kit files.
 No vendor SDK or DLL: NVIDIA's files come from NVIDIA, under
 its licences. The released program is built without NVIDIA's SDK and holds no NVIDIA code; the player downloads NVIDIA's files from NVIDIA.
-The maintainer has confirmed redistribution permission for the specific `title.toml` and `bcpack-tables.bin` compatibility inputs bundled with the program.
+The maintainer has confirmed redistribution permission for the specific `title.toml` and `bcpack-tables.bin` compatibility inputs bundled with the program,
+and on 22 December 2026 extended the approved `title.toml` to the complete set of facts the program reads.
+On the same day the maintainer approved five text files of `compat/` as inputs of the program (`rt_sites.toml`, `rt_walkers.txt`,
+`subrender.toml`, `xess-camera-trace.txt`, `xess-serial-trace.txt`: facts about the program's build and its shader programs),
+and on 26 December 2026 confirmed that they may be redistributed with it.
+The released program is built without replacement shader programs.
 The project's GPL applies to its own code; inclusion does not imply relicensing any third-party material. All other title data stays with the user.
 See [docs/asset-policy.md](docs/asset-policy.md) for the exact-file enforcement.
 

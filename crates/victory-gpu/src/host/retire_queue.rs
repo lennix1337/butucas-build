@@ -130,6 +130,7 @@ pub(super) fn sweep_part(step: u32) {
             }
             allocators::trim_idle(pressured);
             ram_audit::sample();
+            owners::periodic();
             crate::resource::alias_census();
         }
         2 => {
@@ -144,6 +145,7 @@ pub(super) fn sweep_part(step: u32) {
             crate::pool::room(memory);
             crate::mips::compact_sparse();
             crate::rt::trim_live_tables();
+            crate::rt::trim_spares(pressure);
             crate::resource::free_ended(usize::MAX);
             retirement::report();
             resource_keep::report();

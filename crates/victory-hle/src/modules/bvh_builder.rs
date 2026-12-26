@@ -478,11 +478,15 @@ extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u3
     if first(BUILD) {
         let shown = (count as usize).min(4);
         let batch = descs.cast::<BatchedDesc>();
-        // SAFETY: `count` descriptions at `descs`, as the title says; null is skipped.
         let some: Vec<BatchedDesc> = if batch.is_null() {
             Vec::new()
         } else {
-            (0..shown).map(|n| unsafe { batch.add(n).read_unaligned() }).collect()
+            (0..shown)
+                .map(|n| {
+                    // SAFETY: non-null `descs` holds `count` entries per the title's call contract, and `n < shown <= count`.
+                    unsafe { batch.add(n).read_unaligned() }
+                })
+                .collect()
         };
         // What each asks back: read through `peek`, which stops at the end
         // of the page (the count is the title's and is not trusted).
@@ -756,11 +760,15 @@ extern "system" fn rehydrate_batched(
     }
     if first(REHYDRATE) {
         let shown = (count as usize).min(4);
-        // SAFETY: `count` descriptions at `descs`, as the title says; null is skipped.
         let some: Vec<BuildDesc> = if descs.is_null() {
             Vec::new()
         } else {
-            (0..shown).map(|n| unsafe { descs.add(n).read_unaligned() }).collect()
+            (0..shown)
+                .map(|n| {
+                    // SAFETY: non-null `descs` holds `count` entries per the title's call contract, and `n < shown <= count`.
+                    unsafe { descs.add(n).read_unaligned() }
+                })
+                .collect()
         };
         tracing::info!(
             list = format_args!("{:#x}", list as usize),

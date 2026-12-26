@@ -488,6 +488,17 @@ pub(super) static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// was left of it (read from the code; no run counted it).
 pub(super) static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// For the memory owners line: the card's bytes of title buffers' copies (with
+/// their "before" twins), of windows of title memory, and of the by-address
+/// arenas' chunks.
+pub(crate) fn card_copies_now() -> [u64; 3] {
+    [
+        CARD_BYTES[0].load(Ordering::Relaxed) + CARD_BYTES[1].load(Ordering::Relaxed),
+        window_title_card_bytes(),
+        ARENA_CARD_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
 /// Windows' card sides that are title memory's own, not the arenas'.
 pub(super) fn window_title_card_bytes() -> u64 {
     WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_sub(ARENA_CARD_BYTES.load(Ordering::Relaxed))

@@ -170,6 +170,22 @@ fn ranges() -> bool {
     crate::asked_for!("VICTORY_ASYNC_RANGES")
 }
 
+/// `VICTORY_ASYNC_READS=1` (off by default, read once; does nothing unless `VICTORY_ASYNC_COMPUTE=1` was set at the
+/// start too, so that no list is recorded without its moves noted): a texture both queues only
+/// sample does not order them. Before, a submission waited for the other queue's last one that named a texture it
+/// names, sampled or not (3.8 such waits a frame in the run of 19/12). With it, per texture and queue: a submission
+/// that only samples it waits for the other queue's last one that did more than sample it, one that does more waits
+/// for the other queue's last use of any kind. Only sampled: a texture no shader can write (no render target, depth
+/// or unordered access flag), in one read state at the start and the end of every list of the submission that names
+/// it, moved by none of them, and neither moved nor filled by their preludes. Not judged, so as before: everything
+/// else. Not shown: what another part of the layer moves in a list of its own on the drawing queue, outside the
+/// lists' states. Never run in the game; the replay does not run this path, and no test or run has checked which
+/// textures a submission is judged to only sample ([`two_queues::probe`]): the test of this file covers the wait rule.
+pub(super) fn reads_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASYNC_READS") && crate::switch::on("VICTORY_ASYNC_COMPUTE"))
+}
+
 /// Whether [`ranges`] is on and the switch it needs works.
 pub(super) fn ranges_on() -> bool {
     ranges() && tracking()
@@ -309,6 +325,8 @@ pub(super) fn state() -> Option<&'static State> {
                         Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
                         ..Default::default()
                     })?;
+                    #[cfg(feature = "ab")]
+                    crate::replay::passes::queue(&queue, 'c');
                     let retire: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                         Type: D3D12_COMMAND_LIST_TYPE_COPY,
                         ..Default::default()
@@ -430,6 +448,8 @@ pub(super) struct Ask<'a> {
     pub(super) card: bool,
     /// The host textures its lists name.
     pub(super) textures: &'a [usize],
+    /// With [`reads_on`]: those of them it only samples, sorted; `None` with the switch off.
+    pub(super) reading: Option<&'a [usize]>,
     /// The number of the submission whose bottom-of-pipe write met a wait it
     /// passed (0: none).
     pub(super) after: u64,
@@ -457,6 +477,10 @@ pub(super) struct Deps {
     rt_writer: [Option<Parts>; 2],
     /// The last submission that named each texture.
     textures: HashMap<usize, Parts>,
+    /// With [`reads_on`], per texture and queue: the last submission with a part there that named it, and the last
+    /// that did more than sample it.
+    used: HashMap<usize, [Option<Parts>; 2]>,
+    written: HashMap<usize, [Option<Parts>; 2]>,
     recent: VecDeque<Parts>,
     /// The highest value each queue waits for already: what the direct queue
     /// waits of `lc`, what the compute queue waits of the host fence and `ld`.
@@ -535,7 +559,14 @@ impl Deps {
             }
         }
         for t in ask.textures {
-            behind(self.textures.get(t).copied(), Why::Texture);
+            let last = match ask.reading {
+                None => self.textures.get(t).copied(),
+                Some(reading) => {
+                    let of = if reading.binary_search(t).is_ok() { &self.written } else { &self.used };
+                    of.get(t).and_then(|queues| queues[o])
+                }
+            };
+            behind(last, Why::Texture);
         }
         if ask.after > finished {
             let at = self.recent.partition_point(|s| s.number < ask.after);
@@ -584,6 +615,24 @@ impl Deps {
         }
         for &t in ask.textures {
             self.textures.insert(t, parts);
+        }
+        if let Some(reading) = ask.reading {
+            for e in [Engine::Direct, Engine::Compute] {
+                if !ask.has[e as usize] {
+                    continue;
+                }
+                for &t in ask.textures {
+                    self.used.entry(t).or_default()[e as usize] = Some(parts);
+                    if reading.binary_search(&t).is_err() {
+                        self.written.entry(t).or_default()[e as usize] = Some(parts);
+                    }
+                }
+            }
+            if self.used.len() > 4 * REMEMBERED {
+                let landed = |queues: &[Option<Parts>; 2]| queues.iter().flatten().all(|p| p.number <= finished);
+                self.used.retain(|_, queues| !landed(queues));
+                self.written.retain(|_, queues| !landed(queues));
+            }
         }
         if self.textures.len() > 4 * REMEMBERED {
             self.textures.retain(|_, s| s.number > finished);
@@ -774,6 +823,8 @@ pub(super) struct Sending<'a> {
     pub(super) calls: [u64; 2],
     /// With [`ranges`]: the pieces its plan compares or fetches (normalized).
     pub(super) spans: Vec<Span>,
+    /// With [`reads_on`]: the textures its preludes fill or move for copies of their own, sorted.
+    pub(super) touched: &'a [usize],
 }
 
 /// The calls for a submission that has a compute part or has to wait for a
@@ -797,7 +848,11 @@ pub(super) fn flight(s: Sending<'_>) -> Option<Flown> {
         engines.contains(&Engine::Compute),
     ];
     let ours = s.probe.title().is_none();
+    let reading: Option<Vec<usize>> = reads_on().then(|| {
+        s.probe.reading().iter().copied().filter(|t| s.touched.binary_search(t).is_err()).collect()
+    });
     let ask = Ask {
+        reading: reading.as_deref(),
         number: s.number,
         has,
         ours,
@@ -1243,7 +1298,21 @@ mod tests {
     }
 
     fn ask(number: u64, has: [bool; 2]) -> Ask<'static> {
-        Ask { number, has, ours: false, steps: false, tiles: false, card: false, textures: &[], after: 0, spans: &[], rt_read: false, rt_write: false }
+        Ask { number, has, ours: false, steps: false, tiles: false, card: false, textures: &[], reading: None, after: 0, spans: &[], rt_read: false, rt_write: false }
+    }
+
+    #[test]
+    fn textures_both_queues_only_sample_do_not_order_them() {
+        let mut d = Deps::default();
+        let lc = |value| vec![W { f: Fw::Lc, value, why: Why::Texture }];
+        let on = |number, has, reading: &'static [usize]| Ask { textures: &[1], reading: Some(reading), ..ask(number, has) };
+        // The compute queue writes texture 1, then samples it.
+        d.record(&on(1, [false, true], &[]), Parts { number: 1, d: None, c: 1 }, 0);
+        d.record(&on(2, [false, true], &[1]), Parts { number: 2, d: None, c: 2 }, 0);
+        // A sampler on the drawing queue waits for the writer alone, a writer for the last sampler too.
+        assert_eq!(d.place(&on(3, [true, false], &[1]), Engine::Direct, 0), lc(1));
+        d.record(&on(3, [true, false], &[1]), Parts { number: 3, d: Some(Tok::Host(3)), c: 0 }, 0);
+        assert_eq!(d.place(&on(4, [true, false], &[]), Engine::Direct, 0), lc(2));
     }
 
     #[test]

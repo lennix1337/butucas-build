@@ -17,8 +17,15 @@
 //! `VICTORY_PHASE_WAIT=1`: the title builds its render phases once, creating its second batch of
 //! pipelines, and waits for them; our creations return at once, so the world starts with the host
 //! pipelines still being made and drops draws on a cold start (docs/bug-journal.md, "Indoor light").
-//! The title's thread is held there until none is queued, [`PHASE_CAP`] at most, with the title's
-//! watchdog fed.
+//! The title's thread is held there until none is queued, [`PHASE_CAP`] at most.
+//!
+//! Not a switch: the title's watchdog ends the run after 30 s in which its heartbeat (a time its frame
+//! tick stores) did not change. A wait of ours on a host pipeline can be part of such a stretch (a cold
+//! cache, a new driver: waits of up to 10 s each, more than one in a frame). The heartbeat is changed
+//! here only when both hold: a thread the title waits for stands on a pipeline ([`Held`]), and a
+//! pipeline was just finished ([`pipeline_finished`]). Nothing finished, nothing fed: a deadlock, a
+//! driver that hangs or workers that ended still end the run after the 30 s, and with the queue drained
+//! no more can be finished. A stretch in which the title stands in no wait of ours is not covered.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -170,10 +177,44 @@ pub extern "system" fn rain_range_read() -> usize {
 pub static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 /// The title's watchdog heartbeat (an 8-byte value it compares for change); 0: not known.
 static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
+/// Threads that stand on a host pipeline now, of those the title waits for.
+static HELD: AtomicU32 = AtomicU32::new(0);
+/// Since the last line: heartbeats of ours.
+static FED: AtomicU64 = AtomicU64::new(0);
 
-/// Before the render phase hook is placed.
+/// Before the title runs: `address` is its heartbeat in the described build.
 pub fn heartbeat_at(address: usize) {
     HEARTBEAT.store(address, Relaxed);
+}
+
+/// While it lives, the thread that made it stands on a host pipeline and the title waits for it (a list
+/// thread at a draw, the title's thread at the structure builder or at its render phases).
+pub(crate) struct Held(());
+
+impl Held {
+    pub(crate) fn new() -> Self {
+        HELD.fetch_add(1, Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.fetch_sub(1, Relaxed);
+    }
+}
+
+/// A host pipeline was finished (made or refused), on whichever thread made it: while the title is held
+/// ([`Held`]) that is progress its watchdog cannot see, and its heartbeat is changed.
+pub(crate) fn pipeline_finished() {
+    let heartbeat = HEARTBEAT.load(Relaxed);
+    if heartbeat == 0 || HELD.load(Relaxed) == 0 {
+        return;
+    }
+    // SAFETY: the title's heartbeat, aligned, in its mapped data (the build is checked at install); the
+    // title only stores times there and its watchdog compares them for change.
+    unsafe { (*(heartbeat as *const AtomicU64)).fetch_add(1, Relaxed) };
+    FED.fetch_add(1, Relaxed);
 }
 
 /// In place of the title's builder of its render phases: the function, then the wait for the host
@@ -184,16 +225,14 @@ pub extern "system" fn phases_created() -> u64 {
     let result = original();
     let began = Instant::now();
     let queued = crate::pipeline::queued();
-    let heartbeat = HEARTBEAT.load(Relaxed);
+    // The watchdog is fed by each pipeline the workers finish meanwhile, not by the time spent here:
+    // workers that make nothing for 30 s end the run.
+    let held = Held::new();
     while crate::pipeline::queued() > 0 && began.elapsed() < PHASE_CAP {
         crate::pipeline::hurry();
-        if heartbeat != 0 {
-            // SAFETY: the title's heartbeat, aligned, in its mapped data (checked at install); the
-            // title only stores times there and compares them.
-            unsafe { (*(heartbeat as *const AtomicU64)).fetch_add(1, Relaxed) };
-        }
         std::thread::sleep(Duration::from_millis(100));
     }
+    drop(held);
     tracing::info!(
         queued,
         left = crate::pipeline::queued(),
@@ -275,6 +314,13 @@ pub(crate) fn frame(frame: u64) {
             early = slots[2],
             waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len(),
             "title races: freed view slots in the last 600 frames (VICTORY_SLOT_DEFER; early expected 0)"
+        );
+    }
+    let fed = FED.swap(0, Relaxed);
+    if fed > 0 {
+        tracing::info!(
+            fed,
+            "title races: the title's watchdog fed by pipelines finished under a wait of ours, in the last 600 frames"
         );
     }
     let ensured = RANGE_ENSURED.swap(0, Relaxed);

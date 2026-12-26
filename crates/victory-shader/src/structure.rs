@@ -118,6 +118,13 @@ pub(crate) fn with_free_memo<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Variables taken for true, and what that made of the conditions asked so far.
+pub(crate) struct Assumption {
+    /// By variable.
+    of: Vec<bool>,
+    memo: Map<Bool, Bool>,
+}
+
 /// What [`Bools::meet`] found out about one [`Bools`], for its later calls:
 /// the conditions no lane satisfies, and the case splits it took to find
 /// that out of each.
@@ -237,7 +244,11 @@ impl Bools {
     /// for the old ones are let go.
     #[cold]
     fn grow(&mut self) {
-        let places = self.unique.len() * 4;
+        self.index(self.unique.len() * 4);
+    }
+
+    /// Makes the table of places anew with `places` of them and forgets the results kept.
+    fn index(&mut self, places: usize) {
         self.unique = vec![0; places];
         for n in 2..self.nodes.len() {
             let (v, lo, hi) = self.nodes[n];
@@ -249,6 +260,44 @@ impl Bools {
             self.unique[at] = unique_tag(hash) | n as u32;
         }
         self.memo = vec![[Bool::FALSE; 4]; places.min(MAX_MEMO)];
+    }
+
+    /// The nodes there are, for [`Self::release`].
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Lets go the nodes made since there were `mark` that no root uses, so that a long
+    /// fixed point does not fill the table with conditions it has left behind. Every handle
+    /// below `mark` stays as it was; the roots are numbered anew; any other handle made
+    /// since `mark` is dead. The functions stay the same ones: a table holds one node for
+    /// each.
+    pub(crate) fn release<'a>(&mut self, mark: usize, roots: impl Iterator<Item = &'a mut Bool>) {
+        fn keep(s: &mut Bools, b: Bool, mark: usize, made: &[(u32, Bool, Bool)], kept: &mut [Option<Bool>]) -> Bool {
+            let Some(i) = (b.0 as usize).checked_sub(mark) else {
+                return b;
+            };
+            if let Some(n) = kept[i] {
+                return n;
+            }
+            let (v, lo, hi) = made[i];
+            let lo = keep(s, lo, mark, made, kept);
+            let hi = keep(s, hi, mark, made, kept);
+            let n = s.mk(v, lo, hi);
+            kept[i] = Some(n);
+            n
+        }
+        let made = self.nodes.split_off(mark);
+        self.index(self.unique.len());
+        let mut kept = vec![None; made.len()];
+        for root in roots {
+            *root = keep(self, *root, mark, &made, &mut kept);
+        }
+    }
+
+    /// Whether the nodes made since there were `mark` take half the places left then.
+    pub(crate) fn crowded(&self, mark: usize) -> bool {
+        self.nodes.len() - mark > (MAX_NODES - mark) / 2
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -405,8 +454,8 @@ impl Bools {
     pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
         // VICTORY_BDD_READONLY_IMPLIES=1 (off): test implication without
         // creating nodes. Keep the original path if the bounded search gives up.
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| std::env::var_os("VICTORY_BDD_READONLY_IMPLIES").is_some_and(|v| v == "1"))
+        static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+        if *ON.get(|| crate::asked::is_one("VICTORY_BDD_READONLY_IMPLIES"))
             && !self.overflow
             && let Some(result) = self.implies_readonly(a, b, 1 << 16)
         {
@@ -502,6 +551,39 @@ impl Bools {
         r
     }
 
+    /// The variables `vars` (each a [`Self::var`]) as ones to take for true ([`Self::taken`]).
+    pub(crate) fn assumption(&self, vars: &[Bool]) -> Assumption {
+        let mut of = vec![false; self.atoms.len()];
+        for var in vars {
+            let v = self.nodes[var.0 as usize].0;
+            if v != TERMINAL {
+                of[v as usize] = true;
+            }
+        }
+        Assumption { of, memo: Map::default() }
+    }
+
+    /// `b` with every variable of `a` true, in one pass for all of them: composing them one
+    /// at a time makes a result for each on the way, and a table's worth of nodes for a
+    /// program with hundreds.
+    pub(crate) fn taken(&mut self, b: Bool, a: &mut Assumption) -> Bool {
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = a.memo.get(&b) {
+            return r;
+        }
+        let r = if a.of[v as usize] {
+            self.taken(hi, a)
+        } else {
+            let (l, h) = (self.taken(lo, a), self.taken(hi, a));
+            self.mk(v, l, h)
+        };
+        a.memo.insert(b, r);
+        r
+    }
+
     /// Whether more nodes were asked for than the table holds: every result since is wrong.
     pub(crate) fn overflowed(&self) -> bool {
         self.overflow
@@ -548,8 +630,8 @@ impl Bools {
     fn given(&mut self, b: Bool, known: Bool) -> Bool {
         // VICTORY_BDD_BATCH_GIVEN=1 (off): find forced literals in one walk
         // and restrict them together. Fall back before changing nodes if the walk is too large.
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| std::env::var_os("VICTORY_BDD_BATCH_GIVEN").is_some_and(|v| v == "1"))
+        static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+        if *ON.get(|| crate::asked::is_one("VICTORY_BDD_BATCH_GIVEN"))
             && !self.overflow
             && let Some(result) = self.given_batch(b, known)
         {
@@ -783,8 +865,8 @@ pub(crate) fn scc_wave_on() -> bool {
     if let Some(on) = TEST_SCC_WAVE.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCC_WAVE").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SCC_WAVE"))
 }
 
 /// `VICTORY_SHADER_MASK_SELECT=1`: `s_cselect_b32/b64` between -1 and 0 (`s_cselect_b64 vcc,
@@ -796,8 +878,8 @@ pub(crate) fn scc_wave_on() -> bool {
 /// as numbers of the console's lanes, which a tracked mask would refuse where the plain
 /// value is exact. Read once; part of the shader cache key.
 pub(crate) fn mask_select_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_MASK_SELECT").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SHADER_MASK_SELECT"))
         && !NO_MASK_SELECT.get()
 }
 
@@ -819,8 +901,8 @@ fn execz_mask_phi_on() -> bool {
     if let Some(on) = TEST_EXECZ_MASK_PHI.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EXECZ_MASK_PHI").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_EXECZ_MASK_PHI"))
 }
 
 // The adjacent-clipping extension has a local synthetic proof, but has
@@ -831,8 +913,8 @@ fn execz_adjacent_clip_on() -> bool {
     if let Some(on) = TEST_EXECZ_ADJACENT_CLIP.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EXECZ_ADJACENT_CLIP").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_EXECZ_ADJACENT_CLIP"))
 }
 
 #[cfg(test)]
@@ -1765,6 +1847,32 @@ impl<'a> Lanes<'a> {
         })
     }
 
+    /// Whether the scalar operand `op` of `inst` may hold what `s_bfe` read out of a number: that
+    /// register, or a join of it with something else. A skip over the read (`s_cbranch_execz`)
+    /// joins it with what the register held before, often a saved EXEC; the join is still a
+    /// number where it was read, and a compare of it with 0 asks the number, for every lane
+    /// alike. Taken as a mask it asked for the lane's own bit, which only lane 0 has of a flag.
+    fn may_hold_bit_field(&self, inst: &Inst, op: &Operand) -> bool {
+        let Operand::Scalar { code, .. } = *op else {
+            return false;
+        };
+        let Some(value) = inst.read(Reg::S(code)) else {
+            return false;
+        };
+        let (mut seen, mut work) = (HashSet::new(), vec![value]);
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(&(b, i)) = self.phis.get(&v) {
+                work.extend(self.p.blocks[b].phis[i].args.iter().copied());
+            } else if self.defs.get(&v).is_some_and(|&(b, i)| self.p.blocks[b].insts[i].name().starts_with("s_bfe_")) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Lane-mask meaning of a lane-width scalar operation.
     fn sop(&mut self, inst: &Inst) -> Option<SopMasks> {
         let Fields::Sop { dst, src, .. } = &inst.fields else {
@@ -1962,6 +2070,7 @@ impl<'a> Lanes<'a> {
                 // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
                 let width = if self.p.wave64 { "64" } else { "32" };
                 if takes_mask
+                    && !src.iter().any(|s| self.may_hold_bit_field(inst, s))
                     && let (Some(rest), Some(scc)) =
                         (name.strip_prefix("s_cmp_"), inst.write(Reg::Scc))
                     && rest
@@ -2630,6 +2739,40 @@ mod tests {
             .expect("the select");
         let mask = select.write(Reg::S(3)).unwrap();
         assert_eq!(s.masks.get(&mask), Some(&Bool::FALSE));
+    }
+
+    /// A flag read out of a number inside a section the wave skips where no lane runs, then
+    /// compared with 0 and branched on (the traced-shadow programs): the register joins the
+    /// flag with a saved EXEC, and the branch is the flag's, for every lane alike, not each
+    /// lane's own bit of the flag (only lane 0 has one).
+    #[test]
+    fn a_branch_on_a_flag_joined_with_a_saved_mask_stays_uniform() {
+        let p = build(
+            &[
+                0xBE82_037E, // 0: s_mov_b32 s2, exec_lo
+                0x7D84_0080, // v_cmp_eq_u32 vcc_lo, 0, v0
+                0xBE83_3C6A, // s_and_saveexec_b32 s3, vcc_lo
+                0xBF88_0002, // s_cbranch_execz -> 24
+                0x9382_FF01, 0x0001_0015, // 16: s_bfe_u32 s2, s1, 0x10015
+                0xBEFE_0303, // 24: s_mov_b32 exec_lo, s3
+                0xBF06_8002, // s_cmp_eq_u32 s2, 0
+                0xBF85_0001, // s_cbranch_scc1 -> 40
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,    // 40
+            ],
+            false,
+        );
+        let s = structure(&p).unwrap();
+        let when = s
+            .exits
+            .iter()
+            .filter_map(|e| match *e {
+                LaneExit::Branch { when, .. } => Some(when),
+                _ => None,
+            })
+            .next_back()
+            .expect("the branch on the compare");
+        assert!(matches!(s.bools.support(when)[..], [Atom::Uniform(_)]), "{:?}", s.bools.support(when));
     }
 
     #[test]

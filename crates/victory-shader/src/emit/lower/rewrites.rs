@@ -8,8 +8,8 @@ pub(super) fn minmax_nonzero() -> bool {
     if let Some((on, _)) = TEST_FLOAT_REWRITES.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MINMAX_NONZERO").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_MINMAX_NONZERO"))
 }
 
 pub(super) fn med3_clamp_on() -> bool {
@@ -17,8 +17,8 @@ pub(super) fn med3_clamp_on() -> bool {
     if let Some((_, on)) = TEST_FLOAT_REWRITES.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MED3_CLAMP").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_MED3_CLAMP"))
 }
 
 impl Lower<'_> {
@@ -50,9 +50,9 @@ impl Lower<'_> {
         if let Some(on) = TEST_LDS_SUB_CAS.get() {
             return on;
         }
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var_os("VICTORY_SHADER_LDS_SUB_CAS").is_some_and(|v| v != "0")
+        static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+        *ON.get(|| {
+            crate::asked::var_os("VICTORY_SHADER_LDS_SUB_CAS").is_some_and(|v| v != "0")
         })
     }
 

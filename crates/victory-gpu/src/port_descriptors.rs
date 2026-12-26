@@ -17,18 +17,23 @@
 //!
 //! What is done here: the six stores are patched (`descriptor_sites`) to set
 //! a byte per slot and per 128 slots in maps of ours ([`MARKS`]), and our own
-//! mirroring marks too; `descriptor::sync_heaps` takes the marked slots
-//! ([`take`]) in place of the changed pages, and compares and makes only
-//! those, as before.
+//! mirroring marks too, the title's imported `memcpy`, `memmove` and `memset`
+//! ([`import`]) and what the landing of card writes, lazy or not, puts into the heap
+//! ([`landed`]); `descriptor::sync_heaps` takes the marked slots ([`take`]) in
+//! place of the changed pages, and compares and makes only those, as before.
+//! The writers were found in the title's code by a search that does not see
+//! every form of copy (docs/findings-up-records-2026-12-23.md): that the list
+//! is complete is not known, and the fallback stays.
 //!
 //! Correctness first, the fallback: once a frame a few of the pages the
 //! write watch says were written ([`check_budget`], every
 //! [`check_every`] frames asked) are looked at whole, as before. After the
 //! first unmarked view, every frame asks the watch and drains all its pages,
 //! even with a configured fallback budget of zero. A slot found
-//! with a new view record that no mark told of is made (so it is right from
-//! then on) and counted, with the place in the title's code that last
-//! faulted on its 64 KiB block when the guards saw one ([`faulted`]): a writer
+//! with a new view record and no mark is made at once (so it is right from
+//! then on); if no mark tells of it within [`TOLD_WITHIN`] frames it is a
+//! miss, counted with the place in the title's code that last faulted on its
+//! 64 KiB block when the guards saw one ([`faulted`]): a writer
 //! the patches miss shows in the log. Records that are not views (the
 //! allocator's other data) are made as before and counted apart.
 //!
@@ -52,18 +57,66 @@ pub fn on() -> bool {
 struct Active {
     start: u64,
     len: u64,
-    slots: &'static [AtomicU8],
+    words: &'static [AtomicU64],
     chunks: &'static [AtomicU8],
 }
 
 impl Active {
+    /// One slot, by a plain byte store as the title's stubs make it: the
+    /// mirroring of our own calls comes here, and needs no locked operation.
     #[inline]
     fn mark_slot(&self, slot: usize) {
-        if let Some(s) = self.slots.get(slot) {
-            s.store(1, Release);
+        if slot < self.words.len() * 8 {
+            // SAFETY: a byte inside the map of words, which lives for good.
+            // In assembler, as in the stubs: a byte beside the locked words of
+            // `take` (x86: the store is a release).
+            unsafe {
+                let at = self.words.as_ptr().cast::<u8>().add(slot);
+                std::arch::asm!("mov byte ptr [{at}], 1", at = in(reg) at, options(nostack, preserves_flags));
+            }
             self.chunks[slot / CHUNK].store(1, Release);
         }
     }
+
+    /// Marks the slots `[first, last)`, one locked operation for eight.
+    fn mark_slots(&self, first: usize, last: usize) {
+        let last = last.min(self.words.len() * 8);
+        if first >= last {
+            return;
+        }
+        for (i, word) in self.words[first / 8..last.div_ceil(8)].iter().enumerate() {
+            let base = (first / 8 + i) * 8;
+            let (from, to) = (first.max(base) - base, last.min(base + 8) - base);
+            word.fetch_or(((u64::MAX >> (64 - 8 * (to - from))) / 0xff) << (8 * from), Release);
+        }
+        // After the words: `take` clears a chunk and then reads them.
+        for chunk in &self.chunks[first / CHUNK..last.div_ceil(CHUNK).min(self.chunks.len())] {
+            chunk.store(1, Release);
+        }
+    }
+
+    /// Marks every slot that `[to, to + n)` touches; how many.
+    #[inline]
+    fn mark_range(&self, to: u64, n: usize) -> usize {
+        let lo = to.max(self.start);
+        let hi = to.saturating_add(n as u64).min(self.start.saturating_add(self.len));
+        if lo >= hi {
+            return 0;
+        }
+        let (first, last) = (((lo - self.start) / 32) as usize, (hi - self.start).div_ceil(32) as usize);
+        self.mark_slots(first, last);
+        last - first
+    }
+}
+
+/// The map of slots is a byte a slot, as the title's patched stores write it,
+/// held as words of eight so that [`take`] clears them with one locked
+/// operation, not one a slot (0.8 ms a frame of 96,000 slots, run of 05/12).
+/// The stubs' byte stores are the title's machine code, outside what the
+/// compiler sees; the processor keeps them apart from a locked word.
+#[inline]
+fn slot_bit(slot: usize) -> u64 {
+    1 << (8 * (slot % 8))
 }
 
 /// Current adopted heap snapshot for Rust-side callers ([`mark`], [`copied`]).
@@ -129,8 +182,7 @@ fn hooks_complete(patched: usize, expected: usize) -> bool {
 /// code that last faulted on each of its 64 KiB blocks.
 struct Adopted {
     start: u64,
-    count: usize,
-    slots: &'static [AtomicU8],
+    words: &'static [AtomicU64],
     chunks: &'static [AtomicU8],
     writers: &'static [AtomicUsize],
 }
@@ -158,16 +210,16 @@ fn adopt_now(start: u64, count: u32) -> bool {
     let leak = |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
     // (Never freed: a store of the title's may be marking while the heap
     // goes; a few MB at most.)
-    let slots = leak(count);
+    let words: &'static [AtomicU64] = Box::leak((0..count.div_ceil(8)).map(|_| AtomicU64::new(0)).collect());
     let chunks = leak(count.div_ceil(CHUNK));
     let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
     let len = count as u64 * 32;
-    let snapshot: &'static Active = Box::leak(Box::new(Active { start, len, slots, chunks }));
+    let snapshot: &'static Active = Box::leak(Box::new(Active { start, len, words, chunks }));
     // SAFETY: the snapshot and its maps remain valid for the process lifetime.
-    let native = Box::leak(Box::new(Marks { start, len, slots: slots.as_ptr().cast_mut(), chunks: chunks.as_ptr().cast_mut() }));
+    let native = Box::leak(Box::new(Marks { start, len, slots: words.as_ptr().cast_mut().cast(), chunks: chunks.as_ptr().cast_mut() }));
     ACTIVE.store(std::ptr::from_ref(snapshot).cast_mut(), Release);
     MARKS.store(std::ptr::from_ref(native).cast_mut(), Release);
-    *adopted = Some(Adopted { start, count, slots, chunks, writers });
+    *adopted = Some(Adopted { start, words, chunks, writers });
     tracing::info!(
         start = format_args!("{start:#x}"),
         count,
@@ -184,6 +236,7 @@ pub(crate) fn let_go(start: u64) {
         ACTIVE.store(std::ptr::null_mut(), Release);
         MARKS.store(std::ptr::null_mut(), Release);
         *adopted = None;
+        FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).suspects.clear();
         tracing::info!(start = format_args!("{start:#x}"), "renderer port 2: the marked view heap went");
     }
 }
@@ -210,7 +263,8 @@ pub(crate) fn mark(handle: u64) {
 
 /// Whether slot `index`'s mark is set (told, not yet taken).
 fn marked(a: &Adopted, index: u32) -> bool {
-    a.slots.get(index as usize).is_some_and(|s| s.load(Acquire) != 0)
+    let slot = index as usize;
+    a.words.get(slot / 8).is_some_and(|w| w.load(Acquire) & (0xff * slot_bit(slot)) != 0)
 }
 
 /// The marked slots of the heap at `start`, each mark cleared, as runs of
@@ -227,19 +281,26 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
         }
         // Cleared before its slots are read: a mark set meanwhile sets it again.
         chunk.swap(0, AcqRel);
-        let first = c * CHUNK;
-        for (i, slot) in a.slots[first..(first + CHUNK).min(a.count)].iter().enumerate() {
-            if slot.load(Relaxed) == 0 || slot.swap(0, AcqRel) == 0 {
+        let first = c * (CHUNK / 8);
+        for (i, word) in a.words[first..(first + CHUNK / 8).min(a.words.len())].iter().enumerate() {
+            if word.load(Relaxed) == 0 {
                 continue;
             }
-            let index = (first + i) as u32;
-            n += 1;
-            match runs.last_mut() {
-                Some((at, len)) if *at + *len == index => *len += 1,
-                _ => runs.push((index, 1)),
+            let mut marks = word.swap(0, AcqRel);
+            while marks != 0 {
+                let byte = marks.trailing_zeros() / 8;
+                marks &= !(0xff << (8 * byte));
+                let index = ((first + i) * 8) as u32 + byte;
+                n += 1;
+                match runs.last_mut() {
+                    Some((at, len)) if *at + *len == index => *len += 1,
+                    _ => runs.push((index, 1)),
+                }
             }
         }
     }
+    let missed = FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).settle(crate::frame::current(), &runs);
+    missed.into_iter().for_each(|index| confirmed(a, index));
     TAKEN[0].fetch_add(n, Relaxed);
     TAKEN[1].fetch_add(1, Relaxed);
     TAKEN[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
@@ -294,9 +355,18 @@ struct Fallback {
     next: usize,
     /// A verified unmarked view makes the write-watch fallback exhaustive.
     escalated: bool,
+    /// View records found with no mark, not judged yet: slot, frame found in ([`Fallback::settle`]).
+    suspects: Vec<(u32, u64)>,
 }
 
-static FALLBACK: std::sync::Mutex<Fallback> = std::sync::Mutex::new(Fallback { pages: std::collections::BTreeSet::new(), asked: 0, looked: 0, next: 0, escalated: false });
+/// Frames a record found with no mark has to be told of before it counts as missed. A store marks its slot after it
+/// stored (a few instructions, or a whole `memcpy`), so the fallback, which runs beside the title's recording, can see
+/// a record whose mark is on its way; judged at once, one such look made the fallback exhaustive for the whole run.
+/// The thread that stored it marks it before it returns, and so before its list can be submitted.
+const TOLD_WITHIN: u64 = 2;
+
+static FALLBACK: std::sync::Mutex<Fallback> =
+    std::sync::Mutex::new(Fallback { pages: std::collections::BTreeSet::new(), asked: 0, looked: 0, next: 0, escalated: false, suspects: Vec::new() });
 
 /// Once a real miss occurs, configured throttles cannot suppress correctness.
 fn fallback_policy(escalated: bool, every: u64, budget: usize) -> (u64, usize) {
@@ -306,6 +376,23 @@ fn fallback_policy(escalated: bool, every: u64, budget: usize) -> (u64, usize) {
 impl Fallback {
     fn missed_view(&mut self) {
         self.escalated = true;
+    }
+
+    /// With the marks just taken (`runs`), at `frame`: the suspects told of meanwhile are dropped, those not told of
+    /// for [`TOLD_WITHIN`] frames are returned as missed.
+    fn settle(&mut self, frame: u64, runs: &[(u32, u32)]) -> Vec<u32> {
+        let mut missed = Vec::new();
+        self.suspects.retain(|&(index, found)| {
+            if taken_slot(runs, index) {
+                return false;
+            }
+            let late = frame >= found.saturating_add(TOLD_WITHIN);
+            if late {
+                missed.push(index);
+            }
+            !late
+        });
+        missed
     }
 
     fn ask_due(&mut self, frame: u64, every: u64, budget: usize) -> bool {
@@ -362,9 +449,9 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
     out
 }
 
-/// The fallback found slot `index` (at `handle`) with a new record: a view
-/// record that no mark told of is counted and said.
-pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
+/// The fallback found slot `index` with a new record: a view record that no
+/// mark told of is judged later ([`Fallback::settle`]).
+pub(crate) fn missed(index: u32, view: bool, tabled: bool) {
     if !view {
         CHECKED[2].fetch_add(1, Relaxed);
         return;
@@ -380,6 +467,14 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         CHECKED[3].fetch_add(1, Relaxed);
         return;
     }
+    let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+    let found = f.looked;
+    f.suspects.push((index, found));
+}
+
+/// No mark told of slot `index`'s view record: counted, said, and the fallback looks at every page from now on.
+fn confirmed(a: &Adopted, index: u32) {
+    let handle = a.start + u64::from(index) * 32;
     let n = CHECKED[1].fetch_add(1, Relaxed);
     MISSED_ALL.fetch_add(1, Relaxed);
     FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).missed_view();
@@ -401,14 +496,58 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     }
 }
 
-/// The runtime's own `memcpy` and `memmove` ([`import`]).
-static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// The runtime's own `memcpy`, `memmove` and `memset` ([`import`]).
+static REAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
-/// Since the last line: the title's copies into the marked heap, records they marked.
+/// Since the last line: the title's copies and fills into the marked heap, records they marked.
 static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Since the last line: pieces of card writes landed in the marked heap (by the landing or lazy landing), records they marked.
+static LANDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The landing put bytes the card wrote into title memory at `[at, at + n)`:
+/// no store of the title's told of them. Called after they are there, before
+/// the title is told (`land.rs`, the landing threads; `lazy.rs`, the thread
+/// whose access landed the piece, maybe inside the fault handler: atomics
+/// only, no lock and no allocation). With the switch off no heap is adopted
+/// and this is one load.
+#[inline]
+pub(crate) fn landed(at: usize, n: usize) {
+    if let Some(active) = active() {
+        let slots = active.mark_range(at as u64, n);
+        if slots != 0 {
+            LANDED[0].fetch_add(1, Relaxed);
+            LANDED[1].fetch_add(slots as u64, Relaxed);
+        }
+    }
+}
+
+/// What the title's patched stores do for the record at `handle`, for the
+/// bench: the snapshot read once, the bounds, two byte stores. Not the
+/// trampoline around them.
+#[cfg(test)]
+pub(crate) fn mark_as_the_stores_do(handle: u64) {
+    // SAFETY: null, or a snapshot leaked in `adopt_now`.
+    let Some(marks) = (unsafe { MARKS.load(Acquire).as_ref() }) else { return };
+    let at = handle.wrapping_sub(marks.start);
+    if at < marks.len {
+        // SAFETY: a byte of each map, both live for good.
+        unsafe {
+            (*marks.slots.add((at / 32) as usize)).store(1, Release);
+            (*marks.chunks.add((at / 32) as usize / CHUNK)).store(1, Release);
+        }
+    }
+}
+
+/// For the bench: slots taken, takings, nanoseconds taking and view records
+/// missed, since the last line (the last since the start).
+#[cfg(test)]
+pub(crate) fn taken_since() -> [u64; 4] {
+    [TAKEN[0].load(Relaxed), TAKEN[1].load(Relaxed), TAKEN[2].load(Relaxed), MISSED_ALL.load(Relaxed)]
+}
+
 /// What the title's import of `name` (bound to `address`) is bound to: with
-/// the switch, its `memcpy` and `memmove` mark every touched slot, including
+/// the switch, its `memcpy`, `memmove` and `memset` mark every touched slot, including
 /// partial copies and overwritten views (the fallback found ~250 view records a
 /// frame on 16 pages that the six stores had not told of, the last writers
 /// of their blocks the runtime's `memcpy` among them).
@@ -416,6 +555,7 @@ pub fn import(name: &str, address: usize) -> usize {
     let (which, ours) = match name {
         "memcpy" => (0, copy as *const () as usize),
         "memmove" => (1, shift as *const () as usize),
+        "memset" => (2, fill as *const () as usize),
         _ => return address,
     };
     if !on() {
@@ -426,6 +566,17 @@ pub fn import(name: &str, address: usize) -> usize {
 }
 
 type Copy = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize) -> *mut u8;
+
+type Fill = unsafe extern "system-unwind" fn(*mut u8, i32, usize) -> *mut u8;
+
+unsafe extern "system-unwind" fn fill(to: *mut u8, value: i32, n: usize) -> *mut u8 {
+    // SAFETY: the host's function, noted by `import` before the title ran.
+    let real: Fill = unsafe { std::mem::transmute(REAL[2].load(Relaxed)) };
+    // SAFETY: the title's fill, by the function it asked for.
+    let out = unsafe { real(to, value, n) };
+    note(to, n);
+    out
+}
 
 unsafe extern "system-unwind" fn copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: the title's copy, by the function it asked for.
@@ -445,23 +596,22 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let real: Copy = unsafe { std::mem::transmute(real) };
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
-    if n != 0 && let Some(active) = active() {
-        let start = active.start;
-        let lo = (to as u64).max(start);
-        let hi = (to as u64).saturating_add(n as u64).min(start.saturating_add(active.len));
-        if lo < hi {
+    note(to, n);
+    out
+}
+
+/// Marks every slot of the marked heap that `[to, to + n)` touches, after the
+/// bytes are written: a partial copy or bytes that are no view can unmake a
+/// host descriptor too.
+#[inline]
+fn note(to: *mut u8, n: usize) {
+    if let Some(active) = active() {
+        let slots = active.mark_range(to as u64, n);
+        if slots != 0 {
             COPIES[0].fetch_add(1, Relaxed);
-            // A partial copy or an overwrite with non-view bytes can invalidate
-            // a host descriptor too. Mark every intersecting slot.
-            let first = ((lo - start) / 32) as usize;
-            let last = (hi - start).div_ceil(32) as usize;
-            for slot in first..last {
-                active.mark_slot(slot);
-            }
-            COPIES[1].fetch_add((last - first) as u64, Relaxed);
+            COPIES[1].fetch_add(slots as u64, Relaxed);
         }
     }
-    out
 }
 
 /// Our own calls' marks since the last line.
@@ -489,6 +639,7 @@ pub(crate) fn line(frames: f64) {
     let ours = MARKED_BY_US.swap(0, Relaxed);
     let [pages, missed, other, pending, check_ns, tabled] = [0, 1, 2, 3, 4, 5].map(|i| CHECKED[i].swap(0, Relaxed));
     let copies = [0, 1].map(|i| COPIES[i].swap(0, Relaxed));
+    let landed = [0, 1].map(|i| LANDED[i].swap(0, Relaxed));
     ALL[0].fetch_add(taken, Relaxed);
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
@@ -504,7 +655,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
-         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} unmarked changed view records, {:.2} changed tabled view records (including marked ones), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
+         of the title's memcpy/memmove/memset calls into the heap {:.0}, {:.0} records they marked; card writes landed in the heap {:.1} pieces, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} unmarked changed view records, {:.2} changed tabled view records (including marked ones), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
@@ -513,6 +664,8 @@ pub(crate) fn line(frames: f64) {
         ns as f64 / 1e6 / frames,
         copies[0] as f64 / frames,
         copies[1] as f64 / frames,
+        landed[0] as f64 / frames,
+        landed[1] as f64 / frames,
         pages as f64 / frames,
         missed as f64 / frames,
         tabled as f64 / frames,
@@ -528,11 +681,23 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 
     fn fallback_for_test() -> Fallback {
-        Fallback { pages: std::collections::BTreeSet::new(), asked: 0, looked: 0, next: 0, escalated: false }
+        Fallback { pages: std::collections::BTreeSet::new(), asked: 0, looked: 0, next: 0, escalated: false, suspects: Vec::new() }
+    }
+
+    /// A record the fallback saw before its mark arrived is not a miss; one no mark arrives for is.
+    #[test]
+    fn a_record_counts_as_missed_only_when_no_mark_follows() {
+        let mut f = fallback_for_test();
+        f.suspects.extend([(3, 10), (7, 10)]);
+        assert!(f.settle(10, &[]).is_empty());
+        assert!(f.settle(11, &[(3, 1)]).is_empty());
+        assert_eq!(f.settle(12, &[]), [7]);
+        assert!(f.suspects.is_empty());
     }
 
     #[test]
@@ -635,7 +800,9 @@ mod tests {
         let store = |slot: usize| {
             let a = ADOPTED.read().unwrap();
             let a = a.as_ref().unwrap();
-            a.slots[slot].store(1, Release);
+            // As the title's stubs store it: one byte.
+            // SAFETY: a byte of the map of words, which lives for good.
+            unsafe { AtomicU8::from_ptr(a.words.as_ptr().cast_mut().cast::<u8>().add(slot)) }.store(1, Release);
             a.chunks[slot / CHUNK].store(1, Release);
         };
         store(5);
@@ -650,6 +817,11 @@ mod tests {
             assert_eq!(taken_slot(&runs, index), matches!(index, 5 | 6 | 300 | 999));
         }
         assert_eq!(take(start).unwrap(), []);
+        // A range's marks, over words and chunks of the maps: none left out, none added.
+        for (to, n, run) in [(5 * 32 + 1, 300 * 32, (5, 301)), (127 * 32, 64, (127, 2)), (999 * 32, 999, (999, 1))] {
+            assert_eq!(active().unwrap().mark_range(start + to, n), run.1 as usize);
+            assert_eq!(take(start).unwrap(), [run]);
+        }
         assert!(take(start + 32).is_none());
         let_go(start);
         mark(start + 5 * 32);

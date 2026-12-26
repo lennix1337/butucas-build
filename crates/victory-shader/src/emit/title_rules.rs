@@ -2,7 +2,7 @@
 //!
 //! A program is named by the first 16 hex digits of the BLAKE3 of its container (the hash the layer's log
 //! prints); the facts hold nothing else about it, so the tree carries no identity and no code offset of the
-//! title. Each list is read once. A rule whose list is missing, or whose switch is `=0`, does not exist: the
+//! title. A rule whose list is missing, or whose switch is `=0`, does not exist: the
 //! program then translates exactly as it did before the rule was written. Every rule is a field of [`Rules`],
 //! the lowering reads the field of the program it is translating ([`current`]), and the field is set only for
 //! a container named in a list, so the translation of every other program does not pass through any code of
@@ -21,7 +21,6 @@
 //! retranslates the programs it names and no others.
 
 use std::cell::Cell;
-use std::sync::OnceLock;
 
 /// What applies to the program being translated. All off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -53,16 +52,8 @@ pub(crate) fn current() -> Rules {
     CURRENT.get()
 }
 
-struct Tables {
-    cube: Vec<(u64, usize)>,
-    local: Vec<(u64, usize, usize)>,
-    rounded: Vec<u64>,
-    submerged: Vec<u64>,
-    sun_tile: Vec<u64>,
-}
-
-fn switch_on(name: &str) -> bool {
-    std::env::var(name).ok().as_deref().map(str::trim) != Some("0")
+fn switch_on(name: &'static str) -> bool {
+    crate::asked::var(name).ok().as_deref().map(str::trim) != Some("0")
 }
 
 fn id(text: &str) -> Option<u64> {
@@ -73,46 +64,11 @@ fn offset(text: &str) -> Option<usize> {
     usize::from_str_radix(text.trim_start_matches("0x"), 16).ok()
 }
 
-/// The lists, parsed once; an entry that does not parse is dropped (a rule that is not exact is no rule).
-/// A list is read only while its switch is on.
-fn tables() -> &'static Tables {
-    static TABLES: OnceLock<Tables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let list = |key: &str, switch: &str| -> Vec<&'static str> {
-            if switch_on(switch) { victory_core::title::list(key) } else { Vec::new() }
-        };
-        let ids = |key: &str, switch: &str| -> Vec<u64> { list(key, switch).into_iter().filter_map(id).collect() };
-        Tables {
-            cube: list("emit.cube_arrays", "VICTORY_CUBE_ARRAYS")
-                .into_iter()
-                .filter_map(|e| {
-                    let (h, at) = e.split_once(':')?;
-                    Some((id(h)?, offset(at)?))
-                })
-                .collect(),
-            local: list("emit.local_wave_body", "VICTORY_LOCAL_WAVE_BODY")
-                .into_iter()
-                .filter_map(|e| {
-                    let mut f = e.split(':');
-                    let (h, from, to) = (id(f.next()?)?, offset(f.next()?)?, offset(f.next()?)?);
-                    (f.next().is_none() && from < to).then_some((h, from, to))
-                })
-                .collect(),
-            rounded: ids("emit.rounded_point_samples", "VICTORY_ROUNDED_POINT_SAMPLES"),
-            submerged: ids("emit.submerged_volume_columns", "VICTORY_SUBMERGED_VOLUME_COLUMNS"),
-            sun_tile: ids("emit.sun_tile_pack", "VICTORY_SUN_TILE_PACK"),
-        }
-    })
-}
-
-impl Tables {
-    fn is_empty(&self) -> bool {
-        self.cube.is_empty()
-            && self.local.is_empty()
-            && self.rounded.is_empty()
-            && self.submerged.is_empty()
-            && self.sun_tile.is_empty()
-    }
+/// The entries of `list` for the program of `hash`, none while the rule's switch is `=0`. The switch is asked
+/// only of a program the list names, so that flipping it retranslates those and no others.
+fn named(list: &'static str, switch: &'static str, hash: u64) -> Vec<&'static str> {
+    let entries = crate::asked::by_hash(list, hash);
+    if entries.is_empty() || !switch_on(switch) { Vec::new() } else { entries }
 }
 
 /// The hash a program is known by: the first 16 hex digits of the BLAKE3 of its container, as a number.
@@ -121,25 +77,30 @@ fn hash(container: &[u8]) -> u64 {
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("eight bytes"))
 }
 
-/// The rules for the program of `container`. `wave32`: the host runs 32-lane waves (a rule that splits the two
-/// halves of a console wave means nothing elsewhere).
+/// The rules for the program of `container`; an entry that does not parse is dropped (a rule that is not exact
+/// is no rule). `wave32`: the host runs 32-lane waves (a rule that splits the two halves of a console wave means
+/// nothing elsewhere).
 fn of(container: &[u8], wave32: bool) -> Rules {
-    let t = tables();
-    if t.is_empty() {
-        return Rules::default();
-    }
     let h = hash(container);
+    let listed = |list, switch| named(list, switch, h).into_iter().any(|e| id(e) == Some(h));
     Rules {
-        cube_array_sample: t.cube.iter().find(|e| e.0 == h).map(|e| e.1),
-        local_wave_body: t.local.iter().find(|e| e.0 == h && wave32).map(|e| (e.1, e.2)),
-        rounded_points: t.rounded.contains(&h),
-        submerged_volume_columns: t.submerged.contains(&h),
-        sun_tile_pack: t.sun_tile.contains(&h),
+        cube_array_sample: named("emit.cube_arrays", "VICTORY_CUBE_ARRAYS", h)
+            .into_iter()
+            .find_map(|e| offset(e.split_once(':')?.1)),
+        local_wave_body: wave32.then(|| {
+            named("emit.local_wave_body", "VICTORY_LOCAL_WAVE_BODY", h).into_iter().find_map(|e| {
+                let mut f = e.split(':').skip(1);
+                let (from, to) = (offset(f.next()?)?, offset(f.next()?)?);
+                (f.next().is_none() && from < to).then_some((from, to))
+            })
+        }).flatten(),
+        rounded_points: listed("emit.rounded_point_samples", "VICTORY_ROUNDED_POINT_SAMPLES"),
+        submerged_volume_columns: listed("emit.submerged_volume_columns", "VICTORY_SUBMERGED_VOLUME_COLUMNS"),
+        sun_tile_pack: listed("emit.sun_tile_pack", "VICTORY_SUN_TILE_PACK"),
     }
 }
 
-/// Runs `f` with the rules of `container`'s program for this thread. Nothing is hashed when no list has an
-/// entry (the usual case without the title's facts).
+/// Runs `f` with the rules of `container`'s program for this thread.
 pub(crate) fn with<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
     let rules = of(container, super::lower::host_max_wave() == 32);
     if rules == Rules::default() {

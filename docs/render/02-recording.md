@@ -255,7 +255,17 @@ once the title has submitted it (VICTORY_THIN_VERIFY, section 5.2 steps 6a to 6c
    resources; a barrier naming a buffer becomes one UAV barrier on everything
    if `shader_wait_due` (not if the last wait is the last thing recorded:
    `Rec::quiet`). Barriers go to `Rec::barriers`, which holds and joins them with
-   VICTORY_JOIN_BARRIERS. `State::synced` ends an open clamp batch.
+   VICTORY_JOIN_BARRIERS: held barriers stay held across commands that only set
+   state (`Rec` has its own methods of those names, and `Rec::state`), two
+   changes of one resource with no work between become one or none
+   (`host/rec.rs::join`), and the clamps' and the list's closing barriers go the
+   same way. Anything that works, and any use of the list through `Deref`,
+   records what is held first. So: a raw `&ID3D12GraphicsCommandList` taken from
+   `list.list` must not be worked through after a later `Rec::barriers`.
+   `State::synced` ends an open clamp batch
+   that a dispatch came after. An execution that reads the title's record where it lies, with the title's own wait
+   (`VICTORY_CLAMP_PROVED`), leaves the batch open (`VICTORY_INDIRECT_BATCH_KEEP`,
+   [findings](../findings-ours-live-2026-12-24.md)).
 6. Enhanced barrier groups (newer titles): `list.rs::barrier_groups`: `groups_wait`
    (enhanced::wait_needed) decides if the card must wait for every earlier
    shader write; if so `record_shader_wait` records one global UAV barrier. With
@@ -290,6 +300,26 @@ once the title has submitted it (VICTORY_THIN_VERIFY, section 5.2 steps 6a to 6c
    thread-count dimension (flag 0x20, VICTORY_THREAD_DIMENSIONS, on unless 0), `Dispatch`,
    `buffers_written`, then the ambient pass if the pipeline has a role
    (`State::ambient`, which forgets root signature and pipeline: `forget_roots`).
+   `VICTORY_MESH_COMPUTE` (off; [findings](../findings-geo-build-2026-12-23.md)): a mesh draw of a listed program is
+   prepared as any other, then its work is dispatched on the compute list of the open run
+   (`draw/mesh_compute.rs::State::mesh_compute`), and it is told where the outputs lie (two root UAVs). Where no run is
+   open, or anything else was recorded since (`Rec::worked`), the host list is cut there (`Rec::cut`: compute list, then a
+   new list given the title's state again by `State::replay` and the same target views) and the draw prepared again. If
+   that preparation records work or holds a barrier, the draw keeps its mesh program and the mark stays
+   (`State::mesh_drawn`), so the next converted draw cuts after that work. What does not end a run
+   ([findings](../findings-runs-whole-2026-12-23.md)): state setting commands, converted draws and other draws whose
+   programs write no buffer, textures allowed (`State::mesh_run_holds`, `HostShader::writes_buffers`;
+   [findings](../findings-run-ends-2026-12-24.md)). A converted draw whose pipeline writes a buffer ends it after itself.
+   Behind a draw that stores into a texture (`HostShader::stores_textures`), a converted program that takes any texture
+   (`MeshCompute::takes_textures`) cuts first: which texture was stored into is not known. A barrier or pipeline sync of
+   the title's ends the run even where the list records nothing for it (`Rec::title_ordered`): a render target or depth
+   written in the run may be read by a number from memory after it. The frame line counts the runs only that ended. A batched argument clamp met in a whole run is recorded in the list before the run, which
+   `Rec::cut` leaves open until the run ends (`Rec::run_front`, `indirect.rs::open_batch`), unless its pass would write a
+   place the run reads (the clamps' 8 places used again, `HostList::next_batch_unread_by_run`): then it stays and ends
+   the run. The replay's frame: 13 runs a title frame. The compute list opens with a wait for unordered writes and, with the host
+   list's first run, clears the counters and the empty row; it is closed with another wait at the next cut or at the
+   close (`Rec::end_compute`). Submission sends the parts after the first list in the same call (`Rec::head`, then `Rec::rest`: any
+   other use of a `Rec` is the part being recorded).
    Mesh dispatch: `dispatch_mesh` (x groups only; y*z != 1 warns once). Indirect mesh
    dispatch (`dispatch_mesh_x` with an indirect address) is dropped, with one warning.
 10. ExecuteIndirect: `list.rs::execute_indirect`: only a signature with one argument
@@ -451,7 +481,7 @@ toggled_off! is off unless set and not "0"; asked_for! is on only for "1".
 | VICTORY_LISTS_PER_ALLOCATOR | not set (16) | recordings per command allocator; 1 = one each | once |
 | VICTORY_IDLE_LISTS_WIDE | 1 | idle host-list pool of 512 outside critical commit | asked_for! |
 | VICTORY_POOL_CRITICAL_KEEP | 1 | at critical commit keep the pressured budget (128 lists, 16 MB) and not 32 lists | asked_for! (read only when critical) |
-| VICTORY_JOIN_BARRIERS | 1 | barriers held in Rec and recorded in one call at the next use | toggled_off! |
+| VICTORY_JOIN_BARRIERS | 1 | barriers held in Rec and recorded in one call at the next work; changes of one resource joined | toggled_off! |
 | VICTORY_BARRIERS | not set | "full": every enhanced group waits for every shader write | once |
 | VICTORY_BARRIER_PRECISE | not set | buffer barriers in place of the global one for groups of buffers | toggled_off! |
 | VICTORY_GROUP_WAIT_SHAPES | not set | no global wait for a texture group (of one barrier, or of several that are each one of these two; texture barriers are 64 bytes apart, read in the title's group builder) that is render target to render target (0x40/0x8 to 0x40/0x8) or render target to unordered access (0x40/0x8 to 0x1000/0x10); the stats line "waits by shape" counts them | toggled_off! (`enhanced::shape_of`) |
@@ -466,9 +496,11 @@ toggled_off! is off unless set and not "0"; asked_for! is on only for "1".
 | VICTORY_BIND_CACHE | not set (on) | 0: set targets every time | once |
 | VICTORY_INDIRECT_WINDOW | 1 | windows of clamped indirect records | once (== "1") |
 | VICTORY_INDIRECT_BATCH | 2 | 0 none, 1 batches, 2 batches kept past dispatches until a wait (unset: 1) | once |
+| VICTORY_INDIRECT_BATCH_KEEP | on | 0: a straight execution under the title's wait ends the open clamp batch, as before 24/12 | toggled! |
 | VICTORY_NATIVE_DRAW | not set (off) | tables as runs of indices in one buffer (draw/native.rs) | once (== "1") |
 | VICTORY_SCISSOR_TEST | not set | "full": every scissor widened (experiment) | once |
 | VICTORY_ASYNC_COMPUTE | not set | compute title lists on the compute queue (needs the late wait; see section 7 for two entries that disagree about THIN) | asked() in host/async_compute.rs |
+| VICTORY_ASYNC_READS | not set | with ASYNC_COMPUTE: a texture both queues only sample does not order them (never run in the game) | reads_on() in host/async_compute.rs |
 | VICTORY_LIST_HOLDS, VICTORY_TABLE_LEAN, VICTORY_LIST_SUMMARY, VICTORY_RECORD_BEHIND, VICTORY_PLACED_BEHIND | 1 each | act at the edges of this stage (holds of dynamic slots, table making, summary at close, close done by the send thread, placed copies); described in 03, 04, 05 | each in its own module |
 | VICTORY_NULL_DRAWS, VICTORY_NULL_COMPUTE | not set | ab builds: no draw or indirect (or no dispatch) reaches a host list; the picture goes black | toggled_off! |
 | VICTORY_BARRIER_TEST | not set | diagnostics: "groups" leaves enhanced groups out | diagnostics |
@@ -537,8 +569,9 @@ Known shortcuts in this stage (each marked "shortcut" in the code):
   values are D3D12's, the console's header is not compared (enhanced.rs).
 - Signatures that change root arguments in ExecuteIndirect and indirect mesh
   dispatches are dropped (execute_indirect, dispatch_mesh_x).
-- The render target views after a cut are made again from the descriptors as
-  they are now (State::replay).
+- Without VICTORY_THIN only: the render target views after a cut are made again
+  from the descriptors as they are now (State::replay). With it the handles
+  name the copies taken at the call, which stand until the recording ends.
 - Newer-layout slot 0x470 (list slot 142) is ignored; purpose unknown.
 
 Known faults and open questions in this area (findings.md, tried.md):
@@ -553,8 +586,8 @@ Known faults and open questions in this area (findings.md, tried.md):
   second), so a draw got another draw's constants or views. Few threads hid it
   because they never run ahead of the title. VICTORY_THIN_VERIFY (vf3) mends it:
   0 of 4,546 frames, ferns absent 0 of 6,480. The flicker the added switches
-  (EARLY_SIGNAL, MARKS, PLACED_FORWARD, RESULTS_RING) cause is a different one
-  and open (part 06; a landing over memory the title gave to a new frame).
+  (EARLY_SIGNAL, MARKS) cause is a different one and open (part 06; a landing
+  over memory the title gave to a new frame).
 - VICTORY_LATE_WAIT_LISTS=1024 breaks the picture (gv1). Not this stage, but it
   changes how many lists are in flight.
 - findings.md "The flicker and the frame, 30/11": the count of tables and the
@@ -582,6 +615,13 @@ Log lines (grep the exact words in the log under %LOCALAPPDATA%ictorylogs):
 
 - "list calls are written down and translated by threads of ours (VICTORY_THIN=1)":
   once, at start, with the thread count.
+- In a flight record, the per-second counters `thin.after_submit_once_us`,
+  `thin.after_submit_behind_us` and `thin.after_submit_anew_us` (chunks, and
+  their microseconds): chunks that ended after the title's submission (on the
+  chain) because their stream holds words that run once, because the threads had
+  not reached them, or because a record had changed. `line.stand_lists_us` and
+  `line.stand_lists_ready_prefix_us`: the line's stands for a translation, and of
+  them those with the oldest submission's first list translated already.
 - "list calls translated by threads of ours per frame (VICTORY_THIN)": calls,
   ms of all threads, lists, pieces (chunks), "left in the middle".
 - "VICTORY_ROOT_DEDUPE per frame": root calls recorded and left out.

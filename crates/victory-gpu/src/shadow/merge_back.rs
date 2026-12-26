@@ -109,13 +109,21 @@ pub(crate) fn stale_why() -> &'static str {
 /// time went, in ns: 0 asking which pages were written, 1 finding the
 /// stale ones, 2 waiting for the locks, 3 the pages compared (the wall
 /// time), 4 noting the runs; summed over threads: 5 reading title memory,
-/// 6 comparing and putting in. Then 7 (unused), 8 stale pages, 9 calls.
+/// 6 comparing and putting in. Then 7 pieces left on the card that were not
+/// read ([`Shadow::merge_under_writes`] leaves them), 8 stale pages, 9 calls.
 pub(crate) static UNDER_NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 pub(super) fn under_ns(i: usize, since: std::time::Instant) -> std::time::Instant {
     let now = std::time::Instant::now();
     UNDER_NS[i].fetch_add((now - since).as_nanos() as u64, Ordering::Relaxed);
     now
+}
+
+/// [`UNDER_NS`] as it stands: what a pass added is the difference of two of
+/// these (the frame-rate line takes them once a second, and a pass across
+/// that reads short).
+pub(crate) fn under_now() -> [u64; 10] {
+    std::array::from_fn(|i| UNDER_NS[i].load(Ordering::Relaxed))
 }
 
 /// [`UNDER_NS`], taken.

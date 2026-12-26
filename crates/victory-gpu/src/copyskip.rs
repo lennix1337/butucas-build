@@ -151,10 +151,12 @@ pub(crate) fn stats_line(frames: f64) -> Option<String> {
     }
     if skipping {
         line += &format!(
-            " (VICTORY_COPY_SKIP): {:.1} depth uses per frame not counted as writes, {:.1} alias copies per frame left out, {:.1} recorded at submission",
+            " (VICTORY_COPY_SKIP): {:.1} depth uses per frame not counted as writes, {:.1} alias copies per frame left out, {:.1} recorded at submission; of all recorded {:.1} straight between two textures of one format (VICTORY_ALIAS_CAST), {:.1} through a buffer",
             per_frame(&NOT_WRITTEN),
             per_frame(&ALIAS_SKIPPED),
-            per_frame(&ALIAS_PRELUDE)
+            per_frame(&ALIAS_PRELUDE),
+            per_frame(&crate::texture::ALIAS_COPIES[0]),
+            per_frame(&crate::texture::ALIAS_COPIES[1])
         );
     }
     Some(line)

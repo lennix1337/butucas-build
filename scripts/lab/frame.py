@@ -5,15 +5,18 @@
     frame.py <name> --b exe=<victory.exe> --b VICTORY_X=0     another build, a setting
     frame.py <name> --b arg=--no-barriers                     an option of `victory replay`
     frame.py <name> ... --outputs                             also every texture the frame's shaders write, byte for byte
+                                                              (the old side also runs at other timings: compare_outputs)
     frame.py queue                                            who has the card and who waits
 
 `--a` gives the other side what it needs beyond the plain recorded frame (the same forms; `--both` for both sides).
 Every recorded frame of the list is run (`lab\\frames.txt`: a folder, the title frames in it, a word for it), or those of
-`--frame <word>`. Sides alternate (a b b a ..), each a process of its own, and the first loop of each is left out.
+`--frame <word>`, or the one capture folder given as `--frame <folder>` (it need not be in the list). Sides alternate
+(a b b a ..), each a process of its own, and the first loop of each is left out.
 
 One line at the end: `FRAME <name> FASTER -2.95 ms a title frame [+-0.12], picture same` or VOID with the reason; exit code 0, 1 (void).
 
 The card is taken by one at a time, in the order asked: an OS lock, so that a process that dies leaves nothing behind.
+A resident replay (`resident.py`, `lab\\pass\\pass.py`) is sent away first: it holds the frame on the card.
 A game that runs or stands in line goes first, since it cannot share the card and its result is lost if it does.
 """
 import argparse
@@ -29,6 +32,11 @@ import sys
 import tempfile
 import time
 
+# (`-I` leaves the script's folder out of the path.)
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import resident  # noqa: E402
+import runner  # noqa: E402
+
 LAB = os.environ.get('VICTORY_LAB_DIR', r'D:\VIctory-data\lab')
 GAME_LOCK = os.path.join(os.path.dirname(LAB), 'capture.lock')
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
@@ -39,6 +47,7 @@ class Card:
     """The line for the card: a ticket per asker, the lowest living one has it."""
 
     def __init__(self, name):
+        self.name = name
         self.dir = os.path.join(LAB, 'card')
         os.makedirs(self.dir, exist_ok=True)
         self.path = os.path.join(self.dir, '%020d-%d.ticket' % (time.time_ns(), os.getpid()))
@@ -72,11 +81,17 @@ class Card:
             # (Looked at only by the first in line: a process list costs 0.2 s.)
             what = '%d ahead' % ahead if ahead else game()
             if not what:
-                return
+                break
             if what != said:
                 print('  waiting: ' + what, flush=True)
                 said = what
             time.sleep(1)
+        # (A resident replay holds the frame on the card, and two do not fit. It leaves by itself when another's turn
+        # comes; asked here, it is gone before the other loads. Who asks it names the ticket `serve ..`.)
+        # (The card is not free until it is gone, and nobody else has the turn: it is asked again. `is False`: `lab\pass`
+        # has a copy of `resident.py` of its own, which an older one says nothing by.)
+        while not self.name.startswith('serve ') and resident.leave(os.path.join(LAB, 'serve')) is False:
+            pass
 
     def leave(self):
         self.file.close()
@@ -86,14 +101,35 @@ class Card:
             pass
 
 
+# A cargo test executable of the crates that use no card (`<crate>-<16 hex digits>.exe`).
+PLAIN_TEST = re.compile(r'victory_(?:shader|xlate|core|formats|loader|hle)-[0-9a-f]{16}\.exe$')
+
+
 def game():
     """What stands on the card that is not ours, or None."""
     if os.path.isdir(GAME_LOCK):
         return 'a game run has the capture lock'
     out = subprocess.run(['tasklist', '/fo', 'csv', '/nh'], capture_output=True, text=True).stdout.lower()
-    # (Any name a copy was given: a replay started beside the line once made a side ten times slower.)
-    other = [l.split('","')[0].strip('"') for l in out.splitlines() if l.startswith('"victory')]
-    return '%s runs' % other[0] if other else None
+    # (Any name a copy was given: a replay started beside the line once made a side ten times slower. A process that
+    # only warms pipelines is not on the card.)
+    # (The copy of `resident.py` beside `pass.py` may be from before it.)
+    warm = str(resident.warming(LAB)) if hasattr(resident, 'warming') else None
+    # (Nor is a unit test of a crate that opens no device: one of them once held the whole line for minutes.)
+    other = [w[0].strip('"') for w in (l.split('","') for l in out.splitlines()) if w[0].startswith('"victory') and w[1] != warm
+             and not PLAIN_TEST.match(w[0].strip('"'))]
+    return '%s runs' % other[0] if other else foreign()
+
+
+def foreign():
+    """A program of somebody else that computes on the card (no window, no pictures), or None. 24/12: a speech recogniser of
+    another session took a third of the card's memory and most of its time; a game run beside it had frames of half a second."""
+    try:
+        out = subprocess.run(['nvidia-smi', 'pmon', '-c', '1', '-s', 'u'], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    rows = [l.split() for l in out.splitlines() if l.strip() and not l.startswith('#')]
+    busy = [w for w in rows if len(w) > 4 and w[2] == 'C' and w[1].isdigit()]
+    return 'a program of another (%s, process %s) computes on the card' % (w[-1], w[1]) if (w := busy[0] if busy else None) else None
 
 
 def side(words, both):
@@ -131,8 +167,8 @@ def replay(frame, s, extra):
         # (A run takes 10 to 25 s, and one that stands longer hangs; but a side's first one may have the driver compile every
         # program of a shaders folder, which takes minutes.)
         key = repr(s)
-        r = subprocess.run([s['exe'], 'replay', frame] + s['args'] + extra, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           text=True, encoding='utf-8', errors='replace', timeout=90 if key in WARM else 600)
+        r = runner.run([s['exe'], 'replay', frame] + s['args'] + extra, LAB, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, encoding='utf-8', errors='replace', timeout=90 if key in WARM else 900)
         WARM.add(key)
     except subprocess.TimeoutExpired:
         return -1, 'hangs: stopped'
@@ -147,9 +183,16 @@ def parse(text, frames):
     row = {'ms': [x / frames for x in (loops[1:] or loops)]}
     m = re.search(r'picture .*?blake3 ([0-9a-f]+);', text)
     row['picture'] = m[1] if m else None
+    # (A picture that the unchanged frame does not give back says nothing about a change: the upscaler's work is not in a
+    # capture, so what is presented can be its output of before the frame, whatever the frame's programs write.)
+    m = re.search(r'picture: differs from the presented one, PSNR ([\d.]+) dB', text)
+    row['unchecked'] = "upscaler's work is not in the capture" in text or bool(m) and float(m[1]) < 30
     row['programs'] = {m[2]: float(m[1]) / frames for m in re.finditer(r'^ +([\d.]+) +\d+ +(.+?)(?: \(DXIL .*)?$', text, re.M)}
     m = re.search(r'(\d+) of \d+ pipelines made with shaders of the folder given', text)
     row['replaced'] = int(m[1]) if m else None
+    # (The replay's own note: the system moves memory to the PC's in the middle of a frame. 26/12: one side against itself
+    # took 98 ms and 958, and a change of nothing read as 2.7 ms three times in a row.)
+    row['over'] = 'over the budget' in text
     return row
 
 
@@ -166,36 +209,64 @@ def differs(a, b):
     return abs(len(x) - len(y)) + sum(x[i:i + 4096] != y[i:i + 4096] for i in range(0, len(x), 4096))
 
 
-def compare_outputs(frame, a, b):
-    """Textures the two sides write differently beyond what one side does from run to run.
+# Options of `victory replay` that move the work in time and leave what is asked of the card as it was. Each only adds
+# waits, so a value the old side takes under one of them is a value the unchanged programs may write.
+CONTROLS = ('--wait-all', '--wait-lists')
 
-    Three runs of a and two of b, in turn: two runs of one side are often equal by luck where a third is not (the order
-    in which a shader's lanes take slots is the card's), and a verdict from one pair blamed a change that was innocent.
-    A texture differs when the nearest pair across the sides is further apart than twice the furthest pair of a."""
-    made = {'a': [], 'b': []}
+
+def judge(old, new, far_of, near_of):
+    """Whether a texture's digests under the change are beyond what the old side does.
+
+    `old` and `new` are lists of (digest, file) of one texture; `old` holds the old side's runs, the controls' included.
+    A digest the old side also took is no difference. Where the old side always wrote the same, any other digest is one.
+    Where it did not (the texture depends on the card's timing) the nearest pair across the sides has to be further
+    apart than twice the furthest pair of the old side. Returns None or (near, far)."""
+    seen = {d for d, _ in old}
+    if seen & {d for d, _ in new}:
+        return None
+    far = 0
+    if len(seen) > 1:
+        far = max(far_of(x, y) for i, (_, x) in enumerate(old) for _, y in old[i + 1:])
+    near = min(near_of(x, y) for _, x in old for _, y in new)
+    return (near, far) if near > 2 * far else None
+
+
+def compare_outputs(frame, a, b):
+    """Textures the two sides write differently beyond what the old side does by itself.
+
+    Three runs of a and two of b, in turn, and then the control: a once with each of `CONTROLS`. Some 80 of the 526
+    textures of the street frame depend on the order in which the card's work is done (which lane takes a slot, which
+    dispatch ends first); each has two values or so, and runs of one side are often equal by luck, so that runs of a
+    alone blamed innocent changes (28 textures for one barrier change, all of which the old side wrote too in a second
+    sitting). The control moves a's work in time without changing it. What it cannot see is a value the old side takes
+    only rarely: a texture reported as different is worth one more run of the command."""
+    made = {'a': [], 'b': [], 'control': []}
+    todo = [('a', a), ('b', b), ('a', a), ('b', b), ('a', a)]
+    todo += [('control', dict(a, args=a['args'] + [c])) for c in CONTROLS if c not in a['args']]
     try:
-        for which in 'ababa':
-            code, into, sums = outputs(frame, a if which == 'a' else b)
+        for which, s in todo:
+            code, into, sums = outputs(frame, s)
             made[which].append((into, sums))
             if code or not sums:
                 return None, 'a run for the outputs failed (exit code %d)' % code
-        A, B = made['a'], made['b']
-        if len({frozenset(s) for _, s in A + B}) != 1:
+        every = made['a'] + made['b'] + made['control']
+        if len({frozenset(s) for _, s in every}) != 1:
             return None, 'the runs wrote different sets of textures'
-        itself, bad = 0, []
-        for f in A[0][1]:
-            own = {s[f] for _, s in A}
+        old = made['a'] + made['control']
+        itself, control_only, bad = 0, 0, []
+        for f in made['a'][0][1]:
+            plain = {s[f] for _, s in made['a']}
+            own = {s[f] for _, s in old}
             itself += len(own) > 1
-            if own & {s[f] for _, s in B}:
-                continue
-            path = [[os.path.join(d, f) for d, _ in side] for side in (A, B)]
-            far = max((differs(x, y) for i, x in enumerate(path[0]) for y in path[0][i + 1:]), default=0) if len(own) > 1 else 0
-            near = min(differs(x, y) for x in path[0] for y in path[1])
-            if near > 2 * far:
-                bad.append('%s (%d pieces, %d by itself)' % (f[:40], near, far))
-        return bad, '%d textures, %d vary from run to run by themselves' % (len(A[0][1]), itself)
+            control_only += len(own) > 1 and len(plain) == 1
+            x, y = ([(s[f], os.path.join(d, f)) for d, s in runs] for runs in (old, made['b']))
+            far = judge(x, y, differs, differs)
+            if far:
+                bad.append('%s (%d pieces, %d by itself)' % (f[:40], far[0], far[1]))
+        return bad, '%d textures, %d vary by themselves (%d of them seen only in the control)' % (
+            len(made['a'][0][1]), itself, control_only)
     finally:
-        for into, _ in made['a'] + made['b']:
+        for into, _ in made['a'] + made['b'] + made['control']:
             shutil.rmtree(into, ignore_errors=True)
 
 
@@ -225,11 +296,17 @@ def main():
     if a == b:
         sys.exit('the sides are the same: give --b')
     frames = []
-    with open(os.path.join(LAB, 'frames.txt'), encoding='utf-8') as f:
-        for l in f:
-            w = l.split()
-            if len(w) >= 3 and not l.startswith('#') and args.frame in (None, w[2]):
-                frames.append((w[0], int(w[1]), w[2]))
+    if args.frame and os.path.isfile(os.path.join(args.frame, 'frame.bin')):
+        # (The recorder writes one picture a present.)
+        presents = sum(bool(re.fullmatch(r'frame-\d+\.png', f)) for f in os.listdir(args.frame))
+        word = os.path.basename(os.path.dirname(os.path.abspath(args.frame)))
+        frames.append((args.frame, max(presents, 1), word))
+    else:
+        with open(os.path.join(LAB, 'frames.txt'), encoding='utf-8') as f:
+            for l in f:
+                w = l.split()
+                if len(w) >= 3 and not l.startswith('#') and args.frame in (None, w[2]):
+                    frames.append((w[0], int(w[1]), w[2]))
     if not frames:
         sys.exit('no recorded frame of that word in frames.txt')
     result, why = {}, []
@@ -280,12 +357,15 @@ def main():
                     programs[k] = round(d, 2)
         r = {'a_ms': round(statistics.mean(A), 2), 'b_ms': round(statistics.mean(B), 2), 'delta_ms': round(delta, 2), 'spread_ms': round(spread, 2),
              'picture': 'same' if pics['a'] == pics['b'] and len(pics['a']) == 1 else 'varies by itself' if len(pics['a']) > 1 else 'DIFFERENT',
+             'picture_checks_nothing': any(r['unchecked'] for r in got['a']),
              'replaced': got['b'][0]['replaced'], 'programs': dict(sorted(programs.items(), key=lambda x: x[1])[:6] + sorted(programs.items(), key=lambda x: x[1])[6:][-4:])}
         if r['replaced'] == 0:
             why.append('%s: no pipeline took a shader of the folder' % word)
+        if any(x['over'] for x in got['a'] + got['b']):
+            why.append("%s: the card's memory was over its budget, so the times are not the card's (what else holds it?)" % word)
         if r['picture'] == 'DIFFERENT' and not args.picture_may_differ:
             why.append('%s: the picture differs' % word)
-        if args.outputs and not why:
+        if args.outputs and not [w for w in why if 'over its budget' not in w]:
             card = Card('%s %s outputs' % (args.name, word))
             try:
                 card.wait()
@@ -303,8 +383,9 @@ def main():
     for word, r in result.items():
         # (Less than the spread of one side's own runs is not told from nothing.)
         call = 'FLAT' if abs(r['delta_ms']) <= r['spread_ms'] else 'FASTER' if r['delta_ms'] < 0 else 'SLOWER'
+        picture = r['picture'] + (' (checks nothing on this capture: use --outputs)' if r['picture_checks_nothing'] else '')
         parts.append('%s %s %+.2f ms a title frame (%.2f to %.2f, spread %.2f), picture %s%s' % (
-            word, call, r['delta_ms'], r['a_ms'], r['b_ms'], r['spread_ms'], r['picture'], ', outputs same (%s)' % r['outputs'] if 'outputs' in r and 'outputs_differ' not in r else ''))
+            word, call, r['delta_ms'], r['a_ms'], r['b_ms'], r['spread_ms'], picture, ', outputs same (%s)' % r['outputs'] if 'outputs' in r and 'outputs_differ' not in r else ''))
         for k, d in r['programs'].items():
             print('    %+.2f  %s' % (d, k))
     print('FRAME %s %s%s' % (args.name, 'VOID ' + '; '.join(why) + '; ' if why else '', ' | '.join(parts)))

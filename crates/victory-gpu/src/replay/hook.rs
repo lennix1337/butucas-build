@@ -4,8 +4,11 @@
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows::core::Interface;
 
 /// Methods in a copied table: more than any D3D12 interface has (an
 /// interface's private methods may follow its public ones).
@@ -239,6 +242,12 @@ macro_rules! method {
     };
 }
 pub(super) use method;
+
+/// A COM object named by its address, without a reference.
+pub(super) fn borrow<T: Interface>(p: *mut c_void) -> ManuallyDrop<T> {
+    // SAFETY: the caller's live object; never released here.
+    ManuallyDrop::new(unsafe { T::from_raw(p) })
+}
 
 #[cfg(test)]
 mod tests {

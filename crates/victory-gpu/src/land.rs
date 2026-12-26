@@ -328,7 +328,9 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// The flight record's names: of a helper's job, and of the caller's whole batch.
     span_name: &'static str,
+    spread_name: &'static str,
 }
 
 struct State {
@@ -357,13 +359,15 @@ impl Pool {
     }
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
-        let span_name = match name {
-            "victory-land" => "a landing's job",
-            "victory-under" => "under-writes pool job",
-            "victory-take" => "card-take pool job",
-            "victory-records" => "records pool job",
-            "victory-views" => "views pool job",
-            other => other,
+        // A name of its own for each pool: under one name the submitting thread's and the heaps' batches were counted as
+        // landing in every split of a flight record.
+        let (span_name, spread_name) = match name {
+            "victory-land" => ("a landing's job", "landing: spread over threads"),
+            "victory-under" => ("under-writes pool job", "under-writes pool: spread over threads"),
+            "victory-take" => ("card-take pool job", "card-take pool: spread over threads"),
+            "victory-records" => ("records pool job", "records pool: spread over threads"),
+            "victory-views" => ("views pool job", "views pool: spread over threads"),
+            other => (other, other),
         };
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             state: Mutex::new(State { work: None, batch: 0, running: 0, panicked: false, chain: false }),
@@ -374,6 +378,7 @@ impl Pool {
             turn: Mutex::new(()),
             threads,
             span_name,
+            spread_name,
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -491,8 +496,15 @@ impl Pool {
             (0..count).for_each(f);
             return;
         }
-        let _spread = crate::timeline::span("landing: spread over threads");
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let _spread = crate::timeline::span(self.spread_name);
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _wait = crate::timeline::span("waiting for a pool's turn");
+                self.turn.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
@@ -522,8 +534,13 @@ impl Pool {
         self.next.store(count, Ordering::Relaxed);
         let mut state = self.state();
         state.work = None;
-        while state.running > 0 {
-            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        if state.running > 0 {
+            // (The helpers have no ring in the flight recorder: what they did
+            // shows only as the caller's wait here.)
+            let _join = crate::timeline::span("a pool's last jobs");
+            while state.running > 0 {
+                state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
         }
         let panicked = state.panicked;
         drop(state);
@@ -620,7 +637,18 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
             let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
-        .each_soon(true, crate::toggled_off!("VICTORY_VIEW_SERIAL"), count, f);
+        .each_soon(true, (records && records_alone_first()) || crate::toggled_off!("VICTORY_VIEW_SERIAL"), count, f);
+}
+
+/// Whether a batch of the heaps' records is begun on the calling thread alone, the others woken only if it is still at
+/// it after [`SERIAL_NS`] (`VICTORY_RECORDS_ALONE=0`: every batch of three jobs or more wakes them, as before). A round
+/// for a submission finds some 20 changed pages, less work than the wakes: the bench of the round
+/// (`descriptor::sync_bench`, 20 pages, the player's switches) took 0.11 to 0.13 thread ms alone against 0.22 to 0.24
+/// forked, for 0.01 ms more of the round's wall time, of some 15 rounds a frame. A trade: it is wall time of the
+/// heap-sync thread, which the submissions of the logs of 19/12 did not wait for. Not measured in the game. The pool of
+/// the views picked by index keeps its fork: the lists' close waits for that pass.
+fn records_alone_first() -> bool {
+    crate::toggled!("VICTORY_RECORDS_ALONE")
 }
 
 /// A piece to land: the copy's number, the title address, its bytes.
@@ -861,14 +889,13 @@ unsafe fn direct_plan(title: usize, now: *const u8, held: *mut u8, parts: &[(usi
     let base = title / PAGE;
     for_pages(title, parts, |from, n| {
         let page = (title + from) / PAGE - base;
-        // SAFETY: both inputs cover the page and are stable for this
-        // direct immutable merge. A full page cannot share a disjoint
-        // slice with any other part.
         if bound_edges && n == PAGE {
+            // SAFETY: both inputs cover the full page and are stable for this direct merge.
             if let Some(bounds) = unsafe { crate::safecopy::immutable_page_edges(now.add(from), held.add(from)) } {
                 edges[page] = bounds;
                 differing[page] = true;
             }
+        // SAFETY: `now` and `held` are readable for `[from, from + n)` per caller contract.
         } else if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
             differing[page] = true;
         }
@@ -1258,9 +1285,9 @@ unsafe fn piece_at(
     if beside.is_none() {
         drop(reading);
         let key = (title, end, bound_edges);
-        // SAFETY: the caller's; `parts` are the ones [`open_ahead`] was given for this key.
         let plan = match notes.take_ahead(key) {
             Some(plan) => plan,
+            // SAFETY: `now` and `held` are readable through the last part's end per caller contract.
             None => unsafe { direct_plan(title, now, held, parts, end, bound_edges) },
         };
         let Some(plan) = plan else {
@@ -1319,6 +1346,7 @@ unsafe fn piece_at(
             missing += u64::from(!done.there);
             if done.new > 0 {
                 new_pages += 1;
+                crate::port_descriptors::landed(title + from, n);
                 // SAFETY: the job holds its copies ([`Notes::landed`]).
                 if let Some(copy) = unsafe { copy.as_ref() } {
                     crate::host::hot::wrote(copy, title + from);
@@ -1356,6 +1384,7 @@ unsafe fn piece_at(
         let (card, snapshot_failed) = if check_newer {
             // The full title snapshot stays in the old fault/guard domain.
             let buf = patched.get_or_insert([0u8; PAGE]);
+            // SAFETY: `original` and `held` cover `[from, from + n)` and `buf` holds a full page.
             unsafe { newer_kept(into.wrapping_add(from), original, held.add(from), n, buf, immutable, lo..hi) }
         } else {
             (raw, false)
@@ -1369,7 +1398,10 @@ unsafe fn piece_at(
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own; `card` is `now` or `patched`.
         let resume = retry_prefix && into.wrapping_add(merge_from).is_multiple_of(32) && merge_n.is_multiple_of(32);
+        let card = std::cell::Cell::new(card);
         let mut cursor = 0;
+        // SAFETY: `into` is title memory (or its alias view), `card` is `now` or `patched`,
+        // and `held` covers `[merge_from, merge_from + merge_n)` exclusively.
         let mut merge = |take| unsafe {
             if resume {
                 // Every block before the cursor was compared equal, or was
@@ -1380,15 +1412,29 @@ unsafe fn piece_at(
                 retry_prefix_bytes += cursor as u64;
                 let (result, completed) = crate::safecopy::merge_aligned_progress(
                     into.wrapping_add(merge_from + cursor) as *mut u8,
-                    card.add(cursor), held.add(merge_from + cursor), merge_n - cursor, take,
+                    card.get().add(cursor), held.add(merge_from + cursor), merge_n - cursor, take,
                 );
                 cursor += completed;
                 result
             } else {
-                crate::safecopy::merge(into.wrapping_add(merge_from) as *mut u8, card, held.add(merge_from), merge_n, take)
+                crate::safecopy::merge(into.wrapping_add(merge_from) as *mut u8, card.get(), held.add(merge_from), merge_n, take)
             }
         };
-        let mut done = merge(take && beside.is_some());
+        // The look at the title's page failed ([`newer_kept`]): the merge would fail at its first new block, by a fault
+        // of its own. A page not there met three of them a landing (the look, the merge, the take), some 1.7 us each,
+        // and 128 to 500 pages of a frame's landings are not there.
+        let gone = snapshot_failed && beside.is_none();
+        // A page that could not be looked at is looked at again before anything is put in it once it is back: what the
+        // title wrote there after the card's copy was taken stays, as on every other page. False: still not there.
+        let mut looked_again = || {
+            let buf = patched.get_or_insert([0u8; PAGE]);
+            // SAFETY: as at the first look: `original` and `held` cover `[from, from + n)` and `buf` holds a full page.
+            let (now, failed) = unsafe { newer_kept(into.wrapping_add(from), original, held.add(from), n, buf, immutable, lo..hi) };
+            card.set(now);
+            !failed
+        };
+        // (By default: nothing new, nothing put, not there.)
+        let mut done = if gone { crate::safecopy::Merged::default() } else { merge(take && beside.is_some()) };
         if let Some(s) = sample.as_mut() { s.first(!done.there); }
         let mut final_take = false;
         if !done.there && beside.is_none() {
@@ -1399,6 +1445,9 @@ unsafe fn piece_at(
             let mut retries = 0;
             let again = crate::watch::again_after_change(since, || {
                 retries += 1;
+                if gone && !looked_again() {
+                    return false;
+                }
                 done = merge(false);
                 put += done.dwords;
                 done.there
@@ -1406,8 +1455,16 @@ unsafe fn piece_at(
             if let Some(s) = sample.as_mut() { s.retry(retries); }
             if !again && take {
                 final_take = true;
-                done = merge(true);
-                put += done.dwords;
+                // Where no mapping has changed since before the look, or a second look failed, the page is still not
+                // there, and a merge would only fault to find that out: the CPU's side takes the card's bytes, as that
+                // merge would have it. (A look that failed leaves `card` at the card's own bytes.)
+                if gone && (since.is_multiple_of(2) && crate::watch::changes() == since || !looked_again()) {
+                    // SAFETY: `card` and `held` cover `[merge_from, merge_from + merge_n)`, ours and apart.
+                    unsafe { std::ptr::copy_nonoverlapping(card.get(), held.add(merge_from), merge_n) };
+                } else {
+                    done = merge(true);
+                    put += done.dwords;
+                }
             }
             done.dwords = put;
             // (What was new to the first try was new.)
@@ -1419,6 +1476,7 @@ unsafe fn piece_at(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
+            crate::port_descriptors::landed(title + from, n);
             // SAFETY: the job holds its copies ([`Notes::landed`]).
             if let Some(copy) = unsafe { copy.as_ref() } {
                 crate::host::hot::wrote(copy, title + from);

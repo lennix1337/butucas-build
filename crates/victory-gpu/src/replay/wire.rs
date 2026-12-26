@@ -198,6 +198,9 @@ macro_rules! wire_enum {
     };
 }
 
+/// `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`, as a number so that reading a capture needs no Windows.
+pub const STRUCTURE_VIEW: u32 = 11;
+
 /// No object.
 pub const NONE: u32 = 0;
 /// All subresources.
@@ -277,6 +280,19 @@ impl Slot {
     pub fn set_address(&mut self, address: u64) {
         self.desc[..8].copy_from_slice(&address.to_le_bytes());
     }
+
+    /// The card address of the structure a view of one names (in a capture file, the offset in `res`): dwords 4 and 5 of
+    /// a shader resource view's description of dimension
+    /// `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE` (11, `replay/rays.rs` holds it to the real one).
+    pub fn structure(&self) -> Option<u64> {
+        let word = |i: usize| u32::from_le_bytes([self.desc[i], self.desc[i + 1], self.desc[i + 2], self.desc[i + 3]]);
+        (self.kind == slot::SRV && self.described != 0 && word(4) == STRUCTURE_VIEW)
+            .then(|| u64::from(word(16)) | u64::from(word(20)) << 32)
+    }
+
+    pub fn set_structure(&mut self, address: u64) {
+        self.desc[16..24].copy_from_slice(&address.to_le_bytes());
+    }
 }
 
 impl Wire for Slot {
@@ -352,6 +368,17 @@ wire_enum! {
     }
 }
 
+wire_struct! {
+    /// One triangle geometry of a bottom level's build (`D3D12_RAYTRACING_GEOMETRY_DESC`), its addresses by buffer.
+    RayGeometry { flags: i32, transform: Va, index_format: i32, vertex_format: i32, index_count: u32, vertex_count: u32, index: Va, vertex: Va, stride: u64 }
+}
+
+wire_struct! {
+    /// A `BuildRaytracingAccelerationStructure` call: a top level reads `count` instance descriptions at `instances`, a
+    /// bottom level its `geometries`; `post` are its post-build asks (info type, destination).
+    RayBuild { dest: Va, source: Va, scratch: Va, top: bool, flags: u32, count: u32, instances: Va, geometries: Vec<RayGeometry>, post: Vec<(i32, Va)> }
+}
+
 wire_enum! {
     /// A command of a list, objects by id, views by what they hold.
     Cmd {
@@ -392,12 +419,17 @@ wire_enum! {
         /// view is consumed at record time; the GPU handle names a heap slot.
         34 ClearUav { view: Slot, heap: u32, slot: u32, res: u32, values: [u32; 4], float: bool, rects: Vec<[i32; 4]> },
         35 EnhancedBarriers { groups: Vec<EnhancedGroup> },
+        36 BuildRays { build: RayBuild },
+        37 CopyRays { dest: Va, source: Va, mode: i32 },
+        /// Data the layer put into memory both see holds card addresses of structures: `values` (as recorded) stand every
+        /// `stride` bytes from `at`. Not a call of D3D12's; a replay writes its own addresses there.
+        38 Addresses { at: Va, stride: u32, values: Vec<u64> },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 35;
+const LAST_CMD: u8 = 38;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -431,6 +463,8 @@ impl Cmd {
                     | Cmd::Discard { .. }
                     | Cmd::ResolveQuery { .. }
                     | Cmd::WriteImmediate { .. }
+                    | Cmd::BuildRays { .. }
+                    | Cmd::CopyRays { .. }
             )
     }
 
@@ -603,6 +637,80 @@ wire_struct! {
     }
 }
 
+/// The first bytes of `rays.bin`, the side file of a capture with ray tracing (`frame.bin` is as before it, so that
+/// captures without the file open as they did).
+pub const RAYS_MAGIC: [u8; 8] = *b"VICRAYS1";
+
+wire_struct! {
+    /// A buffer made in the structures' state, and where it was on the card: what an address in recorded data names.
+    RayBuffer { res: u32, va: u64, size: u64 }
+}
+
+wire_struct! {
+    /// A structure that stood at the start of the frame: `len` bytes from `at` of `structures.bin` are D3D12's
+    /// serialized form of it, to be deserialized at `offset` of `res`.
+    RayStructure { res: u32, offset: u64, top: bool, at: u64, len: u64 }
+}
+
+wire_struct! {
+    Rays { buffers: Vec<RayBuffer>, structures: Vec<RayStructure> }
+}
+
+impl Rays {
+    pub fn write(&self, folder: &std::path::Path) -> std::io::Result<()> {
+        let mut out = RAYS_MAGIC.to_vec();
+        self.put(&mut out);
+        std::fs::write(folder.join("rays.bin"), out)
+    }
+
+    /// `None` for a capture without the file.
+    pub fn read(folder: &std::path::Path) -> anyhow::Result<Option<Rays>> {
+        let bytes = match std::fs::read(folder.join("rays.bin")) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut from = Dec::new(&bytes);
+        if from.take(8)? != RAYS_MAGIC {
+            return Err(Bad("rays.bin is of another kind or version").into());
+        }
+        let rays = Rays::get(&mut from)?;
+        if !from.bytes.is_empty() {
+            return Err(Bad("bytes after the end of rays.bin").into());
+        }
+        Ok(Some(rays))
+    }
+}
+
+impl Pipeline {
+    /// The hash by which the runtime names the title's shader that code blob
+    /// `blob` of this pipeline is the translation of.
+    pub fn title_hash(&self, blob: u32) -> Option<&str> {
+        let kind = self.parts.iter().find_map(|part| match part {
+            Part::Code { kind, blob: b } if *b == blob => Some(*kind),
+            _ => None,
+        })?;
+        let stage = match kind {
+            subobject::VS => "vertex ",
+            subobject::PS => "pixel ",
+            subobject::MS => "mesh ",
+            subobject::CS => "compute ",
+            _ => return None,
+        };
+        let at = self.name.find(stage)? + stage.len();
+        self.name.get(at..at + 16)
+    }
+}
+
+/// The kinds of [`Part::Code`] that are shaders: `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE`, as numbers so that
+/// reading a capture needs no Windows (`play.rs` holds them to the real ones).
+pub mod subobject {
+    pub const VS: i32 = 1;
+    pub const PS: i32 = 2;
+    pub const CS: i32 = 6;
+    pub const MS: i32 = 25;
+}
+
 impl Frame {
     pub fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
         let mut out = MAGIC.to_vec();
@@ -626,6 +734,39 @@ impl Frame {
         }
         Ok(frame)
     }
+}
+
+/// The folder of a capture: `folder`, or the last `capture-<n>` in it that
+/// is complete.
+pub fn find(folder: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    if folder.join("frame.bin").exists() {
+        return Ok(folder.to_owned());
+    }
+    let mut best: Option<(u32, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(folder)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", folder.display()))?
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(n) = name.strip_prefix("capture-").and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        if entry.path().join("frame.bin").exists() && best.as_ref().is_none_or(|b| b.0 < n) {
+            best = Some((n, entry.path()));
+        }
+    }
+    best.map(|b| b.1)
+        .ok_or_else(|| anyhow::anyhow!("no capture (frame.bin) in {}", folder.display()))
+}
+
+/// Exact runtime or recorded DXIL digest, never a substring match.
+pub fn exact_shader_hashes(hashes: &[String]) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let mut out = std::collections::BTreeSet::new();
+    for h in hashes {
+        anyhow::ensure!(h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()), "expected a 16-hex shader hash, got {h:?}");
+        out.insert(h.to_ascii_lowercase());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -869,6 +1010,31 @@ pub(crate) mod tests {
                     EnhancedGroup::Global { all: Vec::new() },
                 ],
             },
+            Cmd::BuildRays {
+                build: RayBuild {
+                    dest: at(),
+                    source: Va::Null {},
+                    scratch: at(),
+                    top: false,
+                    flags: 3,
+                    count: 1,
+                    instances: Va::Null {},
+                    geometries: vec![RayGeometry {
+                        flags: 1,
+                        transform: Va::Null {},
+                        index_format: 57,
+                        vertex_format: 6,
+                        index_count: 3,
+                        vertex_count: 3,
+                        index: at(),
+                        vertex: at(),
+                        stride: 12,
+                    }],
+                    post: vec![(0, at())],
+                },
+            },
+            Cmd::CopyRays { dest: at(), source: at(), mode: 1 },
+            Cmd::Addresses { at: at(), stride: 16, values: vec![0, 1 << 40] },
         ]
     }
 

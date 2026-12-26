@@ -90,7 +90,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         for list in &ahead {
             let deferred = list.deferred();
             written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-            written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+            written.extend(deferred.backs.iter().map(|&(_, at, rows)| rows.range(at)));
         }
         join_ranges(&mut joined, written);
     }
@@ -106,6 +106,69 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         }
     }
     Ok(())
+}
+
+/// `VICTORY_SEND_FIRST_PART` (on; `0`: a job of the line is prepared whole and sent once, as before): with the card about to
+/// run dry, the first submissions of a joined job are prepared and sent before the rest is prepared
+/// ([`Host::admit_submission`]).
+pub(super) fn send_first_part() -> bool {
+    crate::toggled!("VICTORY_SEND_FIRST_PART")
+}
+
+/// Where a job is cut so that its front goes to the card first: in front of the part that begins nearest the middle of its
+/// lists (the front has to hold the card while the rest is prepared). `lists` are the identities of its host lists in the
+/// order they run, `parts` the places where another part begins ([`joins`]). `None`: no part begins inside it (one
+/// submission is not cut: such jobs hold next to none of the card's wait), or a list stands on both sides of the place,
+/// which [`split`] refuses. `Some(Err(why))`: the rest may not be prepared behind the front (`apart`, which is asked about
+/// the place: [`joinable`]).
+pub(super) fn first_part_cut<T: PartialEq>(
+    lists: &[T],
+    parts: &[usize],
+    apart: impl FnOnce(usize) -> Result<(), usize>,
+) -> Option<Result<usize, usize>> {
+    let inside = parts.iter().copied().filter(|&p| p > 0 && p < lists.len());
+    let at = inside.min_by_key(|&p| (2 * p).abs_diff(lists.len()))?;
+    let (front, rest) = lists.split_at(at);
+    if rest.iter().any(|l| front.contains(l)) {
+        return None;
+    }
+    Some(apart(at).map(|()| at))
+}
+
+/// The `parts` of a job cut at `cut`, of what is in front and of what is behind (counted from the cut).
+pub(super) fn split_parts(parts: &[usize], cut: usize) -> [Vec<usize>; 2] {
+    let front = parts.iter().copied().filter(|&p| p < cut).collect();
+    let rest = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
+    [front, rest]
+}
+
+/// Since the last frame-rate line: jobs cut so that their front goes first, and jobs left whole because [`joinable`]
+/// refused the rest, by why ([`NOT_JOINED_STEPS`], [`NOT_JOINED_READS`]).
+static FIRST_PARTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Counts what [`first_part_cut`] answered.
+pub(super) fn first_part_counted(found: Result<usize, usize>) {
+    let at = match found {
+        Ok(_) => 0,
+        Err(why) => 1 + usize::from(why == NOT_JOINED_READS),
+    };
+    FIRST_PARTS[at].fetch_add(1, Ordering::Relaxed);
+}
+
+/// For the frame-rate line.
+pub(super) fn first_part_log(frames: f64) {
+    if !send_first_part() {
+        return;
+    }
+    let n = FIRST_PARTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "jobs cut so that their front goes to a card about to run dry, per frame (VICTORY_SEND_FIRST_PART): {:.2} cuts, {:.2} \
+         refused by joinable ({:.2} a step that writes title memory, {:.2} a read of what the front writes)",
+        n[0],
+        n[1] + n[2],
+        n[1],
+        n[2],
+    );
 }
 
 /// Whether `list` has a step of ours that runs (`Step::Run`).

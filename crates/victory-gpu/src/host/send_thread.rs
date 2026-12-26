@@ -707,6 +707,30 @@ pub(super) fn queue_present(swap_chain: IDXGISwapChain3, frame: u64) -> bool {
     queued
 }
 
+/// The frame pacer's hand-over (`pace_thread.rs`), queued where [`queue_present`] would queue the
+/// Present: behind the composite on the queue, and the line's present stays counted until then, so
+/// the title is let go at the same moment with the pacer as without. `false` when it could not be
+/// queued (`hand` is dropped unrun: the caller does it).
+pub(super) fn queue_paced(hand: impl FnOnce() + 'static) -> bool {
+    let held = crate::queue::hold_present();
+    let queued = hand_call(move |_| {
+        struct Released(bool);
+        impl Drop for Released {
+            fn drop(&mut self) {
+                if self.0 {
+                    crate::queue::release_present();
+                }
+            }
+        }
+        let _released = Released(held);
+        hand();
+    });
+    if !queued && held {
+        crate::queue::unhold_present();
+    }
+    queued
+}
+
 /// `VICTORY_PRESENT_DEADLINE`: waits, for at most `limit`, until the card has run
 /// what this thread queued before now (a fence of ours signalled on the host's
 /// queue, which orders it after every list executed so far), so the Present that

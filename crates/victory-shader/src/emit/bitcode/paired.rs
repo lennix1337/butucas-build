@@ -616,7 +616,7 @@ pub(crate) fn run(s: &mut Shader) -> Result<()> {
         &mut s.blame,
     );
     if dest.is_err()
-        && std::env::var_os("VICTORY_PAIRED_DEBUG").is_some()
+        && crate::asked::diag_set("VICTORY_PAIRED_DEBUG")
         && let Some(&(_, head)) = s.blame.first()
         && let Some(Term::CondBr(V::Inst(c), ..)) = old[head].term
     {
@@ -657,7 +657,7 @@ pub(crate) fn run(s: &mut Shader) -> Result<()> {
         }
     }
     if let (Err(why), Some(&(at, head))) = (&dest, s.blame.first())
-        && std::env::var_os("VICTORY_PAIRED_DEBUG").is_some()
+        && crate::asked::diag_set("VICTORY_PAIRED_DEBUG")
     {
         let ops: Vec<String> = old[head]
             .body

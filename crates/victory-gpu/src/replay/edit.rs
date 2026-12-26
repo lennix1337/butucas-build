@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::wire::{ALL, Barrier, Cmd, NONE, Va, slot};
+use crate::host::two_queues::COMPUTE_STATES;
 
 /// The buffer the clamped arguments of all clamp passes lie in, in lists
 /// edited by [`clamps`].
@@ -16,6 +17,8 @@ pub const SCRATCH: u32 = u32::MAX - 3;
 const INDIRECT_ARGUMENT: i32 = 0x200;
 const UNORDERED_ACCESS: i32 = 0x8;
 const COPY_SOURCE: i32 = 0x800;
+const NON_PIXEL_SHADER_RESOURCE: i32 = 0x40;
+const PIXEL_SHADER_RESOURCE: i32 = 0x80;
 
 /// Drops what runs a pipeline of `psos`; how many commands that were.
 pub fn skip_pipelines(cmds: Vec<Cmd>, psos: &HashSet<u32>) -> (Vec<Cmd>, u32) {
@@ -33,6 +36,70 @@ pub fn skip_pipelines(cmds: Vec<Cmd>, psos: &HashSet<u32>) -> (Vec<Cmd>, u32) {
         })
         .collect();
     (out, dropped)
+}
+
+/// What a list made legal for a compute queue leaves to the drawing queue: the state changes (resource, subresource,
+/// from, to) that a compute queue cannot do. A compute queue has no pixel-shader-resource state, so a list of the
+/// title's compute queue that moves a texture to or from it is made to use the non-pixel one, and the drawing queue
+/// moves the texture between the two: `pre` before the list runs, `post` after it has.
+#[derive(Default)]
+pub struct Handoff {
+    pub pre: Vec<(u32, u32, i32, i32)>,
+    pub post: Vec<(u32, u32, i32, i32)>,
+}
+
+/// `state` as a compute list may name it: its compute bits, the pixel shader's read as the non-pixel one. A buffer left
+/// in the generic read state holds the index buffer bit, which refused the whole list. A state of drawing alone stands as
+/// the non-pixel read; the common state stays.
+fn compute_state(state: i32) -> i32 {
+    let mut legal = state & COMPUTE_STATES as i32;
+    if state & PIXEL_SHADER_RESOURCE != 0 || (legal == 0 && state != 0) {
+        legal |= NON_PIXEL_SHADER_RESOURCE;
+    }
+    legal
+}
+
+/// The list for a compute queue, and the handoff it needs.
+pub fn compute_legal(cmds: Vec<Cmd>) -> (Vec<Cmd>, Handoff) {
+    // First `before` and last `after` of each resource and subresource, in the order met.
+    let mut seen: HashMap<(u32, u32), (i32, i32)> = HashMap::new();
+    let mut order: Vec<(u32, u32)> = Vec::new();
+    let out = cmds
+        .into_iter()
+        .filter_map(|c| match c {
+            Cmd::Barriers { all } => {
+                let all: Vec<Barrier> = all
+                    .into_iter()
+                    .filter_map(|b| match b {
+                        Barrier::Transition { flags, res, sub, before, after } => {
+                            seen.entry((res, sub))
+                                .and_modify(|e| e.1 = after)
+                                .or_insert_with(|| {
+                                    order.push((res, sub));
+                                    (before, after)
+                                });
+                            let (before, after) = (compute_state(before), compute_state(after));
+                            (before != after).then_some(Barrier::Transition { flags, res, sub, before, after })
+                        }
+                        b => Some(b),
+                    })
+                    .collect();
+                (!all.is_empty()).then_some(Cmd::Barriers { all })
+            }
+            c => Some(c),
+        })
+        .collect();
+    let mut handoff = Handoff::default();
+    for key in order {
+        let (first, last) = seen[&key];
+        if compute_state(first) != first {
+            handoff.pre.push((key.0, key.1, first, compute_state(first)));
+        }
+        if compute_state(last) != last {
+            handoff.post.push((key.0, key.1, compute_state(last), last));
+        }
+    }
+    (out, handoff)
 }
 
 /// Drops the one-group dispatches of `psos` (what a joined pass could not make

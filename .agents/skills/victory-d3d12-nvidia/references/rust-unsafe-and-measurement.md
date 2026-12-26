@@ -46,6 +46,7 @@ cargo xtask policy
 ```
 
 - **Builds:**
+  - Any of these that is measured or played: set `VICTORY_REPLACE_PACK_DIR` to the absolute path of `shaders-replace/out` first (`docs/measuring.md`); without it the exe holds no replacement programs and `capture.sh` and `lab.py` refuse it
   - Release: `cargo build --release --locked -p victory`
   - Diagnostics (needed for `capture.sh`, `replay`, `VICTORY_GPU_TIMING`, `VICTORY_MEMORY_MAP`): `cargo build --locked --profile diag -p victory --features diagnostics`
 - **Debug layer on device tests:** `$env:VICTORY_TEST_D3D_DEBUG = '1'; cargo test -p victory-gpu --features diagnostics --locked`

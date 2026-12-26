@@ -249,6 +249,23 @@ impl CompactTicket {
         self.source == source && Self::capture(source, pending, size) == Ok(self)
     }
 
+    /// Whether what stands at a bottom level source when the copy's list is translated is still
+    /// what the copy reads: the same bytes' address on the same terms, no larger than this
+    /// ticket allowed for. Its generation may be another's (an update is in place), but then a
+    /// range of a compacted size holds it only where `size`, the standing one's, is that size
+    /// still (D3D12 does not say an update keeps it; a range of the source's size holds any).
+    /// The caller has made sure the title did not give the source back since its call
+    /// ([`Pending::released_since`]).
+    pub(super) fn same_place(self, now: CopySource, size: impl FnOnce() -> Option<u64>) -> bool {
+        !self.source.top
+            && !now.top
+            && now.compactable
+            && now.updatable == self.source.updatable
+            && now.gpu == self.source.gpu
+            && now.size <= self.source.size
+            && (now.generation == self.source.generation || self.bytes == self.source.size || size() == Some(self.bytes))
+    }
+
     pub(super) fn disjoint(self, dest: u64) -> bool {
         let (Some(source_end), Some(dest_end)) = (self.source.gpu.checked_add(self.source.size), dest.checked_add(self.bytes)) else {
             return false;
@@ -352,6 +369,7 @@ impl PostSlot {
             l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &self.post.resource, self.offset(), bytes);
             l.list.ResourceBarrier(&[transition(&copy.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
         }
+        l.note_card_copy(&copy.buffer);
     }
 
     fn note_staged(&self, copy: &Arc<crate::shadow::Shadow>, dest: u64) {
@@ -480,6 +498,7 @@ impl StageRun {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod typed_post_tests {
     use super::*;
 
@@ -743,6 +762,7 @@ impl PostBuild {
             return None;
         }
         // No later polling can turn an unlanded producer into a receipt.
+        // SAFETY: `r.fence` is a live private fence owned by this `PostBuild`.
         if unsafe { r.fence.as_ref()?.GetCompletedValue() } != 1 {
             r.state = PostState::Revoked;
             r.values.clear();
@@ -781,6 +801,7 @@ pub(crate) fn issue_post_builds(device: &ID3D12Device, queue: &ID3D12CommandQueu
     if bound.is_empty() {
         return;
     }
+    // SAFETY: `queue` is the live direct queue and `fence` is the fresh fence created above.
     let ok = unsafe { queue.Signal(&fence, 1) }.is_ok();
     for post in bound {
         post.issued(ok);
@@ -804,6 +825,13 @@ static MAP: Mutex<Option<BTreeMap<u64, Structure>>> = Mutex::new(None);
 pub(super) fn map() -> std::sync::MutexGuard<'static, Option<BTreeMap<u64, Structure>>> {
     bump_heap_structures_gen();
     MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// For the memory owners line: host structures alive and their bytes. The
+/// map's lock is taken only if free, and nothing is changed by the look.
+pub(crate) fn alive_now() -> Option<(usize, u64)> {
+    let m = MAP.try_lock().ok()?;
+    Some(m.as_ref().map_or((0, 0), |m| (m.len(), m.values().map(|s| s.size).sum())))
 }
 
 /// Changes of what a top level's instance pass reads of the bottom levels in [`MAP`] (their
@@ -951,8 +979,13 @@ impl Pending {
     /// A pending record can supersede the source found in MAP. An observed
     /// release can also be waiting to remove it under the map lock.
     pub(super) fn source_unsettled(&self, at: u64, generation: u64) -> bool {
-        self.coming.contains_key(&at)
-            || self.ended.iter().any(|&(from, to, when)| when > generation && (from..to).contains(&at))
+        self.coming.contains_key(&at) || self.released_since(at, generation)
+    }
+
+    /// Whether the title gave the memory at `at` back after `since`. Known only for a `since`
+    /// a hold has kept the journal from (a ticket's or a reservation's epoch, or before).
+    pub(super) fn released_since(&self, at: u64, since: u64) -> bool {
+        self.ended.iter().any(|&(from, to, when)| when > since && (from..to).contains(&at))
     }
 }
 
@@ -1050,7 +1083,7 @@ impl Ticket {
     }
 
     pub(super) fn ended_in(&self, p: &Pending) -> bool {
-        p.ended.iter().any(|&(from, to, when)| when > self.epoch && (from..to).contains(&self.dest))
+        p.released_since(self.dest, self.epoch)
     }
 }
 

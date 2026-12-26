@@ -303,6 +303,29 @@ fn missing_root_cbvs_use_zeros_but_unbounded_srvs_do_not() {
     assert_eq!(root_read_address(None, true, || panic!("unbounded SRV")), None);
 }
 
+/// In [`State::root_srv_slots`], the key of the view of a whole copy: this and
+/// the copy's number (title addresses stay below it).
+const COPY_VIEW: u64 = 1 << 62;
+
+/// The key of a root SRV's entry there. A view for a program that adds a word
+/// (`biased`) is another than one for a program that does not (title addresses
+/// stay below bit 62).
+fn root_srv_key(heap: usize, address: Option<u64>, biased: bool) -> (usize, u64) {
+    (heap, address.unwrap_or(0) | u64::from(biased) << 63)
+}
+
+/// The word for an address `offset` bytes into a host buffer with `left` bytes
+/// of its copy from there on, if one view of the buffer from its first byte to
+/// the copy's end reads for it what a view at the address reads: the address on
+/// 16 bytes (the view at one that is not is null, and stays so), a dword or more
+/// left (with less, the view at the address is one dword, past the copy's end)
+/// and the end within `GEOMETRY_VIEW_END`. None: a view at the address.
+fn copy_view_word(offset: u64, left: u64) -> Option<u32> {
+    let end = offset.checked_add(left)?;
+    (offset.is_multiple_of(16) && left >= 4 && end <= u64::from(victory_shader::emit::GEOMETRY_VIEW_END))
+        .then_some(offset as u32)
+}
+
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
@@ -410,7 +433,8 @@ impl State {
         }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
-            // (`root_uav`, `root_srv_table`).
+            // (`root_uav`, and a root SRV bound as a descriptor; a root SRV's
+            // table: [`Self::root_srv_word`]).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) => crate::shadow::find(address, 1)
@@ -469,9 +493,7 @@ impl State {
     pub(super) fn prepare_owner<'a>(&mut self, list: &HostList, indexed: bool, mesh: bool)
         -> Option<crate::pipeline::Lease<'a, HostPipeline>>
     {
-        let ready = self.prepare_owner_inner(list, indexed, mesh);
-        self.flush_dedupe();
-        ready
+        self.prepare_owner_inner(list, indexed, mesh)
     }
 
     fn prepare_owner_inner<'a>(&mut self, list: &HostList, indexed: bool, mesh: bool)
@@ -665,9 +687,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         self.stage_live.begin();
-        let bound = self.bind_inner(list, p, compute);
-        self.flush_dedupe();
-        bound
+        self.bind_inner(list, p, compute)
     }
 
     fn bind_inner(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
@@ -731,6 +751,7 @@ impl State {
                 .filter(|_| crate::pipeline::host::sampler_table())
                 .and_then(|h| crate::pipeline::host::SamplerTail::new(h, tail_from));
             self.sampler_seen = 0;
+            self.mesh_note_heaps(view_heap.as_ref(), sampler_heap.as_ref());
             let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
             if let Some(h) = view_heap {
                 list.keep(&h);
@@ -780,17 +801,25 @@ impl State {
                 d.roots_set(usize::from(compute));
             }
         }
+        // `VICTORY_AB_SHADERS`: in the set's arm, the PSO of the set's code under the same root.
+        #[cfg(feature = "ab")]
+        let swapped = crate::pipeline::ab_shaders::pick(self.pipeline as This);
+        #[cfg(feature = "ab")]
+        let pso = swapped.as_ref().unwrap_or(&p.pso);
+        #[cfg(not(feature = "ab"))]
+        let pso = &p.pso;
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            p.recorded.note();
+            self.host_pipeline = pso.as_raw() as usize;
             if crate::host::workload_receipt::enabled() {
                 list.workload_op(crate::host::workload_receipt::PSO, p.workload_identity.as_ref().map(|i| i.pso), &[], Some(1));
             }
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
+            list.bind_pipeline(&p.name, pso, &p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -928,8 +957,20 @@ impl State {
                 if !hit {
                     for u in &t.host.user_data {
                         if let RootType::Other(kind) = u.root {
-                            values[u.index as usize] =
-                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            // A root SRV's word says where the address lies in
+                            // the view the list shows it by: made here, so that
+                            // the word and the view are of one copy.
+                            values[u.index as usize] = if kind == victory_shader::emit::USER_VIEW_BIAS
+                                && stage.root_srvs.iter().any(|&(slot, _)| slot == u.slot)
+                                && crate::pipeline::host::bounded_root_srvs()
+                            {
+                                let Some(word) = self.root_srv_word(compute, u.slot) else {
+                                    return false;
+                                };
+                                word
+                            } else {
+                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                            };
                             continue;
                         }
                         let fresh = if draw_bind_lean() {
@@ -1143,7 +1184,7 @@ impl State {
                         &[u64::from(compute), param as u64, u64::from(srv)], Some(1));
                 }
             }
-            for &(slot, offset_dwords, param) in &stage.table_cbvs {
+            for &(slot, offset_dwords, param, end) in &stage.table_cbvs {
                 let gpu = self
                     .roots_ref(compute)
                     .get(usize::from(slot))
@@ -1164,11 +1205,15 @@ impl State {
                         };
                         // The selected diagnostic needs the actual backing,
                         // not an address-only memo from another binding.
+                        // (With the bytes the address is good for: a view's size, or what a copy
+                        // with zeros after it holds.)
                         if !(compute && decal_capture::tracking(slot, offset_dwords / 8))
-                            && let Some(gpu) = ROOT_CBV_SEEN.with(|m| {
+                            && let Some((gpu, good)) = ROOT_CBV_SEEN.with(|m| {
                             let m = m.borrow();
                             (m.0 == stamp).then(|| m.1.get(&key).copied()).flatten()
-                        }) {
+                        })
+                            && end <= good
+                        {
                             return Some(gpu);
                         }
                         // Mark the title slot as table-owned so `victory-heap-sync` does not
@@ -1185,7 +1230,16 @@ impl State {
                                     .then(|| crate::descriptor::view_at(words[1], words[2]))
                                     .flatten()
                             });
-                        let gpu = match resolved {
+                        let (gpu, good) = match resolved {
+                            // (Not a piece shaders wrote: its bytes are the card's alone, and the
+                            // copy with zeros is made from memory.)
+                            Some(View::Constant(address, size))
+                                if size > 0
+                                    && end > size
+                                    && crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants).is_some() =>
+                            {
+                                list.constants_ended(address, size, end)
+                            }
                             Some(View::Constant(address, size)) if size > 0 => {
                                 let len = u64::from(size).next_multiple_of(16);
                                 let shadow = crate::shadow::find(address, len);
@@ -1222,6 +1276,7 @@ impl State {
                                         })
                                     })
                                     .or_else(|| list.fill_scratch(address as *const u8, len))
+                                    .map(|gpu| (gpu, size))
                             }
                             _ => None,
                         }?;
@@ -1233,7 +1288,7 @@ impl State {
                                 m.1.clear();
                             }
                             if m.1.len() < READY_MOST {
-                                m.1.insert(key, gpu);
+                                m.1.insert(key, (gpu, good));
                             }
                         });
                         Some(gpu)
@@ -1504,12 +1559,102 @@ impl State {
         true
     }
 
+    /// The title's view heap bound in the list, with its number as the key of
+    /// the slots made in it.
+    fn root_view_heap<'a>(&self) -> Option<(usize, &'a crate::descriptor::host::HostHeap)> {
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        heap.and_then(|h| Some((std::ptr::from_ref(h) as usize, h.host()?)))
+    }
+
+    /// The word the shader adds for the root SRV of root parameter `slot`
+    /// (`VICTORY_GEOMETRY_VIEW`), its view made if the list has none yet. None
+    /// if no slot could be had: the draw is dropped.
+    fn root_srv_word(&mut self, compute: bool, slot: u8) -> Option<u32> {
+        let address = match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::View(address)) if address != 0 => address,
+            _ => return Some(0),
+        };
+        // (Without a view heap [`Self::root_srv_table`] drops the draw.)
+        let Some((heap, host)) = self.root_view_heap() else {
+            return Some(0);
+        };
+        self.root_srv_slot(heap, host, Some(address), true).map(|s| s.2)
+    }
+
+    /// The dynamic slot that shows the root SRV at `address` in this list, made
+    /// if the list has none yet, with the host copy it shows and the word its
+    /// shader adds. `biased`: the program adds one, so one view of the whole
+    /// copy serves every address it can ([`copy_view_word`]). None if no slot
+    /// could be had.
+    fn root_srv_slot(
+        &mut self,
+        heap: usize,
+        host: &crate::descriptor::host::HostHeap,
+        address: Option<u64>,
+        biased: bool,
+    ) -> Option<SrvSlot> {
+        let key = root_srv_key(heap, address, biased);
+        if let Some((index, shadow, word)) = self.root_srv_slots.get(&key) {
+            return Some((*index, shadow.clone(), *word));
+        }
+        let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+        if biased
+            && let Some((a, s)) = &shadow
+            && let Some(word) = copy_view_word(draw_buffer_offset(s, *a), s.left(*a))
+        {
+            let copy = (heap, COPY_VIEW | s.id());
+            let index = match self.root_srv_slots.get(&copy) {
+                Some(&(index, ..)) => index,
+                None => {
+                    let index = host.dynamic_waiting(1)?;
+                    self.dynamic.push((heap, host.id(), index, 1));
+                    // From the buffer's first byte to the copy's end, which is
+                    // where a view at any of its addresses ends.
+                    host.raw_at_sized(index, &s.buffer, Some(s.width()), 0, u64::from(word) + s.left(*a));
+                    self.root_srv_slots.insert(copy, (index, Some(s.clone()), 0));
+                    index
+                }
+            };
+            let entry = (index, Some(s.clone()), word);
+            self.root_srv_slots.insert(key, entry.clone());
+            return Some(entry);
+        }
+        let index = host.dynamic_waiting(1)?;
+        self.dynamic.push((heap, host.id(), index, 1));
+        match &shadow {
+            Some((a, s)) => {
+                let offset = draw_buffer_offset(s, *a);
+                if offset.is_multiple_of(16) {
+                    host.raw_at_sized(index, &s.buffer, Some(s.width()), offset, s.left(*a));
+                } else {
+                    // Raw views start on 16 bytes; one from the
+                    // aligned start would shift every read.
+                    once!(
+                        address = format_args!("{a:#x}"),
+                        id = "E-GPU-DRAW-ROOT-SRV-16-BYTES",
+                        "a root SRV not on 16 bytes reads zeros"
+                    );
+                    host.null_raw_at(index);
+                }
+            }
+            None => host.null_raw_at(index),
+        }
+        let entry = (index, shadow.map(|(_, s)| s), 0);
+        self.root_srv_slots.insert(key, entry.clone());
+        Some(entry)
+    }
+
     /// Binds a root SRV as a one-view table
     /// ([`crate::pipeline::host::bounded_root_srvs`]): a raw view of the
     /// title buffer's host copy from `address` to the copy's end, or a null
     /// view (no address, no host copy, or an address not on 16 bytes). One
-    /// dynamic slot per address per list, given back with the list's
-    /// others. False if no slot could be had or no view heap is bound.
+    /// dynamic slot per address per list, or per host copy where the shader
+    /// adds the address's place in it ([`Self::root_srv_slot`]), given back
+    /// with the list's others. False if no slot could be had or no view heap
+    /// is bound.
     fn root_srv_table(
         &mut self,
         list: &HostList,
@@ -1518,26 +1663,18 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some((heap, host)) = self.root_view_heap() else {
             once!(id = "E-GPU-DRAW-ROOT-SRV-WITHOUT-BOUND", "a root SRV without a bound view heap: the draw is dropped");
             return false;
         };
-        // A view that begins early is another view than one that does not
-        // (title addresses stay below bit 63).
-        let key = (
-            std::ptr::from_ref(heap) as usize,
-            address.unwrap_or(0) | u64::from(biased) << 63,
-        );
+        let key = root_srv_key(heap, address, biased);
         // `VICTORY_ROOT_SRV_FAST` (off, live): a slot this list made already
         // is found without cloning and dropping the copy's `Arc` (two
         // atomics on a count all the threads share): the copy is brought up
-        // to date through the reference the map holds.
-        if crate::toggled_off!("VICTORY_ROOT_SRV_FAST")
-            && let Some((index, shadow)) = self.root_srv_slots.get(&key)
+        // to date through the reference the map holds. A biased slot is always
+        // found so: [`Self::root_srv_word`] made it for this draw.
+        if (biased || crate::toggled_off!("VICTORY_ROOT_SRV_FAST"))
+            && let Some((index, shadow, _)) = self.root_srv_slots.get(&key)
         {
             if let (Some(a), Some(s)) = (address, shadow) {
                 s.refresh(list, a, s.left(a));
@@ -1558,47 +1695,14 @@ impl State {
             }
             return true;
         }
-        let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic_waiting(1) else {
-                    return false;
-                };
-                self.dynamic.push((key.0, host.id(), index, 1));
-                self.root_srv_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                match &shadow {
-                    Some((a, s)) => {
-                        let offset = draw_buffer_offset(s, *a);
-                        if biased {
-                            // From the 16 bytes below; the shader adds the
-                            // rest (`victory_shader::emit::USER_VIEW_BIAS`).
-                            let bias = offset & 15;
-                            host.raw_at_sized(index, &s.buffer, Some(s.width()), offset - bias, s.left(*a) + bias);
-                        } else if offset.is_multiple_of(16) {
-                            host.raw_at_sized(index, &s.buffer, Some(s.width()), offset, s.left(*a));
-                        } else {
-                            // Raw views start on 16 bytes; one from the
-                            // aligned start would shift every read.
-                            once!(
-                                address = format_args!("{a:#x}"),
-                                id = "E-GPU-DRAW-ROOT-SRV-16-BYTES",
-                                "a root SRV not on 16 bytes reads zeros"
-                            );
-                            host.null_raw_at(index);
-                        }
-                    }
-                    None => host.null_raw_at(index),
-                }
-                (index, shadow)
-            }
+        let Some((index, shadow, _)) = self.root_srv_slot(heap, host, address, biased) else {
+            return false;
         };
         // As for root descriptors (`root_view`): all that is left of the
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
-        if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
+        if let Some((a, s)) = address.zip(shadow) {
+            s.refresh(list, a, s.left(a));
         }
         let handle = host.gpu_handle(index);
         if self.root_hit(compute, param, dedupe::TABLE, handle.ptr) {

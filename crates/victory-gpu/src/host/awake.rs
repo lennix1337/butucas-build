@@ -50,9 +50,56 @@ fn now_ms() -> u64 {
 /// When a submission was last sent ([`now_ms`] plus one; 0: never).
 static LAST: AtomicU64 = AtomicU64::new(0);
 
+/// A frame of fewer draws is a menu's, a black screen's or a load's: the
+/// title's menus draw some tens (another fork's count), its world thousands.
+const LIGHT: u64 = 500;
+/// The frames a look is taken over: one frame without a picture between two
+/// shots is not a menu.
+const WINDOW: u64 = 4;
+/// One light stretch keeps the card busy this long at most: a game left in its
+/// menu has an idle card again.
+const MENU_MOST_MS: u64 = 180_000;
+
+/// What the last window of frames drew.
+struct Menu {
+    frame: u64,
+    drawn: u64,
+    /// When the light frames began.
+    since: Option<u64>,
+}
+
+impl Menu {
+    /// Whether the card is behind a menu at `now`, the title at `frame` with
+    /// `drawn` draws so far.
+    fn look(&mut self, frame: u64, drawn: u64, now: u64) -> bool {
+        if frame >= self.frame + WINDOW {
+            let light = drawn.saturating_sub(self.drawn) / (frame - self.frame) < LIGHT;
+            if light != self.since.is_some() {
+                tracing::info!(frame, light, "the card behind a menu (VICTORY_AWAKE_MENU)");
+            }
+            self.since = if light { self.since.or(Some(now)) } else { None };
+            (self.frame, self.drawn) = (frame, drawn);
+        }
+        self.since.is_some_and(|since| now.saturating_sub(since) < MENU_MOST_MS)
+    }
+}
+
+/// `VICTORY_AWAKE_MENU=1` (off by default): with `VICTORY_AWAKE_REST`, the card
+/// is still kept busy while the frames are a menu's, so that its clocks are up
+/// when the world is drawn again. Not measured here: the other fork's card took
+/// its clocks down within half a second there, and its first frames behind a
+/// menu took 40 to 57 ms for it (Tequila, recompdev, commit accf510; it also
+/// asks the driver's boost, which this does not).
+fn behind_a_menu(now: u64) -> bool {
+    static MENU: std::sync::Mutex<Menu> = std::sync::Mutex::new(Menu { frame: 0, drawn: 0, since: None });
+    crate::asked_for!("VICTORY_AWAKE_MENU")
+        && MENU.lock().unwrap_or_else(std::sync::PoisonError::into_inner).look(crate::frame::current(), crate::draw::drawn(), now)
+}
+
 fn wanted() -> bool {
-    // `VICTORY_AWAKE_REST=1` (off by default, live with `VICTORY_AB`): not kept awake.
-    if crate::toggled_off!("VICTORY_AWAKE_REST") {
+    // `VICTORY_AWAKE_REST=1` (off by default, live with `VICTORY_AB`): not
+    // kept awake, but for a menu where that is asked for ([`behind_a_menu`]).
+    if crate::toggled_off!("VICTORY_AWAKE_REST") && !behind_a_menu(now_ms()) {
         return false;
     }
     let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
@@ -342,6 +389,7 @@ pub(crate) fn burn(host: &super::Host) {
     struct Lists(Vec<Option<ID3D12CommandList>>, #[allow(dead_code)] (ID3D12Resource, ID3D12CommandAllocator, ID3D12PipelineState));
     // SAFETY: closed lists of free-threaded objects, only ever executed.
     unsafe impl Send for Lists {}
+    // SAFETY: closed lists of free-threaded objects, only ever executed.
     unsafe impl Sync for Lists {}
     static LISTS: OnceLock<Option<Lists>> = OnceLock::new();
     static TURN: AtomicU64 = AtomicU64::new(0);

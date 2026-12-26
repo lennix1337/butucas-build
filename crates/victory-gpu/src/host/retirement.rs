@@ -83,6 +83,14 @@ impl<T> Queue<T> {
         }
     }
 
+    /// Objects let go and not dropped yet.
+    pub(super) fn waiting(&self) -> u64 {
+        match self {
+            Self::Fifo(q) => q.len() as u64,
+            Self::Keyed(q) => q.pending + q.generic.len() as u64,
+        }
+    }
+
     fn snapshot(&self) -> Option<(u64, u64, usize, u64, u64)> {
         let Self::Keyed(q) = self else { return None };
         Some((q.pending, q.peak, q.generic.len(), q.released, q.bypassed))

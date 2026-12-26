@@ -422,6 +422,9 @@ pub(super) fn resolve_cards(items: &mut [Late]) {
 /// What a submission does for copies in the card's memory.
 pub(super) struct CardPlan {
     pub(super) ranges: Vec<CardRange>,
+    /// Declared pieces left out of the compare, their memory never committed
+    /// ([`crate::lazy::unread`]); looked at again at the landing.
+    pub(super) unread: Vec<crate::lazy::unread::Unread>,
     /// The compare, run after the submission's lists.
     pub(super) check: Option<ID3D12CommandList>,
     /// The copies whose card side was brought up to date, alive until the
@@ -659,8 +662,8 @@ impl Host {
                     },
                     ..Default::default()
                 })?;
-                #[cfg(feature = "diagnostics")]
-                name(&pso, || crate::replay::play::COMPARE.into());
+                #[cfg(feature = "ab")]
+                name(&pso, || crate::replay::COMPARE.into());
                 Ok((root, pso))
             }
         };

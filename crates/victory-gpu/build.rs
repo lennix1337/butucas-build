@@ -1,55 +1,75 @@
-//! Fingerprints the shader translator, so that cached translations
-//! (`src/shader_cache.rs`) last until the translator itself changes and not
-//! only until the next build of anything.
+//! Fingerprints the form cached translations are kept in (`src/shader_cache.rs`,
+//! its tokens); the translator's own fingerprint is `victory-shader`'s
+//! `build.rs`. Also finds NVIDIA's SDKs.
 
 use std::path::{Path, PathBuf};
 
+// (the tokens of a file, shared with the translator's fingerprint)
+#[allow(dead_code)]
 #[path = "../victory-shader/build_sources.rs"]
 mod build_sources;
+#[path = "src/pipeline/replace/pack.rs"]
+mod pack;
 
 fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.parent().expect("workspace crates directory");
     let root = crates.parent().expect("workspace root");
-    // The translator, what it is built from, and the form entries are kept in.
-    let mut all = vec![
-        crates.join("victory-shader/Cargo.toml"),
-        crates.join("victory-shader/build.rs"),
-        crates.join("victory-shader/build_sources.rs"),
-        here.join("build.rs"),
-        here.join("src/shader_cache.rs"),
-        root.join("Cargo.toml"),
-        root.join("Cargo.lock"),
-        root.join("rust-toolchain.toml"),
-    ];
-    let source = crates.join("victory-shader/src");
-    println!("cargo:rerun-if-changed={}", source.display());
-    let mut sources = Vec::new();
-    build_sources::files(&source, &mut sources);
-    let test_only = build_sources::test_only(&source, &sources);
-    all.extend(sources);
-    all.sort();
-    let mut hash = blake3::Hasher::new();
-    for path in &all {
+    for path in [here.join("src/shader_cache.rs"), crates.join("victory-shader/build_sources.rs")] {
         println!("cargo:rerun-if-changed={}", path.display());
-        if path.starts_with(&source) && test_only.contains(&build_sources::name(&source, path)) {
-            continue;
-        }
-        // Names and line endings as they are in every checkout.
-        let name = build_sources::name(root, path);
-        let raw = std::fs::read(path).expect("translator identity input");
-        let bytes: Vec<u8> = raw.iter().enumerate().filter_map(|(i, &b)| {
-            (b != b'\r' || raw.get(i + 1) != Some(&b'\n')).then_some(b)
-        }).collect();
-        hash.update(name.as_bytes());
-        hash.update(&(bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
     }
+    let source = std::fs::read_to_string(here.join("src/shader_cache.rs")).expect("the cache's source");
+    let mut tokens = Vec::new();
+    build_sources::feed(build_sources::tokens(&source), &mut tokens);
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    println!("cargo:rustc-env=VICTORY_CACHE_FORMAT={}", blake3::hash(&tokens).to_hex());
     dlss(root);
     streamline(root);
     nvapi(root);
+    replace_pack();
+}
+
+/// The replacement programs the executable holds (`src/pipeline/replace.rs`). `VICTORY_REPLACE_PACK_DIR` is the
+/// absolute path of the folder of compiled replacements (`shaders-replace/out`: a folder per group). Its programs
+/// are compressed into `OUT_DIR`, never into the tree: they are derived from the title's shaders, so a build with
+/// them is for the builder's own machine and is not handed out. Without the variable the pack is empty and the build
+/// warns; with it, a folder that holds no program fails the build.
+///
+/// Cargo sees a changed file by its modification time alone, and a set copied or moved back keeps its old ones.
+/// `VICTORY_REPLACE_PACK_STAMP` (any text; `scripts/pgo.sh` and `scripts/replace-pack.ps1` make it from the folder's
+/// content) has the pack made again when it changes. A plain `cargo build` after such a restore needs the files
+/// touched, or `cargo clean -p victory-gpu`.
+fn replace_pack() {
+    println!("cargo:rerun-if-env-changed=VICTORY_REPLACE_PACK_DIR");
+    println!("cargo:rerun-if-env-changed=VICTORY_REPLACE_PACK_STAMP");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("replace_pack.bin");
+    // The pack and the name a run's log gives it, so that the run need not read the whole of it to say which it has
+    // (`none` for no pack: the capture scripts refuse such an executable by that name, `replace.rs` `PACK_MARK`).
+    let keep = |pack: &[u8]| {
+        let digest = blake3::hash(pack).to_hex();
+        println!("cargo:rustc-env=VICTORY_REPLACE_PACK={}", if pack.is_empty() { "none" } else { &digest[..16] });
+        std::fs::write(&out, pack).expect("the replacement pack");
+    };
+    let Some(dir) = std::env::var_os("VICTORY_REPLACE_PACK_DIR").filter(|d| !d.is_empty()).map(PathBuf::from) else {
+        println!(
+            "cargo::warning=no replacement programs in this build (VICTORY_REPLACE_PACK_DIR is not set): host ray \
+             tracing takes the walks the translator reads (VICTORY_RT_AUTO=1, a default, after a preload; off \
+             without them); the water program is not replaced"
+        );
+        keep(&[]);
+        return;
+    };
+    assert!(dir.is_absolute(), "VICTORY_REPLACE_PACK_DIR must be an absolute path");
+    // (a folder is scanned whole, so a program added later is seen too)
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let programs = pack::read_folder(&dir).expect("VICTORY_REPLACE_PACK_DIR cannot be read");
+    assert!(!programs.is_empty(), "VICTORY_REPLACE_PACK_DIR holds no program (<group>/<hash>.<stage>.dxil)");
+    for p in &programs {
+        for (extension, _) in &p.files.0 {
+            println!("cargo:rerun-if-changed={}", dir.join(p.group).join(format!("{}.{extension}", p.name)).display());
+        }
+    }
+    keep(&pack::write(&programs));
 }
 
 /// Optional, public NVIDIA NVAPI SDK (MIT). Keep the SDK external to the

@@ -127,7 +127,12 @@ pub(super) static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new
 /// one a replacement declares.
 #[cfg_attr(not(feature = "diagnostics"), allow(clippy::needless_return))]
 pub(super) fn count(hash: &str, what: usize) {
-    if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(victory_shader::emit::sites::program) {
+    // (a recognised program's number is past the table: it is counted by hash)
+    if let Some(k) = u64::from_str_radix(hash, 16)
+        .ok()
+        .and_then(victory_shader::emit::sites::program)
+        .filter(|&k| k < victory_shader::emit::sites::PROGRAMS)
+    {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -155,6 +160,8 @@ pub(super) static STALE_BACKING: AtomicU64 = AtomicU64::new(0);
 /// Builds and copies whose place a later list's had already taken in the map: recorded in their own
 /// turn all the same, and dropped ([`behind_takes`]).
 pub(super) static BUILT_BEHIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Compactions into a range of their source's size, its compacted size not known at the title's call.
+pub(super) static COMPACTED_BOUND: AtomicU64 = AtomicU64::new(0);
 /// Exact list-local duplicate position-owner boxes/Arc clones avoided.
 pub(super) static RT_POSITION_HOLD_HIT: AtomicU64 = AtomicU64::new(0);
 /// Subset of existing upload reuse counters that hit outside the batch memo.
@@ -195,7 +202,6 @@ impl Refusal {
         Refusal::Header,
     ];
 
-    #[cfg(feature = "diagnostics")]
     pub(super) fn name(self) -> &'static str {
         match self {
             Refusal::VertexFormat => "vertex format",

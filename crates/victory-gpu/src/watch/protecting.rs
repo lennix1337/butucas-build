@@ -30,7 +30,9 @@ pub(super) fn look_shared() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_GUARD_LOOK_SHARED"))
 }
 
+#[track_caller]
 pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    names::asking(start, end);
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -413,6 +415,7 @@ pub(super) fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims
     if soft_block(block) {
         PROTECTED.set(block);
         g.protected.insert(block);
+        names::guarded(block, block + 1);
         SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
     }
@@ -449,6 +452,7 @@ pub(super) fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
+        names::guarded(block, block + 1);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
         return true;
@@ -484,6 +488,7 @@ pub(super) fn protect_here(g: &Guards, from: usize, to: usize) {
                 RING_SOFT.set(block);
                 g.protected.insert(block);
                 g.clean.insert(block);
+                names::guarded(block, block + 1);
                 run_from = block + 1;
             }
             if run_from < to {
@@ -530,6 +535,7 @@ pub(super) fn protect_here(g: &Guards, from: usize, to: usize) {
     let note = |g: &Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
+        names::guarded(from, to);
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
@@ -742,6 +748,8 @@ pub(super) fn unguard(g: &Guards, blocks: &[usize]) {
             crate::lazy::aliased::land_range(block * BLOCK, (block + 1) * BLOCK);
         }
     }
+    // (From here: the landings above are timed as landings.)
+    let _protecting = names::protecting();
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
@@ -873,4 +881,22 @@ pub(crate) fn census_arming(arm: impl FnOnce(&dyn Fn(usize) -> bool)) {
             && !writes.iter().any(|&(first, last)| (first..last).contains(&block))
             && !g.changing.iter().any(|&(first, last)| (first..last).contains(&block))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_runs_sorts_dedups_and_merges_consecutive_blocks() {
+        let mut empty = Vec::new();
+        assert_eq!(block_runs(&mut empty), Vec::new());
+
+        let mut single = vec![42];
+        assert_eq!(block_runs(&mut single), vec![(42, 43)]);
+
+        let mut mixed = vec![10, 3, 2, 10, 4, 11, 20, 2, 12];
+        assert_eq!(block_runs(&mut mixed), vec![(2, 5), (10, 13), (20, 21)]);
+        assert_eq!(mixed, vec![2, 3, 4, 10, 11, 12, 20]);
+    }
 }

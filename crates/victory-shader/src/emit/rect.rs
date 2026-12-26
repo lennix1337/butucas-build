@@ -473,15 +473,19 @@ mod tests {
         let host = |stage, s: Shader| super::super::HostShader {
             stage,
             dxil: s.finish(),
+            writes_buffers: false,
+            stores_textures: false,
             user_data: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            heap_structures: false,
             table_cbvs: Vec::new(),
             root_indexed_views: Vec::new(),
             table_reads: Vec::new(),
+            mesh_compute: None,
         };
         (
             host(crate::native::HwStage::Vs, vs),

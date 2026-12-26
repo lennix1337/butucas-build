@@ -19,6 +19,21 @@ W=$(cygpath -m "$PGO")
 export RUSTC_WRAPPER="" CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-16}
 : "${VICTORY_DLSS_SDK:?the DLSS SDK folder (third_party/dlss), or the title falls back to FSR4}"
 TRIPLE=x86_64-pc-windows-msvc
+# The replacement programs the exe holds (crates/victory-gpu/build.rs): VICTORY_REPLACE_PACK_DIR, else
+# shaders-replace/out beside the data folder when that is there. Without them the build warns and says so here.
+data=${VICTORY_DATA_DIR:-D:/VIctory-data/data}
+pack=${VICTORY_REPLACE_PACK_DIR:-$(dirname "$(cygpath -m "$data")")/shaders-replace/out}
+if [ -d "$pack" ]; then
+    export VICTORY_REPLACE_PACK_DIR="$(cygpath -m "$pack")"
+    # Cargo sees a changed file by its time alone, and a set copied back keeps its old ones: the content decides too.
+    export VICTORY_REPLACE_PACK_STAMP=$(cd "$pack" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+    echo "pgo: replacement programs packed from $VICTORY_REPLACE_PACK_DIR"
+elif [ -n "${VICTORY_REPLACE_PACK_DIR:-}" ]; then
+    echo "pgo: VICTORY_REPLACE_PACK_DIR is not a folder: $pack" >&2
+    exit 2
+else
+    echo "pgo: NO replacement programs in this build (no folder $pack): host ray tracing uses the ones the preload translates (VICTORY_RT_AUTO)" >&2
+fi
 case "${1:-}" in
 train)
     RUSTFLAGS="-Ctarget-cpu=$CPU -Cprofile-generate=$W/raw" CARGO_TARGET_DIR="$W/train" \

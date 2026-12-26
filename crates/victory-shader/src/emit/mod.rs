@@ -107,6 +107,8 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod load_skips;
+#[cfg(feature = "diagnostics")]
+pub mod mul_count;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -144,15 +146,19 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
     LowerDiagnostics, LowerMode, TranslateConfig, host_nvidia, host_settings, set_host_max_wave,
-    set_host_nvidia, set_host_rdna, with_lower_mode, with_translate_config,
+    set_host_nvidia, set_host_rdna, with_lower_mode,
 };
 pub use rect::{rect_list_gs, rect_list_gs_with};
 pub use shader::{
-    MEMORY_BASE_ARENA, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    GEOMETRY_VIEW_END, MEMORY_BASE_ARENA, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SLOT_ARENA, SLOT_FAULTS, SLOT_MEMORY, SLOT_RT_MARKS, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, TABLE_CBV_SPACE, USER_DATA_SPACE, VIEW_ADDRESSES,
-    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
+    VIEW_INTEGER, VIEW_NOT_CONSTANT, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
     USER_MARK_ELEMENT, USER_MARK_ORIGIN, USER_MARK_SLOT, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, constants_raw, index_tables, mesh_wave32, raw_views, root_cbv, set_index_tables, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+pub use shader::mesh_compute::{
+    MESH_GROUP_MOST, MESH_OUT_BASE, MESH_ROW_ENTRIES, SLOT_MESH_OUT, SLOT_MESH_ROW, mesh_compute_asked, mesh_compute_cap, mesh_compute_names,
+};
+use shader::mesh_compute;
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -167,10 +173,10 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// such loops are what makes a frame slow. The value is part of the
 /// translation, so the shader cache must key on it (`victory-gpu`'s does).
 pub fn loop_limit() -> u32 {
-    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
+    static LIMIT: crate::asked::Memo<u32> = crate::asked::Memo::new();
+    *LIMIT.get(|| {
         if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
+            parse_loop_limit(crate::asked::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
         } else {
             lower::LOOP_LIMIT
         }
@@ -183,17 +189,15 @@ pub fn loop_limit() -> u32 {
 /// own pair of group barriers (four a read, in a loop four an iteration). With the switch both
 /// go through LDS in one round (two barriers) and the exchange pairs reserve four dwords a
 /// console wave instead of two. Off by default: with it unset the translation is as before.
-/// Part of the translation: the shader cache keys on the switch itself (`victory-gpu`'s does, only while on), and on [`shader_hot`] apart from it.
+/// Part of the translation: it is asked through [`crate::asked`], apart from [`shader_hot`].
 pub fn firstlane_fuse() -> bool {
     firstlane_fuse_asked() || shader_hot() & hot::FUSE != 0
 }
 
-/// Whether `VICTORY_FIRSTLANE_FUSE=1` itself is set, apart from [`shader_hot`]'s FUSE bit. The
-/// shader cache keys the two separately (`victory-gpu`'s `shader_cache::build`), so that a run
-/// with only the fused exchange is never served a translation that also has the other cuts.
+/// Whether `VICTORY_FIRSTLANE_FUSE=1` itself is set, apart from [`shader_hot`]'s FUSE bit.
 pub fn firstlane_fuse_asked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FIRSTLANE_FUSE").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_FIRSTLANE_FUSE"))
 }
 
 /// The bits of [`shader_hot`].
@@ -261,8 +265,8 @@ pub fn shader_hot() -> u32 {
     if let Some(bits) = HOT_FOR_TESTS.with(std::cell::Cell::get) {
         return bits;
     }
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| parse_hot(std::env::var("VICTORY_SHADER_HOT").ok().as_deref()))
+    static BITS: crate::asked::Memo<u32> = crate::asked::Memo::new();
+    *BITS.get(|| parse_hot(crate::asked::var("VICTORY_SHADER_HOT").ok().as_deref()))
 }
 
 /// `VICTORY_SHADER_HOT`'s value. Pure, for testing.
@@ -302,8 +306,8 @@ fn votes_hot_bit_is_opt_in() {
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
 pub fn helper_own() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::not_zero("VICTORY_HELPER_OWN"))
 }
 
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
@@ -339,8 +343,8 @@ pub fn early_depth() -> bool {
     if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_EARLY_DEPTH"))
 }
 
 thread_local! {
@@ -350,14 +354,14 @@ thread_local! {
 
 /// `VICTORY_SHADER_PACK16=1`: translate `s_pack_{ll,lh,hh}_b32_b16` and the pixel input
 /// POS_FIXED_PT, which are refused without it (ANCILLARY stays refused, see `lower/pack_ops.rs`). Off by default. Part of the
-/// translation: the shader cache keys on it (`victory-gpu`'s `build`).
+/// translation: asked through [`crate::asked`].
 pub fn pack16() -> bool {
     #[cfg(test)]
     if let Some(on) = PACK16_FOR_TESTS.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PACK16").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SHADER_PACK16"))
 }
 
 /// `VICTORY_SHADER_PS_MIXED_INTERP=1`: a pixel input row read in two interpolation modes (or
@@ -365,8 +369,8 @@ pub fn pack16() -> bool {
 /// per vertex already is, instead of failing with "one input interpolated two ways". Off by
 /// default. Load-time; part of the translation: the shader cache keys on it.
 pub fn mixed_interp() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PS_MIXED_INTERP").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SHADER_PS_MIXED_INTERP"))
 }
 
 /// What a pixel program gets of its console code's early depth test.
@@ -446,8 +450,8 @@ pub fn early_depth_counts() -> [u64; 4] {
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn group_sync() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
+    static MODE: crate::asked::Memo<u8> = crate::asked::Memo::new();
+    *MODE.get(|| match crate::asked::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
         Some("0") => 0,
         Some("1") => 1,
         _ => 2,
@@ -472,16 +476,17 @@ pub fn barrier_cut() -> bool {
     if let Some(on) = TEST_BARRIER_CUT.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_BARRIER_CUT").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_WAVE_BARRIER_CUT"))
 }
 
 thread_local! {
-    /// The group barriers of the last module made on this thread ([`note_barriers`]).
-    static LAST_BARRIERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// The group barriers of each translation made on this thread, by a hash of its code
-    /// ([`record_barriers`], [`barriers_of`]).
-    static BARRIERS: std::cell::RefCell<std::collections::HashMap<u64, u32>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The group barriers of the last module made on this thread ([`note_barriers`]): in its
+    /// text, and as a thread passes them ([`bitcode::repeat`]).
+    static LAST_BARRIERS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// The same of each translation made on this thread, by a hash of its code
+    /// ([`record_barriers`], [`barriers_of`], [`repeats_of`]).
+    static BARRIERS: std::cell::RefCell<std::collections::HashMap<u64, (u32, u32)>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 fn code_hash(dxil: &[u8]) -> u64 {
@@ -489,8 +494,8 @@ fn code_hash(dxil: &[u8]) -> u64 {
 }
 
 /// The group barriers of the module being finished (`Shader::finish`).
-pub(crate) fn note_barriers(n: u32) {
-    LAST_BARRIERS.set(n);
+pub(crate) fn note_barriers(written: u32, repeated: u32) {
+    LAST_BARRIERS.set((written, repeated));
 }
 
 /// Ties the barriers of the module just finished to its code.
@@ -501,9 +506,73 @@ pub(crate) fn record_barriers(dxil: &[u8]) {
     });
 }
 
-/// The group barriers of a translation made on this thread.
+/// The group barriers in the text of a translation made on this thread.
 fn barriers_of(dxil: &[u8]) -> Option<u32> {
-    BARRIERS.with_borrow(|m| m.get(&code_hash(dxil)).copied())
+    BARRIERS.with_borrow(|m| m.get(&code_hash(dxil)).map(|n| n.0))
+}
+
+/// The group barriers a thread of a translation made on this thread passes, counted loops
+/// round by round.
+fn repeats_of(dxil: &[u8]) -> Option<u32> {
+    BARRIERS.with_borrow(|m| m.get(&code_hash(dxil)).map(|n| n.1))
+}
+
+/// How many group barriers a thread has to be spared for the paired form to be taken from a
+/// form that translates ([`paired_for_repeats`]).
+///
+/// A group barrier of 1,024 threads took 40 to 50 ns (two programs, 3,004 and 2,966 barriers a
+/// thread in counted loops against 5 and 4, 0.155 and 0.124 ms less a title frame; replay of the
+/// street frame, RTX 4070 SUPER, 22/12). The paired form has costs of its own (twice the values a
+/// lane holds, half the warps): programs with a few hundred barriers or fewer lost 0.004 to
+/// 0.029 ms a frame with it. 1,000 barriers are 0.04 to 0.05 ms, above the dearest loss seen. Of
+/// the title's 1,166 console wave64 compute programs only the two passes of its 1,024-thread sort,
+/// in two key variants each, make a thread pass that many.
+pub const PAIRED_REPEATS: u32 = 1000;
+
+/// `VICTORY_PAIRED_LOOPS=0` (on by default, read once) keeps the split form of a program whose
+/// counted loops stand at group barriers ([`paired_for_repeats`]). It is asked through
+/// [`crate::asked`], so the cache key of each program that reads it holds its answer.
+pub fn paired_loops() -> bool {
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::not_zero("VICTORY_PAIRED_LOOPS"))
+}
+
+/// `plain`, or the paired form where the plain one makes every host wave walk counted loops that
+/// stand at group barriers.
+///
+/// The split form gives each console wave two host waves, which meet at a group barrier for every
+/// wave-wide operation. A branch around such a meeting that only some lanes take cannot stay: the
+/// form without the console's skips is taken, and every wave of the group walks the loop with
+/// EXEC clear, meeting at each round (a loop one thread runs, a histogram's running total, was
+/// 400 rounds of four barriers in each of 32 waves). The paired form runs both halves in one
+/// host wave, keeps the skips and needs none of those barriers.
+///
+/// Only the program as it is, in the paired form: a form made by taking early-outs or skips out of
+/// it is not taken here, and neither is a program the title's facts name a form for. A count of
+/// barriers says nothing of loops whose count is not constant, so those keep their form.
+fn paired_for_repeats(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    plain: Result<HostShader, ShaderError>,
+) -> Result<HostShader, ShaderError> {
+    let Ok(shader) = &plain else { return plain };
+    let Some(n) = repeats_of(&shader.dxil).filter(|&n| n >= PAIRED_REPEATS) else { return plain };
+    if !paired_loops() || structure::per_lane() || wide_kernel(c, native) || load_skips::selected(c, native) {
+        return plain;
+    }
+    let made = paired_form(c, native, p);
+    let left = made.as_ref().ok().and_then(|s| repeats_of(&s.dxil));
+    if crate::asked::diag_set("VICTORY_WAVE_WHY") {
+        match &made {
+            Ok(_) => wave_why!("PAIRED loops: {left:?} group barriers a thread against {n} of the split form"),
+            Err(e) => wave_why!("PAIRED loops: {n} group barriers a thread, kept: {e}"),
+        }
+    }
+    match (made, left) {
+        (Ok(paired), Some(left)) if n.saturating_sub(left) >= PAIRED_REPEATS => Ok(paired),
+        _ => plain,
+    }
 }
 
 #[cfg(test)]
@@ -535,8 +604,8 @@ pub fn paired_lanes() -> bool {
     if let Some(on) = PAIRED_FOR_TESTS.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAIRED_LANES").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_PAIRED_LANES"))
 }
 
 /// Group barriers beyond the console program's own that a translation may have before the
@@ -556,8 +625,8 @@ const PAIRED_EXTRA_BARRIERS: u32 = 8;
 /// refused, as before. Not live: the translation is cached per program. Part of the translation:
 /// `victory-gpu`'s shader cache keys on the switch.
 fn wide_last() -> Option<bool> {
-    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_WAVE_WIDE_LAST").ok().as_deref().map(str::trim) {
+    static MODE: crate::asked::Memo<Option<bool>> = crate::asked::Memo::new();
+    *MODE.get(|| match crate::asked::var("VICTORY_WAVE_WIDE_LAST").ok().as_deref().map(str::trim) {
         Some("1") => Some(false),
         Some("groups") => Some(true),
         _ => None,
@@ -599,8 +668,8 @@ pub fn compute_implicit_lod() -> bool {
     if let Some(on) = TEST_COMPUTE_IMPLICIT_LOD.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_IMPLICIT_LOD").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_COMPUTE_IMPLICIT_LOD"))
 }
 
 #[cfg(test)]
@@ -647,8 +716,8 @@ pub fn compute_implicit_counts() -> Vec<([u32; 3], u64)> {
 /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
 pub fn builder_fences() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::not_zero("VICTORY_BVH_FENCES"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
@@ -656,8 +725,8 @@ pub fn builder_fences() -> bool {
 /// (`VICTORY_BVH_BOUNDS=0`: neither). Part of the translation: the shader
 /// cache keys on it.
 pub fn builder_bounds() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::not_zero("VICTORY_BVH_BOUNDS"))
 }
 
 #[cfg(test)]
@@ -685,8 +754,8 @@ pub fn fast_memory() -> bool {
     if let Some(on) = TEST_FAST_MEMORY.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FAST_MEM").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_BVH_FAST_MEM"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -707,19 +776,19 @@ pub fn fast_memory() -> bool {
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| {
-        let passes = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
+    static PASSES: crate::asked::Memo<u32> = crate::asked::Memo::new();
+    *PASSES.get(|| {
+        let passes = parse_shader_opt(crate::asked::var("VICTORY_SHADER_OPT").ok().as_deref());
         // VICTORY_SHADER_CFG=1: narrow CFG cleanup, off by default. Include
         // its bit in the existing shader cache settings fingerprint.
-        let passes = if std::env::var_os("VICTORY_SHADER_CFG").is_some_and(|v| v == "1") {
+        let passes = if crate::asked::is_one("VICTORY_SHADER_CFG") {
             passes | bitcode::opt::CFG
         } else {
             passes
         };
         // VICTORY_SHADER_EXACT=1: exact integer idioms and bounded raw read
         // coalescing. Off until measured; the existing fingerprint includes this bit.
-        if std::env::var_os("VICTORY_SHADER_EXACT").is_some_and(|v| v == "1") {
+        if crate::asked::is_one("VICTORY_SHADER_EXACT") {
             passes | bitcode::opt::EXACT
         } else {
             passes
@@ -742,9 +811,9 @@ pub fn shader_opt() -> u32 {
 ///
 /// Part of the translation: the shader cache keys on it ([`host_settings`]).
 pub fn rdna_float() -> u32 {
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
-        let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
+    static BITS: crate::asked::Memo<u32> = crate::asked::Memo::new();
+    *BITS.get(|| {
+        let value = crate::asked::var("VICTORY_RDNA_FLOAT").ok();
         parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
     })
 }
@@ -799,10 +868,78 @@ macro_rules! wave_why {
 }
 pub(crate) use wave_why;
 
-/// The counter of a program in the watch of `VICTORY_LEGACY_MUL_WATCH`: the low 12 bits of the
-/// first eight hex digits of its hash (the layer logs counters with the hashes that share them).
-pub fn watch_index(hash: &str) -> u32 {
-    hash.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0) & (shader::MEMORY_FAULTS - 1)
+/// `VICTORY_LEGACY_MUL_PROGRAMS` (off unset, read once; part of the shader cache key): programs named one by one by
+/// their 16-hex title hash, written as the mesh programs' list is ([`mesh_compute_names`]). On a host that is not
+/// RDNA their legacy multiplies are the card's multiply-add with a +0 the driver cannot prove, with no zero guard,
+/// whatever `VICTORY_LEGACY_MUL_PLAIN` says of their stage. The sign of a zero is the console's; NOT exact for 0 times
+/// infinity or NaN, which gives NaN where the console gives 0: the list is for programs compared one by one, and for
+/// compute programs (over the graphics programs of the replayed street frame this form cost more than the guard). With
+/// `VICTORY_LEGACY_MUL_WATCH` on (diagnostics builds) they keep the guard instead and are the only programs watched.
+pub fn legacy_mul_programs() -> &'static [u64] {
+    static LIST: crate::asked::Memo<Vec<u64>> = crate::asked::Memo::new();
+    LIST.get(|| crate::asked::var("VICTORY_LEGACY_MUL_PROGRAMS").map(|v| mesh_compute_names(&v).collect()).unwrap_or_default())
+}
+
+/// `VICTORY_LEGACY_MUL_PROVEN=1` (off unset, read once; part of the shader cache key): on a host that is not an AMD
+/// RDNA card, a test of a legacy multiply's guard goes where the finished module proves that the card's multiply gives
+/// the console's result without it (`bitcode::legacy`). Exact: nothing is assumed of what a buffer or a texture holds.
+/// The replay of the recorded street frame of 19/12 (RTX 4070 SUPER, 24/12, three process starts a side) gave -0.23 ms
+/// of card a title frame, -0.17 in compute and -0.09 in graphics, with the textures its shaders write the same. Under
+/// the 0.3 ms of noise of a live A/B, and it would have every player's pipelines compiled anew: off.
+pub fn legacy_mul_proven() -> bool {
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_LEGACY_MUL_PROVEN"))
+}
+
+/// Whether the program in hand is one `VICTORY_LEGACY_MUL_TRUST` names (off unset; [`crate::asked::trust_list`]): its
+/// guards go as with [`legacy_mul_proven`], and what it loads from a buffer or a texture is taken as finite. NOT a
+/// proof: where a trusted load is an infinity or a NaN and a factor beside it 0, the card gives NaN for the console's
+/// +0. The list is for programs seen to meet no such case, and `VICTORY_LEGACY_MUL_WATCH` checks every test the trust
+/// would take.
+fn legacy_mul_trusted() -> bool {
+    SHADER.with_borrow(|name| u64::from_str_radix(name, 16).is_ok_and(crate::asked::trusted))
+}
+
+/// The programs the live watch looks at when a list names any: [`legacy_mul_programs`], then the trusted ones, as many
+/// as there are counters. The place here is a program's counter; empty, every program is watched by its hash's low
+/// bits.
+pub fn legacy_mul_watched() -> Vec<u64> {
+    let mut all = legacy_mul_programs().to_vec();
+    all.extend_from_slice(crate::asked::trust_list());
+    all.truncate(shader::MEMORY_FAULTS as usize);
+    all
+}
+
+/// The programs `VICTORY_LEGACY_MUL_TRUST` names, and why it names none where it should; `None` with the switch
+/// unset. For the layer's log.
+pub fn legacy_mul_trust() -> Option<(usize, Option<&'static str>)> {
+    crate::asked::var("VICTORY_LEGACY_MUL_TRUST").ok()?;
+    Some((crate::asked::trust_list().len(), crate::asked::trust_fault()))
+}
+
+/// Whether the watch looks at listed programs alone. (The trust list's switch is asked whole here, so that a
+/// translation made with a list is not taken for one made without: the watch is for diagnostics builds.)
+pub fn watch_listed() -> bool {
+    !legacy_mul_programs().is_empty() || crate::asked::var("VICTORY_LEGACY_MUL_TRUST").is_ok()
+}
+
+/// The counter of a program in the watch of `VICTORY_LEGACY_MUL_WATCH`. Without a list: the low 12 bits of the first
+/// eight hex digits of its hash, which programs may share (the layer logs counters with the hashes that share them).
+/// With a list ([`legacy_mul_watched`]): its place in it, a counter of its own; `None` for every other program, which
+/// is not watched, and past the counters' number.
+pub fn watch_index(hash: &str) -> Option<u32> {
+    let listed = legacy_mul_programs();
+    if !watch_listed() {
+        let shared = hash.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0);
+        return Some(shared & (shader::MEMORY_FAULTS - 1));
+    }
+    let hash = u64::from_str_radix(hash, 16).ok()?;
+    listed
+        .iter()
+        .position(|&h| h == hash)
+        .or_else(|| crate::asked::trusted_place(hash).map(|p| listed.len() + p))
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p < shader::MEMORY_FAULTS)
 }
 
 /// Runs a translation of the shader `hash` (16 hex digits) on this thread with its hash in
@@ -818,34 +955,28 @@ pub fn with_shader<T>(hash: &str, translate: impl FnOnce() -> T) -> T {
     translate()
 }
 
-/// Everything a translation depends on besides the container: the
-/// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
-pub fn translation_fingerprint() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
+/// The translator's code and the form of this build of it: the tokens of its sources and the
+/// packages it links (`build.rs`), and the two build flags that change what it makes.
+pub fn build_identity() -> Vec<u8> {
+    let mut out = env!("VICTORY_SHADER_SOURCE_HASH").as_bytes().to_vec();
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
+    out
+}
+
+/// Every switch the translator knows with its value now: for what has to be done again when one
+/// changes and is not kept per program (`victory-gpu`'s preload marker and list of failures). The
+/// cache of translations keys on the ones each program asked ([`crate::asked`]).
+pub fn switch_values() -> Vec<u8> {
+    let mut out = Vec::new();
     for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
+        if let Some(value) = crate::asked::var_os(name) {
             out.extend_from_slice(value.as_encoded_bytes());
         }
         out.push(0);
     }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.push(u8::from(host_nvidia()));
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.extend_from_slice(&shader::index_tables().to_le_bytes());
-    out.extend_from_slice(&loop_limit().to_le_bytes());
-    out.push(group_sync());
-    out.extend_from_slice(&shader_opt().to_le_bytes());
     out
 }
 
@@ -898,13 +1029,39 @@ pub struct HostShader {
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
+    /// It traces structures it picks from the view heap (`sites::View::Heap`): the host keeps
+    /// what the heap's structure slots show for each list that binds it.
+    pub heap_structures: bool,
     /// Table CBVs promoted to direct root SRVs `t0..` in [`TABLE_CBV_SPACE`]
-    /// (`VICTORY_ROOT_CBV=1`): `(title_root_slot, table_offset_dwords)`.
-    pub table_cbvs: Vec<(u8, u32)>,
+    /// (`VICTORY_ROOT_CBV=1`): `(title_root_slot, table_offset_dwords, end)`; `end` is the byte
+    /// the furthest read at a fixed offset ends at (0: not said). A root view has no size, so
+    /// the host gives a view shorter than that a copy with zeros after it.
+    pub table_cbvs: Vec<(u8, u32, u32)>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// What the code reads of its descriptor tables.
     pub table_reads: Vec<crate::resource::TableRead>,
+    /// Whether `dxil` writes anything but textures by plain stores (`bitcode::Module::writes_buffers`).
+    pub writes_buffers: bool,
+    /// Whether `dxil` stores into textures (`bitcode::Module::stores_textures`).
+    pub stores_textures: bool,
+    /// The forms of a mesh program that does its work in a compute pass (`VICTORY_MESH_COMPUTE`): `dxil` is then the
+    /// mesh form that reads the outputs.
+    pub mesh_compute: Option<MeshCompute>,
+}
+
+/// What a mesh program taken by `VICTORY_MESH_COMPUTE` has beside [`HostShader::dxil`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshCompute {
+    /// The program as a compute program.
+    pub code: Vec<u8>,
+    /// The mesh program as it is without the option (for a pipeline whose root signature has no room for the two
+    /// views). [`HostShader::root_uavs`] is that of both: it does not name [`SLOT_MESH_OUT`] or [`SLOT_MESH_ROW`],
+    /// which the host adds to the signature itself.
+    pub plain: Vec<u8>,
+    /// Whether the compute program takes any texture: its work then does not go in front of a draw that stored into
+    /// one (the host's runs).
+    pub takes_textures: bool,
 }
 
 impl HostShader {
@@ -975,10 +1132,10 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Preserve the entire existing translation (including the marked ->
     // unmarked policy). Only a final Unsupported permits the recovery.
     let first = translate_with_marks(container);
-    static RECOVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static RECOVERY: crate::asked::Memo<bool> = crate::asked::Memo::new();
     if !matches!(&first, Err(ShaderError::Unsupported { .. }))
         || graphics_recovery_active()
-        || !*RECOVERY.get_or_init(|| std::env::var_os("VICTORY_GRAPHICS_EXACT_RECOVERY").is_some_and(|v| v == "1"))
+        || !*RECOVERY.get(|| crate::asked::is_one("VICTORY_GRAPHICS_EXACT_RECOVERY"))
     {
         return first;
     }
@@ -1236,12 +1393,34 @@ fn translate_plain_in(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Host ray queries in place of listed structure walks ([`sites`], `VICTORY_RT_HOST=1`);
     // with its walks if that form does not translate.
     if let Some(q) = sites::substituted(container, &native, &p) {
-        match translate_built(&c, &native, &q) {
+        // (with free memo, as the sites' checks ran: the same resource loops are proven; f32 to
+        // f16 to nearest, as the program's own mode says ([`lower::with_f16_nearest`]))
+        match lower::with_f16_nearest(|| structure::with_free_memo(|| translate_built(&c, &native, &q))) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(sites::hash(container), &format!("translated with its walks: {e}")),
         }
     }
+    if native.stage == HwStage::Ms && mesh_compute::listed(sites::hash(container)) {
+        // The plain translation says whether the form and the rule take the program: one they leave is translated once.
+        let (shader, taken) = mesh_compute::with_form(mesh_compute::Form::Ask, || translate_built(&c, &native, &p));
+        let shader = shader?;
+        if taken.is_none() {
+            return Ok(shader);
+        }
+        return Ok(mesh_forms(shader, |form| mesh_compute::with_form(form, || translate_built(&c, &native, &p))));
+    }
     translate_built(&c, &native, &p)
+}
+
+/// `plain` with the forms of `VICTORY_MESH_COMPUTE`, where the program takes them.
+fn mesh_forms(
+    plain: HostShader,
+    translate: impl Fn(mesh_compute::Form) -> (Result<HostShader, ShaderError>, Option<bool>),
+) -> HostShader {
+    let (Ok(mut mesh), Some(_)) = translate(mesh_compute::Form::Mesh) else { return plain };
+    let (Ok(compute), Some(takes_textures)) = translate(mesh_compute::Form::Compute) else { return plain };
+    mesh.mesh_compute = Some(MeshCompute { code: compute.dxil, plain: plain.dxil, takes_textures });
+    mesh
 }
 
 /// The stages of [`translate`] on the program built.
@@ -1344,11 +1523,11 @@ fn emit_masks(
     let refused_wide = matches!(&exact, Err(ShaderError::Unsupported { .. }));
     // This is an exact, read-only pixel complement partition, not the
     // general inexact lane-split fallback below. The sole vote is certified.
-    static COMPLEMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static COMPLEMENT: crate::asked::Memo<bool> = crate::asked::Memo::new();
     if matches!(&exact, Err(ShaderError::Unsupported { what, .. })
         if *what == "a wave-wide branch where not every lane runs")
         && (graphics_recovery_active()
-            || *COMPLEMENT.get_or_init(|| std::env::var_os("VICTORY_COMPLEMENT_PS_SCC").is_some_and(|v| v == "1")))
+            || *COMPLEMENT.get(|| crate::asked::is_one("VICTORY_COMPLEMENT_PS_SCC")))
         && lower::complement_ps_scc(p, native, st, res).is_some()
     {
         let certified = structure::with_per_lane(|| -> Result<Option<HostShader>, ShaderError> {
@@ -1363,11 +1542,11 @@ fn emit_masks(
     }
     // Two mask-fill arms with a fixed read-only image test and exact
     // reconvergence before WQM. This is not the general split fallback.
-    static MASK_FILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MASK_FILL: crate::asked::Memo<bool> = crate::asked::Memo::new();
     if matches!(&exact, Err(ShaderError::Unsupported { what, .. })
         if *what == "a wave-wide branch where not every lane runs")
         && (graphics_recovery_active()
-            || *MASK_FILL.get_or_init(|| std::env::var_os("VICTORY_MASK_FILL_SCC").is_some_and(|v| v == "1")))
+            || *MASK_FILL.get(|| crate::asked::is_one("VICTORY_MASK_FILL_SCC")))
         && let Some(branches) = lower::mask_fill_scc(p,native,st,res)
     {
         let certified = structure::with_exact_scc_split(branches, || -> Result<Option<HostShader>, ShaderError> {
@@ -1380,7 +1559,7 @@ fn emit_masks(
         if let Ok(Some(shader)) = certified { return Ok(shader); }
     }
     if !refused_wide || st.wave_scc.is_empty() || graphics_recovery_active()
-        || std::env::var_os("VICTORY_LANE_SPLIT").is_some_and(|v| v == "exact") {
+        || crate::asked::var_os("VICTORY_LANE_SPLIT").is_some_and(|v| v == "exact") {
         return exact;
     }
     let again = structure::with_per_lane(|| {
@@ -1388,7 +1567,7 @@ fn emit_masks(
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         emit_forms(c, native, p, &st, io, &res)
     });
-    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+    if crate::asked::diag_set("VICTORY_WAVE_WHY") {
         match &again {
             Ok(_) => eprintln!("WAVE64-RETRY branches on a mask's SCC split per lane (inexact): translated"),
             Err(e) => eprintln!("WAVE64-RETRY branches on a mask's SCC split per lane: {e}"),
@@ -1419,8 +1598,8 @@ fn retry_paired_refusal<T>(
 /// Off by default. Unlike PAIRED_LANES, this never replaces a successful
 /// ordinary shader, and cannot enable independent/approximate half-waves.
 fn paired_refusal() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAIRED_REFUSAL").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_PAIRED_REFUSAL"))
 }
 
 #[cfg(test)]
@@ -1469,16 +1648,17 @@ fn emit_in_forms(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let host_pair = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
-    let can_pair = paired_lanes() && host_pair;
+    // (the switch is asked only of a program it can change: it is part of the key of those that ask)
+    let can_pair = host_pair && paired_lanes();
     let plain = emit_in_forms_plain(c, native, p, st, io, res, !can_pair);
     if !can_pair {
         // Never admit the new fallback from the separate inexact SCC split.
         // emit_paired rebuilds structure and resource tracking and accepts
         // only paired_form's explicit HOST_HALF result, with the existing
         // barrier, divergence and memory-effect checks.
-        return retry_paired_refusal(host_pair && paired_refusal() && !structure::per_lane(), plain, || {
+        let chosen = retry_paired_refusal(host_pair && paired_refusal() && !structure::per_lane(), plain, || {
             let result = emit_paired(c, native, p);
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            if crate::asked::diag_set("VICTORY_WAVE_WHY") {
                 match &result {
                     Ok(shader) => wave_why!("PAIRED refusal recovery: translated, {} group barriers", barriers_of(&shader.dxil).unwrap_or(0)),
                     Err(e) => wave_why!("PAIRED refusal recovery: {e}"),
@@ -1486,8 +1666,9 @@ fn emit_in_forms(
             }
             result
         });
+        return if host_pair { paired_for_repeats(c, native, p, chosen) } else { chosen };
     }
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let why = crate::asked::diag_set("VICTORY_WAVE_WHY");
     let console = p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "s_barrier").count() as u32;
     let have = match &plain {
         Ok(shader) => match barriers_of(&shader.dxil) {
@@ -1522,7 +1703,7 @@ fn emit_in_forms(
                 wave_why!("PAIRED lanes: {e}");
             }
             if plain.is_err()
-                && std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0")
+                && crate::asked::not_zero("VICTORY_WAVE_LOCAL")
             {
                 if why {
                     wave_why!("PAIRED lanes: exact forms failed; trying local fallback");
@@ -1541,7 +1722,7 @@ fn emit_in_forms(
 /// for are what the paired form cannot make where lanes differ; without them the code is made of
 /// instructions each guarded by its lanes, which the pass makes bank by bank.
 fn emit_paired(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let why = crate::asked::diag_set("VICTORY_WAVE_WHY");
     let first = paired_form(c, native, p);
     if first.is_ok() {
         return first;
@@ -1580,8 +1761,8 @@ fn emit_paired(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result
 /// of its time in the tiles with none. Part of the translation: `victory-gpu`'s shader cache
 /// keys on the switch while it is off.
 pub fn early_exits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAIRED_EARLY_EXIT").is_none_or(|v| v != "0"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::not_zero("VICTORY_PAIRED_EARLY_EXIT"))
 }
 
 fn paired_form(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
@@ -1635,8 +1816,8 @@ fn emit_forms(
 /// `VICTORY_WAVE_DEEP_REUSE=1`: keep the deep skip form (including refusal)
 /// for the last-resort retry of this same lowering. Off until corpus A/B.
 fn deep_reuse() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_DEEP_REUSE").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_WAVE_DEEP_REUSE"))
 }
 
 fn deep_form<T>(cache: &mut Option<Option<T>>, make: impl FnOnce() -> Option<T>) -> &Option<T> {
@@ -1675,7 +1856,7 @@ fn emit_in_forms_plain(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let why = crate::asked::diag_set("VICTORY_WAVE_WHY");
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
                 match r {
@@ -1687,13 +1868,13 @@ fn emit_in_forms_plain(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
-        let local_on = allow_local && std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
+        let local_on = allow_local && crate::asked::not_zero("VICTORY_WAVE_LOCAL");
         // Where the wave operations are the allocation idiom
         // ([`lower::wave_local`]) that is exact. Other programs are taken
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        let strict = crate::asked::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -1759,7 +1940,7 @@ fn emit_in_forms_plain(
         // lost the card in a submission of two programs that had just moved to it
         // (two light atlas programs of the particle effects). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
+        let wide_option = crate::asked::var_os("VICTORY_WAVE_WIDE");
         // These kernels use one logical wave per group and have validated wave32 PSOs on RTX:
         // the two archived scene kernels, the water volumetrics programs, which no other form
         // translates (without them their draws were dropped on a 32-lane host), and the heap
@@ -1769,7 +1950,10 @@ fn emit_in_forms_plain(
         // (The triangle clip's collection program, groups of 1024, does not fit that way: its own
         // LDS is the host group's whole 32 KiB.) All of them are listed in [`wide_kernels`].
         let scene_kernel = wide_kernel(c, native);
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        // So is a program whose walks are host queries: the forms tried after this one give each
+        // half-wave its own reductions, or split a branch on a mask's SCC per lane.
+        let queried = p.blocks.iter().flat_map(|b| &b.insts).any(|i| sites::Synthetic::of(&i.machine).is_some());
+        let wide_on = wide_option.as_ref().map_or(scene_kernel || queried, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -1791,7 +1975,7 @@ fn emit_in_forms_plain(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep_on = crate::asked::not_zero("VICTORY_WAVE_DEEP_SKIPS");
                 let mut temporary = None;
                 let deep = deep_form(if reuse_deep { &mut deep_cache } else { &mut temporary }, || {
                     if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None }
@@ -1807,7 +1991,11 @@ fn emit_in_forms_plain(
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
                 if wide_on || driver_loop {
+                    // (a program with host queries is widened as written: without its skips
+                    // every wave runs every region with EXEC clear, 1.6 times the card time
+                    // of the screen-probe traces in the proof harness)
                     let bases = [
+                        queried.then_some(p),
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
                         forms[0].1.as_ref().map(|f| &f.0),
@@ -1872,7 +2060,7 @@ fn emit_in_forms_plain(
         if let Some(groups) = wide_last()
             && !wide_on
         {
-            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep_on = crate::asked::not_zero("VICTORY_WAVE_DEEP_SKIPS");
             let mut temporary = None;
             let deep = deep_form(if reuse_deep { &mut deep_cache } else { &mut temporary }, || {
                 if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None }
@@ -1899,9 +2087,9 @@ fn emit_in_forms_plain(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && crate::asked::not_zero("VICTORY_WAVE_WIDE") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, crate::asked::diag_set("VICTORY_WAVE_WHY"), false, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1936,10 +2124,10 @@ fn emit_in_forms_plain(
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
 
-/// Container digests of console wave64 compute programs that only a wave-wide lowering
-/// ([`widen`]) gives a 32-lane host, with the threads of a group, as `digest:threads` (hex): the
-/// `emit.wide_kernels` list of the title's facts ([`victory_core::title`]; none without them, and
-/// then no program takes this form). Made once, parsed from the list.
+/// Whether `c` is one of the console wave64 compute programs that only a wave-wide lowering
+/// ([`widen`]) gives a 32-lane host, in a thread group of the size listed for it: the
+/// `emit.wide_kernels` list of the title's facts ([`victory_core::title`]), `digest:threads`
+/// (hex); none without them, and then no program takes this form.
 ///
 /// Most dispatch little: a group per particle emitter, per decal trail, or a single group that
 /// walks one table, so their group barriers (27-400 in the emitted code, most in loops) are
@@ -1949,40 +2137,27 @@ fn emit_in_forms_plain(
 /// kind took 5.7-11.9 ms of the card a frame), the hair shadow masks and the water volumetrics
 /// (a group per 8x8 tile of the screen), and two decal programs in groups of 512, whose eight
 /// console waves meet by spinning.
-fn wide_kernels() -> &'static [([u8; 16], u32)] {
-    static LIST: std::sync::OnceLock<Vec<([u8; 16], u32)>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| {
-        victory_core::title::list("emit.wide_kernels")
-            .into_iter()
-            .filter_map(|entry| {
-                let (digest, threads) = entry.split_once(':')?;
-                Some((victory_core::title::hex(digest)?.try_into().ok()?, threads.parse().ok()?))
-            })
-            .collect()
-    })
+fn wide_kernel(c: &Container, native: &NativeProgram) -> bool {
+    let crate::native::StageIo::Cs(cs) = native.io else { return false };
+    let threads = cs.threads.iter().product::<u32>();
+    crate::asked::by_digest("emit.wide_kernels", &c.digest)
+        .into_iter()
+        .any(|entry| entry.split_once(':').and_then(|(_, n)| n.parse::<u32>().ok()) == Some(threads))
 }
 
 /// `VICTORY_IDLE_LDS_READS=1`: redirect inactive lanes' LDS reads only in
 /// the programs named by the external `emit.idle_lds_reads` digest list.
-/// Off by default; the list and switch are part of the translation cache key.
-fn idle_lds_kernels() -> &'static [[u8; 16]] {
-    static LIST: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| {
-        if std::env::var_os("VICTORY_IDLE_LDS_READS").is_none_or(|v| v != "1") {
-            return Vec::new();
-        }
-        victory_core::title::list("emit.idle_lds_reads")
-            .into_iter()
-            .filter_map(|s| victory_core::title::hex(s)?.try_into().ok())
-            .collect()
-    })
+/// Off by default; the switch is asked only of a program the list names.
+fn idle_lds_kernel(digest: &[u8; 16]) -> bool {
+    !crate::asked::by_digest("emit.idle_lds_reads", digest).is_empty()
+        && crate::asked::is_one("VICTORY_IDLE_LDS_READS")
 }
 
 /// The restoration gate only names exact containers with both the selected
 /// LDS initialization sites and inactive-read protection enabled.
 pub fn water_restore_selected(bytes: &[u8]) -> bool {
     let Ok(c) = Container::parse(bytes) else { return false };
-    idle_lds_kernels().contains(&c.digest) && !lower::water_init_sites(&c.digest).is_empty()
+    idle_lds_kernel(&c.digest) && !lower::water_init_sites(&c.digest).is_empty()
 }
 
 /// Whether the program this thread is translating takes the sun tile code rules (`title_rules`).
@@ -1990,37 +2165,25 @@ pub(crate) fn sun_tile_pack_now() -> bool {
     title_rules::current().sun_tile_pack
 }
 
-/// What the translation takes from the title's facts, for the key of cached translations: the
-/// `emit.wide_kernels` list joined, the enabled `emit.idle_lds_reads` list,
-/// and with `VICTORY_SHADER_PATCH=1` the code rules ([`crate::patch`]).
+/// What the translation takes from the title's facts, as one string: for what has to be done
+/// again when they change (`victory-gpu`'s preload marker). The cache of translations does not
+/// use it: it asks per program ([`crate::asked`]).
 pub fn title_key() -> String {
-    let mut key = victory_core::title::list("emit.wide_kernels").join(",");
+    let mut key = crate::asked::list("emit.wide_kernels").join(",");
     key.push_str(&crate::patch::key());
-    if !idle_lds_kernels().is_empty() {
-        key.push_str(";idle_lds_reads=");
-        for digest in idle_lds_kernels() {
-            for byte in digest {
-                use std::fmt::Write;
-                let _ = write!(key, "{byte:02x}");
-            }
+    for (switch, list) in [
+        ("VICTORY_IDLE_LDS_READS", "emit.idle_lds_reads"),
+        ("VICTORY_WATER_INIT", "emit.water_init"),
+        ("VICTORY_EXEC_LOAD_SKIPS", "emit.exec_load_skips"),
+    ] {
+        if crate::asked::is_one(switch) {
+            key.push(';');
+            key.push_str(list);
+            key.push('=');
+            key.push_str(&crate::asked::list(list).join(";"));
         }
     }
-    if std::env::var_os("VICTORY_WATER_INIT").is_some_and(|v| v == "1") {
-        key.push_str(";water_init=");
-        key.push_str(&victory_core::title::list("emit.water_init").join(";"));
-    }
-    if std::env::var_os("VICTORY_EXEC_LOAD_SKIPS").is_some_and(|v| v == "1") {
-        key.push_str(";exec_load_skips=");
-        key.push_str(&victory_core::title::list("emit.exec_load_skips").join(";"));
-    }
     key
-}
-
-/// Whether `c` is one of [`wide_kernels`], in a thread group of the size listed there.
-fn wide_kernel(c: &Container, native: &NativeProgram) -> bool {
-    let crate::native::StageIo::Cs(cs) = native.io else { return false };
-    let threads = cs.threads.iter().product::<u32>();
-    wide_kernels().iter().any(|&(d, group)| group == threads && d == c.digest)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -2060,6 +2223,9 @@ fn widen(
     let pairs = native.wave64
         && lower::host_max_wave() == 32
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
+    // (a ray query's loop keeps its branches per lane: each lane there is at its own candidate,
+    // and the host waves cannot meet)
+    let queries = sites::bodies::query_loops(p);
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
@@ -2102,7 +2268,7 @@ fn widen(
         let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
-            .filter(|b| !wide.contains(b))
+            .filter(|&b| !wide.contains(&b) && !queries.holds(b))
             .collect();
         if more.is_empty() {
             if why {
@@ -2239,7 +2405,7 @@ fn emit_program(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let idle_lds = native.stage == HwStage::Cs && idle_lds_kernels().contains(&c.digest);
+    let idle_lds = native.stage == HwStage::Cs && idle_lds_kernel(&c.digest);
     let init = if native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         lower::water_init_sites(&c.digest)
     } else {
@@ -2291,9 +2457,13 @@ fn emit_program(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
+        heap_structures: l.heap_structures,
         table_cbvs: l.table_cbvs,
         root_indexed_views: res.root_indexed_views.clone(),
         table_reads: resource::table_reads(p, &native.layout, res),
+        writes_buffers: l.writes_buffers,
+        stores_textures: l.stores_textures,
+        mesh_compute: None,
     };
     Ok((shader, wave_size))
 }

@@ -33,7 +33,10 @@ Input, from the title:
   (pipeline-state stream: the one that keeps graphics state), `pipeline.rs::create_derived_graphics`.
 - The console's two "pieces" methods (0x218 compute, 0x1c8 graphics), which take loose pieces in title memory:
   `device.rs::unknown_pipeline` (the slot function) calls `pipeline/pieces.rs::compute` and
-  `pipeline/pieces.rs::graphics` when `VICTORY_PIPELINE_PIECES=1`.
+  `pipeline/pieces.rs::graphics` when `VICTORY_PIPELINE_PIECES=1`. To the title they are a cache of precompiled
+  pipelines, set up at load: compute is asked at the lookup itself, graphics by a job once the program's root signature
+  is there (its other states by `create_derived_graphics`). A miss or a failure goes to the normal creation with the
+  program's containers (read in the title's code, 22/12; the numbers are in [tried.md](../tried.md), claude/pieces-form).
 - List methods, on the recording threads: `list/thin.rs` calls `pipeline.rs::ask_ahead` when the title binds a
   pipeline; `list.rs` calls `pipeline.rs::bound` (logs "first bind").
 - Draw time, on the threads that translate lists: `pipeline.rs::host_pipeline` from `draw.rs::prepare_inner`
@@ -110,7 +113,23 @@ Who waits for whom:
   (`same_name`). Stores take `saving` shared; the serialising part of a save takes it alone. A store that finds a save
   under way pushes its pipeline to `LATER` and returns (`VICTORY_LIBRARY_STORE_LATER`, on by default), so a worker
   never waits for a save; what is left in `LATER` at process end is lost and made again next run.
+- The driver compiles every pipeline twice: a quick code at once, the better one behind, on its own idle-priority
+  threads, kept in its own store by executable path ([driver tiers](../findings-driver-tiers-2026-12-22.md)). Our library
+  stores at creation, and storing later would spare none of that. `victory preload` waits for it
+  (`warm.rs::finish_driver`, `VICTORY_DRIVER_WAIT`), the threads raised to normal priority (`host.rs::wait_driver_quiet`).
+- Pipelines made after lists have been recorded with some 255 MB of compiled code kept the first code (replay): the driver's
+  pass over them did not run. Pipelines made before and recorded after were fine, also ones the pass had not started on
+  when the limit was passed ([late game](../findings-late-game-2026-12-23.md)). A load at a finished path needs that
+  pass too, so `VICTORY_D3D12_BACKGROUND=0` should leave every pipeline on the first code (inferred).
+  `pipeline/host.rs::Recorded` counts pipelines, not bytes, and warns `E-GPU-PIPELINE-MANY-RECORDED` (at most some twelve
+  lines): the limit can be passed before the warning.
 - The structure builder (section 7) makes its whole set of stages at once, so one dispatch can wait for all of them.
+- A thread the title waits for that stands on a pipeline (`make::Standing`: every wait above, and `now`) raises the
+  worker making it to the normal priority (workers are at lowest or below normal) until that worker takes its next one;
+  a worker that takes a pipeline already waited for starts at normal. The flight trace has a span for each such wait.
+- The title's watchdog (30 s without a change of its heartbeat) is fed only by a pipeline finished while such a thread
+  stands (`title_races::pipeline_finished`, no switch): with nothing finished, a deadlock or a hung driver still ends the
+  run. A stretch in which the title stands in no wait of ours while workers compile is not covered. Not yet seen in a run.
 
 Controlled native-performance candidates (13/12): `VICTORY_CRITICAL_PSO_LEARN=1`
 adds only observed world waits of at least 50 ms to a bounded, atomically
@@ -128,7 +147,7 @@ shader correctness check. They require gameplay and memory qualification.
 
 ## 4. Data
 
-The lists of programs and tables this part keys on come from the title folder (`victory_core::title`, `VICTORY_TITLE_DIR`), not from the tree; without it the feature is off.
+The lists of programs and tables this part keys on are title facts, embedded in the executable (`victory_core::title`); a list that is not there leaves its feature off.
 
 Where the bytes are, in order:
 
@@ -234,11 +253,24 @@ Files in `<cache>/pipelines` (and who writes them):
 
 Cache identity (what makes an old file unusable):
 
-- Translation entry key = `shader_cache.rs::build` (BLAKE3 of: `VICTORY_TRANSLATOR` = hash of the translator's sources, set by
-  build.rs of victory-gpu; loop limit; `group_sync`; the values of the long list of switch names in `build`; the switches that
-  are on; `shader_opt`; `host_settings` = widest host wave, view heap limit, raw-view base, RDNA flag, index tables) plus the
-  container bytes. Any new switch that changes the DXIL must be added to `build` (or its value must be in the container
-  bytes, as the pieces flags are), or a run is served translations made without it.
+- Translation entry key = the translator, the host, the container, and what this program's translation asked
+  (`shader_cache.rs::base`, `victory_shader::asked`):
+  - the translator: the tokens of `victory-shader`'s non-test sources (no comments, white space or documentation), the
+    packages of `Cargo.lock` it links, its manifest, the toolchain, the `diagnostics` and debug flags
+    (`victory-shader/build.rs`), and the tokens of `shader_cache.rs` (the form entries are kept in);
+  - the host: widest wave, view heap limit, raw-view base, RDNA flag, index tables, NVIDIA;
+  - every switch and title fact the translation read, with the answer it got. The translator reads them only through
+    `asked.rs` (`build.rs` refuses a build that reads the environment, a file or the facts elsewhere, or declares a static
+    or `thread_local!` that is neither an `asked::Memo` nor named in `KEPT` of `build_sources.rs` as holding no answer), so a
+    new switch needs nothing added anywhere. A switch read for output alone uses `asked::diag_*`.
+    A fact is asked as "this program's entries of this list", so editing a list retranslates the programs it names.
+  - Which questions each program asked is in `asked-<translator and host>.idx` beside the entries
+    (`shader_cache/index.rs`); a lookup asks them again and looks for the entry of today's answers. The index is only a
+    hint: a lost or torn record costs a translation, never a stale one.
+  - `VICTORY_SHADER_CACHE_CHECK=1` translates anew whatever the cache serves and counts the differences (`victory shaders`
+    prints them).
+- The preload's marker and the list of pieces that did not translate are not per program (`shader_cache::translation`:
+  every switch the translator knows): after a flip the preload runs again and finds all it need not redo in the cache.
 - Library entry name = `library.rs::name` = BLAKE3 of kind, serialised root signature, each stage's DXIL and the state
   description. The host also refuses a library of another adapter or driver.
 - Early list and slow list are keyed by `Pending::key` (title containers + graphics state), so they survive a translator change.
@@ -340,7 +372,12 @@ if both are false, there was no usable library. `load_ms` includes the library g
 
 Host wave size is set once at device creation (`host.rs` calls `set_host_max_wave`, `set_host_rdna`). On NVIDIA it is 32.
 A console wave64 compute program with cross-lane code then runs as two host waves that exchange through LDS and group
-barriers. `emit_in_forms_plain` tries forms in this order (each form that gives a wave other than 64 ends the search):
+barriers. In a group of more than 32 threads the two halves also meet (a group barrier) for each LDS access of the
+console program, before it or around the lane branch it stands in, so that both see it in the console's order. The
+player runs `VICTORY_LDS_MEET_ALL=1`, which keeps all of these; without it the pair-meetings form leaves out those
+`lds::lds_order` finds unordered. The local-waves form also leaves out one thread's own (`lds::single_thread_lds`),
+under either setting, where it could not stand otherwise. `emit_in_forms_plain` tries forms in this order (each form
+that gives a wave other than 64 ends the search):
 
 1. the program as it is (`emit_program`);
 2. if it still needs 64 lanes, or has cross-lane code where not every lane runs: without early-outs, without skips
@@ -348,7 +385,10 @@ barriers. `emit_in_forms_plain` tries forms in this order (each form that gives 
 3. exact local-wave form (each host wave as a wave of its own, only where the allocation idiom makes it exact:
    `lower::wave_local`), then "without skips, scalars followed" (`VICTORY_WAVE_DEEP_SKIPS`);
 4. wave-wide branches (`widen`, two group barriers per branch) only for programs on the built-in kernel list
-   (`WIDE_KERNELS`, the water volumetrics set) or with `VICTORY_WAVE_WIDE=1`;
+   (`WIDE_KERNELS`, the water volumetrics set), for programs whose walks are host queries (`VICTORY_RT_HOST`), or
+   with `VICTORY_WAVE_WIDE=1`. A program with host queries is widened as it is written: without its skips every wave
+   runs every region with EXEC clear. Nothing of a query loop is widened, and a meeting asked there is refused
+   (each lane is at its own candidate);
 5. approximate local waves (any mask), unless `VICTORY_WAVE_LOCAL=idiom`;
 6. last resort wave-wide (`VICTORY_WAVE_WIDE_LAST`, off in the launcher);
 7. jump threading of uniform diamonds (`emit/threading.rs`) and one more try; else "no wave32 lowering for this wave64 program"
@@ -360,6 +400,15 @@ interpolation pairs, lane masks used as numbers, `s_bfm_b64` (`VICTORY_SHADER_BF
 (`VICTORY_PIECES_HEAP_PAIR`). `VICTORY_PAIRED_LANES=1` adds the paired form (both halves as banks in one 32-lane
 thread; fewer barriers; off since foliage and hair vanished with it). `VICTORY_WAVE_WHY=1` prints every retry
 and the reason it stopped. On a 64-lane host (AMD) the same programs keep their 64 lanes.
+
+With `PAIRED_LANES` off, the paired form is still taken in two cases. `VICTORY_PAIRED_REFUSAL=1` (launcher) takes it
+for a program no other form translates. `VICTORY_PAIRED_LOOPS` (on by default; `paired_for_repeats`) takes it where
+the form in use makes a thread pass 1,000 or more group barriers, counted loops round by round
+(`bitcode/repeat.rs`), and the paired form of the program as it is spares 1,000 of them: a split form that had to
+drop the console's skips walks a counted loop in every host wave and meets at each round. A program the title's
+facts name a form for keeps it, and so does one whose loops have no constant count or a second way out. Of the
+title's 1,166 console wave64 compute programs four change: the two passes of a 1,024-thread sort, in two key variants
+each (0.28 ms of card a title frame; [findings](../findings-pair-two-2026-12-22.md)).
 
 `VICTORY_IDLE_LDS_READS=1` selects the programs listed in the external title fact
 `emit.idle_lds_reads`. In these compute programs, an LDS read by an inactive lane uses
@@ -459,6 +508,27 @@ that runs its body once for each 32 of the threads (`Module::fold_mesh_wave32`, 
 The host reads a translation's group size only for compute dispatches given in threads (`draw.rs`), never for mesh programs, and a mesh group's id stride comes from the console program, so the fold changes nothing it reads. Replay of both
 recorded frames: -0.5 and -0.6 ms of card time, picture bytes the same (docs/tried.md, "claude/shader-card").
 
+`VICTORY_MESH_COMPUTE` (off unset, read once, in the translation key; `auto` or `<hash>,..`): a mesh program named,
+or with `auto` one the cost rule takes (24 output scalars a vertex or more, `MESH_RULE_OUTPUTS`), that the form takes
+(the fold above, 128 vertices and primitives, nothing a compute pass cannot do, constant output rows, at most 60 outputs; else it
+is said and left) is translated also as a compute program that writes its outputs to a raw buffer, and its mesh program
+reads them or runs its own body where its group got no place (`emit/shader/mesh_compute.rs`; `HostShader::mesh_compute`
+holds the compute code and the plain mesh code). Its pipeline gets two root UAVs the mesh stage sees (`u250`, `u249`)
+and a compute root signature of the parameters the mesh stage sees with them, and a compute pipeline
+(`pipeline/host/mesh_compute.rs`); with no room in the root signature, no buffer (made with the first such pipeline) or a refusal, it is made as without
+the option. A name asked without a making (`victory preload`) is that of the graphics pipeline as the run makes it: the
+two views are added, and the compute side is neither made nor named. So a compute side the driver refuses for good
+leaves its pipelines uncertified and the preload not ready, with the refusal in the log. Code put in the program's place (`VICTORY_AB_SHADERS`, `VICTORY_NATIVE_PASSES`, `VICTORY_SHADER_REPLACE`) is
+used as it is, with no compute side (`Shader::mesh_forms`).
+The compute form is built as the program's own operations with the output calls replaced (over the 231 converted programs
+of the turning frame, 24/12: the same count of operations by name, operands not compared). Exactness is what written
+textures and buffers of recorded frames showed (`docs/findings-geo-all-2026-12-24.md`), not a proof for every input.
+Recording: part 02.
+The translator says of every program whether it writes anything but textures by plain stores
+(`HostShader::writes_buffers`) and whether it stores into textures (`HostShader::stores_textures`), and of a compute form
+whether it takes a texture (`MeshCompute::takes_textures`), all kept in the shader cache. `HostPipeline` has the first two
+of any stage; code put in a program's place counts as writing buffers.
+
 Pipeline making and waiting (`pipeline/make.rs`, `pipeline.rs`):
 
 | Switch | Cmd default | What it changes | Read |
@@ -518,6 +588,7 @@ Pipeline library, cache, book:
 | `VICTORY_SAMPLER_SUBRUN` | 1 | share blocks by sub-run | once |
 | `VICTORY_ROOT_SRV_DIRECT` | unset | 1: root SRVs/UAVs as root descriptors (unbounded) | once |
 | `VICTORY_ROOT_DATA_STATIC` | unset (0) | bits: root CBV, SRV of non-storing stages, SRV of storing stages declared static-while-set | once, changes root signatures (new library) |
+| `VICTORY_GEOMETRY_VIEW` | unset (off) | 1: loads of the title's root SRVs add the address's place in its host copy (`USER_VIEW_BIAS`), so a list makes one view a copy, not one an address ([geometry-view](../findings-geometry-view-2026-12-24.md)) | once, translator |
 | `VICTORY_PIPELINE_BOOK` | 1 (also play.rs) | write the book of every title pipeline (feeds `victory warm`) | once |
 | `VICTORY_PRELOAD_AUTO` / `VICTORY_PRELOAD` / `VICTORY_PRELOAD_ONLY` | auto on unless 0 | launcher runs `preload --if-needed` before the title; `VICTORY_PRELOAD=1` forces; `PRELOAD_ONLY=1` only preloads | launcher |
 | `VICTORY_SHADER_SAVE` | unset | write each container and its DXIL to a folder, named by hash | once per shader |
@@ -547,6 +618,7 @@ Translation (victory-shader; all baked into the cache key; none live):
 | `VICTORY_FIRSTLANE_FUSE` | unset | one round of barriers for a first-lane read |
 | `VICTORY_WAVE_WIDE` / `_WIDE_LAST` / `_DEEP_SKIPS` / `_LOCAL` / `_OWN_BITS` / `_RECOVER` / `_BARRIER_CUT` | unset except RECOVER=1, WIDE_LAST=0 | form choice, section 5 |
 | `VICTORY_SCC_WAVE` / `VICTORY_LANE_SPLIT` / `VICTORY_PAIRED_LANES` | 1 / unset / 0 | wave-wide SCC branches with per-lane retry; split refusal; paired form |
+| `VICTORY_PAIRED_LOOPS` | unset (on), `0` disables | paired form where counted loops stand at group barriers, section 5; in the translation key while off |
 | `VICTORY_SHADER_PATCH` | unset | code rules of the title's facts applied before decoding; runs the defragmentation | once |
 | `VICTORY_WATERFALL_FORMS` | 1 | a proven waterfall loop stays proven in the program's other forms |
 | `VICTORY_GROUP_SYNC` | unset | which group barriers wait |
@@ -556,37 +628,44 @@ Translation (victory-shader; all baked into the cache key; none live):
 | `VICTORY_RDNA_FLOAT` | unset | exact RDNA float rules (host_settings) |
 | `VICTORY_PORT_CBV`, `VICTORY_NATIVE_DRAW`, `VICTORY_BVH_FAST_MEM`, `VICTORY_BVH_FENCES`, `VICTORY_BVH_BOUNDS` | unset (FAST_MEM=1 only with the builder) | constants as raw bytes, index tables, builder memory forms |
 | `VICTORY_SHADER_LOOP_LIMIT` | unset | diagnostics only: lower the translated loop limit (2^20 default) |
+| `VICTORY_LANE_LIGHT_LOOPS` | unset (on), `0` disables | compute: a light loop walked by the wave's OR of light masks, each light behind the lane's own bit, is walked by each lane over its own bits and the union's highest (exact values for every input; `emit/bitcode/lane_loops.rs`, [findings](../findings-hit-shading-2026-12-24.md)); not built or run yet |
 | `VICTORY_LOOP_LANE_EXIT` | unset | `1`: a compute loop closed by an unconditional jump leaves, through the hang guard's exit, when no lane of the host wave has its EXEC bit at the back edge (c4183d3c spun 4,096 passes: 0.46 ms); `2` without the proof about the loop's ways out; replay only so far (findings 3/12) |
 | `VICTORY_COUNTED_LOOPS` | unset (on), `0` disables | a scalar loop proven to terminate at a literal bound within 4,096 passes (`emit/counted.rs`) keeps its own exit instead of the 128-pass pixel guard; three BRDF/LUT integrators are known to take 256/512 passes. Dynamic or excessive loops retain the guard. Shader cache changes; unit-tested only, not run in the game after this default change |
+| `VICTORY_LEGACY_MUL_PROVEN` | unset | `1`: a test of a legacy multiply's guard goes where the finished module proves the card's multiply gives the console's result (`emit/bitcode/legacy.rs`, exact); replay of the street frame -0.26 ms (findings-mul-wide, 24/12) |
+| `VICTORY_LEGACY_MUL_TRUST` | unset | `<hashes>` or `@<file>`: in those programs loads are taken as finite too (not a proof); `VICTORY_LEGACY_MUL_WATCH=1` with it keeps every guard and notes where the trust would change a value (it can strike a program off the list, not clear one) |
 | `VICTORY_SELF_MUL` | unset | `1`: no zero guard on a legacy multiply of a source by itself (exact for every input); counter `translator.self_muls`; replay of two captures: same picture, -0.11 ms, under the noise |
 | `VICTORY_HOST_WAVE`, `VICTORY_VIEW_LIMIT`, `VICTORY_INDEX_TABLES` | unset | for `victory translate`: translate as for another host |
 | `VICTORY_DXIL`, `VICTORY_PC_DXC` | unset | path to `dxil.dll` for the validator; dxc for tests |
 
 Diagnostics (not translation): `VICTORY_WAVE_WHY`, `VICTORY_DESC_WHY`, `VICTORY_PAIRED_DEBUG`, `VICTORY_SHADER_CENSUS`,
-`VICTORY_D3D12_DEBUG` (debug layer), `VICTORY_D3D12_BACKGROUND=0` (host's background shader work off), `VICTORY_MESH_TEST`
+`VICTORY_D3D12_DEBUG` (debug layer), `VICTORY_DRIVER_WAIT` (seconds a preload lets the driver finish, [findings](../findings-driver-tiers-2026-12-22.md)), `VICTORY_D3D12_BACKGROUND=0` (host's background shader work off), `VICTORY_MESH_TEST`
 (keep only mesh draws whose shader hash ends in given digits).
 
 ## 7. Invariants and races
 
 What must hold:
 
-1. **Never compile on the title's recording or loading thread.** The title's watchdog ends a 30 s frame (AGENTS.md).
+1. **Never compile on the title's recording or loading thread.** The title's watchdog ends a 30 s frame (AGENTS.md;
+   section 3 says when it is fed).
    A first world frame wants over 1,200 new pipelines; made inline it took more than 30 s (`make.rs` header,
    decision 0007 "Pipelines made off the title's threads"; those decision files are not in docs/ of this tree).
    Known places where a title-side thread still makes or translates:
    `make::now` (called by `builder_runs`: waits for a worker that has the pipeline, else makes it on the caller),
    `make::made_here` (`VICTORY_PIPELINE_WAIT_SELF`, only known-cheap library loads) and
    `pieces.rs::refuse_failed` (translation, not compile, at creation, with REFUSE_UNTRANSLATED on).
-2. **A refused or failed pipeline is final.** `made` holds `None`; every draw of it is dropped for good. For pieces, the
-   refusal happens at creation, so the title never gets the object; for streams the title keeps an object that can
-   never draw. `failures.rs` counts the reasons.
+2. **A refused or failed pipeline is final.** `made` holds `None`; every draw of it is dropped for good: for streams the
+   title keeps an object that can never draw. For pieces the refusal happens at creation, so the title never gets the
+   object, and nothing is lost: the pieces pipelines are a cache it fills at load, and a draw or dispatch that does not
+   find its program there makes the pipeline from the whole containers (stream, or the console's compute method).
+   `failures.rs` counts the reasons.
 3. **All or none for the structure builder.** Its compute stages (those with a spilled user-data table,
    `of_builder`) feed each other through memory. A stage that runs on what a dropped stage never wrote stores through
    garbage offsets into neighbouring title objects (run 98: 14 of 35 stages translated, the title died within a
    second). `builder_runs` allows a dispatch only when every builder pipeline has a host pipeline; `builder_rests`
    stops them for the frame and the next when one cannot be bound. Only with `VICTORY_BVH_BUILDER=1` (Cmd sets 0).
-4. **Translation settings are part of the cache key.** Any switch that changes the DXIL must be in `shader_cache::build`
-   (or in the container bytes). The host wave size and view limit are in the key through `host_settings`; `translate`
+4. **What a translation reads is part of its cache key.** The translator reads switches and title facts only through
+   `victory_shader::asked` (the build refuses anything else). The host wave size and view limit are in the key through
+   `host_settings`; `translate`
    opens the host first (`probe_view_limit`) so they are known. If the host cannot be opened, the wave size stays 0 and
    translations are made and cached for that (inferred from `HOST_MAX_WAVE` default 0).
 5. **Unqualified static samplers skip the library.** The driver puts the places of static samplers into the compiled
@@ -613,6 +692,9 @@ What must hold:
     waiting hides real backlog (`make::state` returns "left out").
 11. Pieces: a description is read to the stack, parsed, dropped; code and metadata are read once, straight into the container.
     A call must read, hash and return (some 8,000 arrive within milliseconds); decoding the code belongs to workers.
+12. **Shared memory ends at the header's allocation.** The console reads 0 and drops writes past it, and the title relies on
+    that (a sort indexes it by the dispatch-wide thread number from 32 groups). Every address that is not a constant inside is
+    tested (`emit/lower/lds_ops.rs`); the translation's own exchange dwords lie right behind the allocation.
 
 Known faults and history (grep these names in docs/findings.md, docs/tried.md, docs/bug-journal.md):
 
@@ -662,7 +744,9 @@ or the diagnostics launcher `Play-VIctory.cmd diag`):
   `a dispatch waited for its compute pipeline and it is still not made` (E-GPU-PIPELINE-MAKE-COMPUTE-WAIT-ENDED); freeze phase
   names "waiting for a host pipeline (the frame's budget)" and "waiting for a host compute pipeline" show in STANDING lines.
 - Pieces: `pipelines from pieces: calls refused by reason` (every 30 s and on a new reason), `a pipeline is not made from its pieces`
-  (E-PIPE-PIECES-NOT-MADE), `pipelines of this creation method are left to the title on purpose`.
+  (E-PIPE-PIECES-NOT-MADE; for a stage that does not translate now it is at info and names the stage, hash and the
+  translator's reason, once a reason: the title builds that pipeline from its containers), `pipelines of this creation
+  method are left to the title on purpose`.
 - Builder: `the ray-tracing structure builder runs` / `stays off` / `rests`.
 - Pixel and compute translation counters: `pixel programs translated so far whose console code tests depth before them`.
 - Worker failures: `E-GPU-PIPELINE-MAKE-WORKER-ENDED`, `E-GPU-PIPELINE-MAKE-BUILD-PANICKED`, `E-GPU-PIPELINE-MAKE-PIPELINE-WORKER`.

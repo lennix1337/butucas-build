@@ -234,7 +234,7 @@ impl HostHeap {
         } else {
             null_view(self.at(index));
             self.put(index);
-            self.write_stride(index, 0, 0);
+            self.write_stride(index, victory_shader::emit::VIEW_NOT_CONSTANT, 0);
         }
         self.clear_twin(index);
         self.keep(index, None);
@@ -246,7 +246,7 @@ impl HostHeap {
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 0, 0);
+        self.write_stride(index, victory_shader::emit::VIEW_NOT_CONSTANT, 0);
         self.keep(index, None);
     }
 
@@ -266,7 +266,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 0, 0);
+        self.write_stride(index, victory_shader::emit::VIEW_NOT_CONSTANT, 0);
         self.keep(index, None);
     }
 }

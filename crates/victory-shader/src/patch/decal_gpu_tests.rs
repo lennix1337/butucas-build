@@ -4,6 +4,7 @@
 //! native passes, promoted CBVs, index tables and raw twins off. No title
 //! bytes or identities are stored here. This is a synthetic-layout test, not
 //! evidence that every title heap satisfies the modeled layout invariants.
+#![allow(clippy::undocumented_unsafe_blocks)]
 use super::*;
 use crate::{Container, FourCC, NativeProgram, RootType, native::ResourceType};
 use crate::emit::{self, HostShader, host::{Dispatch, Host, Root, View}};

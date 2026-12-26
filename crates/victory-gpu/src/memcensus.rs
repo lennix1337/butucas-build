@@ -9,11 +9,16 @@
 //! allocations by stack" and "process" (process counters read through mimalloc).
 //! CPU read counts cover only the sites below; other CPU readers and GPU use are not counted.
 
+use crate::flight::dispatch;
 use std::alloc::{GlobalAlloc, Layout};
 use std::collections::HashMap;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
 
 /// Whether the census is on.
 pub fn on() -> bool {
@@ -70,26 +75,91 @@ pub(crate) fn stamp() -> Option<std::sync::Arc<AtomicU32>> {
 
 /// Who made a buffer of ours the CPU maps: heap kind and the place that asked.
 type Maker = (&'static str, &'static Location<'static>);
-/// By allocation base: maker, buffers made in it, bytes of them.
-static MAKERS: Mutex<Option<HashMap<usize, (Maker, u64, u64)>>> = Mutex::new(None);
 
-/// A buffer of `size` bytes made by `at` is mapped at `data`: remembers the allocation it lies in.
-pub(crate) fn mapped_in(heap: &'static str, at: &'static Location<'static>, data: *const u8, size: u64) {
+/// What is remembered of one allocation base: who holds it now.
+#[derive(Clone, Copy)]
+struct Held {
+    /// The last maker found in it.
+    maker: Maker,
+    /// Buffers in it still alive. At 0 the walk does not name it ours: the address may hold anything by
+    /// then (the driver's own blocks, a heap of the runtime's).
+    live: u32,
+}
+
+/// What one maker made since the start. Counted by maker and not by base: a base is used by several
+/// makers over a run, and crediting its whole history to the last one gave one of them 1,790 MB
+/// "made" where it had uploaded some 15 (19/12).
+#[derive(Clone, Default)]
+struct Tally {
+    bases: std::collections::HashSet<usize>,
+    buffers: u64,
+    bytes: u64,
+}
+
+#[derive(Clone, Default)]
+struct Makers {
+    held: HashMap<usize, Held>,
+    made: HashMap<Maker, Tally>,
+}
+
+/// Locked for map operations only, never across a call into the driver: a destruction callback
+/// ([`gone`]) takes it inside a `Release`.
+static MAKERS: Mutex<Option<Makers>> = Mutex::new(None);
+
+/// A buffer of `size` bytes made by `at` is mapped at `data`: the allocation it lies in carries that name
+/// while the buffer lives. Without the end of it a base once mapped by a buffer of ours kept the name for
+/// the run, whatever lay there later (19/12: 537 MB under a maker whose live buffers were 64 KiB). The
+/// same holds for a piece of a pool block, a buffer object of its own each time it is taken; a block the
+/// pool keeps with no piece taken is therefore not named (the pools' own line counts those).
+pub(crate) fn mapped_buffer(heap: &'static str, at: &'static Location<'static>, data: *const u8, size: u64, buffer: &ID3D12Resource) {
+    if on() {
+        track(heap, at, data, size, buffer);
+    }
+}
+
+/// [`mapped_buffer`] with the census known to be on.
+fn track(heap: &'static str, at: &'static Location<'static>, data: *const u8, size: u64, buffer: &ID3D12Resource) {
+    let Some(base) = note_made(heap, at, data, size) else { return };
+    // A buffer that cannot tell of its end keeps its name for the run.
+    let Ok(notifier) = buffer.cast::<ID3DDestructionNotifier>() else { return };
+    // SAFETY: the callback is a function of the image and its argument is a number, not a pointer it
+    // reads through, so both outlive the buffer.
+    let _ = unsafe { notifier.RegisterDestructionCallback(Some(gone), base as *const core::ffi::c_void) };
+}
+
+/// The destruction callback of [`track`]: `base` is the allocation base as a number. Called inside the
+/// buffer's last `Release`, on the releasing thread; it calls nothing of the driver's.
+unsafe extern "system" fn gone(base: *mut core::ffi::c_void) {
+    let mut all = MAKERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(held) = all.as_mut().and_then(|all| all.held.get_mut(&(base as usize))) {
+        held.live = held.live.saturating_sub(1);
+    }
+}
+
+/// Counts a buffer at `data` under the allocation it lies in and under its maker; that allocation's base.
+fn note_made(heap: &'static str, at: &'static Location<'static>, data: *const u8, size: u64) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-    if data.is_null() || !on() {
-        return;
+    if data.is_null() {
+        return None;
     }
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer; any address may be asked.
     if unsafe { VirtualQuery(data.cast(), &mut m, size_of_val(&m)) } == 0 {
-        return;
+        return None;
     }
+    let base = m.AllocationBase as usize;
+    let maker = (heap, at);
     let mut all = MAKERS.lock().unwrap_or_else(|e| e.into_inner());
-    let e = all.get_or_insert_with(HashMap::new).entry(m.AllocationBase as usize).or_insert(((heap, at), 0, 0));
-    e.0 = (heap, at);
-    e.1 += 1;
-    e.2 += size;
+    let all = all.get_or_insert_with(Makers::default);
+    let held = all.held.entry(base).or_insert(Held { maker, live: 0 });
+    held.maker = maker;
+    held.live += 1;
+    let tally = all.made.entry(maker).or_default();
+    tally.bases.insert(base);
+    tally.buffers += 1;
+    tally.bytes += size;
+    Some(base)
 }
 
 /// What the binary registers: process counters read through mimalloc, as text.
@@ -132,8 +202,18 @@ static LIVE: Mutex<[Slot; SLOTS]> = Mutex::new([Slot::EMPTY; SLOTS]);
 static LIVE_ON: AtomicBool = AtomicBool::new(false);
 static LIVE_LOST: AtomicU64 = AtomicU64::new(0);
 
-/// The global allocator, wrapped: with the census on, allocations of 1 MiB and more are listed with where they were made.
+/// The global allocator, wrapped: allocations and frees of 64 KiB and more are counted a thread for the
+/// flight recorder's long spans ([`crate::flight::dispatch`]; thread-local, no lock), and with the census on
+/// allocations of 1 MiB and more are listed with where they were made.
 pub struct Watch<A>(pub A);
+
+/// A large allocation of `size` bytes was made at `ptr` (not null).
+#[inline]
+fn counted(ptr: *mut u8, size: usize) {
+    if size >= dispatch::LARGE && !ptr.is_null() {
+        dispatch::made(size);
+    }
+}
 
 /// Called by the binary at start: turns the table on when the census is.
 pub fn start() {
@@ -198,6 +278,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Watch<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: as the caller's.
         let p = unsafe { self.0.alloc(layout) };
+        counted(p, layout.size());
         if layout.size() >= LARGE && LIVE_ON.load(Relaxed) {
             note(p, layout.size());
         }
@@ -206,6 +287,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Watch<A> {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: as the caller's.
         let p = unsafe { self.0.alloc_zeroed(layout) };
+        counted(p, layout.size());
         if layout.size() >= LARGE && LIVE_ON.load(Relaxed) {
             note(p, layout.size());
         }
@@ -215,6 +297,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Watch<A> {
         if layout.size() >= LARGE && LIVE_ON.load(Relaxed) {
             forget(ptr);
         }
+        if layout.size() >= dispatch::LARGE {
+            dispatch::freed(layout.size());
+        }
         // SAFETY: as the caller's.
         unsafe { self.0.dealloc(ptr, layout) }
     }
@@ -223,6 +308,11 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Watch<A> {
         // SAFETY: as the caller's; invoked exactly once in either branch.
         let run = || unsafe { self.0.realloc(ptr, layout, new) };
         let p = if old_large { tracked_realloc(&LIVE, ptr, run) } else { run() };
+        // (Counted as a free of the old and an allocation of the new, moved or not.)
+        if !p.is_null() && layout.size() >= dispatch::LARGE {
+            dispatch::freed(layout.size());
+        }
+        counted(p, new);
         if !p.is_null() && new >= LARGE && LIVE_ON.load(Relaxed) {
             note(p, new);
         }
@@ -280,6 +370,8 @@ struct Alloc {
     first: usize,
     kind: u32,
     wc: bool,
+    /// The protection of the first committed region.
+    protect: u32,
     committed_spans: usize,
     reserved_spans: usize,
     private_committed_spans: usize,
@@ -295,6 +387,7 @@ fn allocations_by_base(regions: &[Region]) -> HashMap<usize, Alloc> {
         if is_committed {
             if a.first == 0 {
                 a.first = start;
+                a.protect = protect;
             }
             a.committed += bytes;
             a.committed_spans += 1;
@@ -462,6 +555,50 @@ fn probe_committed_regions(spans: &[(usize, usize)], mut is_heap_page: impl FnMu
     (hits, seen)
 }
 
+/// The group an allocation is counted under. `name` is the mapped file's (empty for a section of the
+/// paging file, or not a mapping), `maker` who has a live buffer at its base. A mapped file is named
+/// wherever it lies: our own allocations lie below 1 TiB on this PC too, so the address says nothing
+/// of the owner.
+fn label(a: &Alloc, base: usize, name: &str, maker: Option<Maker>) -> String {
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEM_MAPPED};
+    if a.kind == MEM_IMAGE {
+        "programs and libraries".to_string()
+    } else if a.kind == MEM_MAPPED {
+        if !name.is_empty() {
+            format!("mapped file {name}")
+        } else if base >= 1 << 40 {
+            format!("mapped, no file, host address, {} MB", a.whole >> 20)
+        } else if a.whole >= 1 << 30 {
+            // Too large to leave unknown: where it lies and how it was mapped, to match against the log's
+            // own lines of reservations and views.
+            format!(
+                "mapped view below 1 TiB, no file, {} MB at {base:#x}, protection {:#x} (owner not identified)",
+                a.whole >> 20,
+                a.protect
+            )
+        } else {
+            "mapped views below 1 TiB, no file (owner not identified)".to_string()
+        }
+    } else if let Some((heap, at)) = maker {
+        let bar = heap.starts_with("card, mapped");
+        format!(
+            "ours, {}{} at {}:{}",
+            heap,
+            if bar { " (card memory through the BAR, not RAM)" } else { "" },
+            at.file().rsplit(['/', '\\']).next().unwrap_or(""),
+            at.line()
+        )
+    } else if a.wc {
+        format!("write-combined, no maker (owner not identified), {:.0} MB blocks", a.whole as f64 / (1 << 20) as f64)
+    } else if a.whole == 0xfd_0000 {
+        "private, 15.8 MiB allocations (owner not identified)".to_string()
+    } else if a.whole == 1 << 30 {
+        "private, 1 GiB reservation (owner not identified)".to_string()
+    } else {
+        format!("private, no maker (title heaps or untracked), {} MiB class", a.whole.next_power_of_two() >> 20)
+    }
+}
+
 /// The walk. Allocation = one VirtualAlloc or one mapped view. Groups: (class, label). Valid = the page table says the page
 /// is mapped in the process; for card memory the CPU maps (resizable BAR) that bit is also set, so the makers say which.
 fn walk() -> Vec<String> {
@@ -469,7 +606,6 @@ fn walk() -> Vec<String> {
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     const STEP: usize = 64 << 10;
-    const HOST: usize = 1 << 40;
     let began = std::time::Instant::now();
     // allocation base, region start, bytes, committed, type, protect
     let mut regions: Vec<Region> = Vec::new();
@@ -501,36 +637,9 @@ fn walk() -> Vec<String> {
         if a.committed == 0 {
             continue;
         }
-        let console = base < HOST;
-        let label = if a.kind == MEM_IMAGE {
-            "programs and libraries".to_string()
-        } else if a.kind == MEM_MAPPED {
-            let name = mapped_name(a.first);
-            if console {
-                if a.whole >= 1 << 30 { "mapped views below 1 TiB, allocations of 1 GiB and more (owner not identified)" } else { "mapped views below 1 TiB (owner not identified)" }.to_string()
-            } else if name.is_empty() {
-                format!("mapped, no file, host address, {} MB", a.whole >> 20)
-            } else {
-                format!("mapped file {name}")
-            }
-        } else if let Some(((heap, at), ..)) = makers.get(&base) {
-            let bar = heap.starts_with("card, mapped");
-            format!(
-                "ours, {}{} at {}:{}",
-                heap,
-                if bar { " (card memory through the BAR, not RAM)" } else { "" },
-                at.file().rsplit(['/', '\\']).next().unwrap_or(""),
-                at.line()
-            )
-        } else if a.wc {
-            format!("write-combined, no maker (owner not identified), {:.0} MB blocks", a.whole as f64 / (1 << 20) as f64)
-        } else if a.whole == 0xfd_0000 {
-            "private, 15.8 MiB allocations (owner not identified)".to_string()
-        } else if a.whole == 1 << 30 {
-            "private, 1 GiB reservation (owner not identified)".to_string()
-        } else {
-            format!("private, no maker (title heaps or untracked), {} MiB class", a.whole.next_power_of_two() >> 20)
-        };
+        let name = if a.kind == MEM_MAPPED { mapped_name(a.first) } else { String::new() };
+        let maker = makers.held.get(&base).filter(|m| m.live > 0).map(|m| m.maker);
+        let label = label(a, base, &name, maker);
         let i = *label_of.entry(label.clone()).or_insert_with(|| {
             labels.push(label);
             labels.len() - 1
@@ -646,7 +755,7 @@ fn walk() -> Vec<String> {
                     committed_spans: a.committed_spans,
                     reserved_spans: a.reserved_spans,
                     private_type_confirmed: a.private_committed_spans > 0,
-                    maker_recorded: makers.contains_key(&base),
+                    maker_recorded: makers.held.get(&base).is_some_and(|m| m.live > 0),
                 },
             )
         })
@@ -656,20 +765,13 @@ fn walk() -> Vec<String> {
     let history = HISTORY.get_or_init(|| Mutex::new(ReservationHistory::default()));
     lines.extend(reservation_lifetime_lines(&mut history.lock().unwrap_or_else(|e| e.into_inner()), &observations));
     // The makers' own tally: buffers made against what is committed.
-    let mut by_maker: HashMap<Maker, (u64, u64, u64)> = HashMap::new();
-    for (m, buffers, bytes) in makers.values() {
-        let e = by_maker.entry(*m).or_default();
-        e.0 += 1;
-        e.1 += buffers;
-        e.2 += bytes;
-    }
-    let mut mk: Vec<_> = by_maker.into_iter().collect();
-    mk.sort_by_key(|m| std::cmp::Reverse(m.1.2));
+    let mut mk: Vec<_> = makers.made.iter().collect();
+    mk.sort_by_key(|m| std::cmp::Reverse(m.1.bytes));
     let text: Vec<String> = mk
         .iter()
         .take(16)
-        .map(|((h, at), (allocs, buffers, bytes))| {
-            format!("{h} at {}:{}: {allocs} allocations, {buffers} buffers, {} MB made in them", at.file().rsplit(['/', '\\']).next().unwrap_or(""), at.line(), bytes >> 20)
+        .map(|((h, at), t)| {
+            format!("{h} at {}:{}: {} allocations, {} buffers, {} MB made in them", at.file().rsplit(['/', '\\']).next().unwrap_or(""), at.line(), t.bases.len(), t.buffers, t.bytes >> 20)
         })
         .collect();
     lines.push(format!("address space walk, makers (made since the start): {}", text.join("; ")));
@@ -845,7 +947,7 @@ mod reservation_tests {
             committed_spans: a.committed_spans,
             reserved_spans: a.reserved_spans,
             private_type_confirmed: a.private_committed_spans > 0,
-            maker_recorded: false, // Raw VirtualAlloc has no mapped_in caller attribution.
+            maker_recorded: false, // Raw VirtualAlloc has no mapped_buffer caller attribution.
         };
         let mut history = ReservationHistory::default();
         let first = reservation_lifetime_lines(&mut history, &[(base, sample(committed))]);
@@ -894,5 +996,151 @@ mod reservation_tests {
         assert!(sampled[..8].iter().all(|&at| at >= left && at < left + (8 << 20)));
         assert!(sampled[8..].iter().all(|&at| at >= right && at < right + (8 << 20)));
         assert_eq!(probe_committed_regions(&[], |_| true), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod holder_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    fn alloc(kind: u32, whole: usize, wc: bool) -> Alloc {
+        Alloc { kind, whole, wc, ..Alloc::default() }
+    }
+
+    fn held(at: &'static Location<'static>) -> (usize, u32) {
+        let all = MAKERS.lock().unwrap();
+        let (&base, held) = all.as_ref().and_then(|a| a.held.iter().find(|(_, h)| std::ptr::eq(h.maker.1, at))).expect("held");
+        (base, held.live)
+    }
+
+    fn live(base: usize) -> u32 {
+        MAKERS.lock().unwrap().as_ref().unwrap().held[&base].live
+    }
+
+    fn made(at: &'static Location<'static>) -> (usize, u64, u64) {
+        let all = MAKERS.lock().unwrap();
+        let (_, t) = all.as_ref().and_then(|a| a.made.iter().find(|(m, _)| std::ptr::eq(m.1, at))).expect("tallied");
+        (t.bases.len(), t.buffers, t.bytes)
+    }
+
+    #[test]
+    fn a_mapped_file_is_named_wherever_it_lies() {
+        use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEM_PRIVATE};
+        let big = Alloc { protect: 4, ..alloc(MEM_MAPPED, 8 << 30, false) };
+        assert_eq!(label(&big, 0x2_0000_0000, "pipelines.bin", None), "mapped file pipelines.bin");
+        assert_eq!(label(&big, 1 << 41, "pipelines.bin", None), "mapped file pipelines.bin");
+        assert_eq!(
+            label(&big, 0x2_0000_0000, "", None),
+            "mapped view below 1 TiB, no file, 8192 MB at 0x200000000, protection 0x4 (owner not identified)"
+        );
+        // With no live buffer of ours at its base an allocation is the driver's or unknown, as before any was made.
+        assert!(label(&alloc(MEM_PRIVATE, 21 << 20, true), 0x1000_0000, "", None).starts_with("write-combined, no maker"));
+        let maker: Maker = ("upload", Location::caller());
+        assert!(label(&alloc(MEM_PRIVATE, 21 << 20, true), 0x1000_0000, "", Some(maker)).starts_with("ours, upload at memcensus.rs:"));
+    }
+
+    #[test]
+    fn what_was_made_stays_with_its_maker_when_another_takes_the_base() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // An allocation of its own that is never released: no other test's buffer can lie at its base.
+        // SAFETY: a fresh allocation.
+        let block = unsafe { VirtualAlloc(std::ptr::null(), 64 << 10, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *const u8;
+        assert!(!block.is_null());
+        let (first, second) = (Location::caller(), Location::caller());
+        let base = note_made("upload", first, block, 100).expect("noted");
+        note_made("upload", first, block, 100).expect("noted");
+        assert_eq!(note_made("shared", second, block, 5), Some(base));
+        assert_eq!(base, block as usize);
+        assert_eq!(made(first), (1, 2, 200));
+        assert_eq!(made(second), (1, 1, 5));
+        assert_eq!(held(second).0, base, "the base carries the last maker's name");
+    }
+
+    fn buffer_desc(bytes: u64) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        }
+    }
+
+    fn mapped(buffer: &ID3D12Resource) -> *const u8 {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: an upload buffer of the tests'.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }.expect("mapped");
+        data.cast()
+    }
+
+    /// On the software adapter: a buffer of ours is named while it lives and not after.
+    #[test]
+    fn warp_a_buffer_leaves_the_makers_when_it_is_destroyed() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of an upload buffer.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(4 << 20), D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
+                .expect("an upload buffer");
+        }
+        let buffer = buffer.expect("a buffer");
+        let at = Location::caller();
+        track("upload", at, mapped(&buffer), 4 << 20, &buffer);
+        let (base, count) = held(at);
+        assert_eq!(count, 1);
+        let second = buffer.clone();
+        drop(buffer);
+        assert_eq!(live(base), 1, "a reference is left");
+        drop(second);
+        assert_eq!(live(base), 0);
+        assert_eq!(made(at), (1, 1, 4 << 20), "gone, and still counted as made");
+    }
+
+    /// The pools' case: pieces placed in one block are buffers of their own, so the block is named while
+    /// any piece is taken and not after, though the block itself stays.
+    #[test]
+    fn warp_a_blocks_name_lasts_as_long_as_its_pieces() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        const PIECE: u64 = 64 << 10;
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: 2 * PIECE,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }.expect("a heap");
+        let heap = heap.expect("a heap");
+        let at = Location::caller();
+        let pieces: Vec<ID3D12Resource> = [0, PIECE]
+            .into_iter()
+            .map(|offset| {
+                let mut piece: Option<ID3D12Resource> = None;
+                // SAFETY: a range of the heap no other piece has.
+                unsafe { device.CreatePlacedResource(&heap, offset, &buffer_desc(PIECE), D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut piece) }
+                    .expect("a placed buffer");
+                let piece = piece.expect("a buffer");
+                track("upload", at, mapped(&piece), PIECE, &piece);
+                piece
+            })
+            .collect();
+        let (bases, buffers, bytes) = made(at);
+        assert_eq!((buffers, bytes), (2, 2 * PIECE));
+        let bases_of: Vec<usize> = MAKERS.lock().unwrap().as_ref().unwrap().made[&("upload", at)].bases.iter().copied().collect();
+        assert_eq!(bases_of.len(), bases);
+        assert_eq!(bases_of.iter().map(|&b| live(b)).sum::<u32>(), 2);
+        drop(pieces);
+        assert_eq!(bases_of.iter().map(|&b| live(b)).sum::<u32>(), 0, "the heap stays, its name does not");
+        drop(heap);
     }
 }

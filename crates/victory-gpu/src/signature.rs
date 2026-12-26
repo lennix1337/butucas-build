@@ -65,6 +65,17 @@ pub(crate) extern "system" fn create(
     object::hand_out(COMMAND_SIGNATURE, signature, iid, &SIGNATURE_IIDS, out)
 }
 
+/// A signature of one argument of `kind` with records `stride` bytes apart (benches).
+#[cfg(test)]
+pub(crate) fn test_signature(kind: u32, stride: u32) -> This {
+    let argument = [[kind, 0, 0, 0]];
+    let desc = Desc { stride, count: 1, arguments: argument.as_ptr(), nodes: 0 };
+    let mut out = std::ptr::null();
+    let hr = create(std::ptr::null(), &desc, std::ptr::null(), &SIGNATURE_IIDS[0], &mut out);
+    assert_eq!(hr, crate::object::S_OK);
+    out
+}
+
 /// A signature's record stride and arguments (type, then up to three
 /// fields each).
 pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {

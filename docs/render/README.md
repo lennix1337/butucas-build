@@ -54,13 +54,28 @@ the title's fences are set. A present ends the frame.
 
 ## Open faults and doubts found while writing this
 
-- Landing over memory the title was told it may use again (06, `EARLY_SIGNAL`).
-- Legacy `scripts/play-foxhound.ps1` still sets retired switches nothing reads:
-  `VICTORY_UNDER_PARTS`, `VICTORY_RTV_STRIDE_112` (not set by `Play-VIctory.cmd`,
-  `apps/victory/play-defaults.txt`, or `launcher-native`).
-- `fg.rs::present_end` sleeps (`r.sl.reflex_sleep`) while holding `r.control`
-  on the presenting thread (09, confirmed at `crates/victory-gpu/src/fg.rs`).
-- The asset policy names shader identities in the tree as a fault: they exist in
-  `draw.rs`, `streamline.rs`, `pipeline/make.rs`, `emit/mod.rs` and the launcher
-  (08, 09). Known, not cleaned up.
-- `VICTORY_PREP_WORKERS` above 1 prepares nothing in parallel (05).
+Gone through against the code on 2026-12-22 (what was checked and how:
+[findings-open-faults-2026-12-22.md](../findings-open-faults-2026-12-22.md)).
+
+- On a card that is not AMD an indirect dispatch of more than 65,535 groups in x
+  loses its tail (09, `indirect.rs::widest`). The title's tile lists are one group
+  per 8x4 tile, so this takes a scene of more than 1080p's pixels. The captured
+  case is a 2560x1440 scene: 1440p output with DLAA or no upscaler, and 4K output
+  with DLSS quality or no upscaler; larger scenes (4K DLAA) more so, and between
+  the two sizes it depends on how the tiles fall into the title's two lists.
+- Texel read-backs that meet a change of mapping (07, `VICTORY_REMAP_LAND_LATER`,
+  on in the launcher) are held while the title is told the list ran, and land at
+  the first later landing that finds the mapping lock free. Until then the title
+  reads the water maps from before the change: about a frame for the usual short
+  change, several to tens of frames in the long ones the switch was made for (150
+  to 700 ms where the landing stalled), longer if changes follow each other. An
+  allocation the change touches is dropped, not written. The other way is the
+  frozen frame.
+- Landing over memory the title was told it may use again (06): only with
+  `VICTORY_EARLY_SIGNAL=1`, which is off in the code and in the launchers.
+- What shaders left on the card (`lazy.rs`): a read of that memory by the kernel
+  (the title writing a file straight from it) fails, and a change of protection by
+  the title is not seen. Writes by the kernel land it first.
+- What the title writes into a buffer picked by a computed index between two lists
+  of one frame is seen a frame late (`draw/heap_buffers.rs`; whether the title
+  does so is not known).

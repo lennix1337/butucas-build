@@ -76,7 +76,7 @@ thread_local! {
     static INPLACE_SEEN: std::cell::RefCell<(ReadyStamp, ReadyMap<()>)> = std::cell::RefCell::new(((0, 0, 0, 0), Default::default()));
     /// Resolved GPU address for a promoted root-SRV constant `(handle, words)`
     /// (`VICTORY_ROOT_CBV=1`), valid while `ready_stamp(list)` holds.
-    pub(super) static ROOT_CBV_SEEN: std::cell::RefCell<(ReadyStamp, ReadyMap<u64>)> = std::cell::RefCell::new(((0, 0, 0, 0), Default::default()));
+    pub(super) static ROOT_CBV_SEEN: std::cell::RefCell<(ReadyStamp, ReadyMap<(u64, u32)>)> = std::cell::RefCell::new(((0, 0, 0, 0), Default::default()));
 }
 
 /// The translation that follows on this thread makes no table in place (see [`INPLACE_VETO`]).
@@ -259,10 +259,49 @@ pub(super) struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     pub(super) stamp: ReadyStamp,
-    pub(super) ready: Vec<(TableReader, bool)>,
+    pub(super) ready: Readers,
     /// The list's writes of title memory ([`HostList::writes_recorded`]) that
     /// its constant buffers' bytes are known to be as of.
     pub(super) written: usize,
+}
+
+/// The readers a table is up to date for, each with whether it read the tested depth target: the first in place,
+/// the others (rare) in a vector. Nearly every table has one, and a vector for that one was an allocation and a
+/// free for each of the 8,000 tables a frame.
+#[derive(Default)]
+pub(super) struct Readers {
+    first: Option<(TableReader, bool)>,
+    rest: Vec<(TableReader, bool)>,
+}
+
+impl Readers {
+    /// The most readers kept.
+    const MOST: usize = 16;
+
+    fn clear(&mut self) {
+        self.first = None;
+        self.rest.clear();
+    }
+
+    pub(super) fn get(&self, reader: TableReader) -> Option<bool> {
+        self.first.iter().chain(&self.rest).find(|(r, _)| *r == reader).map(|(_, depth)| *depth)
+    }
+
+    /// Those kept, the first one first.
+    #[cfg(test)]
+    pub(super) fn all(&self) -> Vec<(TableReader, bool)> {
+        self.first.iter().chain(&self.rest).copied().collect()
+    }
+
+    fn set(&mut self, reader: TableReader, depth: bool) {
+        if let Some((_, was)) = self.first.iter_mut().chain(&mut self.rest).find(|(r, _)| *r == reader) {
+            *was = depth;
+        } else if self.first.is_none() {
+            self.first = Some((reader, depth));
+        } else if self.rest.len() + 1 < Self::MOST {
+            self.rest.push((reader, depth));
+        }
+    }
 }
 
 impl FreshTable {
@@ -271,11 +310,7 @@ impl FreshTable {
             self.stamp = stamp;
             self.ready.clear();
         }
-        if let Some((_, was_depth)) = self.ready.iter_mut().find(|(r, _)| *r == reader) {
-            *was_depth = depth;
-        } else if self.ready.len() < 16 {
-            self.ready.push((reader, depth));
-        }
+        self.ready.set(reader, depth);
     }
 
     /// Exactly the checks that would allow the existing fresh-table path
@@ -286,7 +321,7 @@ impl FreshTable {
         {
             return None;
         }
-        self.ready.iter().find(|(r, _)| *r == reader).map(|(_, depth)| (self.first, *depth))
+        self.ready.get(reader).map(|depth| (self.first, depth))
     }
 }
 
@@ -982,11 +1017,13 @@ impl State {
                     && same_host
                     && n_in >= 2
                 {
+                    // SAFETY: `n_in >= 2`, so `batch_in[0]` was initialized above.
                     let mut slice_in = [(0usize, 0u32, unsafe { batch_in[0].2.assume_init() }); BATCH];
                     for k in 1..n_in {
                         // SAFETY: `batch_in[0..n_in]` were initialized above.
                         slice_in[k] = (batch_in[k].0, batch_in[k].1, unsafe { batch_in[k].2.assume_init() });
                     }
+                    // SAFETY: `n_in >= 2`, so `batch_in[0]` was initialized above.
                     slice_in[0] = (batch_in[0].0, batch_in[0].1, unsafe { batch_in[0].2.assume_init() });
                     host.mirror_draw_batch(self.recording, &slice_in[..n_in], &mut views_out);
                 } else {
@@ -1127,12 +1164,37 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        let inplace_on = tables_inplace();
+        let classification_time = lc::time(Metric::ClassifyNs);
+        let (fresh, inplace) = self.classify_table_groups(list, plan, compute, inplace_on);
+        drop(classification_time);
+        let direct_time = lc::time(Metric::DirectNs);
+        self.emit_direct_tables(list, plan, &fresh, &inplace, compute);
+        drop(direct_time);
+        let _fresh_time = lc::time(Metric::FreshNs);
+        let mut made = Few::default();
+        let ordered = crate::asked_for!("VICTORY_TABLE_ENTRY_CURSOR");
+        for group in &plan.groups {
+            if !selected_table_slot(&fresh, group.slot) {
+                continue;
+            }
+            if let Some(offset) = self.emit_fresh_group(list, plan, group, compute, ordered) {
+                made.push((group.slot, offset));
+            }
+        }
+        made
+    }
+
+    fn classify_table_groups(
+        &self,
+        list: &HostList,
+        plan: &TablePlan,
+        compute: bool,
+        inplace_on: bool,
+    ) -> ([u64; 4], [u64; 4]) {
         let mut fresh = [0u64; 4];
         // `VICTORY_TABLES_INPLACE`: the tables with constant buffers that are the title's own.
         let mut inplace = [0u64; 4];
-        let inplace_on = tables_inplace();
-        let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
-        let classification_time = lc::time(Metric::ClassifyNs);
         for group in &plan.groups {
             let slot = group.slot;
             // A promoted CBV normally leaves its UAVs in the mutable title
@@ -1167,10 +1229,19 @@ impl State {
                 lc::add(Metric::DirectGroup, 1);
             }
         }
-        drop(classification_time);
-        let direct_time = lc::time(Metric::DirectNs);
+        (fresh, inplace)
+    }
+
+    fn emit_direct_tables(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        fresh: &[u64; 4],
+        inplace: &[u64; 4],
+        compute: bool,
+    ) {
         if !plan.direct.is_empty() && crate::toggled_off!("VICTORY_TABLE_STAGE") {
-            let proof = self.direct_ring_proof(list, plan, &fresh, &inplace, compute);
+            let proof = self.direct_ring_proof(list, plan, fresh, inplace, compute);
             if let Some(proof) = &proof {
                 lc::add(Metric::RingReadyCandidate, 1);
                 lc::add(Metric::RingReadyCandidateEntries, proof.entries);
@@ -1187,9 +1258,9 @@ impl State {
                 lc::add(Metric::RingReadyEntries, proof.as_ref().unwrap().entries);
             } else {
                 let all_ready = if proof.is_some() {
-                    self.tables_direct_staged::<true>(list, &plan.direct, &fresh, &inplace, compute)
+                    self.tables_direct_staged::<true>(list, &plan.direct, fresh, inplace, compute)
                 } else {
-                    self.tables_direct_staged::<false>(list, &plan.direct, &fresh, &inplace, compute)
+                    self.tables_direct_staged::<false>(list, &plan.direct, fresh, inplace, compute)
                 };
                 if let (Some(proof), Some(depth)) = (proof, all_ready)
                     && proof.current(list)
@@ -1199,38 +1270,36 @@ impl State {
             }
         } else {
             for entry in &plan.direct {
-                if !selected_slot(&fresh, entry.slot) {
+                if !selected_table_slot(fresh, entry.slot) {
                     // (The constant buffers of a table kept in place were looked after already.)
-                    if entry.kind == ResourceType::Cbv && selected_slot(&inplace, entry.slot) {
+                    if entry.kind == ResourceType::Cbv && selected_table_slot(inplace, entry.slot) {
                         continue;
                     }
                     self.table_entry(list, entry, compute);
                 }
             }
         }
-        drop(direct_time);
-        let _fresh_time = lc::time(Metric::FreshNs);
-        let mut made = Few::default();
-        let ordered = crate::asked_for!("VICTORY_TABLE_ENTRY_CURSOR");
-        for group in &plan.groups {
+    }
+
+    fn emit_fresh_group(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        group: &TableGroup,
+        compute: bool,
+        ordered: bool,
+    ) -> Option<u32> {
             let slot = group.slot;
-            if !selected_slot(&fresh, slot) {
-                continue;
-            }
             let capture_table = compute && decal_capture::tracking(slot, 0);
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-                continue;
+                return None;
             };
             let entries = &group.entries;
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
+            let heap = self.heap_of(table)?;
             if heap.samplers() || (table - heap.start) % 32 != 0 {
-                continue;
+                return None;
             }
-            let Some(host) = heap.host() else {
-                continue;
-            };
+            let host = heap.host()?;
             let mut selected: Vec<u32> = group
                 .indexed
                 .iter()
@@ -1253,7 +1322,7 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, id = "E-GPU-DRAW-FRESH-DESCRIPTOR-TABLE-EXCEEDS", "fresh descriptor table exceeds the available span");
-                continue;
+                return None;
             }
             // The table and what its entries hold (record words).
             let wanted = match group.named {
@@ -1298,8 +1367,7 @@ impl State {
                     let removed = identity.hash_records();
                     lc::add(Metric::FreshRingHashRemoved, removed);
                     lc::fresh_ring_hit(removed);
-                    made.push((slot, first * 32));
-                    continue;
+                    return Some(first * 32);
                 }
             }
             // `VICTORY_TABLE_WORDS_REUSE=1` (off by default, live with `VICTORY_AB`): keep the 12-byte
@@ -1396,13 +1464,12 @@ impl State {
                 if once
                     && fill == 0
                     && known.stamp == ready_stamp(list)
-                    && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
+                    && let Some(depth) = known.ready.get(reader)
                 {
-                    if *depth {
+                    if depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
-                    made.push((slot, first * 32));
-                    continue;
+                    return Some(first * 32);
                 }
                 let depth_before = TESTED_DEPTH.get();
                 let deferred_before = once && crate::residency::take_staging_deferred();
@@ -1436,8 +1503,7 @@ impl State {
                     }
                 }
                 if fill == 0 {
-                    made.push((slot, first * 32));
-                    continue;
+                    return Some(first * 32);
                 }
                 there = Some(first);
             }
@@ -1480,12 +1546,11 @@ impl State {
                     let Some(first) = host.dynamic_waiting(n) else {
                         // No room: the draw must not run with the title's own
                         // offsets (slots never made for it); `bind` drops it.
-                        made.push((slot, u32::MAX));
-                        continue;
+                        return Some(u32::MAX);
                     };
                     lc::add(Metric::FreshNew, 1);
                     if !capture_table {
-                        self.fresh_tables.insert(key, FreshTable { first, made: wanted, stamp: (0, 0, 0, 0), ready: Vec::new(), written });
+                        self.fresh_tables.insert(key, FreshTable { first, made: wanted, stamp: (0, 0, 0, 0), ready: Readers::default(), written });
                     }
                     self.dynamic
                         .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
@@ -1622,12 +1687,24 @@ impl State {
                 let want_srv_ready = used.is_some_and(|u| u.kind == ResourceType::Srv);
                 let epoch_now = list.epoch();
                 let tested_slot = TESTED_DEPTH.get();
-                if list_views
-                    && inline_cbv.is_none()
-                    && let Some(words) = match cached {
+                let listed_words = if list_views && inline_cbv.is_none() {
+                    match cached {
                         Some(w) => crate::descriptor::is_view_tag(w).then_some(w),
                         None => crate::descriptor::record_at(table + u64::from(k) * 32),
                     }
+                } else {
+                    None
+                };
+                // A raw view of bytes already in the card's memory (a draw's constants): made
+                // from its record, with nothing to look up or bring up to date.
+                if let Some(words) = listed_words
+                    && used.is_none_or(|u| u.kind != ResourceType::Uav)
+                    && !(compute && decal_capture::tracking(slot, k))
+                    && host.window_at(index, words)
+                {
+                    continue;
+                }
+                if let Some(words) = listed_words
                     && let Some((mut listed, inline_view)) = host.make_listed_with_view(
                         recording,
                         words,
@@ -1925,9 +2002,7 @@ impl State {
                 }
             }
             self.forget_recovered_null_table(key, recovered_null);
-            made.push((slot, first * 32));
-        }
-        made
+            Some(first * 32)
     }
 
     /// Discard only the reuse receipt. Never repair an existing dynamic run:
@@ -1938,6 +2013,10 @@ impl State {
             self.fresh_tables.remove(&key);
         }
     }
+}
+
+fn selected_table_slot(mask: &[u64; 4], slot: u8) -> bool {
+    mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0
 }
 
 #[cfg(test)]
@@ -2040,7 +2119,7 @@ fn recovered_null_table_is_not_reused_or_released() {
     let key = (0x1000, 1, 7);
     let other = (0x2000, 1, 8);
     let entry = |first| FreshTable {
-        first, made: 1, stamp: (0, 0, 0, 0), ready: Vec::new(), written: 0,
+        first, made: 1, stamp: (0, 0, 0, 0), ready: Readers::default(), written: 0,
     };
     state.fresh_tables.insert(key, entry(11));
     state.fresh_tables.insert(other, entry(12));
@@ -2093,7 +2172,7 @@ fn fresh_ring_identity_removes_only_complete_ready_table_hash() {
     ] {
         assert_eq!(index.get(&changed), None);
     }
-    let mut table = FreshTable { first: 42, made: 0b001, stamp, ready: Vec::new(), written: 19 };
+    let mut table = FreshTable { first: 42, made: 0b001, stamp, ready: Readers::default(), written: 19 };
     assert_eq!(table.ring_ready(8, identity.wanted, stamp, reader, 19), None);
     table.remember_ready(stamp, reader, true);
     assert_eq!(table.ring_ready(8, identity.wanted, stamp, reader, 19), None, "partial fill");

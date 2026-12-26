@@ -161,6 +161,8 @@ mod mips;
 mod port_hooks;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod serve;
 mod run;
 #[cfg(windows)]
 mod record_room;
@@ -171,6 +173,7 @@ mod title_check;
 #[cfg(windows)]
 mod smooth_motion;
 mod translate;
+mod walks;
 #[cfg(windows)]
 mod upscale;
 #[cfg(windows)]
@@ -182,6 +185,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+pub(crate) use victory_xlate::default_paths;
 
 #[derive(Parser)]
 #[command(
@@ -369,10 +373,11 @@ enum Command {
     Replay(Box<replay::Replay>),
     /// Show the resolved configuration and check it.
     Config,
-    /// Check the local title facts, compression tables and executable without starting the title.
+    /// Check the title facts and compression tables in use against the executable, without starting the title.
     CheckTitle {
-        folder: PathBuf,
-        exe: PathBuf,
+        /// The executable. A folder before it, which earlier launchers give, is accepted and not read.
+        #[arg(required = true, num_args = 1..=2, value_name = "EXE")]
+        paths: Vec<PathBuf>,
     },
     /// Verify this binary contains the native Frame Warp qualification path.
     /// Does not initialize the GPU or certify gameplay support.
@@ -625,12 +630,18 @@ fn main() -> Result<()> {
             // A capture may require an explicit receipt from this invocation,
             // rather than treating the player's best-effort exit 0 as proof.
             let capture_receipt = std::env::var_os("VICTORY_PRELOAD_READY_RECEIPT");
-            let (shaders_ready, pipelines_ready) = if if_needed { warm::preload_status(preload_all)? } else { (false, false) };
+            let (mut shaders_ready, pipelines_ready) = if if_needed { warm::preload_status(preload_all)? } else { (false, false) };
+            // (the record of the title's walking programs holds for the files it was made over:
+            // a new version of the title is read again)
+            if !walks::recorded() {
+                shaders_ready = false;
+            }
             if shaders_ready && pipelines_ready {
                 println!("Shaders already preloaded for this build, its settings and this driver.");
                 if warm::remind_driver()? == Some(false) {
                     eprintln!("Not every pipeline could be loaded again; the game makes the rest as it needs them.");
                 }
+                warm::finish_driver(warm::driver_wait(true))?;
                 if let Some(path) = capture_receipt {
                     write_capture_preload_receipt(&path, true)?;
                 }
@@ -660,6 +671,7 @@ fn main() -> Result<()> {
                 eprintln!("Pipeline preload incomplete: shader translations are retained, but pipeline readiness is not certified. See the preceding counts and errors.");
             }
             warm::mark_preloaded(preload_all, warmed && stored)?;
+            warm::finish_driver(warm::driver_wait(if_needed))?;
             if let Some(path) = capture_receipt {
                 let ready = warmed && stored && warm::preload_status(preload_all)? == (true, true);
                 write_capture_preload_receipt(&path, ready)?;
@@ -686,7 +698,7 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
-        Command::CheckTitle { folder, exe } => title_check::run(&folder, &exe),
+        Command::CheckTitle { paths } => title_check::run(&paths[paths.len() - 1]),
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::FrameWarpCapability => {
             anyhow::ensure!(victory_gpu::dlss::built_in(), "Frame Warp qualification requires native NGX");
@@ -737,18 +749,4 @@ fn show_config() -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Paths given on the command line, or the configured game + test titles.
-pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
-    }
-    let cfg = victory_core::Config::load()?;
-    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
-    anyhow::ensure!(
-        !all.is_empty(),
-        "no paths given and none configured (see victory.example.toml)"
-    );
-    Ok(all)
 }

@@ -314,6 +314,11 @@ impl Shadow {
         }
     }
 
+    /// A window in card memory the CPU maps ([`window_mapped_for`]).
+    pub(crate) fn mapped(&self) -> bool {
+        self.mapped
+    }
+
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some() || self.pieced
@@ -323,6 +328,16 @@ impl Shadow {
     /// past it with a copy of the rest. For the part that lies in the mapped heap nothing is refreshed or read.
     pub(crate) fn arena_backed(&self) -> bool {
         self.in_place() || crate::native_r2::is_whole(&self.buffer)
+    }
+
+    /// The first title address a refresh of the copy is for: above its start only for the heap's buffer, whose first
+    /// bytes have no memory on the card ([`crate::native_r2::untiled_below`]). They are not asked about, copied or
+    /// sent. `VICTORY_RING_UNSENT=0` (on unless 0; read here, live with `VICTORY_AB`) takes them again, which the card
+    /// drops all the same. Run set1224-1224-1833: 4.9 MB a frame of the 11.6 copied into the heap's copy were these
+    /// (15 MB a frame sent up in all).
+    fn refreshed_from(&self) -> usize {
+        let floor = crate::native_r2::untiled_below(&self.buffer);
+        if floor != 0 && crate::toggled!("VICTORY_RING_UNSENT") { floor } else { 0 }
     }
 
     /// Offset of a title address from the buffer's start.

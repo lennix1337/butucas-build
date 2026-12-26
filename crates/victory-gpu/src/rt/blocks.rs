@@ -133,6 +133,12 @@ impl Drop for Lease {
     }
 }
 
+/// For the memory owners line: the bytes of the slabs prebuilt structures lie
+/// in. `None` while a slab is being made or given back.
+pub(crate) fn slab_bytes_now() -> Option<u64> {
+    SLABS.try_lock().ok().map(|s| s.by_id.values().map(|b| b.len).sum())
+}
+
 /// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
 #[cfg(feature = "diagnostics")]
 pub(super) fn slab_counts() -> (u64, u64, usize, u64, usize) {
@@ -374,31 +380,20 @@ pub(super) fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sp
 /// size `need` fits the range the title gave it ([`range_at`]), with the span of its `need`
 /// bytes in a reserved block: taken here, so that they are mapped before the list that writes
 /// them runs (a chunk is mapped before the first build into it: mapping a tile into an
-/// acceleration structure invalidates its contents). Refusal is counted,
+/// acceleration structure invalidates its contents). Refusal is counted (a structure too large
+/// for its range is not said here: the caller may still give it a range of ours, [`no_room`]),
 /// including failure to map the span. The caller owns an earlier epoch
 /// reservation and retires only that epoch's destination on failure.
 /// Do not clear MAP/PENDING here: the guest query may have raced a release.
-/// `what`: the kind of call, for the line.
-pub(super) fn placed(dest: u64, need: u64, what: &'static str) -> Result<(ID3D12Resource, Option<Arc<Span>>), PlacementFailure> {
+pub(super) fn placed(dest: u64, need: u64) -> Result<(ID3D12Resource, Option<Arc<Span>>), PlacementFailure> {
     match range_at(dest) {
         None | Some((_, 0, _)) => {
             C[C_UNPLACED].fetch_add(1, Ordering::Relaxed);
             Err(PlacementFailure::Unplaced)
         }
         Some((_, range, _)) if need > range => {
-            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::warn!(
-                    at = format_args!("{dest:#x}"),
-                    host = need,
-                    range,
-                    what,
-                    "host ray tracing: a structure's host size is larger than the range the title gave it; placement miss \
-                     (the first 8 are said)"
-                );
-            }
             C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-            Err(PlacementFailure::TooSmall)
+            Err(PlacementFailure::TooSmall(range))
         }
         Some((block, _, None)) => Ok((block, None)),
         Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
@@ -408,10 +403,58 @@ pub(super) fn placed(dest: u64, need: u64, what: &'static str) -> Result<(ID3D12
     }
 }
 
+/// A structure whose host size `need` does not fit what the title gave it (`range`, where
+/// known) and that got no range of ours either: it is not built, and rays do not meet it. The
+/// 1st, 2nd, 4th, 8th .. are said, with their number: one refusal and a structure refused every
+/// frame do not read the same (with the first 8 alone, one structure took all eight lines). One
+/// that does get a range of ours ([`Lease`]) is served and says nothing:
+/// it was a warning too, and hid which of them were lost.
+pub(super) fn no_room(dest: u64, need: u64, range: Option<u64>, what: &'static str) {
+    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nth = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if nth.is_power_of_two() {
+        tracing::warn!(
+            at = format_args!("{dest:#x}"),
+            host = need,
+            range,
+            what,
+            nth,
+            id = "E-GPU-RT-STRUCTURE-NO-ROOM",
+            "host ray tracing: a structure's host size is larger than the range the title gave it and no range of \
+             ours took it: not built, rays do not meet it (said at the 1st, 2nd, 4th, 8th ..)"
+        );
+    }
+}
+
+/// A structure the title asked for that is not made on our side, for any reason but its size
+/// ([`no_room`]): rays do not meet it until a later build of its own makes it, and one built once
+/// stays missing. `why` names the path. Said at the 1st, 2nd, 4th, 8th .. loss of each reason,
+/// with that number. Its lock is taken alone or under [`MAP`]'s, and nothing is taken under it.
+pub(super) fn lost(dest: u64, why: &'static str) {
+    static REASONS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+    let nth = {
+        let mut reasons = REASONS.lock().unwrap_or_else(|e| e.into_inner());
+        let n = reasons.entry(why).or_insert(0);
+        *n += 1;
+        *n
+    };
+    if nth.is_power_of_two() {
+        tracing::warn!(
+            at = format_args!("{dest:#x}"),
+            why,
+            nth,
+            id = "E-GPU-RT-STRUCTURE-LOST",
+            "host ray tracing: a structure the title asked for is not made, rays do not meet it (said at the 1st, \
+             2nd, 4th, 8th .. of each reason)"
+        );
+    }
+}
+
 /// Only a known, undersized guest allocation permits a separate BLAS lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlacementFailure {
-    TooSmall,
+    /// With the size of the title's range.
+    TooSmall(u64),
     Unplaced,
     Span,
 }

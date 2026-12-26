@@ -178,6 +178,7 @@ pub(super) fn trim_idle(pressured: bool) {
             gone
         };
         TRIMMED.fetch_add(gone.len() as u64, Relaxed);
+        let _call = crate::freeze::call("release of idle command allocators", 0);
         drop(gone);
     }
 }
@@ -231,6 +232,7 @@ fn take(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> Result<Arc<Shar
         if let Some(own) = Arc::get_mut(&mut shared)
             && *own.recordings.get_mut() > 0
         {
+            let _call = crate::freeze::call("reset of a command allocator", 0);
             // SAFETY: no list that has commands in it is open or on the card.
             unsafe { own.allocator.Reset()? };
             *own.recordings.get_mut() = 0;
@@ -242,6 +244,7 @@ fn take(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> Result<Arc<Shar
         }
         return Ok(shared);
     }
+    let _call = crate::freeze::call("CreateCommandAllocator", 0);
     // SAFETY: plain object creation.
     let allocator = unsafe { device.CreateCommandAllocator(kind)? };
     MADE.fetch_add(1, Relaxed);
@@ -288,6 +291,7 @@ unsafe impl Sync for Pooled {}
 impl Pooled {
     pub(crate) fn new(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> Result<Self> {
         let shared = take(device, kind)?;
+        let _call = crate::freeze::call("CreateCommandList", 0);
         // SAFETY: plain object creation, with an allocator no list records into.
         let made = unsafe {
             device
@@ -331,6 +335,7 @@ impl Pooled {
                 let shared = take(&device, self.kind)?;
                 // A closed list whose last run is over (`recycle`), and an
                 // allocator no list records into.
+                let _call = crate::freeze::call("reset of a command list", 0);
                 self.list.Reset(&shared.allocator, None)?;
                 Ok(shared)
             })

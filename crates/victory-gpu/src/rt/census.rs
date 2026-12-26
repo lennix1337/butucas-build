@@ -886,7 +886,8 @@ pub(crate) fn report(frames: f64) {
             "  host ray tracing, the title's calls per frame: builds {:.2}, rehydrates {:.2}, copies {:.2}; \
              compaction copies {:.2} \
              ({:.2} MB compacted to {:.2} MB over these frames), compaction copies refused: source without \
-             ALLOW_COMPACTION {:.2}, its current compacted size or source recording unavailable {:.2}; updates of a structure whose update \
+             ALLOW_COMPACTION {:.2}, source not recorded yet {:.2}; compacted into their source's size, the compacted one not \
+             known at the call {:.2}; updates of a structure whose update \
              before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
              without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
@@ -900,6 +901,7 @@ pub(crate) fn report(frames: f64) {
             mb(C_COMPACTED_TO),
             per(C_COMPACT_UNFLAGGED),
             per(C_COMPACT_UNREAD),
+            COMPACTED_BOUND.swap(0, Ordering::Relaxed) as f64 / frames,
             per(C_UPDATE_RESIZED),
             per(C_COPY_OTHER_MODE),
             per(C_POST_ASKED),

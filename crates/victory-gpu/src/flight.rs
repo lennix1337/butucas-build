@@ -2,15 +2,15 @@
 //! release build, with no A/B and no diagnostics build. On by default;
 //! `VICTORY_FLIGHT=0` switches it off (read once; with `VICTORY_AB` it can be A/B'd in a run).
 //!
-//! It keeps four things:
+//! It keeps five things:
 //! 1. A ring of binary events a thread, the last seconds of the run:
 //!    spans of ours ([`crate::timeline::span`] sites, those that took 5 us or
 //!    more), a mark at each present, and the card's own time of each
 //!    submission. Each ring has one writer (its thread), so a write is a
 //!    clock read ('rdtsc'), a few stores and one release store of the head:
-//!    no lock, no allocation, no atomic read-modify-write. 32 bytes an event,
-//!    32,768 events a thread, 32 threads at most: 32 MiB at the most, made
-//!    when a thread records its first event.
+//!    no lock, no allocation, no atomic read-modify-write. 32 bytes an event;
+//!    32,768 events for each of the first 32 threads and 8,192 for 64 more:
+//!    48 MiB at the most, made when a thread records its first event.
 //! 2. The card's time: every submission is wrapped by two timestamps the card
 //!    writes into memory the PC reads (`host/stamps.rs`); they are read in a batch
 //!    at each present, never by waiting.
@@ -21,12 +21,21 @@
 //!    ms a frame by kind, the counters that moved, and the dumps: the rings
 //!    written as a Chrome/Perfetto trace in the run's folder on a freeze, a
 //!    crash, the F10 key and at exit (`scripts/flight/summary.py` reads one).
+//! 5. What a stall was: a span of 5 ms or more says how much of it its thread
+//!    was on a processor, why it left it and what large allocations it made
+//!    ([`dispatch`]); a list chunk or a reset that stands 8 ms has its stack
+//!    taken ([`sampler`]); a frame far over the frames before it is marked
+//!    ([`Pace`]).
 //!
 //! Where the bytes are: the rings are PC memory written by the thread that
 //! owns them and read only when a dump is made. Nothing here moves a byte of
 //! the title's or touches the card's queue but the timestamp lists.
 //! The ring is allowed to be torn at the one slot its writer is on while a
 //! dump copies it; events a lap behind the head are dropped.
+
+pub(crate) mod dispatch;
+pub(crate) mod sampler;
+mod stream;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -119,6 +128,9 @@ pub(crate) fn hz() -> f64 {
 /// Spans shorter than this many ticks are not kept (5 us; set at the first
 /// present, from [`hz`]).
 static MIN_TICKS: AtomicU64 = AtomicU64::new(10_000);
+/// Spans of this many ticks or more say what their thread did ([`long_span`];
+/// 5 ms, set as [`MIN_TICKS`] is).
+static LONG_TICKS: AtomicU64 = AtomicU64::new(20_000_000);
 
 /// A performance-counter reading as a reading of [`now`].
 pub(crate) fn from_qpc(q: u64) -> u64 {
@@ -133,6 +145,46 @@ pub(crate) fn from_qpc(q: u64) -> u64 {
 const SPAN: u32 = 0;
 const MARK: u32 = 1;
 const CARD: u32 = 2;
+/// A number of ours at a moment ([`value`]).
+const VALUE: u32 = 3;
+// Behind a long span's event, stamped at its end. `name` and `a` hold numbers:
+/// `name`: a bit for each wait reason; `a`: context switches, then microseconds on a processor.
+const RAN: u32 = 4;
+/// `name`: KiB made, then freed; `a`: allocations, then frees (of [`dispatch::LARGE`] or more).
+const HEAP: u32 = 5;
+// A look of the sampler's at another thread. `SAMPLE`: the instruction pointer's module in
+// `name`, its offset then the thread in `a`, from the span's beginning to the look.
+const SAMPLE: u32 = 6;
+/// As [`SAMPLE`], the thread in the kernel (just past a `syscall` instruction).
+const SAMPLE_CALL: u32 = 7;
+/// Behind a `SAMPLE`: a module the stack goes through, and the offset of its first return address.
+const SAMPLE_THROUGH: u32 = 8;
+/// Behind a `SAMPLE`: four offsets of return addresses in our executable (0: none).
+const SAMPLE_OURS: u32 = 9;
+/// Behind a `SAMPLE`: what the thread was doing just before it: `a`: its state, then why it
+/// waited ([`crate::freeze::scheduled`]).
+const SAMPLE_STATE: u32 = 10;
+// The names of waits (`VICTORY_FLIGHT_NAMES`, `crate::watch::names`).
+/// A lock that was held long enough to keep, by the thread of the ring: `name`: the file that asked for it; `a`:
+/// the line, then the lock and whether alone ([`lock_word`]).
+const HOLD: u32 = 11;
+/// A write fault of the thread's: `name`: how it came out; `a`: the address. Behind it, its details:
+const FAULT: u32 = 12;
+/// `name`: the writing instruction's address; `a`: ticks / 16 changing protections, then (high half) landing.
+const FAULT_CODE: u32 = 13;
+/// Who had guarded the block: `name`: the file; `a`: the line, then the blocks of the range asked; `dt`: its first block.
+const FAULT_GUARD: u32 = 14;
+/// A lock the fault waited for: `name`: the holder's file (0: none seen); `a`: its line and the lock
+/// ([`lock_word`]), then the holder's thread; `dt`: ticks / 16 waited.
+const FAULT_WAIT: u32 = 15;
+/// Behind a `FAULT_WAIT`: `name`: the file of a thread that waited to have the lock alone (0: none); `a`: its line,
+/// then that thread; `dt`: ticks / 16 the holder had held it when the wait began.
+const FAULT_HELD: u32 = 16;
+
+/// The sampler's numbers ([`value`]): the process's page faults and, in the high half, its
+/// commit in MiB; and its hard page faults.
+const PROCESS_MEMORY: &str = "process memory: faults, commit MiB";
+const PROCESS_HARD_FAULTS: &str = "process hard page faults";
 
 /// 32 bytes: the begin (ticks), the name ([`crate::freeze::pack`]), one argument,
 /// the length in 16-tick units and the kind.
@@ -151,10 +203,17 @@ const _: () = assert!(size_of::<Ev>() == 32);
 const KEPT_SECONDS: f64 = 20.0;
 
 const RING_LEN: usize = 1 << 15;
-const MAX_RINGS: usize = 32;
+/// Rings past the first [`FULL_RINGS`] are of this length: the pools' helpers, pipeline
+/// makers and the title's other threads, which record little (with all 32 the only rings,
+/// the helpers had none).
+const SMALL_RING_LEN: usize = 1 << 13;
+const FULL_RINGS: usize = 32;
+const MAX_RINGS: usize = 96;
 
 struct Ring {
     buf: *mut Ev,
+    /// Events the buffer holds, a power of two.
+    len: usize,
     /// Events ever written; only the owner stores it.
     head: AtomicU64,
     tid: AtomicU32,
@@ -172,13 +231,14 @@ unsafe impl Send for Ring {}
 unsafe impl Sync for Ring {}
 
 impl Ring {
-    fn make(tid: u32, name: String) -> Box<Ring> {
-        let layout = std::alloc::Layout::array::<Ev>(RING_LEN).expect("a small array");
+    fn make(tid: u32, name: String, len: usize) -> Box<Ring> {
+        let layout = std::alloc::Layout::array::<Ev>(len).expect("a small array");
         // SAFETY: not of no size; zeroed events are valid ones (t0 0: empty).
         let buf = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Ev>();
         assert!(!buf.is_null(), "no memory for a flight ring");
         Box::new(Ring {
             buf,
+            len,
             head: AtomicU64::new(0),
             tid: AtomicU32::new(tid),
             short: AtomicU64::new(0),
@@ -191,7 +251,7 @@ impl Ring {
     fn push(&self, ev: Ev) {
         let h = self.head.load(Relaxed);
         // SAFETY: inside the buffer; this thread is the only writer.
-        unsafe { self.buf.add(h as usize & (RING_LEN - 1)).write_volatile(ev) };
+        unsafe { self.buf.add(h as usize & (self.len - 1)).write_volatile(ev) };
         self.head.store(h + 1, Release);
     }
 
@@ -199,25 +259,25 @@ impl Ring {
     /// walked back from its head and left where the events are older).
     fn recent(&self, since: u64) -> Vec<Ev> {
         let h1 = self.head.load(Acquire);
-        let floor = h1.saturating_sub(RING_LEN as u64);
+        let floor = h1.saturating_sub(self.len as u64);
         let mut out = Vec::new();
         let mut i = h1;
         while i > floor {
             i -= 1;
             // SAFETY: inside the buffer; a racy copy of plain bytes.
-            let e = unsafe { self.buf.add(i as usize & (RING_LEN - 1)).read_volatile() };
+            let e = unsafe { self.buf.add(i as usize & (self.len - 1)).read_volatile() };
             if e.t0 == 0 || e.t0 + (u64::from(e.dt) << 4) < since {
                 break;
             }
             out.push(e);
         }
-        // Those the writer may have overwritten meanwhile are the oldest, last in `out`.
-        let valid = h1
-            - self
-                .head
-                .load(Acquire)
-                .saturating_sub(RING_LEN as u64)
-                .max(floor);
+        // Those the writer may have overwritten meanwhile are the oldest, last in `out`; the
+        // slot it is on now is one of them (its words may be of two kinds of event).
+        let valid = h1.saturating_sub(
+            (self.head.load(Acquire) + 1)
+                .saturating_sub(self.len as u64)
+                .max(floor),
+        );
         out.truncate(valid as usize);
         out.reverse();
         out
@@ -226,15 +286,15 @@ impl Ring {
     /// The events still in the ring, oldest first.
     fn snapshot(&self) -> Vec<Ev> {
         let h1 = self.head.load(Acquire);
-        let from = h1.saturating_sub(RING_LEN as u64);
+        let from = h1.saturating_sub(self.len as u64);
         let mut out = Vec::with_capacity((h1 - from) as usize);
         for i in from..h1 {
             // SAFETY: inside the buffer; a racy copy of plain bytes.
-            out.push(unsafe { self.buf.add(i as usize & (RING_LEN - 1)).read_volatile() });
+            out.push(unsafe { self.buf.add(i as usize & (self.len - 1)).read_volatile() });
         }
-        // What the writer may have overwritten while it was copied.
+        // What the writer may have overwritten while it was copied, the slot it is on now too.
         let h2 = self.head.load(Acquire);
-        let lapped = h2.saturating_sub(RING_LEN as u64).saturating_sub(from) as usize;
+        let lapped = (h2 + 1).saturating_sub(self.len as u64).saturating_sub(from) as usize;
         out.drain(..lapped.min(out.len()));
         out.retain(|e| e.t0 != 0);
         out
@@ -243,7 +303,7 @@ impl Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        let layout = std::alloc::Layout::array::<Ev>(RING_LEN).expect("a small array");
+        let layout = std::alloc::Layout::array::<Ev>(self.len).expect("a small array");
         // SAFETY: make allocated this buffer with the same layout. Published
         // rings stay alive for their thread and dump readers; only unshared rings drop.
         unsafe { std::alloc::dealloc(self.buf.cast(), layout) };
@@ -280,10 +340,11 @@ fn register(mine: &Mine) -> *const Ring {
     let name = current
         .name()
         .map_or_else(|| format!("thread {tid}"), str::to_owned);
-    for slot in &RINGS {
+    for (at, slot) in RINGS.iter().enumerate() {
         let p = slot.load(Acquire);
         if p.is_null() {
-            let ring = Box::into_raw(Ring::make(tid, name.clone()));
+            let len = if at < FULL_RINGS { RING_LEN } else { SMALL_RING_LEN };
+            let ring = Box::into_raw(Ring::make(tid, name.clone(), len));
             if slot
                 .compare_exchange(std::ptr::null_mut(), ring, Release, Acquire)
                 .is_ok()
@@ -292,7 +353,7 @@ fn register(mine: &Mine) -> *const Ring {
                 return ring;
             }
             // SAFETY: the failed CAS did not publish this Box::into_raw pointer;
-            // no recorder or dump can read it. Drop frees its 1 MiB PC buffer too.
+            // no recorder or dump can read it. Drop frees its PC buffer too.
             unsafe { drop(Box::from_raw(ring)) };
             continue;
         }
@@ -320,13 +381,18 @@ fn thread_id() -> u32 {
 
 #[inline(always)]
 fn put(name: &'static str, t0: u64, dt_ticks: u64, a: u64, kind: u32) {
-    let ev = Ev {
+    push(Ev {
         t0,
         name: crate::freeze::pack(name),
         a,
         dt: (dt_ticks >> 4).min(u64::from(u32::MAX)) as u32,
         kind,
-    };
+    });
+}
+
+/// `ev` into this thread's ring.
+#[inline(always)]
+fn push(ev: Ev) {
     let _ = MINE.try_with(|m| {
         let mut r = m.ring.get();
         if r.is_null() {
@@ -343,10 +409,40 @@ fn put(name: &'static str, t0: u64, dt_ticks: u64, a: u64, kind: u32) {
     });
 }
 
-/// A span of ours began: the stamp to hand to [`span_end`] (0: not recorded).
+/// The number `v` under `name` in this thread's ring, stamped now (the ring
+/// is in the order its events ended, which [`Ring::recent`] goes by): an
+/// instant event with `args.value` in the dump. For the parts of a span that
+/// ran long, which has no spans of its own inside.
+pub(crate) fn value(name: &'static str, v: u64) {
+    if on() {
+        put(name, now(), 0, v, VALUE);
+    }
+}
+
+/// What a span holds from its beginning to its end.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Began {
+    /// [`now`] at the beginning (0: not recorded).
+    pub(crate) tsc: u64,
+    /// The thread's counters then ([`dispatch::read`]).
+    reading: dispatch::Reading,
+    /// Its large allocations so far ([`dispatch::heap`]).
+    heap: [u32; 4],
+}
+
+/// A span of ours began: what to hand to [`span_end`]. A clock read and a read of the
+/// thread's counters (about 20 ns together; `the_record_path_costs_little`).
 #[inline(always)]
-pub(crate) fn span_begin() -> u64 {
-    if on() { now() } else { 0 }
+pub(crate) fn span_begin() -> Began {
+    if !on() {
+        return Began::default();
+    }
+    let reading = dispatch::read().unwrap_or_default();
+    Began {
+        tsc: now(),
+        reading,
+        heap: dispatch::heap(),
+    }
 }
 
 /// A span too short to keep: counted in its thread's ring (one thread writes it).
@@ -360,32 +456,195 @@ fn count_short() {
     });
 }
 
-/// The span `name` that began at `began` ends now.
+/// The span `name` that began at `began` ends now; for one of 5 ms or more, the
+/// microseconds its thread was on a processor (`None`: a shorter one, or not told).
 #[inline(always)]
-pub(crate) fn span_end(name: &'static str, began: u64) {
-    span_end_with_arg(name, began, 0);
+pub(crate) fn span_end(name: &'static str, began: Began) -> Option<u32> {
+    span_end_with_arg(name, began, 0)
+}
+
+/// What the thread did in a span of 5 ms or more that ends at `t`, in events behind the
+/// span's: its time on a processor and why it left it ([`RAN`]), and its large allocations
+/// ([`HEAP`]). Much less time on a processor than the span's length: it was blocked (the
+/// reasons say by what) or another had its processor; near it: it was busy.
+#[cold]
+fn long_span(began: Began, t: u64) -> Option<u32> {
+    let ran = dispatch::read()
+        .filter(|_| began.reading.cycles != 0)
+        .map(|r| {
+            let us = (r.cycles.saturating_sub(began.reading.cycles) as f64 / hz_cached() * 1e6)
+                .min(f64::from(u32::MAX - 1)) as u32;
+            let switches = r.switches.wrapping_sub(began.reading.switches);
+            push(Ev {
+                t0: t,
+                name: dispatch::reasons_since(began.reading.switches),
+                a: u64::from(switches) | u64::from(us) << 32,
+                dt: 0,
+                kind: RAN,
+            });
+            us
+        });
+    let heap = dispatch::heap();
+    let [made_kib, made, freed_kib, freed] =
+        std::array::from_fn(|i| u64::from(heap[i].wrapping_sub(began.heap[i])));
+    if made != 0 || freed != 0 {
+        push(Ev {
+            t0: t,
+            name: made_kib | freed_kib << 32,
+            a: made | freed << 32,
+            dt: 0,
+            kind: HEAP,
+        });
+    }
+    ran
+}
+
+/// A look of the sampler at thread `tid`, in a span it has stood in since `since`: its
+/// instruction pointer at `offset` of `module`, in the kernel or not ([`SAMPLE`]), and `was`
+/// what it was doing before it was suspended.
+fn sample(module: &'static str, since: u64, tid: u32, offset: u64, syscall: bool, was: Option<(u32, u32)>) {
+    put(
+        module,
+        since,
+        now().saturating_sub(since),
+        offset.min(u64::from(u32::MAX)) | u64::from(tid) << 32,
+        if syscall { SAMPLE_CALL } else { SAMPLE },
+    );
+    if let Some((state, wait)) = was {
+        push(Ev {
+            t0: now(),
+            name: 0,
+            a: u64::from(state) | u64::from(wait) << 32,
+            dt: 0,
+            kind: SAMPLE_STATE,
+        });
+    }
+}
+
+/// Behind [`sample`]: the stack goes through `module` (first return address at `offset`).
+fn sample_through(module: &'static str, offset: u64) {
+    put(module, now(), 0, offset, SAMPLE_THROUGH);
+}
+
+/// Behind [`sample`]: four offsets of return addresses in our executable.
+fn sample_ours(at: [u32; 4]) {
+    push(Ev {
+        t0: now(),
+        name: u64::from(at[0]) | u64::from(at[1]) << 32,
+        a: u64::from(at[2]) | u64::from(at[3]) << 32,
+        dt: 0,
+        kind: SAMPLE_OURS,
+    });
+}
+
+// --- the names of waits (`crate::watch::names`) -------------------------------------------
+
+/// A line, a lock ([`crate::watch::names::LOCK_NAMES`]) and whether it is held alone, in the low word of `a`.
+fn lock_word(line: u32, lock: u8, alone: bool) -> u64 {
+    u64::from(line.min(0xff_ffff)) | u64::from(lock & 0xf) << 24 | u64::from(alone) << 28
+}
+
+/// A lock got at `at` at `since` ([`now`]) by this thread was let go: kept if it was held as long as a span is.
+pub(crate) fn held(lock: u8, alone: bool, at: &'static std::panic::Location<'static>, since: u64) {
+    let dt = now().wrapping_sub(since);
+    if dt >= MIN_TICKS.load(Relaxed) {
+        put(at.file(), since, dt, lock_word(at.line(), lock, alone), HOLD);
+    }
+}
+
+/// A write fault, as [`crate::watch::names`] saw it.
+pub(crate) struct Faulted<'a> {
+    pub(crate) began: u64,
+    pub(crate) at: usize,
+    pub(crate) code: usize,
+    pub(crate) outcome: &'static str,
+    /// Ticks changing protections, and landing what the card held.
+    pub(crate) protect: u64,
+    pub(crate) land: u64,
+    pub(crate) guard: Option<crate::watch::names::Guarded>,
+    pub(crate) waits: &'a [crate::watch::names::Waited],
+}
+
+/// The fault `f` of this thread ended now: its event and, behind it, its details.
+pub(crate) fn faulted(f: &Faulted<'_>) {
+    let end = now();
+    let dt = end.wrapping_sub(f.began);
+    if dt < MIN_TICKS.load(Relaxed) {
+        return;
+    }
+    let short = |ticks: u64| (ticks >> 4).min(u64::from(u32::MAX));
+    put(f.outcome, f.began, dt, f.at as u64, FAULT);
+    push(Ev { t0: end, name: f.code as u64, a: short(f.protect) | short(f.land) << 32, dt: 0, kind: FAULT_CODE });
+    if let Some(g) = f.guard {
+        push(Ev {
+            t0: end,
+            name: crate::freeze::pack(g.by.file()),
+            a: u64::from(g.by.line()) | u64::from(g.blocks) << 32,
+            dt: g.first,
+            kind: FAULT_GUARD,
+        });
+    }
+    let file = |at: Option<&'static std::panic::Location<'static>>| at.map_or((0, 0), |at| (crate::freeze::pack(at.file()), at.line()));
+    for (lock, w) in f.waits.iter().enumerate() {
+        if w.ticks == 0 {
+            continue;
+        }
+        let (name, line) = file(w.holder_at);
+        push(Ev {
+            t0: end,
+            name,
+            a: lock_word(line, lock as u8, false) | u64::from(w.holder) << 32,
+            dt: short(w.ticks) as u32,
+            kind: FAULT_WAIT,
+        });
+        let (name, line) = file(w.writer_at);
+        push(Ev { t0: end, name, a: u64::from(line) | u64::from(w.writer) << 32, dt: short(w.held_before) as u32, kind: FAULT_HELD });
+    }
+}
+
+/// A job (`job` not `u64::MAX`) or a task's body of the title's ran for `ticks` from `began`
+/// (`crate::job_times`): its function's offsets in the title's image, `job` then `inner`.
+pub(crate) fn job(job: u64, inner: u64, began: u64, ticks: u64) {
+    if on() && ticks >= MIN_TICKS.load(Relaxed) {
+        let (name, job) = if job == u64::MAX { ("title task", 0) } else { ("title job", job) };
+        put(name, began, ticks, job & 0xffff_ffff | inner << 32, SPAN);
+    }
+}
+
+/// Events of these kinds are details of the one before them.
+fn is_detail(kind: u32) -> bool {
+    matches!(kind, RAN | HEAP | SAMPLE_THROUGH | SAMPLE_OURS | SAMPLE_STATE | FAULT_CODE | FAULT_GUARD | FAULT_WAIT | FAULT_HELD)
+}
+
+/// Whether an event's `name` is a text's ([`crate::freeze::pack`]) and not a number.
+fn named(kind: u32) -> bool {
+    !matches!(kind, RAN | HEAP | SAMPLE_OURS | SAMPLE_STATE | FAULT_CODE)
 }
 
 /// A named span attributed to one monotonic host submission number. Used
 /// only by the explicitly enabled gather probe; `a` is NOT a frame index,
 /// GPU fence, GPU timestamp slot, or a displayed-frame identifier.
 #[inline(always)]
-pub(crate) fn span_end_with_arg(name: &'static str, began: u64, submission: u64) {
-    if began != 0 {
+pub(crate) fn span_end_with_arg(name: &'static str, began: Began, submission: u64) -> Option<u32> {
+    if began.tsc != 0 {
         let t = now();
-        let dt = t.wrapping_sub(began);
+        let dt = t.wrapping_sub(began.tsc);
         if dt >= MIN_TICKS.load(Relaxed) {
-            put(name, began, dt, submission, SPAN);
+            put(name, began.tsc, dt, submission, SPAN);
+            if dt >= LONG_TICKS.load(Relaxed) {
+                return long_span(began, t);
+            }
         } else {
             count_short();
         }
     }
+    None
 }
 
-/// `VICTORY_SUBMIT_GATHER_FLIGHT=1`: identify the real, serial operations
-/// inside `submit: gathering what to ask about`. No samples, allocation,
-/// logging or extra D3D12 calls when this opt-in is off.
-pub(crate) fn gather_probe_on() -> bool {
+/// `VICTORY_SUBMIT_GATHER_FLIGHT=1`: the clock anchors of the gathering
+/// ([`gather_clock_anchor`]); off, none. Its parts are spans of their own
+/// whenever the recorder is on: a part under the ring's least is only counted.
+fn gather_anchors_on() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_GATHER_FLIGHT").is_some_and(|v| v == "1")) && on()
 }
@@ -394,7 +653,7 @@ pub(crate) fn gather_probe_on() -> bool {
 /// order. `submission` is allocated under the existing submit lock.
 #[inline(always)]
 pub(crate) fn gather_phase<T>(enabled: bool, submission: u64, name: &'static str, operation: impl FnOnce() -> T) -> T {
-    let began = if enabled { span_begin() } else { 0 };
+    let began = if enabled { span_begin() } else { Began::default() };
     let answer = operation();
     span_end_with_arg(name, began, submission);
     answer
@@ -404,7 +663,7 @@ pub(crate) fn gather_phase<T>(enabled: bool, submission: u64, name: &'static str
 /// read with two TSC reads. Its midpoint and uncertainty are distinguishable
 /// from true GPU timestamps, display changes, and Present events.
 pub(crate) fn gather_clock_anchor(enabled: bool) {
-    if !enabled {
+    if !enabled || !gather_anchors_on() {
         return;
     }
     clock_anchor("gather: QPC/TSC anchor");
@@ -545,6 +804,7 @@ fn card_ring(compute: bool) -> &'static Ring {
         Box::leak(Ring::make(
             CARD_TID[usize::from(compute)],
             CARD_NAME[usize::from(compute)].to_owned(),
+            RING_LEN,
         ))
     })
 }
@@ -722,10 +982,16 @@ impl Counter {
     /// One more, of `sum` (bytes, microseconds: the name says which).
     #[inline]
     pub fn add(&'static self, sum: u64) {
+        self.add_many(1, sum);
+    }
+
+    /// `n` more at once, of `sum` in all.
+    #[inline]
+    pub fn add_many(&'static self, n: u64, sum: u64) {
         if !on() {
             return;
         }
-        self.n.fetch_add(1, Relaxed);
+        self.n.fetch_add(n, Relaxed);
         if sum != 0 {
             self.sum.fetch_add(sum, Relaxed);
         }
@@ -810,6 +1076,8 @@ struct Sec {
     longest_ms: f64,
     lost: u64,
     events: f64,
+    /// At the second's end; `faults` in it is the second's own.
+    memory: crate::freeze::MemoryState,
     counters: Vec<(&'static str, u64, u64)>,
 }
 
@@ -827,6 +1095,8 @@ struct State {
     stamps_started: bool,
     last_short: u64,
     dump_next: usize,
+    last_faults: u64,
+    pace: Pace,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -843,16 +1113,69 @@ static STATE: Mutex<State> = Mutex::new(State {
     stamps_started: false,
     last_short: 0,
     dump_next: 0,
+    last_faults: 0,
+    pace: Pace::new(),
 });
 
 /// Seconds of lines kept for a dump.
 const HISTORY: usize = 600;
 
+/// The frames before this one, to tell a long one.
+const PACE_KEPT: usize = 64;
+/// No frame is judged against fewer than these.
+const PACE_LEAST: usize = 16;
+/// An interval this long is no frame (a load, a freeze with lines of its own).
+const PACE_GAP_US: u64 = 2_000_000;
+
+/// The last frames' times in microseconds, and when the last present was ([`now`]).
+struct Pace {
+    last: u64,
+    kept: [u32; PACE_KEPT],
+    frames: usize,
+}
+
+impl Pace {
+    const fn new() -> Pace {
+        Pace {
+            last: 0,
+            kept: [0; PACE_KEPT],
+            frames: 0,
+        }
+    }
+
+    /// The frame that took `us`: when it is long, over half as long again as the median
+    /// of the frames before it and over 8 ms past it, that median.
+    fn frame(&mut self, us: u32) -> Option<u32> {
+        let n = self.frames.min(PACE_KEPT);
+        let long = (n >= PACE_LEAST)
+            .then(|| {
+                let mut sorted = self.kept;
+                let median = *sorted[..n].select_nth_unstable(n / 2).1;
+                (us > (median + median / 2).max(median.saturating_add(8_000))).then_some(median)
+            })
+            .flatten();
+        self.kept[self.frames % PACE_KEPT] = us;
+        self.frames += 1;
+        long
+    }
+}
+
+/// Whether the window in front is one of this process (a user32 read, no kernel call).
+fn in_front() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut owner = 0;
+    // SAFETY: plain queries with a valid out pointer; a null window leaves `owner` 0.
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut owner);
+        owner == windows_sys::Win32::System::Threading::GetCurrentProcessId()
+    }
+}
+
 /// Costs the cost line multiplies by, in nanoseconds (microbench `the_record_path_costs_little` and
 /// `stamps::cost::stamps_cost`, this PC, `quick` profile): a span too short to keep, the extra of a
 /// span that is kept, and the CPU of a submission's stamps (two lists in the call, the slot, the read).
-const SHORT_NS: f64 = 14.0;
-const KEPT_NS: f64 = 21.0;
+const SHORT_NS: f64 = 23.0;
+const KEPT_NS: f64 = 30.0;
 const STAMP_NS: f64 = 10_000.0 / 4.0;
 
 fn total_short() -> u64 {
@@ -908,9 +1231,27 @@ pub(crate) fn presented() {
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     st.presents += 1;
     st.frames += 1;
+    // A frame far over the ones before it is marked, with what it took and their median
+    // (a 5 s window's p95 does not see one). Frames behind another window, and intervals of
+    // 2 s or more, are neither judged nor counted.
+    let before = std::mem::replace(&mut st.pace.last, t);
+    if before != 0 && in_front() {
+        let us = (t.wrapping_sub(before) as f64 / hz_cached() * 1e6) as u64;
+        if us < PACE_GAP_US
+            && let Some(median) = st.pace.frame(us as u32)
+        {
+            value("long frame: us, median us", us | u64::from(median) << 32);
+            crate::tally!("frame.long_us", us);
+        }
+    }
     if st.presents == 1 {
         MIN_TICKS.store((hz() * 5e-6) as u64, Relaxed);
+        LONG_TICKS.store((hz() * 5e-3) as u64, Relaxed);
         st.last = t;
+        sampler::start();
+        if crate::watch::names::on() {
+            stream::spawn();
+        }
         // Switches read by crates that cannot call the registry.
         let lane = victory_shader::emit::lane_exit().0;
         read(
@@ -1073,6 +1414,12 @@ pub(crate) fn presented() {
         // Once the run has read most of its switches (the first minutes).
         tracing::info!(target: "victory_gpu::flight", "flight: switches read so far: {}", switches_text());
     }
+    // What the record says of memory each second, to date what a long session
+    // changes against its frames: a full card, a PC short of memory, paging.
+    let mut memory = crate::freeze::memory_state();
+    let faults = memory.faults;
+    memory.faults = if st.last_faults == 0 { 0 } else { faults.saturating_sub(st.last_faults) };
+    st.last_faults = faults;
     // The long pole of the slowest frame of the second, worked out beside the title (below).
     let _ = pole_worker().send((window_from, t));
     if st.history.len() == HISTORY {
@@ -1092,6 +1439,7 @@ pub(crate) fn presented() {
         longest_ms: longest,
         lost,
         events,
+        memory,
         counters: moved,
     });
 }
@@ -1226,6 +1574,9 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
         .max()
         .unwrap_or(0);
     let cutoff = newest.saturating_sub((hz * KEPT_SECONDS) as u64);
+    // What lies at a faulting block, asked once a block: a dump of a busy run holds some 100,000 faults, and an
+    // ask reads the layer's registries under their locks.
+    let mut classes = std::collections::HashMap::new();
     for (r, events) in snaps {
         let tid = r.tid.load(Relaxed);
         sep(&mut w)?;
@@ -1235,16 +1586,105 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
         )?;
         json(&r.name.lock().unwrap_or_else(|e| e.into_inner()), &mut w)?;
         w.write_all(b"}}")?;
-        for e in events.into_iter().filter(|e| e.t0 >= cutoff) {
+        let mut events = events.into_iter().filter(|e| e.t0 >= cutoff).peekable();
+        while let Some(e) = events.next() {
+            // (What follows a span or a sample and belongs to it; alone, its event was
+            // lapped or is older than the cut.)
+            if is_detail(e.kind) {
+                continue;
+            }
             sep(&mut w)?;
             written += 1;
+            // (`name` is a text's address in these kinds, numbers in some passed over.)
             let name = if e.name == 0 {
                 "?"
             } else {
                 crate::freeze::unpack(e.name)
             };
             let ts = us(e.t0);
-            if e.kind == MARK {
+            if e.kind == SAMPLE || e.kind == SAMPLE_CALL {
+                let stood = (u64::from(e.dt) << 4) as f64 / hz * 1e6;
+                write!(
+                    w,
+                    "{{\"ph\":\"i\",\"s\":\"t\",\"pid\":1,\"tid\":{},\"ts\":{:.1},\"name\":\"stack of a long span\",\"args\":{{\"stood_us\":{stood:.0},\"syscall\":{},\"at\":",
+                    e.a >> 32,
+                    ts + stood,
+                    e.kind == SAMPLE_CALL,
+                )?;
+                json(&format!("{name}+{:#x}", e.a as u32), &mut w)?;
+                let mut through = Vec::new();
+                let mut ours = Vec::new();
+                let mut was = None;
+                while let Some(more) = events.next_if(|m| matches!(m.kind, SAMPLE_THROUGH | SAMPLE_OURS | SAMPLE_STATE)) {
+                    if more.kind == SAMPLE_STATE {
+                        was = Some((more.a as u32, (more.a >> 32) as u32));
+                    } else if more.kind == SAMPLE_THROUGH {
+                        through.push(format!("{}+{:#x}", crate::freeze::unpack(more.name), more.a));
+                    } else {
+                        ours.extend(
+                            [more.name as u32, (more.name >> 32) as u32, more.a as u32, (more.a >> 32) as u32]
+                                .into_iter()
+                                .filter(|&at| at != 0),
+                        );
+                    }
+                }
+                w.write_all(b",\"through\":[")?;
+                for (i, t) in through.iter().enumerate() {
+                    if i > 0 {
+                        w.write_all(b",")?;
+                    }
+                    json(t, &mut w)?;
+                }
+                let ours: Vec<String> = ours.iter().map(u32::to_string).collect();
+                write!(w, "],\"ours\":[{}]", ours.join(","))?;
+                if let Some((state, wait)) = was {
+                    write!(w, ",\"state\":{state},\"wait\":{wait}")?;
+                }
+                w.write_all(b"}}")?;
+            } else if e.kind == HOLD {
+                let dur = (u64::from(e.dt) << 4) as f64 / hz * 1e6;
+                let lock = crate::watch::names::LOCK_NAMES.get((e.a >> 24) as usize & 0xf).copied().unwrap_or("?");
+                write!(w, "{{\"ph\":\"X\",\"pid\":1,\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"name\":\"held: {lock}\",\"args\":{{\"alone\":{},\"at\":", e.a >> 28 & 1 != 0)?;
+                json(&format!("{name}:{}", e.a & 0xff_ffff), &mut w)?;
+                w.write_all(b"}}")?;
+            } else if e.kind == FAULT {
+                let dur = (u64::from(e.dt) << 4) as f64 / hz * 1e6;
+                let us16 = |v: u64| (v << 4) as f64 / hz * 1e6;
+                let (class, start, len) = *classes.entry(e.a >> 16).or_insert_with(|| crate::watch::names::class_of(e.a as usize));
+                write!(w, "{{\"ph\":\"X\",\"pid\":1,\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"name\":\"fault\",\"args\":{{\"address\":{},\"class\":\"{class}\",\"class_start\":{start},\"class_len\":{len},\"outcome\":", e.a)?;
+                json(name, &mut w)?;
+                let file = |packed: u64, line: u64| if packed == 0 { String::new() } else { format!("{}:{line}", crate::freeze::unpack(packed)) };
+                let mut waits = 0;
+                while let Some(m) = events.next_if(|m| matches!(m.kind, FAULT_CODE | FAULT_GUARD | FAULT_WAIT | FAULT_HELD)) {
+                    match m.kind {
+                        FAULT_CODE => write!(w, ",\"code\":{},\"protect_us\":{:.1},\"land_us\":{:.1}", m.name, us16(m.a & 0xffff_ffff), us16(m.a >> 32))?,
+                        FAULT_GUARD => {
+                            write!(w, ",\"guard_first\":{},\"guard_blocks\":{},\"guard_by\":", m.dt, m.a >> 32)?;
+                            json(&file(m.name, m.a & 0xffff_ffff), &mut w)?;
+                        }
+                        FAULT_WAIT => {
+                            let lock = crate::watch::names::LOCK_NAMES.get((m.a >> 24) as usize & 0xf).copied().unwrap_or("?");
+                            waits += 1;
+                            write!(w, ",\"wait{waits}\":{{\"lock\":\"{lock}\",\"us\":{:.1},\"holder\":{},\"holder_at\":", us16(u64::from(m.dt)), m.a >> 32)?;
+                            json(&file(m.name, m.a & 0xff_ffff), &mut w)?;
+                            if let Some(h) = events.next_if(|h| h.kind == FAULT_HELD) {
+                                write!(w, ",\"held_before_us\":{:.1},\"writer\":{},\"writer_at\":", us16(u64::from(h.dt)), h.a >> 32)?;
+                                json(&file(h.name, h.a & 0xffff_ffff), &mut w)?;
+                            }
+                            w.write_all(b"}")?;
+                        }
+                        _ => {}
+                    }
+                }
+                w.write_all(b"}}")?;
+            } else if e.kind == VALUE {
+                write!(
+                    w,
+                    "{{\"ph\":\"i\",\"s\":\"t\",\"pid\":1,\"tid\":{tid},\"ts\":{ts:.1},\"name\":"
+                )?;
+                json(name, &mut w)?;
+                write!(w, ",\"args\":{{\"value\":{}}}}}", e.a)?;
+            } else if e.kind == MARK {
                 write!(
                     w,
                     "{{\"ph\":\"i\",\"s\":\"t\",\"pid\":1,\"tid\":{tid},\"ts\":{ts:.1},\"name\":"
@@ -1263,7 +1703,21 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
                     "{{\"ph\":\"X\",\"pid\":1,\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"name\":"
                 )?;
                 json(name, &mut w)?;
-                write!(w, ",\"args\":{{\"a\":{}}}}}", e.a)?;
+                write!(w, ",\"args\":{{\"a\":{}", e.a)?;
+                while let Some(more) = events.next_if(|m| matches!(m.kind, RAN | HEAP)) {
+                    let (low, high) = (more.a as u32, more.a >> 32);
+                    if more.kind == RAN {
+                        write!(w, ",\"ran_us\":{high},\"switches\":{low},\"waits\":{}", more.name)?;
+                    } else {
+                        write!(
+                            w,
+                            ",\"made_kib\":{},\"made\":{low},\"freed_kib\":{},\"freed\":{high}",
+                            more.name as u32,
+                            more.name >> 32
+                        )?;
+                    }
+                }
+                w.write_all(b"}}")?;
             }
         }
     }
@@ -1290,6 +1744,12 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
     json(&switches_text(), &mut w)?;
     w.write_all(b",\"env\":")?;
     json(&env_set().join(" "), &mut w)?;
+    // Which executable the offsets of the sampled stacks are in.
+    if let Ok(exe) = std::env::current_exe() {
+        w.write_all(b",\"exe\":")?;
+        json(&exe.to_string_lossy(), &mut w)?;
+        write!(w, ",\"exe_bytes\":{}", std::fs::metadata(&exe).map_or(0, |m| m.len()))?;
+    }
     w.write_all(b",\"seconds\":[")?;
     for (i, sec) in history.iter().enumerate() {
         if i > 0 {
@@ -1297,7 +1757,7 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
         }
         write!(
             w,
-            "{{\"at_us\":{:.0},\"secs\":{:.2},\"frames\":{},\"card_ours_ms\":{:.3},\"card_compute_ms\":{:.3},\"idle_ms\":{:.3},\"idle_why_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],\"card_kinds_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3}],\"dlss_ms\":{:.3},\"xess_sr_ms\":{:.3},\"subs\":{:.2},\"longest_ms\":{:.2},\"lost\":{},\"events\":{:.1},\"counters\":{{",
+            "{{\"at_us\":{:.0},\"secs\":{:.2},\"frames\":{},\"card_ours_ms\":{:.3},\"card_compute_ms\":{:.3},\"idle_ms\":{:.3},\"idle_why_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],\"card_kinds_ms\":[{:.3},{:.3},{:.3},{:.3},{:.3}],\"dlss_ms\":{:.3},\"xess_sr_ms\":{:.3},\"subs\":{:.2},\"longest_ms\":{:.2},\"lost\":{},\"events\":{:.1},\"ram_free_mib\":{},\"commit_left_mib\":{},\"page_faults\":{},\"card_used_mib\":{},\"card_budget_mib\":{},\"ram_pressure\":{},\"counters\":{{",
             sec.at_us,
             sec.secs,
             sec.frames,
@@ -1320,7 +1780,13 @@ fn dump_to(path: &Path, reason: &str) -> std::io::Result<usize> {
             sec.subs,
             sec.longest_ms,
             sec.lost,
-            sec.events
+            sec.events,
+            sec.memory.ram_free >> 20,
+            sec.memory.commit_left >> 20,
+            sec.memory.faults,
+            sec.memory.card_used >> 20,
+            sec.memory.card_budget >> 20,
+            u8::from(sec.memory.pressured)
         )?;
         for (j, (n, dn, ds)) in sec.counters.iter().enumerate() {
             if j > 0 {
@@ -1542,7 +2008,7 @@ mod tests {
     /// What a write costs, and that the ring keeps the latest events.
     #[test]
     fn the_record_path_costs_little() {
-        let ring = Ring::make(1, "test".into());
+        let ring = Ring::make(1, "test".into(), RING_LEN);
         let name = "a span";
         let n = 4_000_000u64;
         let t = Instant::now();
@@ -1558,7 +2024,8 @@ mod tests {
         }
         let push_ns = t.elapsed().as_nanos() as f64 / n as f64;
         let snap = ring.snapshot();
-        assert_eq!(snap.len(), RING_LEN);
+        // All but the slot the writer would be on next, which a dump never takes.
+        assert_eq!(snap.len(), RING_LEN - 1);
         assert_eq!(snap.last().map(|e| e.a), Some(n - 1));
         // The whole path of a recorded span: two clock reads, the thread's ring, the push.
         let t = Instant::now();
@@ -1576,6 +2043,44 @@ mod tests {
             span_end(name, b);
         }
         let short_ns = t.elapsed().as_nanos() as f64 / m as f64;
+        // What a span reads besides the clock, and what each of the others costs a frame.
+        let each = |m: u64, f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            for _ in 0..m {
+                f();
+            }
+            t.elapsed().as_nanos() as f64 / m as f64
+        };
+        let read_ns = each(m, &mut || {
+            std::hint::black_box(dispatch::read());
+        });
+        let clock_ns = each(m, &mut || {
+            std::hint::black_box(now());
+        });
+        let watch_ns = each(m, &mut || drop(sampler::watch()));
+        let heap_ns = each(m, &mut || dispatch::made(std::hint::black_box(1 << 16)));
+        // A span of 5 ms or more: its end reads the counters and writes up to three events.
+        LONG_TICKS.store(0, Relaxed);
+        MIN_TICKS.store(0, Relaxed);
+        let long_ns = each(200_000, &mut || {
+            let b = span_begin();
+            dispatch::made(1 << 16);
+            span_end(name, b);
+        });
+        LONG_TICKS.store(u64::MAX, Relaxed);
+        let mut pace = Pace::new();
+        let mut us = 0u32;
+        let pace_ns = each(200_000, &mut || {
+            us = us.wrapping_mul(31).wrapping_add(17) % 40_000;
+            std::hint::black_box(pace.frame(us));
+        });
+        let front_ns = each(200_000, &mut || {
+            std::hint::black_box(in_front());
+        });
+        println!(
+            "flight: a read of the thread's counters {read_ns:.1} ns (the clock {clock_ns:.1} ns), a watched span's marks {watch_ns:.1} ns, a large allocation counted {heap_ns:.1} ns, a long span with its details {long_ns:.0} ns, a frame judged {pace_ns:.0} ns, the window in front asked {front_ns:.0} ns"
+        );
+        MIN_TICKS.store(10_000, Relaxed);
         // A trace to look at with the summary script (`VICTORY_FLIGHT_TEST_OUT=<file>`).
         if let Some(out) = std::env::var_os("VICTORY_FLIGHT_TEST_OUT") {
             for i in 0..50u64 {

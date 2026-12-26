@@ -155,6 +155,7 @@ fn compiled(hot: u32, validator: &mut Validator) -> HostShader {
         .expect("VOTES synthetic DXIL validation");
     eprintln!("VOTES GPU validated hot={hot} bytes={}", dxil.len());
     HostShader {
+        heap_structures: false,
         stage: HwStage::Cs,
         dxil,
         user_data: vec![UserData {
@@ -171,6 +172,9 @@ fn compiled(hot: u32, validator: &mut Validator) -> HostShader {
         table_cbvs: Vec::new(),
         root_indexed_views: Vec::new(),
         table_reads: Vec::new(),
+        writes_buffers: false,
+        stores_textures: false,
+        mesh_compute: None,
     }
 }
 

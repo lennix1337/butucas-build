@@ -6,8 +6,9 @@ Three switches, all off by default:
   (its `ffxDispatch`), from the same colour, depth, motion vectors, exposure and
   reactive mask into the same output, at the same place of the title's command
   list.
-- `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present, from the depth
-  and motion vectors of the last upscaling submitted before the present.
+- `VICTORY_FRAMEGEN=1`: DLSS Frame Generation on our present, from the depth
+  and motion vectors of the last upscaling submitted before the present
+  (`VICTORY_FRAMEGEN_X=2..6`, see "Multi Frame Generation").
 - `VICTORY_DLSS_RR=1` (with `VICTORY_DLSS=1`): DLSS Ray Reconstruction's plugin
   is loaded, checked and reported; it does not draw yet (see "Ray
   Reconstruction").
@@ -54,7 +55,8 @@ own upscaling and our plain present run as before.
      swap chain (no "presentCommon() was not observed" may follow).
 
 Windows 10 2004 or later, a GeForce RTX GPU (frame generation: RTX 40 or
-later), hardware-accelerated GPU scheduling on (frame generation needs it).
+later from NVIDIA, RTX 30 and 20 with the unofficial unlocker below),
+hardware-accelerated GPU scheduling on (frame generation needs it).
 
 ## Switches
 
@@ -300,6 +302,106 @@ leaves the upscaling to the title's own FidelityFX, which is made for the
 Series S sizes only (1280x720 or 1920x1080 in, 1920x1080 out): at a 1440p
 output its upscaler is not made (an error in the log says so) and the title
 fails at its first upscaling. Use both switches there.
+
+## Multi Frame Generation
+
+Frame generation stays off until the player chooses it. What a card is offered
+(`crates/victory-policy/src/gpu.rs`, the ranges in `scripts/gpu-arch.txt`; code
+of the unlock: `crates/victory-gpu/src/mfg.rs`):
+
+| Card | Offered | How | Whose |
+|---|---|---|---|
+| RTX 50 | 2x to what DLSS-G reports (4x or 6x) | nothing is done | NVIDIA's |
+| RTX 40 | 2x to 6x (what is reported after the unlock) | built in, on by itself, in memory | 2x NVIDIA's; 3x and above unofficial |
+| RTX 30 | 2x to 6x with MFG Unlocker | external DLL, downloaded with NVIDIA's files | unofficial, 2x included |
+| RTX 20 | as RTX 30 (the unlocker's project claims it) | the same | unofficial, 2x included |
+
+The unofficial factors need a high base frame rate and add latency. Generated
+frames are never counted as the title's: the frame times of the log, the
+captures and the gates are of the presents the title made.
+
+**RTX 40.** A loader notification (and a look at what is already loaded) sees
+every DLSS-G module of the process, wherever it came from: the folder, a driver
+override, NVIDIA's downloaded `models\dlssg\...\*.bin`. In its mapped image two
+places are looked for (`mfg/gate.rs`): the count check of an evaluation and the
+count reported. Both must be there exactly once, with the expected bytes, a
+branch that lands on the expected instruction inside the same function (by the
+unwind table), and pages that are read and execute only. No file is touched.
+Anything else: nothing is written, the card keeps 2x, and the log, `mfg.txt`,
+the launchers and the F1 menu say why. A DLSS-G with both places already open
+(NVIDIA's own, or another unlocker's) is left alone; with only one of them open
+it is left as it is and the card held at 2x.
+
+The two places are not written at once. The count reported (one byte) is opened
+as the module is loaded, because Streamline reads it at its start. The count
+check (two bytes) also changes the path that 2x takes: its far side is the one
+for a single generated frame. It stays NVIDIA's until 3x or more is asked for,
+and is then opened by one aligned two-byte store. When 3x or more is asked for
+at the start, that is before the first evaluation. When it is picked after
+DLSS-G has run (F1), the last one-frame request may still be on Streamline's
+thread, so the change goes in order: DLSS-G off for one present, its
+inputs-processing fence of the last generated present completed (polled, one
+more present off while it is not), its resources freed (`slFreeResources`),
+the write, on again with the new count. From then until the run ends the check
+stays open, also with the menu back at 2x (frames in flight may still carry the
+higher count). A count forced from outside (the NVIDIA app's frame generation
+override) while the game itself is at 2x would meet NVIDIA's check.
+NGX loads a DLSS-G to look at it, lets it go and loads it again, often at the
+same address, so a module is forgotten when it is unloaded and each new copy is
+opened anew (without that the card stayed at 2x). On an RTX 4070 SUPER, driver
+621.24, DLSS-G 310.9.16, `victory upscaler-check --device` (2026-12-22): the
+highest factor is 2 with `VICTORY_MFG_UNLOCK=0` and 6 with `auto` (Streamline:
+"max generated frames 5"). Generated frames themselves, their pacing, the
+picture at 3x and above and the change from 2x to 3x while the game runs have
+not been looked at in a play session.
+
+**A factor saved before the unlock.** 3x or more that a launcher or the F1 menu
+saved while the card could not do it is not taken for a choice: it is brought to
+2x, said once (in the F1 menu's file only a factor above 2 is rewritten). The
+factors picked since are kept in `%LOCALAPPDATA%\victory\mfg-chosen`, one a
+line: a pick in a launcher or the panel, the factor the F1 menu closes or saves
+with, `--framegen`, `--set VICTORY_FRAMEGEN_X`. A `VICTORY_FRAMEGEN_X` given
+for a run (the environment, `local.cmd`, a script, a capture's argument) is a
+choice by itself and is not brought down, unless it is the very number an older
+F1 menu file holds.
+
+**RTX 30 and 20.** NVIDIA's DLSS-G has no path for these cards. dashdogy's
+[Universal MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) has one.
+`scripts/get-nvidia-sdks.ps1` fetches its release 1.7.3 from its author
+(archive SHA-256 `004a2274...1222`, `MFGUnlocker.dll` `ae31d1d4...db7c`) into
+`%LOCALAPPDATA%\victory\mfg-unlocker`. It is never fetched without a yes that
+names it: the launchers' download button asks, `victory` asks (at a start and in
+`get-dlss`; only a typed y), `Get-NVIDIA-DLSS.cmd` asks, and the script itself
+fetches it only with `-Unlocker`; a file there that is not that release counts
+as none and is left alone until such a yes. A no is kept in
+`%LOCALAPPDATA%\victory\nvidia-sdk\unlocker-declined` and not asked again at a
+start. **To remove it**, delete the folder `%LOCALAPPDATA%\victory\mfg-unlocker`
+(and, beside `victory.exe`, its `RTX40MFG-*.ini` and `RTXMFG-*` files). The layer checks the DLL's hash and loads it into its own process, only
+on these cards and only when frame generation is asked for at the start. Nothing
+is put beside the title and no other program sees it. Its code is MIT; the DLL
+also carries program data derived from Intel's XeSS SDK under Intel's terms
+(its `NOTICE.md`). This repository ships none of it.
+
+What that DLL does beyond the count is its own: it hooks NGX, Streamline and the
+swap chain, draws its own menu (opens on the first start) and writes its
+settings and logs beside `victory.exe`. Its menu key is Backspace, our B button;
+for the downloaded copy, where `RTX40MFG-UI.ini` is not there yet, the layer
+writes it with `[Overlay] ToggleKey=119`, so **F8** opens the menu (the key is
+changed in the menu's footer; a file already there, or a copy the player
+installed, is left as it is). Its authors warn of
+antivirus false positives, and others report that it can break DLSS Super
+Resolution on RTX 30/20. None of this path was run here (no such card).
+
+| Variable | Values | Default | What |
+|---|---|---|---|
+| `VICTORY_MFG_UNLOCK` | `auto`, `0`, `1` | `auto` | `0`: no unlock and no unlocker (RTX 40 then 2x, RTX 30/20 none); `1`: as `auto`, and on RTX 30/20 the unlocker is loaded even with frame generation off at the start, so that F1 can switch it on. A line in the F1 menu's file counts over the environment and `local.cmd`, for the launchers and the download too |
+| `VICTORY_MFG_UNLOCKER_DLL` | a full path | unset | RTX 30/20: a copy the player installed, loaded as it is (no hash check) |
+
+One log line, `DLSS Frame Generation: card and highest factor`, gives the card,
+the DLSS-G version, unlocked or not and why, and the highest factor. The same
+goes to `%LOCALAPPDATA%\victory\mfg.txt`, which the launchers read so as to
+offer no more than the card reported. A saved factor that is not possible any
+more falls to the highest that is, said once.
 
 ## Ray Reconstruction
 

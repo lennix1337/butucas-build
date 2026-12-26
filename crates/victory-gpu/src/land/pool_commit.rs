@@ -710,6 +710,7 @@ mod published {
     /// against actual anonymous SEC_RESERVE backing. No HLE globals, GPU,
     /// title image or global audit switch are needed.
     #[cfg(all(test, windows, target_arch = "x86_64"))]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     mod windows_tests {
         use super::*;
         use std::cell::Cell;

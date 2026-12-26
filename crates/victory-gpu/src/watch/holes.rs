@@ -122,6 +122,7 @@ pub(super) fn holes_shared() -> bool {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     crate::heapfeed::memory_changed(at, len);
+    crate::lazy::unread::committed_by_call(at, len);
     if len == 0 || !known_holes() {
         return;
     }

@@ -295,6 +295,7 @@ pub(super) fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     scratch_tier::released(freed.len() as u64, freed_bytes);
+    let _call = crate::freeze::call("release of scratch chunks given back", freed_bytes);
     drop(freed);
 }
 
@@ -469,6 +470,31 @@ pub(super) fn give_uploads(uploads: Vec<(ID3D12Resource, usize, u64, bool)>) {
     drop(freed);
 }
 
+impl Host {
+    /// A plain upload buffer of `size` bytes or more for something that is not one list's, one of the lists' pool where
+    /// there is one ([`upload_pool`]): the buffer, its mapping, and the size to give it back with
+    /// ([`done_with_upload`]). What it holds is what its last holder left in it.
+    #[track_caller]
+    pub(crate) fn upload_kept(&self, size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+        let class = upload_pool().then(|| upload_class(size)).flatten();
+        if let Some(class) = class {
+            let kept = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).take(false, class);
+            UPLOAD_POOL[usize::from(kept.is_some())].fetch_add(1, Ordering::Relaxed);
+            if let Some((buffer, data)) = kept {
+                return Some((buffer, data as *mut u8, class));
+            }
+        }
+        let size = class.unwrap_or(size);
+        let (buffer, data) = self.upload_buffer(size)?;
+        Some((buffer, data, size))
+    }
+}
+
+/// A buffer of [`Host::upload_kept`] that no list reads any more: back in the pool, or let go.
+pub(crate) fn done_with_upload(buffer: ID3D12Resource, data: usize, size: u64) {
+    give_uploads(vec![(buffer, data, size, false)]);
+}
+
 /// Read-back buffers no list holds ([`readback_pool`]), of one kind
 /// (`false`) in the buckets of [`upload_class`]. They are in the PC's
 /// memory (a read-back heap is CPU-cached system memory), not the card's.
@@ -625,6 +651,7 @@ pub(super) fn uav_line(frames: f64) {
 /// lists of the next frames: with under 4 GiB of commit left one frame a second took 60 to
 /// 130 ms (nb2-1130-1550), and no memory was won.
 pub(super) fn trim_spare_chunks() {
+    let _call = crate::freeze::call("release of spare scratch and uploads (host memory pressure)", 0);
     send::trim_idle();
     let low = crate::toggled!("VICTORY_SPARE_LOW");
     let idle_uploads = {
@@ -740,6 +767,7 @@ pub(super) fn trim_card_spare_chunks(memory: Option<[u64; 4]>) {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     scratch_tier::trimmed(count, bytes);
+    let _call = crate::freeze::call("release of spare scratch in card memory", bytes);
     drop(freed);
 }
 
@@ -877,6 +905,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let _call = crate::freeze::call_from("CreateCommittedResource (a read-back buffer)", size, std::panic::Location::caller());
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
             self.device.CreateCommittedResource(
@@ -966,6 +995,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let _call = crate::freeze::call_from("CreateCommittedResource (an upload buffer)", size, std::panic::Location::caller());
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
@@ -983,8 +1013,10 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        if made.is_ok() {
-            crate::memcensus::mapped_in("upload", std::panic::Location::caller(), data.cast(), size);
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::memcensus::mapped_buffer("upload", std::panic::Location::caller(), data.cast(), size, b);
         }
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
@@ -1050,6 +1082,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let _call = crate::freeze::call_from("CreateCommittedResource (a shared buffer)", size, std::panic::Location::caller());
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
@@ -1073,8 +1106,10 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        if made.is_ok() {
-            crate::memcensus::mapped_in("shared", std::panic::Location::caller(), data.cast(), size);
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::memcensus::mapped_buffer("shared", std::panic::Location::caller(), data.cast(), size, b);
         }
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
@@ -1153,6 +1188,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let _call = crate::freeze::call_from("CreateCommittedResource (card memory the CPU maps)", size, std::panic::Location::caller());
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
@@ -1171,8 +1207,10 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        if made.is_ok() {
-            crate::memcensus::mapped_in("card, mapped", std::panic::Location::caller(), data.cast(), size);
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::memcensus::mapped_buffer("card, mapped", std::panic::Location::caller(), data.cast(), size, b);
         }
         #[cfg(feature = "diagnostics")]
         if made.is_ok() {
@@ -1200,7 +1238,7 @@ impl Host {
         let made = crate::pool::bar_buffer(&self.device, size)?;
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
-        crate::memcensus::mapped_in("card, mapped (block)", std::panic::Location::caller(), made.1.cast(), size);
+        crate::memcensus::mapped_buffer("card, mapped (block)", std::panic::Location::caller(), made.1.cast(), size, &made.0);
         #[cfg(feature = "diagnostics")]
         {
             crate::copystat::mapped_in("card, mapped (block)", std::panic::Location::caller(), made.1.cast(), size);
@@ -1265,6 +1303,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let _call = crate::freeze::call_from("CreateCommittedResource (a buffer in the card's memory)", size, std::panic::Location::caller());
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
             self.device.CreateCommittedResource(
@@ -1343,5 +1382,100 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::book::made(&buffer, || "hashes of a copy's pieces in a block".into());
         Some(buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_class_rounds_to_quarter_octave_within_bounds() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(upload_class(0), Some(64 * KIB));
+        assert_eq!(upload_class(1), Some(64 * KIB));
+        assert_eq!(upload_class(64 * KIB), Some(64 * KIB));
+        assert_eq!(upload_class(64 * KIB + 1), Some(80 * KIB));
+        assert_eq!(upload_class(80 * KIB), Some(80 * KIB));
+        assert_eq!(upload_class(96 * KIB), Some(96 * KIB));
+        assert_eq!(upload_class(112 * KIB), Some(112 * KIB));
+        assert_eq!(upload_class(128 * KIB), Some(128 * KIB));
+        assert_eq!(upload_class(5 * MIB), Some(5 * MIB));
+        assert_eq!(upload_class(16 * MIB), Some(16 * MIB));
+        assert_eq!(upload_class(16 * MIB + 1), None);
+    }
+
+    #[test]
+    fn keep_read_back_requires_class_size_and_unique_ref() {
+        const KIB: u64 = 1024;
+        assert_eq!(keep_read_back(64 * KIB, 1), Some(64 * KIB));
+        assert_eq!(keep_read_back(64 * KIB, 2), None);
+        assert_eq!(keep_read_back(64 * KIB, 0), None);
+        assert_eq!(keep_read_back(65 * KIB, 1), None);
+        assert_eq!(keep_read_back(16 * KIB * KIB + 1, 1), None);
+    }
+
+    #[test]
+    fn spare_lifo_take_limit_and_unused_prefix() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.unused().is_empty());
+        assert_eq!(spare.take(64), None);
+
+        assert_eq!(spare.give(1, 64, 128), None);
+        assert_eq!(spare.give(2, 64, 128), None);
+        assert_eq!(spare.give(3, 64, 128), Some(3));
+        assert_eq!(spare.bytes, 128);
+
+        // First unused() marks current entries as untouched without draining them.
+        assert!(spare.unused().is_empty());
+        assert_eq!(spare.untouched, 2);
+
+        // Taking index 1 reduces untouched to 1; entry 0 remains untouched.
+        assert_eq!(spare.take(64), Some(2));
+        assert_eq!(spare.bytes, 64);
+        assert_eq!(spare.untouched, 1);
+
+        // Adding a fresh item keeps it past untouched.
+        assert_eq!(spare.give(4, 32, 128), None);
+        let drained = spare.unused();
+        assert_eq!(drained, vec![(1, 64)]);
+        assert_eq!(spare.bytes, 32);
+        assert_eq!(spare.untouched, 1);
+
+        // Calling unused again with no takes drains the previously fresh item.
+        assert_eq!(spare.unused(), vec![(4, 32)]);
+        assert_eq!(spare.bytes, 0);
+        assert_eq!(spare.untouched, 0);
+    }
+
+    #[test]
+    fn pool_evicts_oldest_across_buckets_and_tracks_unused() {
+        let mut pool: Pool<u32> = Pool::new();
+        assert!(pool.unused().is_empty());
+        assert_eq!(pool.take(false, 64), None);
+
+        // Single item larger than limit comes straight back without touching pool.
+        assert_eq!(pool.give(false, 256, 99, 128), vec![99]);
+        assert_eq!(pool.bytes, 0);
+
+        assert!(pool.give(false, 64, 1, 128).is_empty());
+        assert!(pool.give(true, 64, 2, 128).is_empty());
+        // Adding a third 64-byte item evicts the oldest across buckets (1).
+        assert_eq!(pool.give(false, 64, 3, 128), vec![1]);
+        assert_eq!(pool.bytes, 128);
+
+        // LIFO within bucket.
+        assert_eq!(pool.take(false, 64), Some(3));
+        assert_eq!(pool.bytes, 64);
+
+        // First unused() advances looked to seq without draining item 2? No, item 2 has seq=2 > looked=0.
+        assert!(pool.unused().is_empty());
+        // Fresh item 4 has seq=4 > looked=3, so only item 2 drains next.
+        assert!(pool.give(false, 32, 4, 128).is_empty());
+        assert_eq!(pool.unused(), vec![2]);
+        assert_eq!(pool.bytes, 32);
+        assert_eq!(pool.unused(), vec![4]);
+        assert_eq!(pool.bytes, 0);
     }
 }

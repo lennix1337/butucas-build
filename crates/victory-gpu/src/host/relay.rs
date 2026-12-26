@@ -59,12 +59,25 @@ pub(super) fn wait_registered_fence(
                 // SAFETY: a plain query of the same live device.
                 unsafe { device.GetDeviceRemovedReason() }?;
                 if warned.elapsed() >= std::time::Duration::from_secs(10) {
-                    tracing::warn!(what, target, completed, "host fence still pending");
+                    tracing::warn!(what, target, completed, id = "E-GPU-HOST-FENCE-PENDING", "host fence still pending");
                     warned = std::time::Instant::now();
                 }
             }
         }
     }
+}
+
+/// `VICTORY_LAND_SHORT` (on; `=0` off, read once, live with `VICTORY_AB`): what
+/// a landing does with our own objects ([`Host::put_away`]: the card plan, the
+/// lists of ours, the descriptor tables the title's lists named) is done after
+/// the last write and signal of the batch, not between them
+/// ([`Host::relay_land`]).
+///
+/// Read from the records of 24/12 (not replayed, not run in the game): in the
+/// landing before the title's end fence that work was 0.07-0.13 ms ahead of the
+/// fence.
+fn land_short() -> bool {
+    crate::toggled!("VICTORY_LAND_SHORT")
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -509,6 +522,17 @@ impl Host {
                 }
             }
         }
+        // What was left out of a compare and has been committed since.
+        for &(plan, _) in plans {
+            for (shadow, lo, hi) in crate::lazy::unread::owed(&plan.unread) {
+                let copy = std::sync::Arc::as_ptr(&shadow) as usize;
+                if pieces.iter().any(|p| std::sync::Arc::as_ptr(&p.0) as usize == copy && p.1 == lo && p.2 == hi) {
+                    continue;
+                }
+                pieces.push((shadow, lo, hi, total));
+                total += (hi - lo) as u64;
+            }
+        }
         // What the CPU has not touched may stay on the card (`crate::lazy`).
         if crate::lazy::on() {
             crate::lazy::fetching(&mut pieces, |p| (p.0.clone(), p.1, p.2));
@@ -861,6 +885,33 @@ impl Host {
         crate::shadow::relay_fetched(after);
     }
 
+    /// What landing a flight does with our own objects, its lists having run
+    /// and its read-backs being made: the card plan's lists and results go
+    /// back to the planner, the lists of ours to their pool, and the
+    /// descriptor slots the title's lists named are free. Nothing here writes
+    /// title memory and nothing the title is told hangs on it, so it may come
+    /// after the telling ([`land_short`]).
+    fn put_away(
+        &self,
+        card: Option<CardPlan>,
+        own: Vec<card_steps::Taken>,
+        lists: &mut [crate::list::Detached],
+        stage: &mut dyn FnMut(&'static str),
+    ) {
+        stage("landing: read-backs, the card plan's work lock");
+        if let Some(card) = card {
+            self.card_done(card);
+        }
+        stage("landing: read-backs, the lists' own pools");
+        for own in own {
+            own.landed();
+        }
+        stage("landing: read-backs, releasing the lists' tables");
+        for detached in lists {
+            detached.release_tables();
+        }
+    }
+
     /// [`relay`], on the thread that lands flights: `items` are the first
     /// things of the line, flights the card has run and what follows them.
     /// What their shaders wrote goes into title memory (copies in the
@@ -947,6 +998,9 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        // [`land_short`]: what of each flight is our own, put away when
+        // everything has been told.
+        let mut later = land_short().then(Vec::new);
         let mut telling = std::time::Instant::now();
         for (k, item) in items.into_iter().enumerate() {
             // Told before the merges ([`early_clean`] above).
@@ -967,17 +1021,10 @@ impl Host {
                     if crate::fresh::armed() {
                         crate::fresh::own(&flight.readback_ranges, 0);
                     }
-                    stage.next("landing: read-backs, the card plan's work lock");
-                    if let Some(card) = flight.card {
-                        self.card_done(card);
-                    }
-                    stage.next("landing: read-backs, the lists' own pools");
-                    for own in flight.own {
-                        own.landed();
-                    }
-                    stage.next("landing: read-backs, releasing the lists' tables");
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
+                    let ours = (flight.card.take(), std::mem::take(&mut flight.own));
+                    match &mut later {
+                        Some(later) => later.push(ours),
+                        None => self.put_away(ours.0, ours.1, &mut flight.lists, &mut |name| stage.next(name)),
                     }
                     stage.next("landing: read-backs, telling the title");
                     landed.push((flight.lists, flight.order));
@@ -1003,6 +1050,15 @@ impl Host {
         // Texels held back while a mapping changed (`VICTORY_REMAP_LAND_LATER`):
         // one load when there are none.
         crate::texback::land_pending();
+        // Everything is told ([`land_short`]). Before `FINISHED` and `bury`,
+        // which take these for done with.
+        if let Some(later) = later {
+            telling = crate::land::spent(crate::land::stat::REST, telling);
+            for ((card, own), (lists, _)) in later.into_iter().zip(&mut landed) {
+                self.put_away(card, own, lists, &mut |name| stage.next(name));
+            }
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
+        }
         if last > 0 {
             FINISHED.fetch_max(last, Ordering::AcqRel);
             bury(last);

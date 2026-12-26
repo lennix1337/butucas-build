@@ -13,7 +13,7 @@
 //! textures shown (along x and z through the middle). Resource ids after the
 //! text: their contents too (R32_FLOAT rows, RGBA32F texels; `STEP=<n>`).
 //! Written to find why the colour tables of a composite pass posterized.
-#![allow(dead_code)]
+#![allow(dead_code, clippy::undocumented_unsafe_blocks)]
 #[path = "../src/replay/wire.rs"]
 mod wire;
 

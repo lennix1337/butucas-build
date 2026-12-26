@@ -223,6 +223,16 @@ pub(super) fn textures() -> std::sync::MutexGuard<'static, std::collections::BTr
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// For the memory owners line: the title texture records alive, and those of
+/// them made for views of title memory (kept for the run). Never waits.
+#[cfg(windows)]
+pub(crate) fn records_now() -> (Option<usize>, Option<usize>) {
+    (
+        TEXTURES.try_lock().ok().map(|t| t.len()),
+        super::PLACED_TEXTURES.try_read().ok().map(|p| p.len()),
+    )
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
@@ -492,7 +502,14 @@ pub(super) fn hosted_as(this: This, make: bool, twin: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
-        let texture = match texture {
+        // A view of what the host writes in another format ([`cast_texture`]).
+        let cast = if texture.is_none() && base == 0 {
+            alias_of(this).and_then(|source| cast_texture(&r.desc, source))
+        } else {
+            None
+        };
+        let is_cast = cast.is_some();
+        let texture = match texture.or(cast) {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.at_level(base), r.host.state, clear),
         };
@@ -515,7 +532,7 @@ pub(super) fn hosted_as(this: This, make: bool, twin: bool) -> Option<Made> {
                 "depth texture with unordered access"
             );
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        let state = if is_cast { 0 } else { crate::host::legal_state(&texture, crate::host::texture_state(r.host.state)) };
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),

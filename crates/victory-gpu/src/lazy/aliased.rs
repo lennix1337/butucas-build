@@ -56,7 +56,7 @@
 //! title buffers is made), and the vectored handler sees every user-mode
 //! access, the driver's included; kernel-mode ones are not seen.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -111,9 +111,14 @@ struct Registry {
     /// An alias range's first address to its end and the primary address of
     /// its first byte.
     views: BTreeMap<usize, (usize, usize)>,
+    /// Each of `views` as (that primary address, its own first address): a
+    /// landing finds a piece's views without looking at all of them, of which
+    /// the card-only pool has thousands.
+    by_primary: BTreeSet<(usize, usize)>,
 }
 
-static REGISTRY: RwLock<Registry> = RwLock::new(Registry { primaries: BTreeMap::new(), views: BTreeMap::new() });
+static REGISTRY: RwLock<Registry> =
+    RwLock::new(Registry { primaries: BTreeMap::new(), views: BTreeMap::new(), by_primary: BTreeSet::new() });
 
 fn registry() -> std::sync::RwLockReadGuard<'static, Registry> {
     REGISTRY.read().unwrap_or_else(|e| e.into_inner())
@@ -123,6 +128,11 @@ impl Plan {
     /// Whether the piece's blocks are guarded.
     pub(super) fn guarded(&self) -> bool {
         self.guarded
+    }
+
+    /// Whether it lies in uncommitted pool memory.
+    pub(super) fn reserved(&self) -> bool {
+        self.reserved
     }
 }
 
@@ -150,21 +160,6 @@ pub(super) fn reserved_view_region(at: usize, n: usize) -> bool {
         && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(n)
 }
 
-/// Whether `[at, at + n)` is one region of committed view memory
-/// (`MEM_MAPPED`: a section's view, not private memory) with protection
-/// `protection`.
-fn view_region(at: usize, n: usize, protection: PAGE_PROTECTION_FLAGS) -> bool {
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    got != 0
-        && info.State == MEM_COMMIT
-        && info.Type == MEM_MAPPED
-        && info.Protect == protection
-        && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(n)
-}
-
 fn apart(a: (usize, usize), b: (usize, usize)) -> bool {
     a.1 <= b.0 || b.1 <= a.0
 }
@@ -172,7 +167,7 @@ fn apart(a: (usize, usize), b: (usize, usize)) -> bool {
 /// Whether piece `[at, at + n)` can be left on the card through all its views,
 /// and where they are. Reads the runtime's books and Windows' state of each
 /// view; changes nothing.
-pub(super) fn plan(at: usize, n: usize) -> Option<Plan> {
+pub(super) fn plan(at: usize, n: usize, regions: &mut super::Regions) -> Option<Plan> {
     let end = at.checked_add(n)?;
     if n == 0 || !at.is_multiple_of(KERNEL_PAGE) || !end.is_multiple_of(KERNEL_PAGE) {
         return None;
@@ -181,7 +176,8 @@ pub(super) fn plan(at: usize, n: usize) -> Option<Plan> {
     // All blocks of the piece in every view are guarded, or none is.
     let guarded = crate::watch::guard_state(at, end)?;
     let state = if guarded { PAGE_READONLY } else { PAGE_READWRITE };
-    let reserved = if view_region(at, n, state) {
+    // Committed view memory: a section's view, not private memory.
+    let reserved = if regions.whole(at, n, MEM_COMMIT, MEM_MAPPED, Some(state)) {
         false
     } else if pool_reserved_on() && !guarded && reserved_view_region(at, n) && crate::inplace::is_pool_reserve(at, n) {
         true
@@ -202,7 +198,7 @@ pub(super) fn plan(at: usize, n: usize) -> Option<Plan> {
             let ok_region = if reserved {
                 reserved_view_region(from, to - from)
             } else {
-                view_region(from, to - from, state)
+                regions.whole(from, to - from, MEM_COMMIT, MEM_MAPPED, Some(state))
             };
             // A view that is part of the piece itself, or of another view of it: not one range each.
             if !apart((from, to), (at, end))
@@ -246,6 +242,7 @@ pub(super) fn register(all: &BTreeMap<usize, (usize, Arc<Shadow>)>, from: usize,
     reg.primaries.insert(from, (to, plan.guarded, plan.reserved));
     for &(a, b, primary) in &plan.views {
         reg.views.insert(a, (b, primary));
+        reg.by_primary.insert((primary, a));
         if super::left_index_on() {
             super::LEFT_INDEX.change(a, b, true);
         }
@@ -261,8 +258,9 @@ pub(super) fn forget_primaries(from: usize, to: usize) {
     let gone: Vec<(usize, usize)> = reg.primaries.range(from..to).map(|(&a, &(b, _, _))| (a, b)).collect();
     for (a, b) in gone {
         reg.primaries.remove(&a);
-        let views: Vec<usize> = reg.views.iter().filter(|(_, (_, primary))| (a..b).contains(primary)).map(|(&v, _)| v).collect();
-        for v in views {
+        let views: Vec<(usize, usize)> = reg.by_primary.range((a, 0)..(b, 0)).copied().collect();
+        for key @ (_, v) in views {
+            reg.by_primary.remove(&key);
             if let Some((end, _)) = reg.views.remove(&v)
                 && super::left_index_on()
             {
@@ -365,10 +363,9 @@ pub(super) fn views_in(ranges: &[(usize, usize)]) -> Vec<(usize, usize, PAGE_PRO
     let mut out = Vec::new();
     for &(from, to) in ranges {
         out.extend(
-            reg.views
-                .iter()
-                .filter(|(_, (_, primary))| (from..to).contains(primary))
-                .map(|(&a, &(b, primary))| (a, b - a, state_of(&reg, primary))),
+            reg.by_primary
+                .range((from, 0)..(to, 0))
+                .filter_map(|&(primary, a)| reg.views.get(&a).map(|&(b, _)| (a, b - a, state_of(&reg, primary)))),
         );
     }
     out
@@ -404,9 +401,11 @@ fn touched(from: usize, to: usize) -> Vec<usize> {
 /// handler cannot see: a change of mapping, a view mapped, a kernel or
 /// section-window write, a merge that goes in through our own view. Does the
 /// work of a fault at the piece (a copy touched is not left again).
+#[track_caller]
 pub fn land_range(from: usize, to: usize) {
+    let by = crate::land::census::By::Layer(std::panic::Location::caller());
     for primary in touched(from, to) {
-        super::land_primary(primary, true);
+        super::land_primary(primary, true, by);
     }
 }
 
@@ -436,7 +435,10 @@ pub(super) fn hold(at: usize, n: usize, side: *const u8, plan: &Plan) -> bool {
     // violation at the title's next write (run am-6); one put back read-write under a guard is a
     // write no copy hears of.
     std::sync::atomic::fence(Ordering::SeqCst);
+    // (A kernel write listed before the piece was noted does not look for it, and taking a view's
+    // write access away under it would make it fail: `crate::lazy::land_for_kernel`.)
     if !plan.since.is_multiple_of(2)
+        || all.iter().any(|&(a, len)| crate::watch::kernel_busy(a, a + len))
         || crate::watch::changes() != plan.since
         || all.iter().any(|&(a, len)| crate::watch::opening(a, a + len) || crate::watch::guard_state(a, a + len) != Some(plan.guarded))
     {

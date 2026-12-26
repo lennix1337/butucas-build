@@ -29,7 +29,11 @@
 # launch, including runs rejected before a measurement window. No ETW.
 # RELEASE=1: the release build players run, with only its frame lines
 # (`VICTORY_FRAME_TIMES`), not the diagnostics build.
+# The frame pacer (`VICTORY_FRAME_PACER`, the player's F1 choice) is kept off, so that
+# every figure is of the frames as they are ready; PACER=1 runs with it on, on purpose
+# (its own log lines give the presented times beside the ready ones).
 # Usage: [RELEASE=1] [QUICK=1] [PANEL=1] [TIMING=1|lite|lists] [PROFILE=1] [TIMELINE=1] [MEASURE=20] capture.sh <name> [VAR=value ...]
+# NO_PACK=1: an executable without the replacement programs is meant (else refused, before the gate).
 # PANEL=1: measure the player's saved launcher choices (panel.ps1 -Print).
 # Explicit VAR=value arguments still win; without PANEL, old captures are unchanged.
 # REFERENCE_SHA256: explicit archived release control, not a build of the
@@ -101,6 +105,11 @@ if [ -n "${GAME_MAX_S:-}" ]; then
     [[ "$GAME_MAX_S" =~ ^[0-9]+$ ]] && [ "$GAME_MAX_S" -ge 20 ] && [ "$GAME_MAX_S" -le "$game_max_most" ] ||
         { echo "$name: NOT RUN, GAME_MAX_S must be between 20 and $game_max_most seconds"; exit 2; }
 fi
+# A window that cannot fit is refused here, not when the game has been up for two minutes (23/12: 85 s asked of a cap of 200, stopped
+# at 110). The street stands some 85 to 100 s after the start of the game.
+if [ -n "${GAME_MAX_S:-}" ] && [[ "${MEASURE:-0}" =~ ^[0-9]+$ ]] && [ $(( 105 + ${CAMERA_SETTLE:-0} + ${MEASURE:-0} + 8 )) -gt "$GAME_MAX_S" ]; then
+    echo "$name: NOT RUN, ${MEASURE} s of measuring do not fit in GAME_MAX_S=$GAME_MAX_S (105 s to the street, ${CAMERA_SETTLE:-0} to settle, 8 to end)"; exit 2
+fi
 if [ "${ETW_HARDFAULT:-0}" != 0 ] && [ "${PROFILE:-0}" = 1 ]; then
     echo "$name: NOT RUN, use either PROFILE=1 or ETW_HARDFAULT, not both (one global WPR session)"
     exit 2
@@ -142,17 +151,30 @@ fi
 # a screenshot alone cannot prove that the same camera motion was requested.
 printf '%s\n' "$KEYS" > "$D/scripted-keys.txt"
 printf '%s\n' "$@" > "$D/requested-settings.txt"
-# Whether the game may be opened at all: a reason, the day's budget, nobody at the PC, the player's settings.
-python -B -I "$(cygpath -w "$HERE/../lab/gate.py")" "$name" "$@" || exit 2
-# One game at a time on this PC: wait for another run (another
-# session's or worktree's) to end rather than closing it. The lock keeps
-# two waiting runs from starting together.
 # The exe is checked and copied now, when the run is asked for: the run
 # measures this build even if the checkout is rebuilt while it waits for
-# the lock (Play-VIctory.cmd runs VICTORY_RUNNER).
+# the lock (Play-VIctory.cmd runs VICTORY_RUNNER). All of it before the gate
+# below: a refused run takes no place in the day's budget.
 # The build Cargo made: CARGO_TARGET_DIR when it is set (worktrees share one).
 T=$(cygpath -u "${CARGO_TARGET_DIR:-$HERE/../../target}")
-newer=$(cd "$HERE/../.." && find crates -name '*.rs' -newer "$T/$BUILD/victory.exe" | head -1)
+exe="$T/$BUILD/victory.exe"
+[ -f "$exe" ] || { echo "$name: NOT RUN, no $exe"; exit 2; }
+# An exe without the replacement programs (replace.rs `PACK_MARK`) does not draw what the player's does: refused,
+# unless NO_PACK=1 says it is meant or the run brings its own folder.
+packed=1; grep -aq 'replacement pack none' "$exe" && packed=0
+own=0; for a in "$@"; do case $a in VICTORY_SHADER_REPLACE_DIR=?*) own=1;; esac; done
+if [ $packed = 0 ] && [ $own = 0 ] && [ "${NO_PACK:-0}" != 1 ]; then
+    echo "$name: NOT RUN, $exe holds no replacement programs (built without VICTORY_REPLACE_PACK_DIR, docs/lab.md); NO_PACK=1 if that is meant"
+    exit 2
+fi
+# What the exe is built from: the sources, the title files it embeds and, when it holds a pack, the folder of the
+# replacement programs (VICTORY_REPLACE_PACK_DIR, else the one scripts/pgo.sh finds beside the data folder).
+data=${VICTORY_DATA_DIR:-D:/VIctory-data/data}
+pack=${VICTORY_REPLACE_PACK_DIR:-$(dirname "$(cygpath -m "$data")")/shaders-replace/out}
+[ $packed = 1 ] && [ -d "$pack" ] || pack=
+newer=$(cd "$HERE/../.." && { find crates apps -name '*.rs' -newer "$exe" -print -quit
+    find compat title.toml bcpack-tables.bin -newer "$exe" -print -quit
+    [ -z "$pack" ] || find "$(cygpath -u "$pack")" -newer "$exe" -print -quit; } | sed -n 1p)
 if [ -n "${REFERENCE_SHA256:-}" ]; then
     [ "${LIVE_LADDER:-0}" = 1 ] && [ "$BUILD" = release ] && [[ "$REFERENCE_SHA256" =~ ^[a-fA-F0-9]{64}$ ]] || {
         echo "$name: NOT RUN, REFERENCE_SHA256 requires a live release control and an exact SHA-256"
@@ -172,6 +194,11 @@ if [ -n "${REFERENCE_SHA256:-}" ]; then
 fi
 printf 'profile=%s\npanel=%s\nmeasure_seconds=%s\nstart_after_seconds=%s\n' \
     "$BUILD" "${PANEL:-0}" "$MEASURE" "${AT:-0}" > "$D/capture-mode.txt"
+# Whether the game may be opened at all: a reason, the day's budget, nobody at the PC, the player's settings.
+python -B -I "$(cygpath -w "$HERE/../lab/gate.py")" "$name" "$@" || exit 2
+# One game at a time on this PC: wait for another run (another
+# session's or worktree's) to end rather than closing it. The lock keeps
+# two waiting runs from starting together.
 LOCK=/d/VIctory-data/capture.lock
 # The holder's shell id is kept beside the lock: a lock whose holder is
 # gone was left by a run that was killed. A long run's lock is not taken.
@@ -208,7 +235,7 @@ st() { MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' schtasks "$@" >/dev/null 2>&1;
 desk() {
     local tn="VIctory-$1-$$"
     TASKS+=("$tn")
-    st /create /f /tn "$tn" /sc once /st 00:00 /it /tr "cmd /c $(cygpath -w "$2")" && st /run /tn "$tn"
+    powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$HERE/desk.ps1")" "$tn" "$(cygpath -w "$2")" >/dev/null 2>&1
 }
 stop_watchdog() {
     if [ -n "$watchdog_pid" ]; then
@@ -269,6 +296,12 @@ rm -f "${Q:?}/${me:?}"
 # we hold the lock: its run is over, yet its desktop task can start it again
 # after the run closed it (gputime-1127-1951 held leave1 for 20 minutes so).
 # Games started from anywhere else are someone's and are waited for.
+# A warming of the lab (scripts/lab/resident.py) can be a victory.exe: it leaves for the capture lock, within a moment.
+warmer=$(cat /d/VIctory-data/lab/warm.lock 2>/dev/null | tr -dc 0-9)
+for _ in $(seq 50); do
+    [ -n "$warmer" ] && MSYS_NO_PATHCONV=1 tasklist /fi "PID eq $warmer" | grep -qi victory || break
+    sleep 0.2
+done
 if [ "${LIVE_LADDER:-0}" = 1 ]; then
     if tasklist | grep -qi 'victory.exe'; then
         echo "$name: NOT RUN, another victory process exists; no process stopped"
@@ -309,6 +342,8 @@ if [ "${FRESH_PATH:-0}" = 1 ]; then RW=$W; else mkdir -p "$R" && cp "$D/victory.
 log_window=${VICTORY_LOG_WINDOW:-0}
 for a in "$@"; do case $a in VICTORY_LOG_WINDOW=*) log_window=${a#*=};; esac; done
 extra=(VICTORY_RUNNER="$RW\victory.exe" VICTORY_LOG_WINDOW="$log_window")
+# (A variable of its own, which the F1 menu's saved choices cannot put back.)
+if [ "${PACER:-0}" = 1 ]; then extra+=(VICTORY_FRAME_PACER=1); else extra+=(VICTORY_FRAME_PACER_OFF=1); fi
 # This run's game: the copy it runs. Another session's game (a replay, a run
 # of its own) is neither stopped nor measured.
 mine="Get-Process victory -ErrorAction SilentlyContinue | Where-Object Path -eq '$RW\victory.exe'"
@@ -397,6 +432,13 @@ if [ $BUILD = release ] || [ $BUILD = quick ]; then
     case ",$log_filter," in
         *,victory_gpu::frames=info,*) ;;
         *) log_filter="$log_filter,victory_gpu::frames=info" ;;
+    esac
+    # The flight recorder's line, one a second: the card's time by kind of send, DLSS and the idle time.
+    # It is stamped in every build already, and without this filter a release run cannot say whether its
+    # frame was card work or a card that waited.
+    case ",$log_filter," in
+        *,victory_gpu::flight=info,*) ;;
+        *) log_filter="$log_filter,victory_gpu::flight=info" ;;
     esac
     extra+=(VICTORY_FRAME_TIMES=1 "VICTORY_LOG=$log_filter" "VICTORY_LOG_FILE=$(cygpath -w "$L")")
     run=".\Play-VIctory.cmd"
@@ -653,6 +695,17 @@ ladder_focus_verify() {
     printf 'foreground_pid_at_%s=%s\n' "$phase" "$after" >> "$D/focus-status.txt"
     [ "$after" = "$game_pid" ] || ladder_focus_fail "game window not foreground at $phase"
 }
+# END_FILE=<path>: the game is up for what another script takes from it (a recorded frame) and nothing is measured:
+# the run ends as soon as that file is there, WORLD_TIMEOUT seconds at the latest.
+if [ -n "${END_FILE:-}" ]; then
+    until [ -f "$END_FILE" ]; do
+        sleep 2
+        within_game_deadline
+        alive || [ $(( $(date +%s) - t0 )) -lt 20 ] || stop "the game is gone (crash?)"
+        [ $(( $(date +%s) - t0 )) -lt "${WORLD_TIMEOUT:-270}" ] || stop "no END_FILE in time"
+    done
+    stop "END_FILE is there, nothing to measure"
+fi
 note=""
 while :; do
     sleep 2
@@ -926,6 +979,9 @@ if [ "${FRAME_DIAGNOSE:-0}" = 1 ]; then
         echo "$name: FRAME_DIAGNOSE failed (inspect game.log; the capture was preserved)"
     fi
 fi
+# A build without VICTORY_REPLACE_PACK_DIR leaves ray tracing walks with no structure: its numbers are not the player's.
+grep -q 'holds no replacement programs' "$D/game.log" 2>/dev/null &&
+    echo "$name: this exe holds NO replacement programs (built without VICTORY_REPLACE_PACK_DIR)"
 python -B -I "$HERE/report.py" "$D"
 # The error ledger (outside the repo): <run>/errors.json and an "Erros"
 # section at the end of report.md. VICTORY_ERROS_TOOL names another copy;

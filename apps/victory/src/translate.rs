@@ -301,8 +301,8 @@ fn batch_end(files: &[(u64, PathBuf)], budget: u64) -> usize {
     files.len().min(PRECOMPILE_BATCH_FILES)
 }
 
-/// The bytes of one batch's files that hold shaders, read four at a time.
-fn files_with_shaders(files: &[(u64, PathBuf)]) -> Vec<Vec<u8>> {
+/// The path and bytes of one batch's files that hold shaders, read four at a time.
+fn files_with_shaders(files: &[(u64, PathBuf)]) -> Vec<(PathBuf, Vec<u8>)> {
     let next = AtomicUsize::new(0);
     let found = Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -312,7 +312,7 @@ fn files_with_shaders(files: &[(u64, PathBuf)]) -> Vec<Vec<u8>> {
                     if let Ok(data) = std::fs::read(path)
                         && !sources(&data).is_empty()
                     {
-                        lock(&found).push(data);
+                        lock(&found).push((path.clone(), data));
                     }
                 }
             });
@@ -333,19 +333,7 @@ pub(crate) fn worker() -> std::thread::Builder {
     if mb == 0 { builder } else { builder.stack_size(mb << 20) }
 }
 
-/// Use the requested offline translation target or the caller's defaults.
-pub(crate) fn configure_host(default_wave: u32, default_rdna: bool) {
-    // An explicitly requested NVIDIA target has its own defaults. Never
-    // infer the vendor from wave size (other GPUs can also have wave32).
-    let nvidia = std::env::var_os("VICTORY_HOST_NVIDIA").is_some_and(|v| v == "1");
-    let wave = ["VICTORY_HOST_MAX_WAVE", "VICTORY_HOST_WAVE"].into_iter()
-        .find_map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()))
-        .unwrap_or(if nvidia { 32 } else { default_wave });
-    let rdna = std::env::var_os("VICTORY_HOST_RDNA").map_or(default_rdna && !nvidia, |v| v == "1");
-    victory_shader::emit::set_host_max_wave(wave);
-    victory_shader::emit::set_host_rdna(rdna);
-    victory_shader::emit::set_host_nvidia(nvidia);
-}
+pub(crate) use victory_xlate::configure_host;
 
 pub fn run(
     paths: Vec<PathBuf>,
@@ -552,7 +540,8 @@ pub fn run(
     Ok(())
 }
 
-/// Every shader found into the cache runs translate from.
+/// Every shader found into the cache runs translate from, the walking ones recorded
+/// ([`crate::walks`]).
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -560,6 +549,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let started = std::time::Instant::now();
+    let walks = crate::walks::Walks::start();
     let files = shader_files(&paths);
     let done = AtomicUsize::new(0);
     let seen = Mutex::new(HashSet::new());
@@ -572,14 +562,15 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         remaining = &remaining[end..];
         // Largest shaders first within each batch; keep global deduplication
         // and accounting. All borrowed jobs finish before carriers are freed.
-        let mut jobs: Vec<Source> = carriers.iter().flat_map(|data| sources(data)).collect();
-        jobs.sort_by_key(|job| std::cmp::Reverse(job.size()));
+        let mut jobs: Vec<(&Path, Source)> =
+            carriers.iter().flat_map(|(path, data)| sources(data).into_iter().map(move |s| (path.as_path(), s))).collect();
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.1.size()));
         containers += jobs.len();
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..threads.min(jobs.len()) {
                 crate::translate::worker().spawn_scoped(s, || {
-                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    while let Some((path, job)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let Some(bytes) = job.bytes() else { continue };
                         let hash = blake3::hash(&bytes);
                         if !lock(&seen).insert(hash) {
@@ -587,7 +578,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                         }
                         // A translator panic (an assert in the lowering) fails
                         // this container, not the whole batch.
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let translated = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             victory_hle::modules::d3d12x::precompile(&bytes)
                         })) {
                             Ok(Ok(_)) => {
@@ -597,22 +588,27 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                     println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                                     let _ = std::io::stdout().flush();
                                 }
+                                true
                             }
                             Ok(Err(why)) => {
                                 let mut failed = lock(&failed);
                                 failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                                true
                             }
                             Err(_) => {
                                 let mut failed = lock(&failed);
                                 failed.entry("translation panicked".into()).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                                false
                             }
-                        }
+                        };
+                        walks.container(&bytes, path, translated);
                     }
                 }).expect("a translation worker thread");
             }
         });
     }
     println!("{containers} shader containers found, {:.0} s", started.elapsed().as_secs_f64());
+    walks.finish(&paths)?;
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     // Containers that hold no program (nothing in them to draw) are counted apart: they are
     // not translations lost, unlike the stages of a kind the translator does not handle.
@@ -623,6 +619,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         failed.values().map(|f| f.0).sum::<usize>() - empty,
         started.elapsed().as_secs_f64()
     );
+    println!("{}", victory_hle::modules::d3d12x::precompile_counts());
     // (On the error stream: thousands of lines, kept out of a preload's progress window.)
     for (why, (n, hash)) in failed {
         eprintln!("  {n:>5}  {why}  (e.g. {hash})");

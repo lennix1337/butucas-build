@@ -302,6 +302,7 @@ fn make_pair(device: &ID3D12Device, shape: Shape, state: u32) -> Option<Arc<Pair
     // The two independent committed allocations must be queried individually;
     // an aggregate footprint or a pixel count cannot describe their padding.
     let bytes = |r: &ID3D12Resource| {
+        // SAFETY: live device and resource; plain allocation-info query.
         let n = unsafe { device.GetResourceAllocationInfo(0, &[r.GetDesc()]).SizeInBytes };
         (n != 0 && n != u64::MAX).then_some(n)
     };
@@ -423,6 +424,7 @@ impl SnapshotLease {
     }
 
     #[cfg(test)]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     pub(crate) fn smoke_copy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, depth: &ID3D12Resource, motion: &ID3D12Resource, size: [u32; 2]) -> Option<Self> {
         let shape = Shape::from_desc(unsafe { depth.GetDesc() }, unsafe { motion.GetDesc() }, size)?;
         let pair = make_pair(device, shape, snapshot_state())?;
@@ -574,6 +576,7 @@ fn record_copy_states(list: &ID3D12GraphicsCommandList, sources: [&ID3D12Resourc
 /// The recorded barriers restore the list's actual state, including a wider
 /// read state retained by VICTORY_TEX_READ_SUPERSET.
 pub(super) fn snapshot_fg(list: &HostList, depth: (This, &ID3D12Resource), motion: (This, &ID3D12Resource), camera: Camera) -> Option<SnapshotLease> {
+    let _snapshot = crate::timeline::span("frame generation: the inputs' snapshot");
     if !ordered(list) { return fg_refuse(FG_NOT_ORDERED); }
     if camera.motion_size() != camera.render { return fg_refuse(FG_MOTION_SIZE); }
     let exact = |(title, actual): (This, &ID3D12Resource)| -> Result<_, usize> {

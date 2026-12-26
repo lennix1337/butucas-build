@@ -17,11 +17,17 @@ The ray-tracing programs (rt, host ray tracing, VICTORY_RT_HOST=1) have beside t
 trace (.views), the layout of their user data (.userdata) and, some, their samplers (.interface).
 The view heap's null slot (999999) and the absence of raw twins are literals of the sources: the layer refuses the
 replacements on a host whose view heap differs.
+
+A translation made with VICTORY_ROOT_CBV=1 reads some constant buffers of tables through root views, and the heap
+entry of such a buffer holds nothing to read. Where <ifaces>/<16 hex>.iface is there (the second argument, default
+<root>/iface; `victory replay --retranslate` writes them), a compute or pixel program reads those buffers through the
+same root views, told apart by the heap slot the source already computes (root_view_text). The .rootviews file beside
+the container lists them in register order. Without the .iface the program reads them from the heap, as before.
 """
-import os, pathlib, re, shutil, subprocess, sys
+import os, pathlib, re, shutil, struct, subprocess, sys
 
 STAGES = {"compute": "cs_6_6", "pixel": "ps_6_6", "vertex": "vs_6_6", "mesh": "ms_6_6"}
-GROUPS = ("water", "compute", "pixel", "rt")
+GROUPS = ("water", "compute", "pixel", "rt", "geometry")
 
 PRELUDE = """
 struct ReplaceTableLists
@@ -83,16 +89,151 @@ struct ReplaceRaw
 };
 ReplaceRaw replace_raw(uint slot) { ReplaceRaw r; r.s = slot; return r; }
 // A native root constant buffer of the fork, here the constant buffer view at a heap slot, as an array of rows.
+struct ReplaceCbvFloatRows
+{
+    uint s;
+    uint b; // the first row
+    float4 operator[](uint i)
+    {
+        ConstantBuffer<ReplaceConstants> c = ResourceDescriptorHeap[NonUniformResourceIndex(s)];
+        return asfloat(c.r[min(b + i, 4095u)]);
+    }
+};
 struct ReplaceCbvRows
 {
     uint s;
+    uint b; // the first row
     uint4 operator[](uint i)
     {
         ConstantBuffer<ReplaceConstants> c = ResourceDescriptorHeap[NonUniformResourceIndex(s)];
-        return c.r[min(i, 4095u)];
+        return c.r[min(b + i, 4095u)];
     }
 };
 """
+
+
+# Where the prelude reads a constant of the view heap: with root views, their lines go in front (root_view_text).
+ROW_READ = """        ConstantBuffer<ReplaceConstants> c = ResourceDescriptorHeap[NonUniformResourceIndex(s)];
+        return """
+
+
+def root_view_text(prelude, count):
+    """The prelude with the `count` root views of the translation's promoted table constants: t0.. in space2, each the
+    buffer of one table entry. A constant read asks first whether its heap slot is that entry's (replace_view_slot_<n>,
+    set at the top of main from the same user data dword the source takes its table from), and reads the root view;
+    else the heap. The same heap slot is the same descriptor, so either way gives the same bytes. A root view has no
+    size: a read past the view's end is as the translation's, not the constant view's zero. Some sources take such an
+    entry as a raw buffer (the fork's host has a raw view there): the heap slot holds nothing raw here, so a raw
+    buffer of one of these slots is marked as constants where it is opened."""
+    lines = []
+    for n in range(count):
+        lines.append(f"ByteAddressBuffer replace_view_{n} : register(t{n}, space2);")
+        lines.append(f"static uint replace_view_slot_{n} = 0xffffffffu;")
+    for name, arg, typ, zero, load, at in (("replace_view_row", "row", "uint4", "uint4(0u, 0u, 0u, 0u)", "Load4", "row << 4u"),
+                                      ("replace_view_dword", "at", "uint", "0u", "Load", "at")):
+        lines += [f"bool {name}(uint s, uint {arg}, out {typ} v)", "{"]
+        lines += [f"    if (s == replace_view_slot_{n}) {{ v = replace_view_{n}.{load}({at}); return true; }}"
+                  for n in range(count)]
+        lines += [f"    v = {zero};", "    return false;", "}"]
+
+    def hook(old, new, times):
+        nonlocal prelude
+        if prelude.count(old) != times:
+            raise ValueError("the prelude is not as the root views expect it")
+        prelude = prelude.replace(old, new)
+
+    head = "// A constant buffer of the view heap, and a buffer of it: bit 31 of the slot says which."
+    hook(head, "\n".join(lines) + "\n" + head, 1)
+    mark = ["uint replace_view_mark(uint s)", "{"]
+    mark += [f"    if (s == replace_view_slot_{n}) {{ return s | 0x80000000u; }}" for n in range(count)]
+    mark += ["    return s;", "}"]
+    hook("ReplaceRaw replace_raw(uint slot) { ReplaceRaw r; r.s = slot; return r; }",
+         "\n".join(mark) + "\nReplaceRaw replace_raw(uint slot) { ReplaceRaw r; r.s = replace_view_mark(slot); return r; }", 1)
+    hook("""uint replace_constant(uint slot, uint at)
+{
+""", """uint replace_constant(uint slot, uint at)
+{
+    uint own;
+    if (replace_view_dword(slot & 0x7fffffffu, (min(at >> 4u, 4095u) << 4u) | (at & 12u), own)) { return own; }
+""", 1)
+    # the two row readers of the fork's native root constant buffers
+    for cast, value in (("asfloat(c.r[min(b + i, 4095u)]);", "asfloat(own)"), ("c.r[min(b + i, 4095u)];", "own")):
+        hook(ROW_READ + cast, f"""        uint4 own;
+        if (replace_view_row(s & 0x7fffffffu, min(b + i, 4095u), own)) {{ return {value}; }}
+""" + ROW_READ + cast, 1)
+    return prelude
+
+
+def root_view_slots(text, views):
+    """`text` with the heap slot of each root view's table entry set at the top of main: `views` is
+    (root parameter, dword of the table, user data dword of the table), in register order. A view whose table lies past
+    the user data the source declares is left unmatched: the source has no way to that entry."""
+    block = re.search(r"cbuffer\s+\w+\s*:\s*register\(b0(?:,\s*space0)?\)\s*\{\s*(?:uint4|float4)\s+(\w+)\[(\d+)\];", text)
+    # (unmatched slots would leave the program reading the heap entries, which hold nothing, behind a .rootviews
+    # file the layer accepts)
+    if not block:
+        raise ValueError("root views and no user data block to read their tables from")
+    ud, rows = block.group(1), int(block.group(2))
+    lines = [f"    replace_view_slot_{n} = min((asuint({ud}[{dword // 4}].{'xyzw'[dword % 4]}) + {offset * 4}u) >> 5u, 999999u);"
+             for n, (_, offset, dword) in enumerate(views) if dword // 4 < rows]
+    return at_main(text, "\n" + "\n".join(lines) + "\n")
+
+
+def without_fork_rows(text):
+    """A pixel program whose user data block is five rows: the fifth is the fork's own words (the packed raw view
+    shifts and biases, and the word that is always zero, which the source adds to the rows it reads), all zero here,
+    and our translation's root signature ends before it. The block is declared with four rows and the source's array
+    is a copy of them with a row of zeros, so that a row picked through the zero word is read as before. Only with
+    root views: without them the layer refuses the file for those dwords, as before."""
+    block = re.search(r"cbuffer\s+\w+\s*:\s*register\(b0(?:,\s*space0)?\)\s*\{\s*uint4\s+(\w+)\[5\];[^}]*\}[ \t]*;?", text)
+    if not block:
+        return text
+    ud = block.group(1)
+    declared = re.sub(r"\b" + ud + r"\[5\];", "replace_rows[4];", block.group(0), count=1)
+    text = text[: block.start()] + declared + f"\nstatic uint4 {ud}[5];" + text[block.end() :]
+    copy = "\n" + "".join(f"    {ud}[{n}] = replace_rows[{n}];\n" for n in range(4)) + f"    {ud}[4] = uint4(0u, 0u, 0u, 0u);\n"
+    return at_main(text, copy)
+
+
+def at_main(text, lines):
+    """`text` with `lines` at the top of every main."""
+    # (`void main(`, or a pixel program's `PSOut main(`)
+    mains = list(re.finditer(r"^[ \t]*(?!return\b)\w+[ \t\r\n]+main\s*\(", text, re.M))
+    if not mains:
+        raise ValueError("no main to set the root views' slots in")
+    for m in reversed(mains):
+        body = text.index("{", balanced(text, m.end() - 1, "(", ")")) + 1
+        text = text[:body] + lines + text[body:]
+    return text
+
+
+def iface_views(iface, stage):
+    """The root views of a translation, from its .iface (shader_set.rs `interface`): (root parameter, dword of the
+    table, user data dword of the table) in register order. A table the translation reads nothing else of has no user
+    data dword there; TABLE_DWORD gives it, and the layer checks it against the title's user data."""
+    listed = re.search(r"\btable_cbvs:\s*\[(.*?)\]", iface, re.S)
+    if not listed:
+        raise ValueError("an .iface with no table_cbvs")
+    # (without_fork_rows zeroes a pixel program's fifth row: nothing of the title's may lie there)
+    past = re.findall(r"index:\s*(\d+),\s*slot:\s*\d+,\s*root:\s*(?:Table|Constants)\b", iface)
+    if stage == "pixel" and any(int(i) >= 16 for i in past):
+        raise ValueError("the title's user data goes past four rows")
+    dwords = {}
+    for index, slot in re.findall(r"index:\s*(\d+),\s*slot:\s*(\d+),\s*root:\s*Table\b", iface):
+        dwords[int(slot)] = min(int(index), dwords.get(int(slot), 1 << 30))
+    return [(int(slot), int(offset), dwords.get(int(slot), TABLE_DWORD[stage] + int(slot)))
+            for slot, offset in re.findall(r"\(\s*(\d+),\s*(\d+)(?:,\s*\d+)?,?\s*\)", listed.group(1))]
+
+
+def unfilled_alike(iface, views):
+    """The root parameters whose tables a recording cannot tell apart: two that have a view of the same entry and no
+    user data dword in the translation, so that both read 0 there. Live the layer fills them."""
+    there = {int(s) for s in re.findall(r"slot:\s*(\d+),\s*root:\s*Table\b", iface)}
+    at = {}
+    for slot, offset, _ in views:
+        if slot not in there:
+            at.setdefault(offset, []).append(slot)
+    return sorted({s for slots in at.values() if len(slots) > 1 for s in slots})
 
 
 def balanced(text, open_at, opening, closing):
@@ -164,6 +305,8 @@ def mark_constants(text):
             rest = text[m.end() : end]
             # rest: "e, 999999u" or "e), 999999u" when the choice is parenthesised
             slot = re.match(r"\s*([A-Za-z_][\w.]*)\s*\)*\s*,\s*" + NULLS + r"\s*$", rest)
+            # or an expression in its own brackets: "(w & 0x0fffffffu), 999999u"
+            slot = slot or re.match(r"\s*(\((?:[^()]|\([^()]*\))*\))\s*\)*\s*,\s*" + NULLS + r"\s*$", rest)
             if not slot:
                 raise ValueError("a heap view pick of an unknown shape: " + text[start : end + 1])
             if pick_is_raw(text, m.start()):
@@ -552,38 +695,110 @@ def sidecar(text):
     return rows
 
 
-def native_bindings(text, sidecars):
+# The bytes and alignment in rows of the constant buffer members the sources name (scalars and vectors of 32 bits).
+MEMBER = re.compile(r"\b(float|uint|int)([234]?)\s+(\w+)(\[(\d+)\])?\s*(?::\s*packoffset\(\s*c(\d+)(?:\.([xyzw]))?\s*\))?\s*;")
+
+
+def constant_members(body):
+    """The members of a constant buffer as (type, width, name, count or None, dword offset), by HLSL's packing
+    rules or its packoffset."""
+    out, at, seen = [], 0, 0
+    body = re.sub(r"//[^\n]*", "", body)
+    for m in MEMBER.finditer(body):
+        kind, width, name, count = m.group(1), int(m.group(2) or 1), m.group(3), m.group(5)
+        if m.group(6) is not None:
+            at = int(m.group(6)) * 4 + "xyzw".index(m.group(7) or "x")
+        elif count is not None or (at % 4) + width > 4:
+            at = (at + 3) & ~3
+        out.append((kind, width, name, int(count) if count else None, at))
+        at += width if count is None else 4 * (int(count) - 1) + width
+        seen += 1
+    rest = MEMBER.sub("", body).strip()
+    if rest or not seen:
+        raise ValueError("a constant buffer member this adapter does not know: " + rest[:60])
+    return out
+
+
+def native_constants(block, body, at_slot):
+    """The declarations that stand for a native constant buffer, and what makes them at the top of main. An array of
+    float4 or uint4 keeps its name (rows read through the view); named members become names for their words."""
+    members = constant_members(body)
+    if len(members) == 1 and members[0][1] == 4 and members[0][3] is not None and members[0][0] != "int":
+        kind, name = members[0][0], members[0][2]
+        rows = "ReplaceCbvRows" if kind == "uint" else "ReplaceCbvFloatRows"
+        return f"static {rows} {name};", f"    {name}.s = {at_slot};\n    {name}.b = 0u;"
+    declared, made = [f"static ReplaceCbvRows {block}_rows;"], [f"    {block}_rows.s = {at_slot};"]
+    for kind, width, name, count, at in members:
+        if count is not None:
+            if width != 4 or kind == "int":
+                raise ValueError("an array among named constant buffer members that is not of whole rows")
+            declared.append(f"static {'ReplaceCbvRows' if kind == 'uint' else 'ReplaceCbvFloatRows'} {name};")
+            made += [f"    {name}.s = {at_slot};", f"    {name}.b = {at // 4}u;"]
+            continue
+        value = f"{block}_rows[{at // 4}u].{'xyzw'[at % 4 : at % 4 + width]}"
+        if kind == "float":
+            value = f"asfloat({value})"
+        elif kind == "int":
+            value = f"asint({value})"
+        declared.append(f"#define {name} ({value})")
+    return "\n".join(declared), "\n".join(made)
+
+
+# The user data dword that holds the table of the title's root parameter k, by stage: the dword is k past this one.
+TABLE_DWORD = {"compute": 4, "pixel": 8}
+
+
+def native_bindings(text, stage, sidecars):
     """The fork binds some programs' resources natively: root constant buffers b128.. and raw views t128.. (space1),
     table textures, buffers and unordered views t0.. and u0.. (space2), the places of each in a sidecar file
-    (`.cbvs`, `.srvs`, `.tsrvs`, `.tuavs`: <register> <table> <entry> ...; table 0 and 1 are the user data dwords 4 and
-    5, an entry a descriptor of 32 bytes of its table). This layer has the view heap only: each is declared as a
-    static of the same type and made at the top of main from the heap slot of its table entry (the lists are the
-    identity here: slot = (table + 32 * entry) >> 5), a constant buffer as rows read through its view."""
+    (`.cbvs`, `.srvs`, `.tsrvs`, `.tuavs`: <register> <root parameter> <entry> ..; an entry a descriptor of 32 bytes
+    of the table that parameter holds). This layer has the view heap only: each is declared as a static of the same
+    type and made at the top of main from the heap slot of its table entry (the lists are the identity here: slot =
+    (table + 32 * entry) >> 5), a constant buffer as rows read through its view. Which user data dword holds which
+    parameter's table is assumed by stage (TABLE_DWORD) and written for the layer to check. A
+    `shift <dword>` line names the word of packed raw view shifts, which are zero here. Returns the text and the
+    `.tables` file: a line `<root parameter> <user data dword> <entry> ..` for each table the text reads, for the
+    layer to hold against the translation."""
     if not any(sidecars.values()):
-        return text
-    if "ud[1].x = tab0" not in text or "ud[1].y = tab1" not in text:
-        raise ValueError("a native binding list whose tables are not stated as ud[1].x = tab0, ud[1].y = tab1")
-    where = {}
+        return text, ""
+    if stage not in TABLE_DWORD:
+        raise ValueError("native bindings in a stage whose tables this adapter does not know")
+    block = re.search(r"cbuffer\s+\w+\s*:\s*register\(b0(?:,\s*space0)?\)\s*\{\s*(?:uint4|float4)\s+(\w+)\[(\d+)\];", text)
+    if not block:
+        raise ValueError("native bindings and no user data block to read the tables from")
+    ud = block.group(1)
+    where, shifts = {}, set()
     for kind, spaces in (("cbvs", "b1"), ("srvs", "t1"), ("tsrvs", "t2"), ("tuavs", "u2")):
-        for words in sidecar(sidecars.get(kind, "")):
-            reg, table, entry = int(words[0]), int(words[1]), int(words[2])
-            if table not in (0, 1):
-                raise ValueError("a native binding in a table this adapter does not know")
-            where[(spaces[0], reg, int(spaces[1]))] = (table, entry)
-    init = []
+        for line in sidecars.get(kind, "").split("\n"):
+            words = line.split("#")[0].split()
+            if not words:
+                continue
+            if words[0] == "shift":
+                shifts.add(int(words[1]))
+                continue
+            reg, root, entry = int(words[0]), int(words[1]), int(words[2])
+            where[(spaces[0], reg, int(spaces[1]))] = (root, entry)
+    for dword in shifts:
+        word = re.compile(r"\b" + ud + r"\[" + str(dword // 4) + r"u?\]\." + "xyzw"[dword % 4] + r"(?![xyzw])")
+        text = "\n".join(word.sub("0u", head) + sep + tail for head, sep, tail in (l.partition("//") for l in text.split("\n")))
+    init, tables = [], {}
 
-    def slot(table, entry):
-        return f"min((ud[1].{'xy'[table]} + {entry}u * 32u) >> 5u, 999999u)"
+    def slot(root, entry):
+        dword = TABLE_DWORD[stage] + root
+        if dword >= 4 * int(block.group(2)):
+            raise ValueError("a table past the user data the source declares")
+        tables.setdefault(root, (dword, set()))[1].add(entry)
+        return f"min((asuint({ud}[{dword // 4}].{'xyzw'[dword % 4]}) + {entry}u * 32u) >> 5u, 999999u)"
 
     def constants(m):
         key = ("b", int(m.group(2)), 1)
         if key not in where:
-            raise ValueError("a native constant buffer without a place: " + m.group(0)[:80])
-        name = m.group(3)
-        init.append(f"    {name}.s = {slot(*where.pop(key))};")
-        return f"static ReplaceCbvRows {name};"
+            return m.group(0)  # (another variant's: the compiler drops it; read, the layer refuses the container)
+        declared, made = native_constants(m.group(1), m.group(3), slot(*where.pop(key)))
+        init.append(made)
+        return declared
 
-    text = re.sub(r"cbuffer\s+(\w+)\s*:\s*register\(b(\d+),\s*space1\)\s*\{\s*uint4\s+(\w+)\[\d+\];\s*\};?", constants, text)
+    text = re.sub(r"cbuffer\s+(\w+)\s*:\s*register\(b(\d+),\s*space1\)(?:\s|//[^\n]*\n)*\{([^}]*)\}[ \t]*;?", constants, text)
 
     def view(m):
         kind, reg, space = m.group(3), int(m.group(4)), int(m.group(5))
@@ -599,37 +814,76 @@ def native_bindings(text, sidecars):
         return f"static {typ} {name};"
 
     text = re.sub(r"^([\w<>, ]+?)\s+(\w+)\s*:\s*register\(([tu])(\d+),\s*space([12])\);", view, text, flags=re.M)
-    if where:
-        raise ValueError("a native binding the source does not declare: " + str(sorted(where)[:3]))
-    m = re.search(r"void\s+main\s*\([^)]*\)\s*\{", text)
+    # (a place the source does not declare: a variant of it that this text leaves out reads it)
+    m = re.search(r"\bmain\s*\(", text)
     if not m:
         raise ValueError("no main to make the native bindings in")
-    return text[: m.end()] + "\n" + "\n".join(init) + "\n" + text[m.end() :]
+    body = text.index("{", balanced(text, m.end() - 1, "(", ")")) + 1
+    text = text[:body] + "\n" + "\n".join(init) + "\n" + text[body:]
+    return text, "".join(f"{root} {dword} {' '.join(map(str, sorted(read)))}\n" for root, (dword, read) in sorted(tables.items()))
 
 
-def sampler_sidecar(text):
+def own_raw_views(compiled, views):
+    """The raw buffers the source itself declares in space2 at a register one of the `views` root views takes.
+    fork_bindings cannot tell such a one from ours: a container says the register and the kind, not the name."""
+    found = re.findall(r"\bByteAddressBuffer\s+(\w+)\s*(?:\[[^\]]*\])?\s*:\s*register\(\s*t(\d+)\s*,\s*space2\b",
+                       re.sub(r"//[^\n]*", "", compiled))
+    return [f"{name} t{at}" for name, at in found if int(at) < views and not name.startswith("replace_view_")]
+
+
+def fork_bindings(code, views=0):
+    """The bindings of a compiled container that only the fork's host makes: anything in space2 (but the `views` root
+    views of this layer, raw buffers t0..), or a register from 128 on in space1 (b128.., t128..), as
+    `<type> <register> space<n>`. From the container's PSV0 part."""
+    if code[:4] != b"DXBC":
+        return ["an output that is not a container"]
+    out = []
+    for at in struct.unpack_from(f"<{struct.unpack_from('<I', code, 28)[0]}I", code, 32):
+        if code[at : at + 4] != b"PSV0":
+            continue
+        data = at + 8
+        info = struct.unpack_from("<I", code, data)[0]
+        count = struct.unpack_from("<I", code, data + 4 + info)[0]
+        for i in range(count):
+            stride = struct.unpack_from("<I", code, data + 8 + info)[0]
+            kind, space, lower = struct.unpack_from("<3I", code, data + 12 + info + i * stride)
+            if (space == 2 and not (kind == 4 and lower < views)) or (space == 1 and lower >= 128):
+                out.append(f"type {kind} register {lower} space{space}")
+    return out
+
+
+SAMPLER = r"\b(SamplerComparisonState|SamplerState)\s+(\w+)\s*:\s*register\(s(\d+)(?:,\s*space0)?\)\s*;"
+
+
+def sampler_sidecar(text, compiled):
     """The immediate samplers the source declares, one line each for the layer's check (replace.rs `samplers_agree`):
     `<n> compare|plain [words <w0> <w1> <w2> <w3>] [hints...]`. A comparison sampler is the type
     `SamplerComparisonState`. The four console words are those the source's comment gives after the declaration
     (`// 0x92, 0x00c00000, 0x14500000, 0`), where it gives them; the hints are the words `point`, `linear`,
     `trilinear` of a comment that describes the sampler instead. Sources do not carry the order the translation
-    declares them in, only the register numbers: the layer compares each register's sampler with these."""
+    declares them in, only the register numbers: the layer compares each register's sampler with these.
+    A source may declare its samplers in an `#if` and again in its `#else`: only the declarations that `compiled`
+    (the preprocessor's output of `text`, or `text` where it has no conditionals) holds are listed."""
+    live = set(re.findall(SAMPLER, compiled))
     rows = []
-    for m in re.finditer(r"\b(SamplerComparisonState|SamplerState)\s+\w+\s*:\s*register\(s(\d+),\s*space0\)\s*;[ \t]*(//[^\n]*)?", text):
+    for m in re.finditer(SAMPLER + r"[ \t]*(//[^\n]*)?", text):
+        if m.groups()[:3] not in live:
+            continue
         kind = "compare" if m.group(1) == "SamplerComparisonState" else "plain"
-        comment = m.group(3) or ""
-        row = f"{m.group(2)} {kind}"
+        comment = m.group(4) or ""
+        row = f"{m.group(3)} {kind}"
         hexes = re.search(r"(0x[0-9a-fA-F]+|\b0\b)\s*,\s*(0x[0-9a-fA-F]+|\b0\b)\s*,\s*(0x[0-9a-fA-F]+|\b0\b)\s*,\s*(0x[0-9a-fA-F]+|\b0\b)", comment)
         if hexes:
             row += " words " + " ".join(f"{int(w, 16):x}" for w in hexes.groups())
         else:
             row += "".join(" " + h for h in ("trilinear", "linear", "point") if re.search(r"\b" + h + r"\b", comment))[:40]
         rows.append(row)
+    rows = list(dict.fromkeys(rows))  # (a declaration both variants share)
     return "\n".join(rows) + ("\n" if rows else "")
 
 
-def adapt(text, stage, rt=False, sidecars=None):
-    text = native_bindings(text, sidecars or {})
+def adapt(text, stage, rt=False, sidecars=None, views=()):
+    text, tables = native_bindings(text, stage, sidecars or {})
     lists = re.findall(r"^ByteAddressBuffer\s+(\w+)\s*:\s*register\(t252,\s*space1\);", text, re.M)
     shifts = re.findall(r"^ByteAddressBuffer\s+(\w+)\s*:\s*register\(t253,\s*space1\);", text, re.M)
     text = re.sub(r"^ByteAddressBuffer\s+\w+\s*:\s*register\(t25[23],\s*space1\);.*$", "", text, flags=re.M)
@@ -641,7 +895,8 @@ def adapt(text, stage, rt=False, sidecars=None):
     # (a root view of the title's own, register = its root parameter in space1: the layer declares it, or refuses the
     # file at the program's first use, where it says so)
     root_view = r"register\([tu]\d{1,2},\s*space1\)"
-    other = next((m for m in others if not (rt and re.fullmatch(known, m.group(0)))
+    native = any((sidecars or {}).values())  # (a native program's leftovers are another variant's: see native_bindings)
+    other = next((m for m in others if not (native and re.search(r"space[12]\)$", m.group(0))) and not (rt and re.fullmatch(known, m.group(0)))
                   and not (not rt and re.fullmatch(root_view, m.group(0)) and int(re.search(r"\d+", m.group(0)).group(0)) < 64)), None)
     if other:
         raise ValueError("a binding this adapter does not know: " + other.group(0))
@@ -652,6 +907,13 @@ def adapt(text, stage, rt=False, sidecars=None):
     if stage == "compute" and not rt:
         text = no_group_base(text)
     head = PRELUDE
+    if views:
+        head = root_view_text(PRELUDE, len(views))
+        # (after no_group_base, which zeroes words a table of root parameter 2 or 3 would be read from)
+        text = root_view_slots(text, views)
+        # (after the slots, so that the copy of the rows comes first in main)
+        if stage == "pixel":
+            text = without_fork_rows(text)
     head += "".join(f"static ReplaceTableLists {n};\n" for n in lists)
     head += "".join(f"static ReplaceViewShifts {n};\n" for n in shifts)
     if strides or rt:
@@ -660,7 +922,7 @@ def adapt(text, stage, rt=False, sidecars=None):
         head += RT_MARKS
     # after the leading comment, before the first declaration
     at = re.search(r"^(?!\s*//|\s*$)", text, re.M).start()
-    return text[:at] + head + text[at:]
+    return text[:at] + head + text[at:], tables
 
 
 def dxc():
@@ -680,6 +942,7 @@ def main():
     repo = pathlib.Path(__file__).resolve().parents[1]
     if repo in root.resolve().parents or root.resolve() == repo:
         sys.exit("the sources are title-derived: the folder must be outside the repository")
+    ifaces = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else root / "iface"
     compiler, made, failed = dxc(), 0, []
     for group in GROUPS:
         sources = sorted((root / "src" / group).glob("*.hlsl"))
@@ -694,26 +957,48 @@ def main():
             try:
                 text = source.read_text(encoding="utf-8")
                 # an include beside the source is put in place, so that it is adapted with it
-                for _ in range(4):
-                    text = re.sub(r'^#include "([\w.]+)"[^\n]*$',
+                for _ in range(8):
+                    text = re.sub(r'^[ \t]*#include "([\w.]+)"[^\n]*$',
                                   lambda m: (source.parent / m.group(1)).read_text(encoding="utf-8"), text, flags=re.M)
                 beside = {k: source.with_suffix("." + k).read_text(encoding="utf-8")
                           for k in ("cbvs", "srvs", "tsrvs", "tuavs") if source.with_suffix("." + k).exists()}
-                text = adapt(text, stage, group == "rt", beside)
+                views, iface = [], ifaces / (source.stem.split(".")[0] + ".iface")
+                if group != "rt" and stage in TABLE_DWORD and iface.is_file():
+                    interface = iface.read_text(encoding="utf-8")
+                    views = iface_views(interface, stage)
+                    if alike := unfilled_alike(interface, views):
+                        print(f"{source.name}: a recording cannot tell the tables of root parameters {alike} apart")
+                text, tables = adapt(text, stage, group == "rt", beside, views)
             except ValueError as why:
                 failed.append(f"{source.name}: {why}")
                 continue
             adapted = text_dir / source.name
             adapted.write_text(text, encoding="utf-8")
-            run = subprocess.run(
-                [compiler, "-nologo", "-T", STAGES[stage], "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect",
-                 str(adapted), "-Fo", str(part)],
-                capture_output=True, text=True, errors="replace")
+            options = [compiler, "-nologo", "-T", STAGES[stage], "-E", "main", "-HV", "2021"]
+            compiled = text
+            if group != "rt" and re.search(r"^[ \t]*#[ \t]*if", text, re.M):
+                listing = adapted.with_suffix(".i")
+                listing.unlink(missing_ok=True)
+                run = subprocess.run(options + ["-P", "-Fi", str(listing), str(adapted)],
+                                     capture_output=True, text=True, errors="replace")
+                if run.returncode or not listing.is_file():
+                    failed.append(f"{source.name}: the preprocessor failed: {run.stderr[:1500]}")
+                    continue
+                compiled = listing.read_text(encoding="utf-8", errors="replace")
+                listing.unlink()
+            if views and (own := own_raw_views(compiled, len(views))):
+                failed.append(f"{source.name}: its own raw views stand where the root views do: {', '.join(own)}")
+                continue
+            run = subprocess.run(options + ["-O3", "-Qstrip_reflect", str(adapted), "-Fo", str(part)],
+                                 capture_output=True, text=True, errors="replace")
             if run.returncode:
                 part.unlink(missing_ok=True)
                 failed.append(f"{source.name}: {run.stderr[:1500]}")
             elif not part.is_file():
                 failed.append(f"{source.name}: the compiler returned success without an output file")
+            elif group != "rt" and (left := fork_bindings(part.read_bytes(), len(views))):
+                part.unlink()
+                failed.append(f"{source.name}: it still binds what only the fork binds: {', '.join(left)}")
             else:
                 # Keep the previous usable shader when adaptation or compilation fails.
                 part.replace(target)
@@ -722,7 +1007,13 @@ def main():
                 block = re.search(r"cbuffer\s+\w+\s*:\s*register\(b0,\s*space0\)\s*\{[^}]*?(?:uint4|float4)\s+\w+\[(\d+)\]", text)
                 target.with_suffix(".dwords").write_text(str(4 * int(block.group(1))) if block else "0")
                 if group != "rt":
-                    target.with_suffix(".samplers").write_text(sampler_sidecar(text))
+                    target.with_suffix(".samplers").write_text(sampler_sidecar(text, compiled))
+                target.with_suffix(".rootviews").unlink(missing_ok=True)
+                if views:
+                    target.with_suffix(".rootviews").write_text("".join(f"{s} {o} {d}\n" for s, o, d in views))
+                target.with_suffix(".tables").unlink(missing_ok=True)
+                if tables:
+                    target.with_suffix(".tables").write_text(tables)
                 # what the layer binds for it beyond the translation's interface
                 for extra in (".views", ".userdata", ".interface"):
                     beside = source.with_suffix(extra)

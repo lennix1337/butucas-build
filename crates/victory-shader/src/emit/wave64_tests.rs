@@ -2,6 +2,7 @@
 //! per-lane branch, with that branch taken wave-wide ([`crate::structure::structure_wide`])
 //! so that the two host waves can exchange their halves inside it. Lowered, validated by
 //! `dxil.dll` when present, and run on the host GPU when it takes waves of 32.
+#![allow(clippy::undocumented_unsafe_blocks)]
 
 use std::collections::HashSet;
 
@@ -136,6 +137,7 @@ fn lowered_counted(
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
     Ok(HostShader {
+        heap_structures: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -147,6 +149,9 @@ fn lowered_counted(
         table_cbvs: lowered.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
+        writes_buffers: false,
+        stores_textures: false,
+        mesh_compute: None,
     })
 }
 
@@ -313,6 +318,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let lowered = lowered.expect("lower");
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
+        heap_structures: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -324,6 +330,9 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         table_cbvs: lowered.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
+        writes_buffers: false,
+        stores_textures: false,
+        mesh_compute: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -809,6 +818,7 @@ fn lowered_with_wave(
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered.expect("lower");
     let shader = HostShader {
+        heap_structures: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -820,6 +830,9 @@ fn lowered_with_wave(
         table_cbvs: lowered.table_cbvs,
         root_indexed_views: res.root_indexed_views,
         table_reads: Vec::new(),
+        writes_buffers: false,
+        stores_textures: false,
+        mesh_compute: None,
     };
     (lowered.wave_size, shader)
 }

@@ -1,3 +1,4 @@
+use victory_policy::gpu::{self, Arch, Unlock};
 use crate::i18n::{self, Lang};
 use serde::Deserialize;
 use std::{
@@ -167,7 +168,15 @@ pub fn clear_local(root: &Path, name: &str) -> Result<()> {
     atomic(&path, content.as_bytes())
 }
 pub fn set_local(root: &Path, name: &str, value: &str) -> Result<()> {
-    if value.is_empty() || value.contains(['"', '\r', '\n']) {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(i18n::current()
+            .t(
+                "Nome inválido para local.cmd.",
+                "Invalid variable name for local.cmd.",
+            )
+            .into());
+    }
+    if value.is_empty() || value.contains(['"', '\r', '\n', '%']) {
         return Err(i18n::current()
             .t(
                 "Caminho inválido para local.cmd.",
@@ -193,7 +202,6 @@ pub fn set_local(root: &Path, name: &str, value: &str) -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FolderKind {
     Game,
-    Title,
     Data,
     Cache,
 }
@@ -218,7 +226,7 @@ impl FolderSpec {
     }
 }
 
-pub const FOLDERS: [FolderSpec; 4] = [
+pub const FOLDERS: [FolderSpec; 3] = [
     FolderSpec {
         key: "VICTORY_GAME_DIR",
         kind: FolderKind::Game,
@@ -226,14 +234,6 @@ pub const FOLDERS: [FolderSpec; 4] = [
         label_en: "Game folder",
         what: "A pasta da sua cópia do jogo, com o executável.",
         what_en: "The folder of your copy of the game, with its executable.",
-    },
-    FolderSpec {
-        key: "VICTORY_TITLE_DIR",
-        kind: FolderKind::Title,
-        label: "Dados de compatibilidade (opcional)",
-        label_en: "Compatibility data (optional)",
-        what: "Os dados padrão já estão incorporados. Uma pasta local com ambos os arquivos pode substituí-los.",
-        what_en: "Default data is embedded. A local folder containing both files may override it.",
     },
     FolderSpec {
         key: "VICTORY_DATA_DIR",
@@ -263,17 +263,6 @@ pub fn game_there(dir: &Path) -> bool {
     dir.join("game_scarlett_master.exe").is_file() || dir.join("gta6.exe").is_file()
 }
 
-pub fn title_there(dir: &Path) -> bool {
-    dir.join("title.toml").is_file() && dir.join("bcpack-tables.bin").is_file()
-}
-
-pub fn title_missing_files(dir: &Path) -> Vec<&'static str> {
-    ["title.toml", "bcpack-tables.bin"]
-        .into_iter()
-        .filter(|name| !dir.join(name).is_file())
-        .collect()
-}
-
 pub fn folder_default(root: &Path, home: &Path, kind: FolderKind) -> Option<PathBuf> {
     let prebuilt = root.join("target/release/PREBUILT").is_file();
     match kind {
@@ -288,34 +277,12 @@ pub fn folder_default(root: &Path, home: &Path, kind: FolderKind) -> Option<Path
         } else {
             PathBuf::from(r"D:\VIctory-data\cache-pareto")
         }),
-        FolderKind::Title => {
-            let data = local(root, "VICTORY_DATA_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    if prebuilt {
-                        home.join("data")
-                    } else {
-                        PathBuf::from(r"D:\VIctory-data\data")
-                    }
-                });
-            let default = data.join("title");
-            let mut candidates = vec![default.clone()];
-            if let Some(game) = local(root, "VICTORY_GAME_DIR").map(PathBuf::from) {
-                candidates.push(game.join("title"));
-                candidates.push(game);
-            }
-            candidates
-                .into_iter()
-                .find(|c| title_there(c))
-                .or(Some(default))
-        }
     }
 }
 
 pub fn folder_value(root: &Path, home: &Path, kind: FolderKind) -> Option<PathBuf> {
     let key = match kind {
         FolderKind::Game => "VICTORY_GAME_DIR",
-        FolderKind::Title => "VICTORY_TITLE_DIR",
         FolderKind::Data => "VICTORY_DATA_DIR",
         FolderKind::Cache => "VICTORY_CACHE_DIR",
     };
@@ -354,14 +321,6 @@ pub fn folder_check_for(
     path: Option<&Path>,
     free_gb: Option<u64>,
 ) -> FolderCheck {
-    if kind == FolderKind::Title && path.is_none_or(|p| !title_there(p)) {
-        return FolderCheck {
-            ok: true,
-            message: lang
-                .t("Dados padrão incorporados.", "Default data embedded.")
-                .into(),
-        };
-    }
     let Some(path) = path.filter(|p| !p.as_os_str().is_empty()) else {
         return FolderCheck {
             ok: false,
@@ -407,23 +366,6 @@ pub fn folder_check_for(
                     .into(),
             };
         }
-        FolderKind::Title => {
-            let miss = title_missing_files(path);
-            if !miss.is_empty() {
-                return FolderCheck {
-                    ok: false,
-                    message: format!(
-                        "{}{}{}",
-                        lang.t("Faltam nesta pasta: ", "Missing in this folder: "),
-                        miss.join(", "),
-                        lang.t(
-                            ". O projeto não fornece esses arquivos.",
-                            ". This project does not provide these files.",
-                        ),
-                    ),
-                };
-            }
-        }
         _ => {}
     }
     let free = free_gb
@@ -444,34 +386,6 @@ pub fn folder_check(kind: FolderKind, path: Option<&Path>, free_gb: Option<u64>)
 
 /// Validates a folder explicitly picked by the player in `Trocar...` / `Change...`.
 pub fn validate_picked_folder_for(lang: Lang, kind: FolderKind, path: &Path) -> FolderCheck {
-    if kind == FolderKind::Title {
-        if !path.is_dir() {
-            return FolderCheck {
-                ok: false,
-                message: lang
-                    .t(
-                        "Esta pasta não existe. Escolha outra pasta.",
-                        "This folder does not exist. Pick another folder.",
-                    )
-                    .into(),
-            };
-        }
-        let miss = title_missing_files(path);
-        if !miss.is_empty() {
-            return FolderCheck {
-                ok: false,
-                message: format!(
-                    "{}{}{}",
-                    lang.t("Faltam nesta pasta: ", "Missing in this folder: "),
-                    miss.join(", "),
-                    lang.t(
-                        ". O projeto não fornece esses arquivos.",
-                        ". This project does not provide these files.",
-                    ),
-                ),
-            };
-        }
-    }
     folder_check_for(lang, kind, Some(path), free_space_gb(path))
 }
 pub const CONTROL_VARS: [(&str, &str); 4] = [
@@ -505,6 +419,182 @@ fn parse_menu_file(text: &str) -> Vec<(String, String)> {
         })
         .collect()
 }
+/// The card a choice of the launcher means, and what DLSS frame generation it
+/// can be offered (`victory_policy::gpu`).
+#[derive(Clone, Debug)]
+pub struct FgCard {
+    pub arch: Arch,
+    pub unlock: Unlock,
+    /// The MFG Unlocker is on this PC (RTX 30/20 only need it).
+    pub unlocker: bool,
+    /// The highest factor to offer (0: none).
+    pub most: u32,
+    /// Why the layer's last run held it at 2x (`mfg.txt`), if it did.
+    pub held: Option<String>,
+}
+
+/// The PCI ids of the adapter Windows calls `name` (empty: the first NVIDIA one).
+#[cfg(windows)]
+fn adapter_ids(name: &str) -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    let decode = |w: &[u16]| String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())]);
+    for i in 0.. {
+        // SAFETY: a plain structure of integers and arrays, its size set.
+        let mut d: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        d.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        // SAFETY: the structure lives through the call.
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut d, 0) } == 0 {
+            break;
+        }
+        let ids = gpu::ids_of_pnp(&decode(&d.DeviceID));
+        let wanted = if name.is_empty() { ids.is_some_and(|(v, _)| v == 0x10de) } else { decode(&d.DeviceString) == name };
+        if wanted {
+            return ids;
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn adapter_ids(_name: &str) -> Option<(u32, u32)> {
+    None
+}
+
+/// A `VICTORY_MFG_*` setting as the game would get it: what the F1 menu's file
+/// says (it is applied over the rest at every start; empty: unset), else the
+/// environment's or `local.cmd`'s.
+fn mfg_setting(root: &Path, home: &Path, name: &str) -> Option<String> {
+    let menu = local(root, "VICTORY_MENU_FILE").map_or_else(|| menu_file(home), PathBuf::from);
+    let text = fs::read_to_string(menu).unwrap_or_default();
+    match parse_menu_file(&text).into_iter().rev().find(|(k, _)| k == name) {
+        Some((_, value)) => Some(value).filter(|v| !v.is_empty()),
+        None => local(root, name),
+    }
+}
+
+pub fn fg_card(root: &Path, home: &Path, name: &str) -> FgCard {
+    let (vendor, device) = adapter_ids(name).unwrap_or_default();
+    let unlock = Unlock::parse(mfg_setting(root, home, "VICTORY_MFG_UNLOCK").as_deref());
+    let unlocker = mfg_setting(root, home, "VICTORY_MFG_UNLOCKER_DLL")
+        .map_or_else(|| home.join("mfg-unlocker/MFGUnlocker.dll"), PathBuf::from)
+        .is_file();
+    let report = fs::read_to_string(home.join("mfg.txt")).unwrap_or_default();
+    let reported = gpu::reported_most(&report, device, unlock);
+    let held = gpu::held_reason(&report, device, unlock).map(str::to_owned);
+    let arch = gpu::arch_of(vendor, device);
+    FgCard { arch, unlock, unlocker, most: gpu::most_offered(arch, unlock, unlocker, reported), held }
+}
+
+/// The factors above 2 chosen since the unlock exists, one a line (the layer
+/// and the panel read and write it too).
+fn chosen_file(home: &Path) -> PathBuf {
+    home.join("mfg-chosen")
+}
+
+/// Keeps a no to the unlocker (a yes forgets it), where `victory` and the
+/// scripts look for it.
+pub fn note_unlocker_answer(home: &Path, yes: bool) {
+    let file = home.join("nvidia-sdk").join("unlocker-declined");
+    // Without the file the question is asked again, nothing worse.
+    let _ = if yes {
+        fs::remove_file(file)
+    } else {
+        fs::create_dir_all(home.join("nvidia-sdk")).and_then(|()| fs::write(file, "the player said no\r\n"))
+    };
+}
+
+/// The player picked this frame-generation choice now.
+pub fn note_framegen_choice(home: &Path, key: &str) {
+    let text = fs::read_to_string(chosen_file(home)).unwrap_or_default();
+    if let Ok(factor @ 3..) = key.parse::<u32>()
+        && !gpu::was_chosen(&text, factor)
+    {
+        // Without the file the factor is asked for again, nothing worse.
+        let _ = fs::create_dir_all(home).and_then(|()| fs::write(chosen_file(home), format!("{text}{factor}\r\n")));
+    }
+}
+
+/// A saved DLSS factor the card cannot do falls to the highest it can, and one
+/// above 2 saved before the unlock existed falls to 2
+/// (`victory_policy::gpu::kept_factor`); what is said of it, once, or `None`
+/// when the choice stands.
+pub fn fit_framegen(lang: Lang, home: &Path, card: &FgCard, s: &mut Settings) -> Option<String> {
+    let factor: u32 = get(s, "fg").parse().ok()?;
+    let chosen = gpu::was_chosen(&fs::read_to_string(chosen_file(home)).unwrap_or_default(), factor);
+    if card.most >= 2 && gpu::kept_factor(card.arch, factor, chosen) != factor {
+        set(s, "fg", "2");
+        return Some(match lang {
+            Lang::Pt => format!("Geração de quadros {factor}× foi salva antes do desbloqueio; ficou em 2×. Escolha de novo para usar (não oficial)."),
+            Lang::En => format!("Frame generation {factor}× was saved before the unlock; 2× is used. Pick it again to use it (unofficial)."),
+        });
+    }
+    if card.most < 2 || factor <= card.most {
+        return None;
+    }
+    set(s, "fg", &card.most.to_string());
+    Some(match lang {
+        Lang::Pt => format!("Geração de quadros {factor}× não é possível nesta placa; ficou em {}×.", card.most),
+        Lang::En => format!("Frame generation {factor}× is not possible on this card; {}× is used.", card.most),
+    })
+}
+
+/// The label of a frame-generation choice on this card.
+pub fn framegen_label(lang: Lang, card: &FgCard, choice: &Choice) -> String {
+    let label = choice_label_for(lang, "fg", choice);
+    if choice.key.parse().is_ok_and(|f| gpu::unofficial(card.arch, f)) {
+        format!("{label} ({})", lang.t("não oficial", "unofficial"))
+    } else {
+        label
+    }
+}
+
+/// Whether a choice is listed for this card: no DLSS factor above its highest
+/// (a card with none keeps the list, and the start says why).
+pub fn framegen_listed(card: &FgCard, key: &str) -> bool {
+    card.most < 2 || key.parse::<u32>().is_ok_and(|f| f <= card.most) || key.parse::<u32>().is_err()
+}
+
+/// What is shown where the last run held the card at 2x, or, on an RTX 30/20
+/// whose unlocker did not load, had no frame generation at all.
+pub fn held_note(lang: Lang, card: &FgCard) -> Option<String> {
+    let why = card.held.as_deref()?;
+    if why.starts_with("external MFG Unlocker not loaded") {
+        return Some(match lang {
+            Lang::Pt => format!("Sem geração de quadros DLSS nesta placa: {why}"),
+            Lang::En => format!("No DLSS frame generation on this card: {why}"),
+        });
+    }
+    Some(match lang {
+        Lang::Pt => format!("Geração de quadros travada em 2× nesta placa: {why}"),
+        Lang::En => format!("Frame generation is held at 2× on this card: {why}"),
+    })
+}
+
+/// Why this card cannot start with `factor` (0: off).
+pub fn framegen_refusal(lang: Lang, card: &FgCard, factor: u32) -> Option<String> {
+    if factor == 0 || factor <= card.most || card.arch == Arch::Other {
+        return None;
+    }
+    Some(match (card.most, card.arch.needs_unlocker(), card.unlock) {
+        (0, true, Unlock::Off) => lang
+            .t(
+                "Geração de quadros DLSS em RTX 30/20 exige o desbloqueio; VICTORY_MFG_UNLOCK=0 o desliga.",
+                "DLSS frame generation on RTX 30/20 needs the unlock; VICTORY_MFG_UNLOCK=0 turns it off.",
+            )
+            .into(),
+        (0, true, _) => lang
+            .t(
+                "Geração de quadros DLSS em RTX 30/20 precisa do MFG Unlocker: clique em Baixar arquivos da NVIDIA (aba Pastas).",
+                "DLSS frame generation on RTX 30/20 needs the MFG Unlocker: click Download NVIDIA files (Folders tab).",
+            )
+            .into(),
+        (most, ..) => match lang {
+            Lang::Pt => format!("Nesta placa o máximo é {most}×."),
+            Lang::En => format!("The highest on this card is {most}×."),
+        },
+    })
+}
+
 pub fn menu_vars_for_option(id: &str) -> &'static [&'static str] {
     match id {
         "console" => &["VICTORY_MENU_CONSOLE", "VICTORY_CONSOLE"],
@@ -534,6 +624,7 @@ pub fn menu_vars_for_option(id: &str) -> &'static [&'static str] {
             "VICTORY_FRAME_INTERVAL_US",
         ],
         "fps" => &["VICTORY_FPS_LINE"],
+        "pacer" => &["VICTORY_FRAME_PACER"],
         "stats" => &["VICTORY_PANEL"],
         "screen" => &["VICTORY_FULLSCREEN"],
         "hdr" => &["VICTORY_HDR"],
@@ -633,6 +724,9 @@ fn apply_menu_overrides(s: &mut Settings, defs: &[OptionDef], entries: &[(String
     }
     if let Some(v) = saved("VICTORY_FPS_LINE") {
         set_if_valid(s, "fps", v);
+    }
+    if let Some(v) = saved("VICTORY_FRAME_PACER") {
+        set_if_valid(s, "pacer", if v == "1" { "1" } else { "" });
     }
     if let Some(v) = saved("VICTORY_PANEL") {
         set_if_valid(s, "stats", if v == "1" { "1" } else { "" });
@@ -740,7 +834,9 @@ pub fn load_for(lang: Lang, home: &Path, defs: &mut [OptionDef]) -> Result<Setti
     }
     let path = controls_file(home);
     if path.is_file() {
-        let text = fs::read_to_string(path)?;
+        let bytes = fs::read(path)?;
+        let text = crate::keybinds::decode_controls_bytes(&bytes);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         for (id, var) in CONTROL_VARS {
             let o = defs
                 .iter()
@@ -842,8 +938,14 @@ pub fn save_controls(
         .filter(|(id, _)| changed.iter().any(|v| v == id))
         .collect();
     let existed = path.is_file();
-    let old = match fs::read_to_string(&path) {
-        Ok(t) => t,
+    let old = match fs::read(&path) {
+        Ok(bytes) => {
+            let decoded = crate::keybinds::decode_controls_bytes(&bytes);
+            decoded
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&decoded)
+                .to_owned()
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             "# Controls: VIctory launcher and F1 menu.\n".into()
         }
@@ -965,7 +1067,8 @@ pub fn measure_launch(root: &Path, home: &Path, common: &Path, presentmon: &[Pat
             "if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ return \"'$o' is a link, so it can point anywhere\" }}; ",
             "$acl = Get-Acl -LiteralPath $o; ",
             "$ow = try {{ $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value }} catch {{ '' }}; ",
-            "if ($ow -and $ts -notcontains $ow) {{ return \"'$o' can be changed by $ow, not only by administrators\" }}; ",
+            "if (-not $ow) {{ return \"the owner of '$o' is unknown\" }}; ",
+            "if ($ts -notcontains $ow) {{ return \"'$o' can be changed by $ow, not only by administrators\" }}; ",
             "foreach ($a in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {{ ",
             "if ($a.AccessControlType -eq 'Allow' -and -not ($a.PropagationFlags -band 2) -and ([int]$a.FileSystemRights -band $m) -and $ts -notcontains $a.IdentityReference.Value) {{ ",
             "return \"'$o' can be changed by $($a.IdentityReference.Value), not only by administrators\" ",
@@ -974,7 +1077,8 @@ pub fn measure_launch(root: &Path, home: &Path, common: &Path, presentmon: &[Pat
             "}}; $null }}; ",
             "$why = try {{ $r = $null; foreach ($s in @({script_p},{trusted_p},{timing_p})) {{ $r = Test-ScriptTrust $s; if ($r) {{ break }} }}; $r }} catch {{ $_.Exception.Message }}; ",
             "if ($why) {{ [void](New-Item -ItemType Directory -Force -Path {dir}); Set-Content -LiteralPath (Join-Path {dir} 'measure-status.txt') -Value \"$(Get-Date -Format o) FAILED: UNTRUSTED_SCRIPT: $why\"; return }}; ",
-            "try {{ Start-Process -FilePath powershell.exe -Verb RunAs -WindowStyle Hidden -ErrorAction Stop -ArgumentList @({list}) }} catch {{ [void](New-Item -ItemType Directory -Force -Path {dir}); Set-Content -LiteralPath (Join-Path {dir} 'measure-status.txt') -Value 'CANCELLED: Windows did not give administrator rights; nothing was recorded' }}"
+            "$psExe = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'; ",
+            "try {{ Start-Process -FilePath $psExe -Verb RunAs -WindowStyle Hidden -ErrorAction Stop -ArgumentList @({list}) }} catch {{ [void](New-Item -ItemType Directory -Force -Path {dir}); Set-Content -LiteralPath (Join-Path {dir} 'measure-status.txt') -Value 'CANCELLED: Windows did not give administrator rights; nothing was recorded' }}"
         ),
         script_p = plain(&script),
         trusted_p = plain(&trusted),
@@ -1129,19 +1233,39 @@ pub fn latest_support_zip(logs_dir: &Path, launch_time: Option<SystemTime>) -> O
 
 /// Status line shown in the crash recovery view; omits the support archive when
 /// `Play-VIctory.cmd` exited before `zip-logs.ps1` ran.
-pub fn crash_status_message(exit_code: Option<i32>, support_zip: Option<&Path>) -> String {
-    let head = match exit_code {
-        Some(code) => format!("O jogo fechou com erro (código {code})."),
-        None => "O jogo fechou de forma inesperada.".to_owned(),
+pub fn crash_status_message(
+    lang: Lang,
+    exit_code: Option<i32>,
+    support_zip: Option<&Path>,
+) -> String {
+    let head = match (exit_code, lang) {
+        (Some(code), Lang::Pt) => format!("O jogo fechou com erro (código {code})."),
+        (Some(code), Lang::En) => format!("The game closed with an error (code {code})."),
+        (None, Lang::Pt) => "O jogo fechou de forma inesperada.".to_owned(),
+        (None, Lang::En) => "The game closed unexpectedly.".to_owned(),
     };
     if let Some(name) = support_zip
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy())
         .filter(|n| !n.is_empty())
     {
-        format!("{head} Pacote de suporte: {name}. Use Copiar diagnóstico ou Abrir pasta dos logs.")
+        match lang {
+            Lang::Pt => format!(
+                "{head} Pacote de suporte: {name}. Use Copiar diagnóstico ou Abrir pasta dos logs."
+            ),
+            Lang::En => format!(
+                "{head} Support package: {name}. Use Copy diagnostic or Open logs folder."
+            ),
+        }
     } else {
-        format!("{head} Revise last-run.log e use Copiar diagnóstico para compartilhar o erro.")
+        match lang {
+            Lang::Pt => format!(
+                "{head} Revise last-run.log e use Copiar diagnóstico para compartilhar o erro."
+            ),
+            Lang::En => format!(
+                "{head} Review last-run.log and use Copy diagnostic to share the error."
+            ),
+        }
     }
 }
 fn windows_path(p: &Path) -> String {
@@ -1387,6 +1511,11 @@ pub fn vars(root: &Path, home: &Path, s: &Settings) -> Result<Vars> {
             vars.insert("VICTORY_DLSS_DIR".into(), windows_path(&p));
         }
     }
+    // A recorded run judges the frames as they are ready: PresentMon sees only the presents, which
+    // the frame pacer evens out. (Not a menu setting, so the saved F1 choices cannot put it back.)
+    if get(s, "measure") == "1" {
+        vars.insert("VICTORY_FRAME_PACER_OFF".into(), "1".into());
+    }
     vars.insert("VICTORY_MENU_FILE".into(), windows_path(&menu_file(home)));
     vars.insert(
         "VICTORY_MENU_PLAY".into(),
@@ -1463,11 +1592,10 @@ pub fn validate_for(lang: Lang, root: &Path, home: &Path, s: &Settings) -> Resul
             )
             .into());
     }
-    let card = get(s, "card");
-    if matches!(fg, "3" | "4") && !card.is_empty() && !card.contains("RTX 50") {
-        return Err(lang
-            .t("DLSS 3×/4× requer RTX 50.", "DLSS 3×/4× requires an RTX 50.")
-            .into());
+    if let Ok(factor) = fg.parse()
+        && let Some(why) = framegen_refusal(lang, &fg_card(root, home, get(s, "card")), factor)
+    {
+        return Err(why.into());
     }
     // XeSS signature/driver eligibility and SDK downloads stay with the
     // existing qualified legacy workflow; do not silently bypass checks.
@@ -1682,17 +1810,10 @@ pub fn diagnostic_report(
         let is_set = local(root, f.key).is_some();
         let val = folder_value(root, home, f.kind);
         let check = folder_check(f.kind, val.as_deref(), val.as_deref().and_then(free_space_gb));
-        let path_display = if f.kind == FolderKind::Title {
-            if is_set {
-                "<redacted>".to_owned()
-            } else {
-                "(embedded default)".to_owned()
-            }
-        } else {
-            val.as_deref()
-                .map(|p| mask_text(&windows_path(p), ctx))
-                .unwrap_or_else(|| "(not set)".into())
-        };
+        let path_display = val
+            .as_deref()
+            .map(|p| mask_text(&windows_path(p), ctx))
+            .unwrap_or_else(|| "(not set)".into());
         lines.push(format!(
             "{}: set={} valid={} path={}",
             f.key,
@@ -1980,6 +2101,11 @@ mod tests {
         assert_eq!(&args[..2], ["-NoProfile", "-Command"]);
         let c = &args[2];
         assert!(c.contains("-Verb RunAs") && c.contains("-ErrorAction Stop"), "{c}");
+        assert!(
+            c.contains(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+                && c.contains("-FilePath $psExe -Verb RunAs"),
+            "{c}"
+        );
         assert!(c.contains(&format!(r"New-Item -ItemType Directory -Force -Path 'C:\ProgramData\VIctoryMeasure-1765800000-{}'", std::process::id())) && c.contains("CANCELLED"), "{c}");
         assert!(c.contains(r#"'"D:\VIctory folder\scripts\measure.ps1"'"#), "{c}");
         assert!(c.contains(r#"'"C:\Users\a b\AppData\Local\victory\panel.json"'"#), "{c}");
@@ -1997,6 +2123,8 @@ mod tests {
             r"'D:\VIctory folder\scripts\measure-timing.ps1'",
             "0x500D0116",
             "0x500D0040",
+            "if (-not $ow)",
+            "the owner of '$o' is unknown",
             "FAILED: UNTRUSTED_SCRIPT:",
         ] {
             let pos = c.find(helper).unwrap_or_else(|| panic!("missing {helper} in {c}"));
@@ -2162,10 +2290,59 @@ mod tests {
 
         assert!(set_local(&dir, "VICTORY_GAME_DIR", "bad\"quote").is_err());
         assert!(set_local(&dir, "VICTORY_GAME_DIR", "bad\nline").is_err());
+        assert!(set_local(&dir, "VICTORY_GAME_DIR", "bad\rline").is_err());
+        assert!(set_local(&dir, "VICTORY_GAME_DIR", "%TEMP%\\Copy").is_err());
+        assert!(set_local(&dir, "FOO-BAR", r"D:\Games\Copy3").is_err());
+        assert!(set_local(&dir, "", r"D:\Games\Copy3").is_err());
 
         clear_local(&dir, "VICTORY_GAME_DIR").unwrap();
         assert_eq!(local_raw(&dir, "VICTORY_GAME_DIR"), None);
         assert_eq!(local_raw(&dir, "VICTORY_OTHER").as_deref(), Some("1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn controls_txt_decodes_utf8_bom_utf16_le_and_non_utf8_comments() {
+        let dir = std::env::temp_dir().join(format!("victory-controls-enc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let controls = dir.join("controls.txt");
+
+        // UTF-8 BOM with setting on the first line must be parsed.
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(b"VICTORY_PROMPTS=xbox\r\n");
+        fs::write(&controls, &utf8_bom).unwrap();
+        let mut defs = schema().unwrap();
+        let loaded = load_for(Lang::En, &dir, &mut defs).unwrap();
+        assert_eq!(get(&loaded, "prompts"), "xbox");
+
+        // UTF-16 LE with BOM loads and save_controls preserves unrelated settings.
+        let utf16_text = "VICTORY_PROMPTS=xbox\r\nVICTORY_KEY_A=0x41\r\n";
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in utf16_text.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&controls, &utf16_le).unwrap();
+        let mut defs = schema().unwrap();
+        let mut loaded = load_for(Lang::En, &dir, &mut defs).unwrap();
+        assert_eq!(get(&loaded, "prompts"), "xbox");
+        set(&mut loaded, "mouse", "0");
+        save_controls(&dir, &loaded, &defs, &["mouse".into()]).unwrap();
+        let saved = fs::read_to_string(&controls).unwrap();
+        assert!(!saved.starts_with('\u{feff}'));
+        assert!(saved.contains("VICTORY_PROMPTS=xbox"));
+        assert!(saved.contains("VICTORY_KEY_A=0x41"));
+        assert!(saved.contains("VICTORY_MOUSE=0"));
+
+        // Non-UTF-8 (Windows-1252) byte inside a comment must not fail load_for.
+        let mut cp1252 = b"# Caf\xe9 comment\r\nVICTORY_PROMPTS=xbox\r\n".to_vec();
+        cp1252.extend_from_slice(b"VICTORY_MOUSE=0\r\n");
+        fs::write(&controls, &cp1252).unwrap();
+        let mut defs = schema().unwrap();
+        let loaded = load_for(Lang::En, &dir, &mut defs).unwrap();
+        assert_eq!(get(&loaded, "prompts"), "xbox");
+        assert_eq!(get(&loaded, "mouse"), "0");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2187,24 +2364,6 @@ mod tests {
         assert!(ok_game_en.ok);
         assert!(ok_game_en.message.contains("120 GB free"));
 
-        // Title defaults to embedded when unset or missing files.
-        let embedded = folder_check_for(Lang::Pt, FolderKind::Title, None, None);
-        assert!(embedded.ok);
-        assert!(embedded.message.contains("incorporados"));
-        let embedded_en = folder_check_for(Lang::En, FolderKind::Title, None, None);
-        assert!(embedded_en.ok);
-        assert!(embedded_en.message.contains("Default data embedded"));
-
-        // Explicit pick for Title rejects folders missing compatibility files.
-        let empty_title = dir.join("empty-title");
-        fs::create_dir_all(&empty_title).unwrap();
-        let bad_pick = validate_picked_folder_for(Lang::Pt, FolderKind::Title, &empty_title);
-        assert!(!bad_pick.ok);
-        assert!(bad_pick.message.contains("title.toml"));
-        let bad_pick_en = validate_picked_folder_for(Lang::En, FolderKind::Title, &empty_title);
-        assert!(!bad_pick_en.ok);
-        assert!(bad_pick_en.message.contains("Missing in this folder") && bad_pick_en.message.contains("title.toml"));
-
         // Data/Cache nonexistent directories are valid (created on demand).
         let future_data = dir.join("does-not-exist-yet");
         assert!(folder_check_for(Lang::Pt, FolderKind::Data, Some(&future_data), None).ok);
@@ -2214,7 +2373,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_redaction_never_exposes_username_computername_or_private_title_path() {
+    fn diagnostic_redaction_never_exposes_username_or_computername() {
         let dir = std::env::temp_dir().join(format!("victory-diag-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("root");
@@ -2252,8 +2411,6 @@ mod tests {
         assert!(report.contains("%USERPROFILE%"));
         assert!(report.contains("<usuario>"));
         assert!(report.contains("<pc>"));
-        assert!(report.contains("VICTORY_TITLE_DIR: set=yes"));
-        assert!(report.contains("path=<redacted>"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2445,19 +2602,35 @@ mod tests {
 
     #[test]
     fn crash_status_message_surfaces_zip_when_present_and_omits_when_absent() {
-        let with_zip = crash_status_message(
-            Some(2),
-            Some(Path::new(r"C:\Users\player\AppData\Local\victory\logs\support-20261220-120002-22222222.zip")),
-        );
-        assert!(with_zip.contains("código 2"), "{with_zip}");
-        assert!(with_zip.contains("support-20261220-120002-22222222.zip"), "{with_zip}");
-        assert!(with_zip.contains("Copiar diagnóstico"), "{with_zip}");
+        let zip = Path::new("logs/support-20261220-120002-22222222.zip");
+        let with_zip_pt = crash_status_message(Lang::Pt, Some(2), Some(zip));
+        assert!(with_zip_pt.contains("código 2"), "{with_zip_pt}");
+        assert!(with_zip_pt.contains("support-20261220-120002-22222222.zip"), "{with_zip_pt}");
+        assert!(with_zip_pt.contains("Copiar diagnóstico"), "{with_zip_pt}");
+        assert!(with_zip_pt.contains("Abrir pasta dos logs"), "{with_zip_pt}");
 
-        let without_zip = crash_status_message(Some(2), None);
-        assert!(without_zip.contains("código 2"), "{without_zip}");
-        assert!(!without_zip.contains("support-"), "{without_zip}");
-        assert!(without_zip.contains("last-run.log"), "{without_zip}");
-        assert!(without_zip.contains("Copiar diagnóstico"), "{without_zip}");
+        let without_zip_pt = crash_status_message(Lang::Pt, Some(2), None);
+        assert!(without_zip_pt.contains("código 2"), "{without_zip_pt}");
+        assert!(!without_zip_pt.contains("support-"), "{without_zip_pt}");
+        assert!(without_zip_pt.contains("last-run.log"), "{without_zip_pt}");
+        assert!(without_zip_pt.contains("Copiar diagnóstico"), "{without_zip_pt}");
+
+        let with_zip_en = crash_status_message(Lang::En, Some(1), Some(zip));
+        assert_eq!(
+            with_zip_en,
+            "The game closed with an error (code 1). Support package: support-20261220-120002-22222222.zip. Use Copy diagnostic or Open logs folder."
+        );
+
+        let without_zip_en = crash_status_message(Lang::En, Some(2), None);
+        assert_eq!(
+            without_zip_en,
+            "The game closed with an error (code 2). Review last-run.log and use Copy diagnostic to share the error."
+        );
+
+        let no_code_pt = crash_status_message(Lang::Pt, None, None);
+        assert!(no_code_pt.starts_with("O jogo fechou de forma inesperada."), "{no_code_pt}");
+        let no_code_en = crash_status_message(Lang::En, None, None);
+        assert!(no_code_en.starts_with("The game closed unexpectedly."), "{no_code_en}");
     }
 
     #[test]

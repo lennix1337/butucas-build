@@ -1,6 +1,7 @@
 //! Tests of the write watch: opening blocks in runs, written pages reported to
 //! every asker, kernel reads into guarded blocks, placeholders and the hooks
 //! of the title's mapping calls.
+#![allow(clippy::undocumented_unsafe_blocks)]
 
 use super::*;
 use windows_sys::Win32::System::Memory::{
@@ -1510,6 +1511,32 @@ fn stores_and_copies_of_the_title_leave_the_guard() {
         }
     }
     assert!(kept > 10, "the guard stayed {kept} times: {:?}", crate::titlewrite::DONE);
+    // A non-temporal store of 32 bytes (the title's zeroing of a chunk), as
+    // the handler finds its value in the thread's state.
+    if std::arch::is_x86_feature_detected!("avx") {
+        let value: [u8; 32] = std::array::from_fn(|i| 100 + i as u8);
+        let mut kept = false;
+        for _ in 0..20 {
+            quiet();
+            // SAFETY: 32 aligned bytes of the view; `value` is 32 bytes.
+            unsafe {
+                std::arch::asm!(
+                    "vmovups ymm0, [{value}]", "vmovntps [{to}], ymm0", "sfence", "vzeroupper",
+                    value = in(reg) value.as_ptr(), to = in(reg) one + 256, out("ymm0") _, options(nostack)
+                );
+            }
+            // SAFETY: the same bytes by the other view.
+            assert_eq!(unsafe { ((two + 256) as *const [u8; 32]).read_volatile() }, value);
+            kept |= !writable(one) && !writable(two);
+            // SAFETY: as above; zeroed so that the next round changes it.
+            unsafe { ((one + 256) as *mut u64).write_volatile(0) };
+            for view in [one, two] {
+                guard(view, view + SIZE);
+                guard(view, view + SIZE);
+            }
+        }
+        assert!(kept, "the guard never stayed over a 32 byte store: {:?}", crate::titlewrite::DONE);
+    }
     // What is there already is not written: nothing to tell.
     for k in 0..10 {
         // SAFETY (all): as above.

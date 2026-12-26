@@ -77,10 +77,10 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         KERNEL_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     // After the write is listed: nothing arms these blocks from here to its end.
-    // What shaders wrote and was left on the card through views lands first:
-    // the kernel's write does not fault into the handler (`crate::lazy::aliased`).
-    if len != 0 && crate::lazy::aliased::any() {
-        crate::lazy::aliased::land_range(at, at.saturating_add(len));
+    // What shaders wrote and was left on the card lands first: the kernel's
+    // write does not fault into the handler (`crate::lazy`).
+    if len != 0 {
+        crate::lazy::land_for_kernel(at, at.saturating_add(len));
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::announce::told("kernel write", at, len);

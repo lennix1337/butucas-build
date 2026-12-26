@@ -17,16 +17,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 
-# What is known of the title (its executable, a file of its data, its save folder) is read from title.toml, a file of the
-# user's that is never in Git: VICTORY_TITLE_DIR, else the 'title' folder of the data folder. Without it nothing is found.
+# What is known of the title (its executable, a file of its data, its save folder) is read from title.toml, the one of
+# this program (the root's, the same the executable holds).
 function Get-Fact([string]$key) {
-    $dir = $env:VICTORY_TITLE_DIR
-    if (-not $dir) {
-        $data = $env:VICTORY_DATA_DIR
-        if (-not $data) { $data = Join-Path $env:LOCALAPPDATA 'victory\data' }
-        $dir = Join-Path $data 'title'
-    }
-    $file = Join-Path $dir 'title.toml'
+    $file = Join-Path $repo 'title.toml'
     if (-not (Test-Path $file)) { return $null }
     $m = Select-String -Path $file -Pattern ('^\s*"' + [regex]::Escape($key) + '"\s*=\s*"([^"]*)"') | Select-Object -First 1
     if ($m) { return $m.Matches[0].Groups[1].Value }
@@ -57,7 +51,7 @@ function Find-GameDir {
 
 if (-not $GameDir) { $GameDir = Find-GameDir }
 if (-not (Test-GameDir $GameDir)) {
-    Write-Host 'Game folder not found. Put its full path on the first line of game_dir.txt in this folder (and the title facts in title.toml).'
+    Write-Host 'Game folder not found. Put its full path on the first line of game_dir.txt in this folder'
     exit 1
 }
 $gameExe = Join-Path $GameDir $titleExe
@@ -109,7 +103,7 @@ if (-not $NoBackup) {
 # 3. NVIDIA's DLSS and frame generation files, once.
 if (-not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
     Write-Host 'Getting NVIDIA DLSS files (about 70 MB, once) ...'
-    try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
+    try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') -AskUnlocker }
     catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without DLSS and frame generation." }
 }
 if ($hags -ne 2) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on.' }

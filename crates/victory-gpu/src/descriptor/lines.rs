@@ -180,6 +180,18 @@ impl Lines {
         }
     }
 
+    /// Whether entry `i` is still at `generation`, if the line answers: [`Lines::entry`] without the view.
+    pub(super) fn holds(&self, i: u32, generation: u32) -> Option<bool> {
+        let line = self.line(i)?;
+        let first = line.seq.load(Ordering::Acquire);
+        if first == 0 || first & 1 != 0 {
+            return None;
+        }
+        let held = line.generation.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        (line.seq.load(Ordering::Relaxed) == first).then_some(held == generation)
+    }
+
     /// The shape numbered `number`, if the cache has it (shapes never change once numbered).
     pub(super) fn shape(&self, number: u32) -> Option<Shape> {
         let slot = &self.shapes[number as usize & (SHAPE_SLOTS - 1)];

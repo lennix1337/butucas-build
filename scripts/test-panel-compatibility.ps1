@@ -12,8 +12,6 @@ function Folder-Value($f) { 'synthetic' }
 function Folder-Check($f, $path) { @{ ok = $script:folderOk; msg = 'missing game' } }
 function Running { $false }
 function Get-RamNote { $script:ramNote }
-# No dependency on optional shader selection in the main panel.
-function Get-FactsGap { throw 'internal compatibility diagnostic must not run in Get-Problem' }
 $script:Folders = @(@{ kind = 'game'; label = 'Game' })
 $script:folderOk = $true
 $script:ramNote = $null
@@ -33,7 +31,7 @@ if (-not (Get-Problem).folders) { throw 'game folder validation lost' }
 $script:folderOk = $true
 $script:oldDriver = $true
 if (-not (Get-Problem).text) { throw 'driver warning lost' }
-Write-Host 'PASS: compatibility selections stay out of the panel; genuine warnings remain.'
+Write-Host 'PASS: genuine warnings remain.'
 
 # Test the actual panel switch construction with synthetic hardware and paths.
 foreach ($name in 'Why', 'Vars', 'Streamline-Loaded') {
@@ -50,6 +48,11 @@ $script:xessFiles = $false
 $script:oldDriver = $false
 $prebuilt = $false
 $cards = @('NVIDIA GeForce RTX 4070 SUPER')
+# The card's generation by its device id (gpu-arch.ps1); no report of a run and no unlock switch of this shell.
+. (Join-Path $PSScriptRoot 'gpu-arch.ps1')
+$env:LOCALAPPDATA = Join-Path ([IO.Path]::GetTempPath()) 'victory-test-none'
+$env:VICTORY_MFG_UNLOCK = $null
+$script:cardPnp = @{ 'NVIDIA GeForce RTX 4070 SUPER' = 'PCI\VEN_10DE&DEV_2783&SUBSYS_0' }
 $hags = $true
 $now = @{ engine = 'victory'; console = 'series-x'; res = '1440'; sr = 'dlss'; dlss = 'performance'; fg = 'xess'; reflex = 'boost'; model = 'e' }
 if ((Why 'fg' 'xess')) { throw 'XeSS should be selectable with NGX SR' }
@@ -176,3 +179,21 @@ try {
     if ((Get-Content -Raw -LiteralPath (Join-Path $base 'refused\measure-status.txt')) -notmatch 'CANCELLED') { throw 'the refusal must also leave the note for the launcher' }
 } finally { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host 'PASS: the panel tells the player why a recording will not happen.'
+
+# Shared play-defaults.txt loading and absence of retired switches in PowerShell launcher wrappers.
+$deadSwitches = @('VICTORY_HEAP_SYNC_AT_SUBMIT', 'VICTORY_SPANS_QUICK', 'VICTORY_UNDER_PARTS', 'VICTORY_RTV_STRIDE_112')
+foreach ($launcherName in 'play-foxhound.ps1', 'play.ps1') {
+    $launcherPath = Join-Path $PSScriptRoot $launcherName
+    $text = Get-Content -Raw -LiteralPath $launcherPath
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($launcherPath, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw "$launcherName failed to parse: $($parseErrors -join '; ')" }
+    if ($text -notmatch 'play-defaults\.txt') { throw "$launcherName must load apps\\victory\\play-defaults.txt" }
+    foreach ($dead in $deadSwitches) {
+        if ($text -match [regex]::Escape($dead)) { throw "$launcherName must not set retired switch $dead" }
+    }
+}
+$foxhoundText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'play-foxhound.ps1')
+if ($foxhoundText -notmatch 'LOCALAPPDATA.*victory\\victory-settings\.txt') { throw 'play-foxhound.ps1 must read %LOCALAPPDATA%\\victory\\victory-settings.txt' }
+if ($foxhoundText -notmatch 'ConvertTo-Json -Compress') { throw 'play-foxhound.ps1 must encode VICTORY_MENU_ARGS as a JSON array' }
+Write-Host 'PASS: play-foxhound.ps1 and play.ps1 load play-defaults.txt without retired switches.'

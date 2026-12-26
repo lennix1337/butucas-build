@@ -171,6 +171,7 @@ pub(crate) struct Viewed {
 
 // SAFETY: a D3D12 object (free-threaded) and plain values.
 unsafe impl Send for Viewed {}
+// SAFETY: a D3D12 object (free-threaded) and atomic/immutable values.
 unsafe impl Sync for Viewed {}
 
 impl Viewed {
@@ -1851,7 +1852,10 @@ fn behind_writers(runs: &[&HostList]) -> (Vec<Behind>, Vec<(usize, usize)>) {
     for list in runs {
         let d = list.deferred();
         out.extend(d.writes.iter().map(|&(at, _, bytes)| (None, at, at + bytes)));
-        out.extend(d.backs.iter().map(|&(_, at, [row, rows, pitch])| (None, at, at + rows.saturating_sub(1) * pitch + row)));
+        out.extend(d.backs.iter().map(|&(_, at, rows)| {
+            let (from, to) = rows.range(at);
+            (None, from, to)
+        }));
         textures.extend(d.texture_backs.iter().map(crate::texback::Back::range));
         for step in &d.copies {
             match step {

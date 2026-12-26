@@ -5,7 +5,7 @@
 //! image and sampler descriptors, so a title that copies descriptors itself
 //! moves whole ones. Render target and depth views are ours alone; 128 bytes
 //! leaves room for whatever stride a title assumes. The console's own render
-//! target stride is 112 (depth 128): `VICTORY_RTV_STRIDE_112` uses it, see
+//! target stride is 112 (depth 128), and that is what is used: see
 //! [`rtv_stride`].
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -18,6 +18,9 @@ pub(crate) mod host;
 pub(crate) mod stage_lifetime;
 mod compact;
 mod lines;
+#[cfg(all(test, windows))]
+mod made_bench;
+mod seen;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -219,7 +222,19 @@ const SHADER_VISIBLE: u32 = 1;
 ///
 /// Held shared while a heap found here is used (by every thread that writes
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+/// Every view the title makes looks here (some 17,000 a frame, from several
+/// threads at once), so the lock is the sharded one: a reader takes its own
+/// thread's line, not one all threads pass around.
+static SHADER_HEAPS: crate::sharded::RwLock<Vec<(u64, u64, usize)>> = crate::sharded::RwLock::new(Vec::new());
+
+/// The title's descriptor heap holding `at`, if one does and the table is free: its first byte and length
+/// (`crate::watch::names`, from a thread that writes the flight record out).
+#[cfg(windows)]
+pub(crate) fn heap_around(at: usize) -> Option<(usize, usize)> {
+    let heaps = SHADER_HEAPS.try_read().ok()?;
+    let &(start, end, _) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&(at as u64)))?;
+    Some((start as usize, (end - start) as usize))
+}
 
 /// Makes the host slot of the structure view at `handle` again (`crate::rt`: its top level was
 /// built since the slot was made), if a shader-visible heap holds it.
@@ -520,6 +535,7 @@ struct RoundsFence(windows::Win32::Graphics::Direct3D12::ID3D12Fence);
 // SAFETY: D3D12 fences are free-threaded.
 #[cfg(windows)]
 unsafe impl Send for RoundsFence {}
+// SAFETY: D3D12 fences are free-threaded.
 #[cfg(windows)]
 unsafe impl Sync for RoundsFence {}
 #[cfg(windows)]
@@ -843,7 +859,7 @@ pub(crate) fn sync_heaps() {
                     if check && !crate::port_descriptors::taken_slot(&marks, index) {
                         // Exclude marks already taken at the start of this
                         // sweep. missed also checks marks published since.
-                        crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word(0) == VIEW_TAG, host.copied_tabled(index, frame));
+                        crate::port_descriptors::missed(index, !samplers && word(0) == VIEW_TAG, host.copied_tabled(index, frame));
                     }
                     if !samplers && word(0) == VIEW_TAG {
                         // A draw's own table: the draw makes what it
@@ -1043,6 +1059,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
     host::view_line(frames);
+    host::source_line(frames);
     #[cfg(windows)]
     if crate::mips::on() {
         crate::mips::line(frames);
@@ -1063,7 +1080,8 @@ pub(crate) fn sync_line(frames: f64) {
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
-    if pages == 0 {
+    // (With renderer port 2 the marked slots are looked at with no page.)
+    if pages == 0 && looked == 0 {
         return;
     }
     let [unread, no_slot, unasked] = [0, 1, 2].map(|i| HEAP_WATCH_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
@@ -1206,6 +1224,19 @@ pub(crate) fn let_go_dynamic(heap: usize, id: u64, index: u32) {
     }
 }
 
+/// Runs `f` with the host heap at address `at`, if its title heap still
+/// exists.
+#[cfg(windows)]
+pub(crate) fn with_host_heap<T>(at: usize, f: impl FnOnce(&host::HostHeap) -> T) -> Option<T> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let host = heaps
+        .iter()
+        // SAFETY: registered heaps are live (removed when dropped).
+        .filter_map(|&(_, _, heap)| unsafe { &*(heap as *const Heap) }.host.get()?.as_ref())
+        .find(|host| std::ptr::from_ref(*host) as usize == at)?;
+    Some(f(host))
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -1285,8 +1316,8 @@ pub(crate) fn constant_slots(buffer: &windows::Win32::Graphics::Direct3D12::ID3D
                     live
                 }
             };
-            // SAFETY: registered heaps are live (removed when dropped).
             if live
+                // SAFETY: `SHADER_HEAPS` read lock is held, keeping registered heaps live until drop.
                 && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
                 && let Some(old) = host.constant_made_from(index, buffer, gpu, size, base)
                 && !olds.iter().any(|o| o.as_raw() == old.as_raw())
@@ -1678,7 +1709,10 @@ fn inline() -> bool {
 }
 
 /// Views named whole in their records since the start: constant buffer
-/// views, views of placed memory (for the memory line).
+/// views, views of placed memory (for the memory line). Counted in diagnostics
+/// builds only, which alone have that line: one count all the title's threads
+/// add to is a cache line passed between them at every view.
+#[cfg(feature = "diagnostics")]
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
@@ -1728,6 +1762,54 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     let is_handle = crate::mips::is_handle(raw);
     let address = if is_handle { raw & !crate::mips::HANDLE } else { raw };
     ((unordered, is_handle, *resource, rest), address)
+}
+
+/// The dwords of the view a placed `shape` is, if it is a raw shader view of a buffer from the
+/// address on (format R32 typeless, first element 0), else 0.
+fn window_dwords(&(unordered, is_handle, resource, rest): &Shape) -> u32 {
+    const BUFFER: u32 = 1;
+    const R32_TYPELESS: u32 = 39;
+    const RAW: u32 = 1;
+    // (`rest[..10]` are the view's first ten words: format, dimension, mapping, a pad, the first
+    // element's two, the count, the stride and the flags.)
+    let raw = !unordered
+        && !is_handle
+        && resource[0] == BUFFER
+        && rest[0] == R32_TYPELESS
+        && rest[1] == BUFFER
+        && rest[4] == 0
+        && rest[5] == 0
+        && rest[7] == 0
+        && rest[8] == RAW;
+    if raw { rest[6] } else { 0 }
+}
+
+/// The title address and the dwords of the raw shader view of placed memory that the record words
+/// name whole, `None` for every other record. A shape's answer is kept by the thread: shapes are
+/// never changed or taken back once numbered.
+pub(crate) fn window_record([tag, i, generation]: [u32; 3]) -> Option<(u64, u32)> {
+    if tag != VIEW_TAG || generation >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    const KEPT: usize = 64;
+    thread_local! {
+        /// `(number + 1) << 32 | dwords` of the shapes met, by number.
+        static DWORDS: [std::cell::Cell<u64>; KEPT] = const { [const { std::cell::Cell::new(0) }; KEPT] };
+    }
+    let payload = payload(i, generation);
+    let number = (payload >> PLACED_ADDRESS_BITS) as u32;
+    let dwords = DWORDS.with(|kept| {
+        let kept = &kept[number as usize % KEPT];
+        let held = kept.get();
+        if held >> 32 == u64::from(number) + 1 {
+            return Some(held as u32);
+        }
+        let shape = registry_lines().and_then(|lines| lines.shape(number)).or_else(|| views_read().shapes.get(number as usize))?;
+        let dwords = window_dwords(&shape);
+        kept.set((u64::from(number) + 1) << 32 | u64::from(dwords));
+        Some(dwords)
+    })?;
+    (dwords != 0).then_some((payload & ((1 << PLACED_ADDRESS_BITS) - 1), dwords))
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -1872,6 +1954,11 @@ impl Views {
         (*current == generation).then(|| view.clone())
     }
 
+    /// Whether [`Registry::lookup`] finds a view.
+    fn holds(&self, i: u32, generation: u32) -> bool {
+        self.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+    }
+
     fn forget_resource(&mut self, resource: usize) {
         let Some(entries) = self.by_resource.remove(&resource) else {
             return;
@@ -1895,23 +1982,26 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return words;
                 }
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_number(&shape);
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                    // Nearly every placed view has a shape this thread made before.
+                    let number = seen::number(&shape, || {
+                        let known = views_read().shape_number(&shape);
+                        known.or_else(|| views_write().shape(shape))
+                    });
+                    if let Some(shape) = number {
+                        #[cfg(feature = "diagnostics")]
+                        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return placed_words(shape, address);
                     }
                 }
@@ -2241,6 +2331,18 @@ pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// Whether [`view_at`] of the record key `key` ([`host::HostHeap::record_key`]) would name a view, without the view
+/// being built: one held whole in the record (placed memory, a constant buffer) always does, a table entry's while the
+/// generation is the entry's own.
+pub(crate) fn view_lives(key: u64) -> bool {
+    let (i, generation) = (key as u32, (key >> 32) as u32);
+    match generation >> KIND_SHIFT {
+        0 => registry_lines().and_then(|lines| lines.holds(i, generation)).unwrap_or_else(|| views_read().holds(i, generation)),
+        CONSTANT | PLACED => true,
+        _ => false,
+    }
+}
+
 /// Resolve the exact producer records of a direct batch. Equal consecutive
 /// producer identities (including generation) share the already resolved
 /// result, without a new map or a retained registry reference.
@@ -2382,6 +2484,12 @@ fn clear_record(handle: u64) {
     unsafe { (handle as *mut [u32; 3]).write_unaligned([0; 3]) };
     #[cfg(windows)]
     mirror(handle, false);
+}
+
+/// A title record naming `view` at `handle`, for the test on the card.
+#[cfg(all(test, windows))]
+pub(crate) fn record_for_test(handle: u64, view: View) {
+    record(handle, view);
 }
 
 /// Device method.
@@ -2749,7 +2857,11 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+#[cfg(all(test, windows))]
+mod sync_bench;
+
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};

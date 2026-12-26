@@ -163,20 +163,43 @@ pub(crate) fn given_total() -> u64 {
     STATS[2].load(Ordering::Relaxed)
 }
 
+/// A D3D12 heap handle that may move across threads.
+#[derive(Clone)]
+struct DeviceHeap(ID3D12Heap);
+
+// SAFETY: a heap of the device, named only in queue and device calls, which
+// any thread may make.
+unsafe impl Send for DeviceHeap {}
+
 /// One heap of the pool and its free runs of tiles (first tile, tiles), in
 /// order, no two touching.
-struct Heap {
-    heap: ID3D12Heap,
+struct TileHeap<H> {
+    heap: H,
     free: Vec<(u32, u32)>,
 }
 
-// SAFETY: a heap of the device, named only in queue and device calls, which
-// any thread may make; its free runs are plain numbers behind `POOL`'s lock.
-unsafe impl Send for Heap {}
+type Heap = TileHeap<DeviceHeap>;
 
-impl Heap {
+impl<H> TileHeap<H> {
     fn free_tiles(&self) -> u32 {
         self.free.iter().map(|run| run.1).sum()
+    }
+
+    fn take_runs(&mut self, count: u32) -> Option<Vec<(u32, u32)>> {
+        let mut runs = Vec::new();
+        let mut left = count;
+        while left > 0 {
+            let &(start, tiles) = self.free.first()?;
+            let part = tiles.min(left);
+            runs.push((start, part));
+            if part == tiles {
+                self.free.remove(0);
+            } else {
+                self.free[0] = (start + part, tiles - part);
+            }
+            left -= part;
+        }
+        Some(runs)
     }
 }
 
@@ -184,41 +207,45 @@ impl Heap {
 /// the card (a texture names its heaps by place).
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
-/// `count` tiles of one heap, in as many runs as it takes, the lowest free
-/// tiles first (single free tiles are used up before a long run is cut):
-/// the heap, its place in the pool and the runs (first tile, tiles). A new
-/// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+/// Takes `count` tiles from `pool_lock`, releasing the lock before invoking
+/// `make` when no existing heap has enough free tiles. Rechecks `pool_lock`
+/// after `make` so concurrently freed tiles are reused and any unused heap is
+/// dropped outside `pool_lock`. Returns `(result, installed_new_heap)`.
+fn take_from<H: Clone>(
+    pool_lock: &Mutex<Vec<Option<TileHeap<H>>>>,
+    count: u32,
+    make: impl FnOnce() -> Option<H>,
+) -> (Option<(H, usize, Vec<(u32, u32)>)>, bool) {
     if count == 0 || count > HEAP_TILES {
-        return None;
+        return (None, false);
     }
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
-    let index = match found {
-        Some(index) => index,
-        None => {
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: u64::from(HEAP_TILES) * TILE,
-                Properties: D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+    {
+        let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count)) {
+            let Some(h) = pool[index].as_mut() else {
+                return (None, false);
             };
-            let mut made: Option<ID3D12Heap> = None;
-            let _call = crate::freeze::call("CreateHeap (texture levels on demand)", desc.SizeInBytes);
-            // SAFETY: plain creation; the out pointer is ours.
-            if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
-                tracing::warn!(error = %e, id = "E-GPU-TILES-HEAP-TEXTURE-LEVELS-GIVEN", "no heap for texture levels given on demand: those levels stay empty");
-                return None;
-            }
-            let fresh = Heap {
-                heap: made?,
-                free: vec![(0, HEAP_TILES)],
+            let Some(runs) = h.take_runs(count) else {
+                return (None, false);
             };
-            STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-            match pool.iter().position(Option::is_none) {
+            return (Some((h.heap.clone(), index, runs)), false);
+        }
+    }
+    let Some(made) = make() else {
+        return (None, false);
+    };
+    let mut unused: Option<H> = None;
+    let mut installed = false;
+    let taken = {
+        let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count)) {
+            unused = Some(made);
+            pool[index].as_mut().and_then(|h| Some((h.heap.clone(), index, h.take_runs(count)?)))
+        } else {
+            let heap = made.clone();
+            let free = if count == HEAP_TILES { Vec::new() } else { vec![(count, HEAP_TILES - count)] };
+            let fresh = TileHeap { heap: made, free };
+            let index = match pool.iter().position(Option::is_none) {
                 Some(index) => {
                     pool[index] = Some(fresh);
                     index
@@ -227,24 +254,77 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                     pool.push(Some(fresh));
                     pool.len() - 1
                 }
-            }
+            };
+            installed = true;
+            Some((heap, index, vec![(0, count)]))
         }
     };
-    let h = pool[index].as_mut()?;
-    let mut runs = Vec::new();
-    let mut left = count;
-    while left > 0 {
-        let &(start, tiles) = h.free.first()?;
-        let part = tiles.min(left);
-        runs.push((start, part));
-        if part == tiles {
-            h.free.remove(0);
-        } else {
-            h.free[0] = (start + part, tiles - part);
+    // Dropped outside `pool_lock` so COM release never blocks concurrent
+    // tile allocations or frees.
+    drop(unused);
+    (taken, installed)
+}
+
+/// `count` tiles of one heap, in as many runs as it takes, the lowest free
+/// tiles first (single free tiles are used up before a long run is cut):
+/// the heap, its place in the pool and the runs (first tile, tiles). A new
+/// heap is made outside `POOL` when no heap has that many free, matching
+/// `heaps::take`.
+fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+    let (taken, installed) = take_from(&POOL, count, || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: u64::from(HEAP_TILES) * TILE,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+        };
+        let mut made: Option<ID3D12Heap> = None;
+        let _call = crate::freeze::call("CreateHeap (texture levels on demand)", desc.SizeInBytes);
+        // SAFETY: plain creation; the out pointer is ours.
+        if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
+            tracing::warn!(error = %e, id = "E-GPU-TILES-HEAP-TEXTURE-LEVELS-GIVEN", "no heap for texture levels given on demand: those levels stay empty");
+            return None;
         }
-        left -= part;
+        made.map(DeviceHeap)
+    });
+    if installed {
+        STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
     }
-    Some((h.heap.clone(), index, runs))
+    taken.map(|(heap, index, runs)| (heap.0, index, runs))
+}
+
+/// Returns `runs` to the heap at `index` in `pool_lock`, coalescing adjacent
+/// runs and moving any emptied non-spare heap out to drop outside `pool_lock`.
+fn give_back_to<H>(pool_lock: &Mutex<Vec<Option<TileHeap<H>>>>, index: usize, runs: &[(u32, u32)]) -> bool {
+    let released = {
+        let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(h)) = pool.get_mut(index) else {
+            return false;
+        };
+        h.free.extend_from_slice(runs);
+        h.free.sort_unstable();
+        let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
+        for &(from, tiles) in &h.free {
+            match joined.last_mut() {
+                Some(last) if last.0 + last.1 == from => last.1 += tiles,
+                _ => joined.push((from, tiles)),
+            }
+        }
+        h.free = joined;
+        let all_free = h.free_tiles() == HEAP_TILES;
+        if all_free && pool.iter().flatten().count() > 1 {
+            pool[index].take()
+        } else {
+            None
+        }
+    };
+    // Dropped outside `pool_lock`: the host's release of the heap.
+    let dropped = released.is_some();
+    drop(released);
+    dropped
 }
 
 /// Gives the runs `runs` of the pool's heap at `index` back; runs that
@@ -253,23 +333,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
 /// the tiles is dropped: nothing on the card reads through its mappings
 /// any more, as for any host texture that is dropped.)
 fn give_back(index: usize, runs: &[(u32, u32)]) {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(h)) = pool.get_mut(index) else {
-        return;
-    };
-    h.free.extend_from_slice(runs);
-    h.free.sort_unstable();
-    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
-    for &(from, tiles) in &h.free {
-        match joined.last_mut() {
-            Some(last) if last.0 + last.1 == from => last.1 += tiles,
-            _ => joined.push((from, tiles)),
-        }
-    }
-    h.free = joined;
-    let all_free = h.free_tiles() == HEAP_TILES;
-    if all_free && pool.iter().flatten().count() > 1 {
-        pool[index] = None;
+    if give_back_to(&POOL, index, runs) {
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
     }
@@ -1773,5 +1837,83 @@ void look() {
         assert!(tiled.has_tiles(0) && tiled.has_tiles(1));
         assert_eq!(tiled.first_shown(), Some(0));
         assert_eq!(tiled.given_bytes(), level0_bytes + level1_bytes);
+    }
+
+    #[test]
+    fn tile_pool_keeps_lock_free_during_heap_creation_and_drop() {
+        use std::sync::{Arc, atomic::AtomicUsize, mpsc::channel};
+        use std::time::Duration;
+
+        #[derive(Clone)]
+        struct GuardedHeap {
+            id: usize,
+            pool: Arc<Mutex<Vec<Option<TileHeap<GuardedHeap>>>>>,
+            drops: Arc<AtomicUsize>,
+            token: Arc<()>,
+        }
+        impl Drop for GuardedHeap {
+            fn drop(&mut self) {
+                if Arc::strong_count(&self.token) == 1 {
+                    drop(self.pool.try_lock().expect("tile heap must be dropped outside POOL lock"));
+                    self.drops.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let pool: Arc<Mutex<Vec<Option<TileHeap<GuardedHeap>>>>> = Arc::new(Mutex::new(Vec::new()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let make_heap = |id: usize| GuardedHeap {
+            id,
+            pool: pool.clone(),
+            drops: drops.clone(),
+            token: Arc::new(()),
+        };
+
+        // Allocate all tiles of heap 0 so the next take must create a new heap.
+        let (first, installed) = take_from(&pool, HEAP_TILES, || Some(make_heap(1)));
+        assert!(installed);
+        let (h0, idx0, runs0) = first.unwrap();
+        assert_eq!(h0.id, 1);
+
+        // Start a second take that misses and blocks in simulated CreateHeap.
+        let (started, running) = channel();
+        let (release, blocked) = channel();
+        let p = pool.clone();
+        let d = drops.clone();
+        let worker = std::thread::spawn(move || {
+            take_from(&p, 64, || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                Some(GuardedHeap { id: 2, pool: p.clone(), drops: d, token: Arc::new(()) })
+            })
+        });
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // POOL must be unlocked while CreateHeap is running; freeing runs0 must not stall.
+        drop(pool.try_lock().expect("POOL must stay unlocked during CreateHeap"));
+        assert!(!give_back_to(&pool, idx0, &runs0), "sole heap is kept as spare");
+        drop(h0);
+
+        // Release CreateHeap: worker should reuse heap 0 and drop unused heap 2 outside POOL.
+        release.send(()).unwrap();
+        let (second, installed2) = worker.join().unwrap();
+        assert!(!installed2);
+        let (h_reused, idx_reused, runs_reused) = second.unwrap();
+        assert_eq!((h_reused.id, idx_reused), (1, idx0));
+        assert_eq!(drops.load(Ordering::Relaxed), 1, "unused heap dropped outside POOL");
+
+        // Now allocate a second heap (heap 3) so pool has 2 heaps, then empty heap 3.
+        let (third, installed3) = take_from(&pool, HEAP_TILES, || Some(make_heap(3)));
+        assert!(installed3);
+        let (h3, idx3, runs3) = third.unwrap();
+        assert_eq!(h3.id, 3);
+        drop(h3);
+        assert!(give_back_to(&pool, idx3, &runs3), "emptied non-spare heap must be released");
+        assert_eq!(drops.load(Ordering::Relaxed), 2, "emptied heap dropped outside POOL");
+
+        // Returning remaining runs on heap 0 leaves it as the sole spare (not dropped).
+        drop(h_reused);
+        assert!(!give_back_to(&pool, idx_reused, &runs_reused));
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
     }
 }

@@ -7,6 +7,7 @@
 
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -21,6 +22,8 @@ mod root_cache;
 mod static_samplers;
 pub(crate) mod pso_cache;
 mod workload_identity;
+pub(crate) mod mesh_compute;
+pub(crate) use mesh_compute::MeshCompute;
 pub(crate) use workload_identity::Identity as WorkloadIdentity;
 
 /// Prime before the host or any middleware creates other root signatures.
@@ -45,6 +48,10 @@ pub(crate) struct GraphicsState {
     pub(super) strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
+    /// As the title names it: its 16-bit depth with stencil (118) is kept,
+    /// since the host's format counts the depth bias in another unit. The
+    /// host's description takes [`GraphicsState::host_depth_format`] and
+    /// [`GraphicsState::host_rasterizer`].
     pub(super) depth_format: DXGI_FORMAT,
     pub(super) samples: DXGI_SAMPLE_DESC,
 }
@@ -341,7 +348,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
-                    self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.depth_format = DXGI_FORMAT(f as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => {}
@@ -472,8 +479,28 @@ impl GraphicsState {
         Some((kind, took))
     }
 
-    /// Everything the state holds, as text: part of a pipeline's name in
-    /// the library and of the key a title pipeline is started early by.
+    /// The depth format of the host's pipeline.
+    pub(super) fn host_depth_format(&self) -> DXGI_FORMAT {
+        DXGI_FORMAT(crate::resource::pc_format(self.depth_format.0 as u32) as i32)
+    }
+
+    /// The rasterizer of the host's pipeline. `DepthBias` counts steps of
+    /// the bound UNORM depth format, 2^-16 for the title's 16-bit depth and
+    /// 2^-24 for the 24-bit format that stands in for it with a stencil
+    /// plane, so the constant is 256 times the title's there. The clamp (a
+    /// depth) and the slope scale (a ratio) have no unit of the format. A
+    /// float depth format would count in steps that follow each primitive's
+    /// depth, with no one factor; none stands in for another here.
+    pub(super) fn host_rasterizer(&self) -> D3D12_RASTERIZER_DESC {
+        let mut r = self.rasterizer;
+        if self.depth_format.0 as u32 == crate::resource::DEPTH16_STENCIL8 {
+            r.DepthBias = r.DepthBias.saturating_mul(256);
+        }
+        r
+    }
+
+    /// Everything the host's pipeline is made of, as text: part of its name
+    /// in the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {
         let inputs: Vec<String> = self
             .inputs
@@ -495,12 +522,12 @@ impl GraphicsState {
             "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
             self.blend,
             self.sample_mask,
-            self.rasterizer,
+            self.host_rasterizer(),
             self.depth,
             self.strip_cut.0,
             self.topology.0,
             self.targets,
-            self.depth_format.0,
+            self.host_depth_format().0,
             self.samples
         )
     }
@@ -1014,7 +1041,7 @@ pub(crate) struct Stage {
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// Table CBVs promoted to direct root SRVs (`VICTORY_ROOT_CBV=1`):
     /// `(title_root_slot, table_offset_dwords, host_root_param)`.
-    pub(crate) table_cbvs: Vec<(u8, u32, u32)>,
+    pub(crate) table_cbvs: Vec<(u8, u32, u32, u32)>,
     /// Its immediate samplers as a table of the sampler heap's tail
     /// ([`sampler_table`]): the root parameter, the offset of the block in
     /// the tail and its length; none for static samplers or no samplers.
@@ -1043,6 +1070,13 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// `VICTORY_MESH_COMPUTE`: the compute pass that does a listed mesh program's work in front of its draws.
+    pub(crate) mesh_compute: Option<Box<MeshCompute>>,
+    /// Some program of it may write a buffer ([`Shader::may_write_buffers`]): a draw of it ends a run of
+    /// converted draws (`VICTORY_MESH_COMPUTE`).
+    pub(crate) writes_buffers: bool,
+    /// Some program of it stores into textures: a run it stands in ends before a converted program that takes one.
+    pub(crate) stores_textures: bool,
     pub(crate) pso: ID3D12PipelineState,
     /// This exact object was loaded by the driver from the pipeline library.
     pub(crate) loaded: bool,
@@ -1096,6 +1130,61 @@ pub(crate) struct HostPipeline {
     pub(crate) bake_shader: std::sync::OnceLock<bool>,
     /// The memory census (`VICTORY_MEM_CENSUS`): the second of its last bind.
     pub(crate) stamp: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    /// Counted the first time a list is recorded with it.
+    pub(crate) recorded: Recorded,
+}
+
+/// Different host pipelines lists have been recorded with, and of those the ones made after [`SLOW_AFTER`] were.
+static RECORDED: AtomicU64 = AtomicU64::new(0);
+static RECORDED_LATE: AtomicU64 = AtomicU64::new(0);
+/// In the replay, pipelines made after lists had been recorded with some 255 MB of compiled code (as `GetCachedBlob`
+/// gives it) ran slower on the card (the dearest mesh pass 1.9 ms against 1.45): the driver's second pass did not run
+/// on them (for the life of the process: inferred). A pipeline made before and recorded after gets the pass, also one
+/// whose pass had not run yet (23/12, `docs/findings-late-game-2026-12-23.md`).
+///
+/// This count does not measure that limit. It counts pipelines, and pipelines of 158 KB (one measured set; the recorded
+/// frame's mean is 108) pass 255 MB at some 1,600: no line, or `made_late=0`, does not say a session stayed under it.
+/// The bytes are not asked for here: 1,425 calls of `GetCachedBlob` took 0.60 to 0.65 s in the replay, on threads that
+/// translate lists.
+const SLOW_AFTER: u64 = 2000;
+
+/// What [`HostPipeline`] keeps for that count.
+#[derive(Default)]
+pub(crate) struct Recorded {
+    done: AtomicBool,
+    /// It was made after [`SLOW_AFTER`] different ones had been recorded.
+    late: bool,
+}
+
+impl Recorded {
+    fn new() -> Recorded {
+        Recorded { done: AtomicBool::new(false), late: RECORDED.load(Ordering::Relaxed) >= SLOW_AFTER }
+    }
+
+    /// A list is recorded with the pipeline. On the threads that translate lists; after the first time it is one load.
+    /// One line when the count reaches [`SLOW_AFTER`], and one at the 1st, 2nd, 4th, 8th .. pipeline recorded that
+    /// was made after it, at most some twelve in a session.
+    pub(crate) fn note(&self) {
+        if self.done.load(Ordering::Relaxed) || self.done.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let recorded = RECORDED.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut made_late = RECORDED_LATE.load(Ordering::Relaxed);
+        let mut tell = recorded == SLOW_AFTER;
+        if self.late {
+            made_late = RECORDED_LATE.fetch_add(1, Ordering::Relaxed) + 1;
+            tell |= made_late.is_power_of_two();
+            crate::tally!("pipelines.recorded_made_late");
+        }
+        if tell {
+            tracing::warn!(
+                recorded,
+                made_late,
+                id = "E-GPU-PIPELINE-MANY-RECORDED",
+                "lists have been recorded with many different host pipelines: new ones may run slower on the card (the limit is in compiled bytes, which this count does not measure)"
+            );
+        }
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1169,20 +1258,12 @@ impl HostPipeline {
         for (s, _) in &stages {
             s.translated()?;
         }
+        let writes_buffers = stages.iter().any(|(s, _)| s.may_write_buffers());
+        // (Code put in a program's place counts as writing buffers: what it stores need not be asked.)
+        let stores_textures = stages.iter().any(|(s, _)| s.translated().is_some_and(|t| t.host.stores_textures));
         let host = host()?;
 
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        // Older runtimes may not recognize OPTIONS19; that means no support.
-        let aniso_point_mip_supported = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool();
+        let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -1209,10 +1290,11 @@ impl HostPipeline {
             };
             // (host ray tracing alone: off, no program is looked up)
             if victory_shader::emit::sites::enabled() {
-                let traced = t.root_srvs.iter().any(|&s| victory_shader::emit::sites::is_rtas_slot(s));
+                let traced = crate::bvh::found::traced(t);
                 stage.walks_listed = !traced
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(victory_shader::emit::sites::listed);
-                stage.heap_structures = super::replace::heap_structures(&shader.hash);
+                // (a replacement's `heap` line, or a translation that picks from the heap itself)
+                stage.heap_structures = t.heap_structures || super::replace::heap_structures(&shader.hash);
                 stage.walks_unbuilt = !traced && t.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY);
             }
             let dwords = t.user_data_dwords();
@@ -1330,9 +1412,9 @@ impl HostPipeline {
                     });
                 }
             }
-            for (reg, &(slot, offset_dwords)) in t.table_cbvs.iter().enumerate() {
+            for (reg, &(slot, offset_dwords, end)) in t.table_cbvs.iter().enumerate() {
                 let data_static = static_bits & if translated.stores { 4 } else { 2 } != 0;
-                stage.table_cbvs.push((slot, offset_dwords, params.len() as u32));
+                stage.table_cbvs.push((slot, offset_dwords, params.len() as u32, end));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1412,6 +1494,11 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // `VICTORY_MESH_COMPUTE`: a listed mesh program (the first stage) gets its compute side here, or runs as it
+        // does without the option.
+        let forms = mesh.and_then(|ms| ms.mesh_forms());
+        let unaugmented = params.len();
+        let mesh_compute = forms.and_then(|forms| mesh_compute::make(host, &mut params, &samplers, forms)).map(Box::new);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -1430,6 +1517,13 @@ impl HostPipeline {
         let mut dxil = Vec::with_capacity(stages.len());
         for (s, _) in &stages {
             dxil.push(s.dxil()?);
+        }
+        // (Without its two views the compute side was refused. With them and no compute side, a name is being
+        // asked, and it is the mesh form's, as the run makes it.)
+        if let Some(forms) = forms
+            && params.len() == unaugmented
+        {
+            dxil[0] = std::sync::Arc::new(forms.plain.clone());
         }
         // The Arc owners above keep the bytes alive for both the driver
         // and the library hash; neither needs another copy of the code.
@@ -1479,6 +1573,9 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                mesh_compute: None,
+                writes_buffers,
+                stores_textures,
                 pso,
                 loaded,
                 workload_identity,
@@ -1492,6 +1589,7 @@ impl HostPipeline {
                 packed_proof: None,
                 recovered_proof,
                 rect_inputs: Default::default(),
+                recorded: Recorded::new(),
                 rects: false,
                 over: false,
                 state: String::new(),
@@ -1592,6 +1690,9 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                mesh_compute,
+                writes_buffers,
+                stores_textures,
                 pso,
                 loaded,
                 workload_identity,
@@ -1605,6 +1706,7 @@ impl HostPipeline {
                 packed_proof: None,
                 recovered_proof: 0,
                 rect_inputs: Default::default(),
+                recorded: Recorded::new(),
                 rects: false,
                 over: false,
                 state: String::new(),
@@ -1649,7 +1751,7 @@ impl HostPipeline {
             }),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: g.host_rasterizer(),
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: packed_inputs.as_deref().unwrap_or(&g.inputs).as_ptr(),
@@ -1664,7 +1766,7 @@ impl HostPipeline {
             },
             NumRenderTargets: g.targets.NumRenderTargets,
             RTVFormats: g.targets.RTFormats,
-            DSVFormat: g.depth_format,
+            DSVFormat: g.host_depth_format(),
             SampleDesc: g.samples,
             ..Default::default()
         };
@@ -1712,20 +1814,8 @@ impl HostPipeline {
                 )
             })
         };
-        // The driver answers E_OUTOFMEMORY while its own memory is spent
-        // (the world's first minute: 64 MB heaps made on every thread). A
-        // refusal is final for the pipeline (its draws are dropped for good),
-        // so the call is tried again a few times, here on a worker thread.
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str, gs: pso_cache::CodePart<'_>| {
-            let mut made = make(desc, name, gs);
-            for _ in 0..3 {
-                if !made.as_ref().is_err_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                made = make(desc, name, gs);
-            }
-            made
+            while_memory_is_spent(|| make(desc, name, gs))
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()), rect_gs.as_deref().map_or_else(|| code_part(at(D3D12_SHADER_VISIBILITY_GEOMETRY)), pso_cache::CodePart::borrowed));
         if super::library::naming() {
@@ -1803,7 +1893,7 @@ impl HostPipeline {
             ?shaders,
             depth = ?g.depth,
             depth_bounds,
-            dsv = g.depth_format.0,
+            dsv = g.host_depth_format().0,
             targets = ?&g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize],
             blend = ?g.blend.RenderTarget[0],
             cull = g.rasterizer.CullMode.0,
@@ -1816,6 +1906,9 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            mesh_compute: None,
+            writes_buffers,
+            stores_textures,
             pso,
             loaded,
             workload_identity,
@@ -1829,6 +1922,7 @@ impl HostPipeline {
             packed_proof,
             recovered_proof,
             rect_inputs: Default::default(),
+            recorded: Recorded::new(),
             rects: rect_gs.is_some(),
             over: g.targets.NumRenderTargets == 1 && {
                 let b = &g.blend.RenderTarget[0];
@@ -1976,11 +2070,11 @@ fn mesh_state(g: &GraphicsState) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         BlendState: host_blend(&g.blend, &g.targets),
         SampleMask: g.sample_mask,
-        RasterizerState: g.rasterizer,
+        RasterizerState: g.host_rasterizer(),
         DepthStencilState: g.depth,
         NumRenderTargets: g.targets.NumRenderTargets,
         RTVFormats: g.targets.RTFormats,
-        DSVFormat: g.depth_format,
+        DSVFormat: g.host_depth_format(),
         SampleDesc: g.samples,
         PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
         ..Default::default()
@@ -2063,6 +2157,21 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, d.DepthStencilState))
     }
+}
+
+/// The driver answers E_OUTOFMEMORY while its own memory is spent (the world's first minute: 64 MB heaps made on
+/// every thread). A refusal is final for the pipeline (its draws are dropped for good), so the call is made again a
+/// few times, here on a worker thread.
+fn while_memory_is_spent<T>(mut make: impl FnMut() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    let mut made = make();
+    for _ in 0..3 {
+        if !made.as_ref().is_err_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        made = make();
+    }
+    made
 }
 
 /// D3D12 charges one dword per descriptor table, two per root descriptor,

@@ -90,6 +90,7 @@ impl Key {
             // SAFETY: the discriminator is TOP_LEVEL.
             Kind::Top {
                 instances: d.NumDescs,
+                // SAFETY: `d.Type` is `TOP_LEVEL`, so `InstanceDescs` is the active union field.
                 address: unsafe { d.Anonymous.InstanceDescs },
             }
         } else if d.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL

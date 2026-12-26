@@ -1,3 +1,5 @@
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
@@ -485,6 +487,47 @@ fn a_piece_waits_for_a_change_of_mapping() {
     assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, 100) }, now);
     // SAFETY: our reservation.
     unsafe { VirtualFree(at as _, 0, MEM_RELEASE) };
+}
+
+/// Pieces of 64 KiB whose title memory is not there (128 to 500 pages of a
+/// frame's landings in gameplay) against pieces that land. A measurement:
+/// `VICTORY_LAND_NEWER=1 cargo test -p victory-gpu --lib --profile quick -- --ignored --nocapture what_a_page_not_there`.
+#[test]
+#[ignore]
+fn what_a_page_not_there_costs() {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+    assert!(crate::safecopy::on());
+    const PIECES: usize = 32;
+    let there = Title::new(PIECES * BLOCK);
+    // SAFETY: a reservation of ours, nothing of it committed.
+    let away = unsafe { VirtualAlloc(std::ptr::null(), PIECES * BLOCK, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    assert_ne!(away, 0);
+    let mut card = vec![0u8; PIECES * BLOCK];
+    let mut held = vec![0u8; PIECES * BLOCK];
+    for (label, at) in [("there", there.at), ("not there", away)] {
+        let mut rounds = Vec::new();
+        for round in 0..41u32 {
+            for (i, b) in card.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+                b[..4].copy_from_slice(&(round + i as u32 + 1).to_le_bytes());
+            }
+            // Guarded as a refresh leaves it (`VICTORY_LAND_BESIDE=0`: the pieces then go through the title's address).
+            if at == there.at {
+                assert!(crate::watch::writes(there.at, there.at + PIECES * BLOCK, true).is_some());
+            }
+            let mut notes = Notes::default();
+            let began = std::time::Instant::now();
+            for k in 0..PIECES {
+                let from = k * BLOCK;
+                // SAFETY: a block of each of the two vectors, and of the title memory.
+                unsafe { piece_fetched(at + from, card.as_ptr().add(from), held.as_mut_ptr().add(from), &[(0, BLOCK)], &mut notes, std::ptr::null()) };
+            }
+            rounds.push(began.elapsed().as_secs_f64() * 1e6 / (PIECES * 16) as f64);
+            notes.flush();
+            assert!(held == card, "{label}");
+        }
+        rounds.sort_by(f64::total_cmp);
+        println!("{label}: median {:.2} us a page of 4 KiB, best {:.2}, 9th of 10 {:.2}", rounds[20], rounds[0], rounds[36]);
+    }
 }
 
 /// Landings on several threads beside title threads that write the same

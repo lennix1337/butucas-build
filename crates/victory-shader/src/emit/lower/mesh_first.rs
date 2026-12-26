@@ -17,8 +17,8 @@ fn enabled() -> bool {
         return on;
     }
     // Translation option, default off; also included in the shader-cache key.
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_FIRSTLANE").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_MESH_FIRSTLANE"))
 }
 
 #[cfg(test)]

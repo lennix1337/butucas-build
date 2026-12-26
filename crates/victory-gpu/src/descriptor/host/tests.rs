@@ -1994,7 +1994,7 @@ fn dynamic_search_can_find_a_run_across_the_cursor() {
 
 #[test]
 fn dynamic_slots_populate_and_clear_stride_table() {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_NOT_CONSTANT, VIEW_SIGNED};
     let Some(heap) = HostHeap::new(false, 4) else {
         return; // no host GPU
     };
@@ -2039,10 +2039,13 @@ fn dynamic_slots_populate_and_clear_stride_table() {
 
     // Clearing / nulling / raw views overwrite stale bits cleanly.
     heap.make_null(s0);
-    assert_eq!(read_stride(s0), 0);
+    assert_eq!(read_stride(s0), VIEW_NOT_CONSTANT);
     heap.null_raw_at(s0 + 1);
-    assert_eq!(read_stride(s0 + 1), 0);
+    assert_eq!(read_stride(s0 + 1), VIEW_NOT_CONSTANT);
     heap.null_raw_uav_at(s0 + 2);
+    assert_eq!(read_stride(s0 + 2), VIEW_NOT_CONSTANT);
+    // a constant buffer view alone leaves 0: shaders read it as constants
+    heap.make_at(s0 + 2, &View::Constant(addr, 256));
     assert_eq!(read_stride(s0 + 2), 0);
 
     // `make_listed` (both cold creation and cached copy hit) must populate strides.
@@ -2052,7 +2055,7 @@ fn dynamic_slots_populate_and_clear_stride_table() {
     assert!(heap.make_listed(0x1234, rec, s0).is_some());
     assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
     heap.make_null(s0 + 3);
-    assert_eq!(read_stride(s0 + 3), 0);
+    assert_eq!(read_stride(s0 + 3), VIEW_NOT_CONSTANT);
     assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
     assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
 }

@@ -53,7 +53,8 @@
 //!   upload memory on the making thread (a placed buffer's are final then);
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
 //!   to the copy queue ahead of the next host submission, which runs behind
-//!   them (`crate::host` `pieces_queue::send`, [`take`]). Upload bytes waiting are bounded
+//!   them (`crate::host` `pieces_queue::send`, [`take`]). A full upload buffer is kept and
+//!   filled again once its copies have run ([`UPLOAD_KEPT`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
@@ -161,6 +162,8 @@ pub(crate) struct CopyUp {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// The hold on `from`'s upload buffer ([`Upload::held`]); none for a buffer of its own.
+    pub(crate) held: Option<Arc<()>>,
 }
 
 macro_rules! said_once {
@@ -311,6 +314,21 @@ struct Upload {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    /// Held by every cut of the buffer: by the thread that writes it, then by its copy until the
+    /// submission the copy went ahead of has finished ([`retire`](crate::host::retire)). With no
+    /// hold but this one, nothing writes or reads the buffer and it may be filled again.
+    held: Arc<()>,
+}
+
+/// The full upload buffers kept to be filled again, at most: [`UPLOAD`] bytes each, beyond the one
+/// being filled.
+const UPLOAD_KEPT: usize = 2;
+
+/// Full upload buffers are kept and filled again (`VICTORY_PIECES_UPLOAD_KEPT=0`: each is let go and
+/// the next one made, as before). A creation is a call into the driver on a title thread: the log of
+/// the run of 23/12 names 36 slow ones, 5 to 37 ms each.
+fn upload_kept_on() -> bool {
+    crate::toggled!("VICTORY_PIECES_UPLOAD_KEPT")
 }
 
 #[derive(Default)]
@@ -334,6 +352,8 @@ struct State {
     /// must not subtract bytes reserved by another thread after a drain.
     room_epoch: u64,
     upload: Option<Upload>,
+    /// Full ones ([`UPLOAD_KEPT`]), the longest full first.
+    upload_full: Vec<Upload>,
     next_id: u64,
     large_made: u64,
     own_made: u64,
@@ -573,30 +593,49 @@ impl State {
     /// `len` bytes of upload memory, cut from the current upload buffer, or
     /// what must be made first. `made`, memory made for an earlier `Want`
     /// of the same `len`: a buffer of its own is taken; an upload buffer
-    /// replaces the current one only if that still lacks room. What is not
-    /// used any more (the made buffer, or the one it replaced) is handed
-    /// back, to be let go after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
+    /// replaces the current one only if that still lacks room. A full buffer
+    /// is replaced by a kept one nothing holds any more, if there is one, and
+    /// is kept itself ([`UPLOAD_KEPT`]). What is not used any more (the made
+    /// buffer, or a full one over the bound) is handed back, to be let go
+    /// after the lock.
+    fn cut(&mut self, len: u64, mut made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         if len > OWN_UPLOAD {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data, None), None)),
                 _ => Err(Want::Own(len)),
             };
         }
         let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
-            match made {
-                Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
-                _ => return Err(Want::Upload),
+        let mut gone = None;
+        if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
+            let next = match made.take() {
+                Some(Made::Upload(a)) => a,
+                _ => self.free_upload().ok_or(Want::Upload)?,
+            };
+            if let Some(full) = self.upload.replace(next) {
+                if upload_kept_on() && !crate::residency::pressured() && self.upload_full.len() < UPLOAD_KEPT {
+                    self.upload_full.push(full);
+                } else {
+                    gone = Some(Made::Upload(full));
+                }
             }
-        } else {
-            made
-        };
+        }
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
         // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        let data = unsafe { a.data.add(at as usize) };
+        Ok(((a.buffer.clone(), at, data, Some(a.held.clone())), gone.or(made)))
+    }
+
+    /// A kept upload buffer that neither a writer nor a copy holds any more, empty again.
+    fn free_upload(&mut self) -> Option<Upload> {
+        // `get_mut`: the only hold, seen after whatever the last other one did.
+        let i = self.upload_full.iter_mut().position(|u| Arc::get_mut(&mut u.held).is_some())?;
+        let mut upload = self.upload_full.remove(i);
+        upload.used = 0;
+        add(UPLOAD_AGAIN, 1);
+        Some(upload)
     }
 }
 
@@ -614,8 +653,8 @@ enum Made {
 }
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
-/// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+/// writes the bytes, and the hold on a shared buffer ([`Upload::held`]).
+type Cut = (ID3D12Resource, u64, *mut u8, Option<Arc<()>>);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
@@ -629,7 +668,8 @@ fn make_upload(want: Want) -> Option<Made> {
         Want::Upload => {
             let (buffer, data) = host.upload_buffer(UPLOAD)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
+            add(UPLOAD_MADE, 1);
+            Made::Upload(Upload { buffer, data, used: 0, held: Arc::new(()) })
         }
     })
 }
@@ -816,7 +856,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, initial: boo
     }
     let epoch = wait_for_room(len as u64);
     let upload = upload(len as u64);
-    let Some((buffer, offset, data)) = upload else {
+    let Some((buffer, offset, data, held)) = upload else {
         add(NO_UPLOAD, 1);
         said_once!(SAID_UPLOAD, id = "E-GPU-PIECES-UPLOAD", "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         release_room(len as u64, epoch);
@@ -842,6 +882,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, initial: boo
         offset,
         at: offset_in + at,
         len: len as u64,
+        held,
     });
     true
 }
@@ -850,6 +891,12 @@ fn read_upload(system: usize, into: &mut [u8], initial: bool) -> bool {
     let readable = crate::host::read_into(system as *const u8, into);
     if !readable {
         add(UNREADABLE, 1);
+        if !initial {
+            // The copy goes up anyway. A failed read may have written its first pages; the rest
+            // must be zeros, as in memory just made, not what the buffer held before.
+            into.fill(0);
+            let _ = crate::host::read_into(system as *const u8, into);
+        }
     }
     readable || !initial
 }
@@ -901,7 +948,9 @@ pub(crate) fn take() -> Vec<CopyUp> {
     let had = s.bytes;
     s.bytes = 0;
     s.room_epoch = s.room_epoch.wrapping_add(1);
+    let pressed = if crate::residency::pressured() { std::mem::take(&mut s.upload_full) } else { Vec::new() };
     drop(g);
+    drop(pressed);
     if had != 0 {
         DRAINED.notify_all();
     }
@@ -1151,6 +1200,8 @@ mod at {
     pub(super) const FILLS_NO_PIECE: usize = 15;
     pub(super) const NO_UPLOAD: usize = 17;
     pub(super) const UNREADABLE: usize = 18;
+    pub(super) const UPLOAD_MADE: usize = 46;
+    pub(super) const UPLOAD_AGAIN: usize = 47;
     pub(super) const WAITS: usize = 19;
     pub(super) const WAIT_TIMEOUTS: usize = 20;
     pub(super) const READS: usize = 21; // by reader, 6
@@ -1213,10 +1264,10 @@ fn line(s: &State) {
     let n = crate::sparse::counts(crate::sparse::Class::Geometry);
     let (heaps, tiles) = crate::hostmem::now(crate::hostmem::Pool::Geometry);
     println!(
-        "pieces:        {} live; made {} ({} MB, {} ms), refused {} (slots {}, buffers {}, upload {}); remade {}, over live {} ({} MB); released {} by the pager, {} ended ({} with no piece), {} settled; fills {} ({} MB, {} with no piece); sent {} copies ({} MB), {} waits ({} gave up), {} unreadable, {} copy waits for mappings",
+        "pieces:        {} live; made {} ({} MB, {} ms), refused {} (slots {}, buffers {}, upload {}); remade {}, over live {} ({} MB); released {} by the pager, {} ended ({} with no piece), {} settled; fills {} ({} MB, {} with no piece); sent {} copies ({} MB), {} waits ({} gave up), {} unreadable, {} copy waits for mappings; upload buffers made {}, filled again {}",
         s.pieces.len(), sum(MADE, 3), c(MADE_BYTES) >> 20, c(MADE_US) / 1000, c(REFUSED), c(NO_SLOT), c(NO_BUFFER), c(NO_UPLOAD),
         c(REMADE), c(OVER_LIVE), c(OVER_BYTES) >> 20, c(RELEASED), c(ENDED), c(ENDED_NO_PIECE), c(SETTLED), c(FILLS),
-        c(FILL_BYTES) >> 20, c(FILLS_NO_PIECE), c(UPLOADED), c(UPLOADED_BYTES) >> 20, c(WAITS), c(WAIT_TIMEOUTS), c(UNREADABLE), c(COPY_WAITS),
+        c(FILL_BYTES) >> 20, c(FILLS_NO_PIECE), c(UPLOADED), c(UPLOADED_BYTES) >> 20, c(WAITS), c(WAIT_TIMEOUTS), c(UNREADABLE), c(COPY_WAITS), c(UPLOAD_MADE), c(UPLOAD_AGAIN),
     );
     println!(
         "pieces:        large buffers made {}, own {}; reserved {} MB, {} MB with memory in {} chunks (tier {}, {} whole instead, {} refused, {} maps, {} unmaps); heaps {} MB, {} MB taken; reads {} (of written pieces {}, no piece {}), shader writes {} ({} MB, no piece {}); refused writes {}; alias no piece {}, past end {}; rects gone {}",

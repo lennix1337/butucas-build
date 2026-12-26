@@ -121,7 +121,18 @@ impl Asked {
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
-        let framegen = on("VICTORY_FRAMEGEN");
+        // Frame generation loaded ready but off (`VICTORY_FRAMEGEN_X=0`, for turning it on from
+        // the menu) takes the swap chain for its proxy; the frame pacer needs the chain for itself,
+        // so it is not loaded then (a factor picked in the menu applies at the next start). Where
+        // Reflex or V-Sync stands the pacer down (`pace_thread::eligible`) it stays loaded.
+        // (An unknown word is an error here too, not a silent "off".)
+        let reflex = Reflex::from_switch(var("VICTORY_REFLEX").as_deref())?;
+        let ready_dropped = on("VICTORY_FRAMEGEN")
+            && crate::pacer::asked()
+            && reflex.is_none()
+            && !crate::switch::on("VICTORY_VSYNC")
+            && var("VICTORY_FRAMEGEN_X").is_some_and(|v| v.trim() == "0");
+        let framegen = on("VICTORY_FRAMEGEN") && !ready_dropped;
         let mode = match var("VICTORY_DLSS_MODE") {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
                 format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance, title")
@@ -135,8 +146,6 @@ impl Asked {
                 .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
             None => 0,
         };
-        // An unknown word is an error here too, not a silent "off".
-        let reflex = Reflex::from_switch(var("VICTORY_REFLEX").as_deref())?;
         Ok(Asked {
             dlss: on("VICTORY_DLSS"),
             framegen,
@@ -148,7 +157,8 @@ impl Asked {
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            // (With ready frame generation dropped, its proxy no longer sees the presents.)
+            present_hook: on("VICTORY_STREAMLINE_PRESENT") || ready_dropped,
             reflex,
             rr: on("VICTORY_DLSS_RR"),
         })
@@ -335,7 +345,20 @@ struct Calls {
     fg_previous_view: Option<plan::FgView>,
     fg_last_index: Option<u32>,
     simulating: Option<u32>,
+    /// DLSS-G was switched on in this run, so it may have evaluated.
+    fg_evaluated: bool,
+    /// A change to 3x or more that waits for DLSS-G to be done ([`hold_for_more`]).
+    fg_change: Option<FgChange>,
 }
+
+/// What the last generated present's inputs signal when DLSS-G is done with them.
+struct FgChange {
+    done: Option<(ID3D12Fence, u64)>,
+    presents: u32,
+}
+
+// SAFETY: a D3D12 fence is free-threaded, and only its completed value is read.
+unsafe impl Send for FgChange {}
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
@@ -346,6 +369,8 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     fg_previous_view: None,
     fg_last_index: None,
     simulating: None,
+    fg_evaluated: false,
+    fg_change: None,
 });
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
@@ -436,6 +461,10 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
             "DLSS Frame Generation needs the line of submissions (VICTORY_THIN=1 or VICTORY_ASYNC_SUBMIT=1): frame generation stays off"
         );
     }
+    if framegen_asked {
+        // Before slInit: what DLSS-G and Streamline are asked then sees what was unlocked.
+        crate::mfg::install(framegen_times());
+    }
     let mut features = Vec::new();
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
@@ -505,6 +534,9 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     let reflex_supported =
         (generation || asked.reflex.is_some()) && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl);
     let framegen = generation && reflex_supported;
+    if framegen_asked && !framegen {
+        crate::mfg::report(0);
+    }
     // Reflex by itself needs the latency markers too (the guide: they are
     // supported on every GPU; asked all the same).
     let reflex = asked
@@ -674,7 +706,10 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
             last_return_index_tid = ?fg_trace_observation(FG_TRACE_RETURN.load(Relaxed)),
             "{text} (last host observations, not SDK frame attribution)"
         ),
-        runtime::Told::Warn => tracing::warn!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", "{text}"),
+        runtime::Told::Warn => match runtime::said(text) {
+            Some(times) => tracing::warn!(target: "streamline", id = "E-GPU-STREAMLINE-EVENT", times, "{text}"),
+            None => tracing::debug!(target: "streamline", "{text}"),
+        },
         runtime::Told::Debug => tracing::debug!(target: "streamline", "{text}"),
     }
 }
@@ -868,6 +903,19 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             queue = proxied_queue(sl, device);
         }
         FG_READY.store(have && queue.is_some(), Release);
+        // What the card generates, asked at once (nothing is presented yet) for the log, the menu
+        // and the launchers.
+        if have && queue.is_some()
+            && let Some(get_state) = functions.dlssg_get_state
+        {
+            let mut state = abi::DlssgState::default();
+            let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+            // SAFETY: a structure to fill, no options.
+            let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+            if fg_call_done(code) && state.num_frames_to_generate_max > 0 {
+                crate::mfg::report(crate::mfg::highest(state.num_frames_to_generate_max));
+            }
+        }
         if !(have && queue.is_some()) {
             tracing::warn!(id = "E-GPU-STREAMLINE-DLSS-FRAME-GENERATION-STAYS", "DLSS Frame Generation stays off: the device hand-over to Streamline did not complete");
         }
@@ -1102,9 +1150,8 @@ fn send_markers(
         return;
     };
     for which in markers.iter() {
-        // SAFETY: a marker of the header's for a token of ours, made just
-        // above and still in our keeping.
         fg_trace_marker(which, index);
+        // SAFETY: a marker of the header's for a frame token of ours, still kept alive.
         let code = unsafe { marker(which, token.as_ptr()) };
         if code != 0 {
             once!(warn, marker = which, "Reflex: slPCLSetMarker failed: {} ({code})", abi::result_name(code));
@@ -1547,6 +1594,8 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
+            // (Tells in the flight record that a chunk held the upscaling.)
+            let _upscaling = crate::timeline::span("the upscaling of a list");
             targets::upscaled(host, &up, id);
             if dlss {
                 let evaluated = evaluate(host, &up, id, framegen);
@@ -1796,6 +1845,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, framegen: bool)
             && (i != REACTIVE || plan.asked.reactive)
             && (i != EXPOSURE || camera.flags & plan::FFX_AUTO_EXPOSURE == 0)
     };
+    let preparing = crate::timeline::span("DLSS: the inputs prepared");
     let mut textures: Textures = Default::default();
     for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
         if !used(i) {
@@ -1814,15 +1864,23 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, framegen: bool)
         }
         textures[i] = Some((texture, actual));
     }
+    preparing.end();
     // (Two timestamps of the card around it, one frame in four: what DLSS costs live, told in the flight line.)
     let mut timed = crate::host::stamps::probe(&host.list);
+    // (`VICTORY_CARD_PASSES`: what the library records into the list is one command.)
+    #[cfg(feature = "ab")]
+    let one = crate::replay::passes::dlss(&host.list);
     let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    #[cfg(feature = "ab")]
+    drop(one);
     crate::host::stamps::mark(&mut timed, &host.list, crate::flight::P_DLSS);
     crate::host::stamps::finish(timed, &host.list);
     let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    #[cfg(feature = "diagnostics")]
+    crate::replay::record::upscaled(&host.list);
     if framegen {
         let snapshot = if framegen_wanted() != 0 {
             textures[DEPTH].as_ref().zip(textures[MOTION].as_ref()).and_then(|((depth, _), (motion, _))| {
@@ -1932,7 +1990,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // (Timed with frame generation: its present shares this lock and
     // Streamline with the upscaling.)
     let began = plan.framegen.then(std::time::Instant::now);
+    let waiting = crate::timeline::span("waiting for Streamline's calls");
     let mut calls = calls();
+    waiting.end();
     if let Some(began) = began {
         spent(T_UPSCALE_LOCK, began);
     }
@@ -1978,7 +2038,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // evaluation must name the same frame, and other threads would make
     // several tokens meanwhile. Their markers wait for as long as DLSS
     // takes to record (the Reflex line has the wait).
+    let waiting = crate::timeline::span("waiting for a Streamline frame token");
     let token = frame_token(sl.get_new_frame_token, id as u32).ok_or("no frame token")?;
+    waiting.end();
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token.as_ptr(), &viewport) };
     if code != 0 {
@@ -2004,8 +2066,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         .collect();
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
+    // (NGX and the driver: on a card over its budget Streamline warns from here.)
+    let evaluating = crate::freeze::call("slEvaluateFeature", 0);
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token.as_ptr(), inputs.as_ptr(), inputs.len() as u32, list) };
+    drop(evaluating);
     // The last call that reads the token has returned.
     drop(token);
     evaluation_result(code)?;
@@ -2603,6 +2668,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
         mark(abi::RENDER_SUBMIT_END, token);
     }
     let wanted = requested_framegen();
+    let hold = hold_for_more(&mut calls, sl, functions.dlssg_get_state, wanted);
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut hudless_slot = None;
     let mut tagged_sizes = None;
@@ -2724,7 +2790,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
         let _ = hudless_for(planes.base.0, false, planes.size);
         false
     };
-    if (!on || wanted == 0) && calls.framegen_on {
+    if (!on || wanted == 0 || hold) && calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
             // no longer hold what it did.
             let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
@@ -2734,15 +2800,19 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
     }
     // The constants and tags are set: other threads may make tokens again.
     drop(kept);
-    let on = on && wanted != 0;
+    let on = on && wanted != 0 && !hold;
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
-        // than this card and driver generate (the state says how many: 5 on an RTX 50).
+        // than this card and driver generate (the state says how many: 5 on an RTX 50; 1 on an
+        // RTX 40 that was not unlocked, `crate::mfg`).
         let mut generated = wanted.max(2) - 1;
+        // Above 2x an RTX 40 needs the rest of the unlock, before the options say so.
+        if on && generated > 1 {
+            crate::mfg::ask_more();
+        }
         if on
-            && generated > 1
             && let Some(get_state) = functions.dlssg_get_state
         {
             let mut state = abi::DlssgState::default();
@@ -2752,9 +2822,15 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
             if calls.framegen_on {
                 record_sdk_query(code, state.num_frames_actually_presented);
             }
-            let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
+            let most = if fg_call_done(code) { crate::mfg::highest(state.num_frames_to_generate_max) - 1 } else { 1 };
+            if fg_call_done(code) {
+                crate::mfg::report(most + 1);
+            }
             if generated > most {
-                tracing::warn!(asked = generated + 1, given = most + 1, id = "E-GPU-STREAMLINE-DLSS-FRAME-GENERATION-MORE", "DLSS Frame Generation: more frames asked than this card generates");
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(asked = generated + 1, given = most + 1, id = "E-GPU-STREAMLINE-DLSS-FRAME-GENERATION-MORE", "DLSS Frame Generation: more frames asked than this card generates; the highest it does is used");
+                }
                 generated = most;
             }
         }
@@ -2769,7 +2845,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
         let code = unsafe { set_options(&viewport, &options) };
         let prev_on = calls.framegen_on;
         tracing::info!(frame, prev_on, on, reason = off_reason, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
-        if on && !fg_options_applied(code) {
+        if on && !fg_call_done(code) {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             let n = LOGGED.fetch_add(1, Relaxed);
             if n < 8 || n.is_multiple_of(64) {
@@ -2782,8 +2858,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
         if code == 39 {
             tracing::warn!(times = generated + 1, id = "E-GPU-STREAMLINE-DLSS-FRAME-GENERATION-CARD", "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
         }
-        if fg_options_applied(code) {
+        if fg_call_done(code) {
             calls.framegen_on = on;
+            calls.fg_evaluated |= on;
             // What was asked (the driver may give fewer): not set again until that changes.
             calls.framegen_times = times;
             if !on {
@@ -2840,6 +2917,60 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Result<Option<Pr
     }
     spent(T_BEFORE, began);
     Ok(Some(Presenting { frame, title_present, hudless: hudless_slot, history, _inputs: inputs }))
+}
+
+/// A change to 3x or more after DLSS-G has run takes a write into its code
+/// (`crate::mfg`), and it may still be evaluating the last one-frame request on
+/// Streamline's thread. In order: off for one present, its last inputs done,
+/// its resources freed, the write, on again. True: frame generation stays off
+/// for this present. On the presenting thread, before the frame's constants
+/// and tags; nothing here waits.
+fn hold_for_more(calls: &mut Calls, sl: &Sl, get_state: Option<abi::SlDlssgGetState>, wanted: u32) -> bool {
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    if wanted <= 2 {
+        calls.fg_change = None;
+        return false;
+    }
+    if calls.fg_change.is_none() {
+        if !calls.fg_evaluated || !crate::mfg::check_closed() {
+            return false;
+        }
+        let mut done = None;
+        if let Some(get_state) = get_state {
+            let mut state = abi::DlssgState::default();
+            // SAFETY: a structure to fill, no options.
+            let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+            if calls.framegen_on {
+                record_sdk_query(code, state.num_frames_actually_presented);
+            }
+            if fg_call_done(code) && state.last_present_inputs_processing_completion_fence_value != 0 {
+                // SAFETY: the SDK's fence, borrowed; the clone holds its own reference.
+                let fence = unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }.cloned();
+                done = fence.map(|f| (f, state.last_present_inputs_processing_completion_fence_value));
+            }
+        }
+        calls.fg_change = Some(FgChange { done, presents: 0 });
+    }
+    // Still on: this present is the one that switches it off.
+    if calls.framegen_on {
+        return true;
+    }
+    if let Some(change) = &mut calls.fg_change
+        // SAFETY: a plain query of a fence we hold.
+        && change.done.as_ref().is_some_and(|(fence, value)| unsafe { fence.GetCompletedValue() } < *value)
+    {
+        change.presents += 1;
+        if change.presents == 240 {
+            tracing::info!("DLSS Frame Generation: still waiting for the last generated frame's inputs before the change to 3x or more; frame generation is off until then");
+        }
+        return true;
+    }
+    calls.fg_change = None;
+    // SAFETY: our viewport, frame generation off and done with its inputs.
+    let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS_G, &viewport) };
+    crate::mfg::ask_more();
+    tracing::info!(code, result = abi::result_name(code), "DLSS Frame Generation: off, its resources freed, unlocked for 3x and above; switching on again");
+    false
 }
 
 fn requested_framegen() -> u32 {
@@ -2918,7 +3049,9 @@ unsafe extern "C" fn present_error(error: *const i32) {
 fn framegen_times() -> u32 {
     static TIMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *TIMES.get_or_init(|| {
-        std::env::var("VICTORY_FRAMEGEN_X").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) })
+        let asked = std::env::var("VICTORY_FRAMEGEN_X").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) });
+        // One above 2x saved before the unlock existed is not a choice of it (`crate::mfg`).
+        crate::mfg::kept(asked)
     })
 }
 
@@ -2990,6 +3123,12 @@ pub fn sample_fg_view(camera: &mut plan::Camera, image_base: usize, stream: u64,
     camera.view = sample.view;
 }
 
+/// Whether frame generation was loaded and the card can run it, before there is a swap chain
+/// (the frame pacer then leaves the chain to it).
+pub(crate) fn framegen_ready() -> bool {
+    FG_READY.load(Acquire)
+}
+
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {
@@ -3025,9 +3164,10 @@ pub(crate) fn presentation_totals() -> (u64, u64) {
 
 // slDLSSGGetState reports frames since the previous query, including queries
 // made to change multipliers. A failed query must not count its unfilled state;
+// a full card's warning still fills it;
 // a successful zero is valid and must remain distinct from failure.
 fn sdk_reported_frames(code: i32, frames: u32) -> Option<u32> {
-    (code == 0).then_some(frames)
+    fg_call_done(code).then_some(frames)
 }
 
 fn record_sdk_query(code: i32, frames: u32) {
@@ -3095,8 +3235,8 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
         calls()
     } else {
         if let Some(token) = frame_token(sl.get_new_frame_token, frame) {
-            // SAFETY: this frame's token, kept until the marker returns.
             fg_trace_marker(abi::PRESENT_END, frame);
+            // SAFETY: this frame's token, kept alive until the marker returns.
             unsafe { marker(abi::PRESENT_END, token.as_ptr()) };
         }
         let mut calls = calls();
@@ -3127,11 +3267,11 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, present_ok: bool) {
         // The aggregate frame count is not a receipt for this particular
         // Present. Reject a known host/SDK failure; a successful status does
         // not assert that any particular generated frame reached scanout.
-        if let Some((sizes, view)) = fg_history_after_present(history, present_ok, (code == 0).then_some(state.status)) {
+        if let Some((sizes, view)) = fg_history_after_present(history, present_ok, fg_call_done(code).then_some(state.status)) {
             calls.fg_previous_sizes = Some(sizes);
             calls.fg_previous_view = view;
         }
-        if code == 0 {
+        if fg_call_done(code) {
             if present_ok && state.status == 0 && let Some((Source::Snapshot(snapshot, _), _)) = &_inputs {
                 // SAFETY: successful SDK GetState, borrowed D3D12 fence
                 // for this present. The receipt retains its own reference.
@@ -3201,8 +3341,9 @@ fn hudless_presented(slot: Option<usize>, present_ok: bool, state: &abi::DlssgSt
     }
 }
 
-/// The SDK applies options even when it warns that the card is over budget.
-pub(crate) fn fg_options_applied(code: i32) -> bool {
+/// The SDK does the whole call even when it warns that the card is over
+/// budget (39): options are applied, and the state it was asked for is filled.
+pub(crate) fn fg_call_done(code: i32) -> bool {
     matches!(code, 0 | 39)
 }
 
@@ -3212,7 +3353,7 @@ pub(crate) fn disable_for_resize(on: &mut bool, off: impl FnOnce() -> i32) -> bo
     if !*on {
         return true;
     }
-    if !fg_options_applied(off()) {
+    if !fg_call_done(off()) {
         return false;
     }
     *on = false;
@@ -3300,6 +3441,24 @@ fn shut_down() -> Option<String> {
     Some(format!("Streamline shut down: {} ({code})", abi::result_name(code)))
 }
 
+/// Textures of ours until this process uses `percent` of its budget of the card's memory, for
+/// `VICTORY_CHECK_FILL`; let go with what comes back. The line says what was reached.
+fn fill_card(host: &crate::host::Host, percent: u64) -> (Vec<ID3D12Resource>, String) {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let mut held = Vec::new();
+    let read = || host.video_memory().map_or([0; 2], |[budget, used, ..]| [budget, used]);
+    let [mut budget, mut used] = read();
+    // (128 MiB each: 256 are more than any card of today holds)
+    while budget > 0 && used < budget / 100 * percent && held.len() < 256 {
+        let one = texture(&host.device, [4096, 4096], DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ);
+        let Ok(one) = one else { break };
+        held.push(one);
+        [budget, used] = read();
+    }
+    let line = format!("the card is filled: {} of {} MB of this process's budget", used >> 20, budget >> 20);
+    (held, line)
+}
+
 fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     let mut lines = Vec::new();
     let mut asked = match Asked::from_env() {
@@ -3367,6 +3526,13 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             return lines;
         }
     };
+    // `VICTORY_CHECK_FILL=<percent>`: the card is filled to that share of this process's budget first and until the
+    // check ends, and DLSS is recorded 60 times: what a call of it costs the processor on a full card, without the title.
+    let fill = std::env::var("VICTORY_CHECK_FILL").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let filling = fill.map(|percent| fill_card(host, percent));
+    if let Some((_, line)) = &filling {
+        lines.push(line.clone());
+    }
     if dlss {
         // (Known once the first evaluation asked for them.)
         let sizes = || -> String {
@@ -3393,7 +3559,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         // as with frame generation below): Reflex by itself has its own
         // check on the PC without the title.
         let reflexed = hooked && reflex_marking();
-        for round in 0..if hooked { 120 } else { 3 } {
+        let mut took = Vec::new();
+        for round in 0..if hooked { 120 } else if fill.is_some() { 60 } else { 3 } {
             if reflexed {
                 frame_begins(round + 1);
                 title_submits(round + 1);
@@ -3411,7 +3578,9 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             };
+            let started = std::time::Instant::now();
             let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+            took.push(started.elapsed().as_secs_f64() * 1000.0);
             list.close();
             host.execute_sync_internal(&list);
             // SAFETY: a plain query.
@@ -3433,6 +3602,19 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             }
+        }
+        if fill.is_some() && took.len() > 10 {
+            // (the first ones make DLSS's own textures)
+            let first = took[0];
+            let mut rest = took.split_off(10);
+            rest.sort_by(f64::total_cmp);
+            let at = |share: f64| rest[((rest.len() - 1) as f64 * share) as usize];
+            lines.push(format!(
+                "recording DLSS on the processor: first {first:.2} ms, then p50 {:.2}, p90 {:.2}, most {:.2} ms",
+                at(0.5),
+                at(0.9),
+                at(1.0)
+            ));
         }
         lines.push(if hooked {
             format!(
@@ -3499,6 +3681,19 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             FG_STATUS.load(Relaxed),
             if SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; the swap chain is NOT Streamline's proxy" }
         ));
+        // What the state holds, and with which result: 39 on a full card.
+        if let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) {
+            let mut state = abi::DlssgState::default();
+            // SAFETY: a structure to fill, no options.
+            let code = unsafe { get_state(&abi::ViewportHandle::new(VIEWPORT_FG), &mut state, std::ptr::null()) };
+            lines.push(format!(
+                "frame generation's state: {} ({code}), up to {} generated, inputs fence {} at {}",
+                abi::result_name(code),
+                state.num_frames_to_generate_max,
+                if state.inputs_processing_completion_fence.is_null() { "missing" } else { "given" },
+                state.last_present_inputs_processing_completion_fence_value
+            ));
+        }
         // With `VICTORY_REFLEX`: what its state says after those presents.
         if reflex_marking()
             && let Some(line) = reflex_line(true)
@@ -3541,6 +3736,7 @@ fn texture(
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
+    let _call = crate::freeze::call("CreateCommittedResource (a Streamline texture)", 0);
     // SAFETY: plain texture creation.
     unsafe {
         device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATES(state as i32), None, &mut made)?
@@ -3684,12 +3880,13 @@ mod fg_telemetry_tests {
 
     #[test]
     fn sdk_queries_keep_zero_distinct_from_failure_and_missing() {
-        assert_eq!(sdk_reported_frames(39, 99), None);
+        assert_eq!(sdk_reported_frames(5, 99), None);
+        assert_eq!(sdk_reported_frames(39, 2), Some(2), "a full card's warning fills the state");
         assert_eq!(sdk_reported_frames(0, 0), Some(0));
         assert_eq!(sdk_reported_frames(0, 2), Some(2));
         // A pre-options GetState consumes the same count as a post-Present
         // GetState; collecting both is necessary to retain all SDK frames.
-        let polls = [(0, 2), (0, 1), (39, 99), (0, 0)];
+        let polls = [(0, 2), (0, 1), (5, 99), (0, 0)];
         assert_eq!(polls.into_iter().filter_map(|(code, frames)| sdk_reported_frames(code, frames)).sum::<u32>(), 3);
     }
 
@@ -3703,7 +3900,7 @@ mod fg_telemetry_tests {
 
 #[cfg(test)]
 mod resize_off_tests {
-    use super::{disable_for_resize, fg_options_applied};
+    use super::{disable_for_resize, fg_call_done};
 
     #[test]
     fn refused_off_preserves_state_and_retries_actual_sdk_callback() {
@@ -3725,9 +3922,9 @@ mod resize_off_tests {
 
     #[test]
     fn warning_39_applies_off_but_other_errors_do_not() {
-        assert!(fg_options_applied(0));
-        assert!(fg_options_applied(39));
-        assert!(!fg_options_applied(1));
+        assert!(fg_call_done(0));
+        assert!(fg_call_done(39));
+        assert!(!fg_call_done(1));
         let mut on = true;
         assert!(disable_for_resize(&mut on, || 39));
         assert!(!on);

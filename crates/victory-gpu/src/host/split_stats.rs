@@ -266,6 +266,7 @@ pub(super) fn submit_split_line(frames: f64) {
     send_thread::line(frames);
     crate::shadow::wide_line(frames);
     beside::line(frames);
+    crate::job_times::line(frames);
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(

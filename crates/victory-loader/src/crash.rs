@@ -233,9 +233,8 @@ fn write_minidump(path: &std::path::Path, info: *const EXCEPTION_POINTERS) -> st
         GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
     };
     let file = std::fs::File::create(path)?;
-    // SAFETY: the thread id is the calling thread's, the one that faulted
-    // when `info` is set; `info` is the system's, valid while it dispatches.
     let exception = MINIDUMP_EXCEPTION_INFORMATION {
+        // SAFETY: the calling thread's id, valid for `info` when the system dispatches a fault on it.
         ThreadId: unsafe { GetCurrentThreadId() },
         ExceptionPointers: info.cast_mut(),
         ClientPointers: 0,
@@ -763,6 +762,12 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
+/// The title's watchdog ends a run by a store to address 0 of its own
+/// ([`crate::hooks`]): read as a fault of ours it sends a reader after the wrong
+/// thing (the run of 20/12 was a freeze, 30 s before the report).
+const WATCHDOG_NOTE: &str = "  this is the title's own watchdog ending the run on purpose: its frame tick had not moved for \
+     30 s. What stood is in the freeze lines before this (E-GPU-FREEZE-*) and in the flight files";
+
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
@@ -802,6 +807,16 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    if code == EXCEPTION_ACCESS_VIOLATION
+        && let Some(expect) = victory_core::title::bytes("watchdog.b.expect")
+    {
+        let mut bytes = [0u8; 16];
+        let n = expect.len().min(bytes.len()).min(0x1000 - (at & 0xfff));
+        // (the bytes of that store, by the title fact the loader patches it by)
+        if n > 0 && n == expect.len() && crash_bytes(at, &mut bytes[..n], false) && bytes[..n] == expect[..] {
+            line(WATCHDOG_NOTE.to_owned());
+        }
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,

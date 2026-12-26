@@ -210,7 +210,7 @@ impl Summary {
             }
         }
         written.extend(d.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(d.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(d.backs.iter().map(|&(_, at, rows)| rows.range(at)));
         // Joined in the scratch vector (`more` empty: `join_ranges` keeps the order and the result of joining a
         // vector extended from the same ranges), then taken out at its exact length.
         written.retain(|r| r.0 < r.1);
@@ -572,7 +572,7 @@ impl HostList {
         let mut written: Vec<(usize, usize)> = hot::hazards(&declared_writes(&[self]));
         let d = self.deferred();
         written.extend(d.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(d.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(d.backs.iter().map(|&(_, at, rows)| rows.range(at)));
         let mut joined = Vec::new();
         join_ranges(&mut joined, written);
         joined

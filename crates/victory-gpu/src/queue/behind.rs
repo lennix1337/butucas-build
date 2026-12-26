@@ -45,7 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -86,10 +86,26 @@ pub(super) trait Work: Send {
     /// Whether it may pass, and what that same observation says about writes
     /// the CPU may have published. Marks are kept even for a forced wait.
     fn ready(ask: &Self::Ask) -> (bool, Accepted);
+    /// Whether nothing announces that a head standing at `ask` may go, so that only looking again
+    /// tells: the line spins (`VICTORY_LINE_SPIN`) for such a stand alone, and is woken by what meets
+    /// the others.
+    fn polled(_: &Self::Ask) -> bool {
+        true
+    }
     /// Why a head standing at `ask` does not pass, for the line's stats of stands
     /// ([`STAND_US`]): 1 a fence, 2 a memory value, 3 a translation, 0 anything else.
     fn cause(_: &Self::Ask) -> usize {
         0
+    }
+    /// Whether `ask` waits for the translation of a submission whose first list is already
+    /// translated.
+    fn ready_prefix(_: &Self::Ask) -> bool {
+        false
+    }
+    /// For one standing at a translation: where the first list not translated is
+    /// ([`crate::list::thin::stand_state`]), for the line's stats of stands. Locks of the lists'.
+    fn translation(_: &Self::Ask) -> Option<usize> {
+        None
     }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
@@ -122,6 +138,11 @@ pub(super) trait Work: Send {
     /// What it is, for the line that tells where the line stands (`Lane::stood_long`).
     fn describe(&self) -> String {
         String::new()
+    }
+    /// For a wait that goes unmet: what it waits for and whether anything of `left`, what stands
+    /// in the line behind it, writes that. Under the line's lock. `None`: nothing to say.
+    fn passed(&self, _left: &mut dyn Iterator<Item = &Self>) -> Option<String> {
+        None
     }
     /// `VICTORY_STUCK_WAIT_MS`: how long the line may stand at waits nothing meets, with no present in it to
     /// pass them, before the oldest goes regardless. `None`: never (the default).
@@ -237,6 +258,9 @@ pub(super) struct Lane<W: Work> {
     work: Condvar,
     /// Something was done, or a look at the line ended.
     moved: Condvar,
+    /// Whether a head of the last look that found nothing free stands at what only a look can tell
+    /// ([`Work::polled`]). Written and read by the line's thread.
+    polled: std::sync::atomic::AtomicBool,
 }
 
 impl<W: Work> Lane<W> {
@@ -257,6 +281,7 @@ impl<W: Work> Lane<W> {
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
+            polled: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -445,7 +470,9 @@ impl<W: Work> Lane<W> {
                         stood_since = None;
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                         STATS[IDLE_EMPTY].fetch_add(stood.elapsed().as_micros() as u64, Relaxed);
-                    } else if line_spin().is_some_and(|s| stood_since.get_or_insert(stood).elapsed() < s) {
+                    } else if line_spin()
+                        .is_some_and(|s| stood_since.get_or_insert(stood).elapsed() < s && self.polled.load(Relaxed))
+                    {
                         // `VICTORY_LINE_SPIN`: it stands at a memory value the CPU may write
                         // without a call of ours, and this thread is the frame's cycle (busy 14 to
                         // 16 ms of 18, standing 2.5 to 3.0 ms in these waits). A timed wait of 1 ms
@@ -463,12 +490,15 @@ impl<W: Work> Lane<W> {
                         stood_by(stood.elapsed().as_micros() as u64);
                         break;
                     } else {
-                        // It stands at something the CPU may write without
-                        // a call of ours.
+                        // Past the spin, or at translations alone, whose
+                        // end wakes it ([`Work::polled`]).
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         STATS[IDLE_STUCK].fetch_add(stood.elapsed().as_micros() as u64, Relaxed);
+                        if !self.polled.load(Relaxed) {
+                            STATS[STAND_ALONE].fetch_add(stood.elapsed().as_micros() as u64, Relaxed);
+                        }
                         stood_by(stood.elapsed().as_micros() as u64);
                         if out.timed_out() {
                             break;
@@ -577,7 +607,11 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 let oldest = heads.first().and_then(|h| h.2.as_ref()).map_or(0, W::cause);
-                BLOCKED.store(oldest | mask << 4, Relaxed);
+                // Where the list is that the oldest head at a translation waits for.
+                let list = heads.iter().filter_map(|h| h.2.as_ref()).find_map(W::translation);
+                BLOCKED.store(oldest | mask << 4 | list.map_or(0, |state| state + 1) << 8, Relaxed);
+                READY_PREFIX.store(heads.first().and_then(|h| h.2.as_ref()).is_some_and(W::ready_prefix), Relaxed);
+                self.polled.store(heads.iter().any(|h| h.2.as_ref().is_some_and(W::polled)), Relaxed);
                 // Nothing is free to run. With a present in the line the
                 // oldest goes on regardless: a wait is not kept across
                 // frames (`super::present`). (Not while there is work whose
@@ -617,6 +651,16 @@ impl<W: Work> Lane<W> {
             state.stuck = None;
             entry
         };
+        if forced {
+            let what = {
+                let state = self.lock();
+                let mut left = state.items.iter().map(|e| &e.what);
+                entry.what.passed(&mut left)
+            };
+            if let Some(what) = what {
+                tell_passed(what);
+            }
+        }
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         // The highest mark of what it is made of (renderer port #7).
         let (mut mark, mut stamp) = (entry.mark, entry.stamp);
@@ -758,6 +802,22 @@ impl<W: Work> Lane<W> {
         self.moved.notify_all();
         front_ahead::wake();
         true
+    }
+}
+
+/// A wait that went although it was not met: what runs behind it runs before what it waited for
+/// was written. Said at the 1st, 2nd, 4th, 8th .. with its number: a few as the world appears
+/// (seen in 20 of 37 openings) and some every frame do not read the same.
+fn tell_passed(what: String) {
+    static PASSED: AtomicU64 = AtomicU64::new(0);
+    let nth = PASSED.fetch_add(1, Relaxed) + 1;
+    if nth.is_power_of_two() {
+        tracing::warn!(
+            what,
+            nth,
+            id = "E-GPU-QUEUE-BEHIND-QUEUE-STILL-STOOD-WAIT",
+            "a queue still stood at a wait and was passed: it was not met (said at the 1st, 2nd, 4th, 8th ..)"
+        );
     }
 }
 
@@ -1077,11 +1137,30 @@ impl Work for Job {
         })
     }
 
+    fn polled(ask: &Ask) -> bool {
+        // The title's processor writes a memory value with no call of ours, and a landing sets a
+        // fence or writes a value without waking the line (`crate::host::relay`). Only a
+        // translation that ends is told ([`Lane::wake`] through `queue::line_moved`), so spinning
+        // for one only took a processor's time.
+        !matches!(ask, Ask::Lists(_))
+    }
+
     fn cause(ask: &Ask) -> usize {
         match ask {
             Ask::Wait(..) => 1,
             Ask::Value(_) => 2,
             Ask::Lists(_) => 3,
+        }
+    }
+
+    fn ready_prefix(ask: &Ask) -> bool {
+        matches!(ask, Ask::Lists(recordings) if recordings.first().is_some_and(|r| r.done()))
+    }
+
+    fn translation(ask: &Ask) -> Option<usize> {
+        match ask {
+            Ask::Lists(recordings) => crate::list::thin::stand_state(recordings),
+            _ => None,
         }
     }
 
@@ -1166,6 +1245,47 @@ impl Work for Job {
 
     fn shows(&self) -> bool {
         matches!(self, Job::Present(..))
+    }
+
+    fn passed(&self, left: &mut dyn Iterator<Item = &Self>) -> Option<String> {
+        match self {
+            // A fence that never gets to the value is a signal that was lost; one a few values
+            // behind is a signal in flight.
+            Job::Wait(fence, value) => Some(format!(
+                "fence {:#x} waited for {value}, reached {}",
+                fence.addr(),
+                crate::fence::completed(fence.as_this())
+            )),
+            Job::Value(queue, wait) => {
+                // (only the end-of-work values the line's lists write are seen, not a shader's store)
+                let mut writer = "no end-of-work value in the line meets it (a shader's store, the title's own write, or a submission not made yet)";
+                let (mut behind_present, mut unknown) = (false, false);
+                for job in left {
+                    match job {
+                        Job::Present(..) => behind_present = true,
+                        Job::Lists(..) => unknown = true,
+                        Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..)
+                            if order.iter().any(|&i| crate::host::will_meet(lists[i].host(), wait)) =>
+                        {
+                            writer = if behind_present {
+                                "a submission behind a present writes it: the wait reaches across the present"
+                            } else {
+                                "a submission in the line writes it, with no present before it"
+                            };
+                            unknown = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if unknown {
+                    writer = "a submission not translated yet may write it";
+                }
+                let kind = super::kind_of(*queue);
+                Some(format!("{} of queue {queue:#x} (kind {kind:?}); {writer}", wait.describe()))
+            }
+            _ => None,
+        }
     }
 
     fn runs(&self) -> bool {
@@ -1269,6 +1389,7 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
+        let shows = self.shows();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -1282,18 +1403,6 @@ impl Work for Job {
             SIZE_FORCED_EPOCH.fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Forced, 1);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            // What stood: the fence's address, the value waited for and the
-            // one it had reached (a fence that never reaches it is a signal
-            // that was lost; one a few values behind is a signal in flight).
-            let what = match &self {
-                Job::Wait(fence, value) => {
-                    format!("fence {:#x} waited for {value}, reached {}", fence.addr(), crate::fence::completed(fence.as_this()))
-                }
-                Job::Value(queue, _) => format!("a memory value of queue {queue:#x}"),
-                _ => "an entry that is no wait".to_string(),
-            };
-            ONCE.call_once(|| tracing::warn!(what, id = "E-GPU-QUEUE-BEHIND-QUEUE-STILL-STOOD-WAIT", "a queue still stood at a wait at a present: it was not met"));
         }
         if matches!(self, Job::Run(..) | Job::Joined(..)) && front_ahead::joint_on() && !front_ahead::on() {
             // (Only where its lists were not begun in an earlier one's.)
@@ -1370,7 +1479,11 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::port_journal::set_mark(0);
-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let took = began.elapsed();
+        STATS[BUSY].fetch_add(took.as_micros() as u64, Relaxed);
+        if shows {
+            frame_stands(took);
+        }
     }
 }
 
@@ -1491,7 +1604,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present; parts joined; what our thread spent taking the
 /// lists of submissions whose translation was done out of the line.
-static STATS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+static STATS: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -1525,23 +1638,148 @@ const STAND_US: usize = 16;
 const STAND_N: usize = 20;
 /// Microseconds of the stands with a head that waited for a translation, whichever head was oldest.
 const STAND_LISTS_ANY: usize = 24;
+/// Stands for a list translation (docs/findings-list-next-2026-12-22.md, step 1): the states of
+/// [`crate::list::thin::stand_state`] when the oldest head is the one that waits, and after them
+/// the stands with such a head behind an older one that waits for something else.
+const LIST_STATES: usize = 5;
+const LIST_BEHIND: usize = 4;
+/// Microseconds of them in the frame now going; its present's job closes it.
+static LIST_OF_FRAME: [AtomicU64; LIST_STATES] = [const { AtomicU64::new(0) }; LIST_STATES];
+/// Since the world began, never reset: the same in the frames the present did not hold (0) and
+/// held (1), and how many of each there were.
+static LIST_US: [[AtomicU64; LIST_STATES]; 2] = [const { [const { AtomicU64::new(0) }; LIST_STATES] }; 2];
+static LIST_FRAMES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// A present's job this long holds its frame (the card's queue, or the frame cap): the line had
+/// that much time to spare. As `scripts/flight/list_waits.py` reads it.
+const PRESENT_HOLDS: Duration = Duration::from_millis(10);
+/// How often the line says what it has of them.
+const LIST_SAY: Duration = Duration::from_secs(60);
+/// The same in the flight recorder's seconds (a dump holds the last 600): microseconds by state,
+/// and the frames, apart for those the present did not hold and held.
+static LIST_COUNTERS: [[crate::flight::Counter; LIST_STATES]; 2] = {
+    use crate::flight::Counter;
+    [
+        [
+            Counter::new("line.list_in_ready_free_us"),
+            Counter::new("line.list_translating_free_us"),
+            Counter::new("line.list_parked_free_us"),
+            Counter::new("line.list_unscheduled_free_us"),
+            Counter::new("line.list_behind_wait_free_us"),
+        ],
+        [
+            Counter::new("line.list_in_ready_held_us"),
+            Counter::new("line.list_translating_held_us"),
+            Counter::new("line.list_parked_held_us"),
+            Counter::new("line.list_unscheduled_held_us"),
+            Counter::new("line.list_behind_wait_held_us"),
+        ],
+    ]
+};
+static FRAME_COUNTERS: [crate::flight::Counter; 2] =
+    [crate::flight::Counter::new("line.frames_free"), crate::flight::Counter::new("line.frames_held")];
 /// Fence waits that went on at once behind a signal in the air (`VICTORY_LATE_FENCE`).
 const FENCE_LATE: usize = 25;
+/// Microseconds of the stands (IDLE_STUCK) in which no head waited for a fence or a memory value
+/// ([`Work::polled`]): the ones the spin of [`line_spin`] is left out of, so what it saves is within them.
+const STAND_ALONE: usize = 26;
 /// What the last look that found nothing free saw: the oldest head's cause in the low 4 bits, a mask
 /// of the causes of all heads above them. Written by the line's thread alone.
 static BLOCKED: AtomicUsize = AtomicUsize::new(0);
+/// Of that look: the oldest head stood for a translation and its first list was translated
+/// ([`Work::ready_prefix`]). Written and read by the line's thread alone.
+static READY_PREFIX: AtomicBool = AtomicBool::new(false);
 
 /// Adds a stand's microseconds to [`STAND_US`] (called from the line's thread).
 fn stood_by(us: u64) {
     let blocked = BLOCKED.load(Relaxed);
     STATS[STAND_US + (blocked & 15)].fetch_add(us, Relaxed);
+    // In the flight record, the stands for a translation, and of them those where the oldest
+    // submission's first list was translated already: what sending a submission's translated
+    // lists ahead of the rest could take off the line at most.
+    if blocked & 15 == 3 {
+        crate::tally!("line.stand_lists_us", us);
+        if READY_PREFIX.load(Relaxed) {
+            crate::tally!("line.stand_lists_ready_prefix_us", us);
+        }
+    }
     if (blocked >> 4) & (1 << 3) != 0 {
         STATS[STAND_LISTS_ANY].fetch_add(us, Relaxed);
     }
+    let Some(state) = (blocked >> 8).checked_sub(1) else { return };
+    if blocked & 15 != 3 {
+        LIST_OF_FRAME[LIST_BEHIND].fetch_add(us, Relaxed);
+        return;
+    }
+    // A list thread may have taken it while the line slept.
+    let taken = (state == crate::list::thin::STAND_IN_READY)
+        .then(crate::list::thin::watched_taken_us_ago)
+        .flatten()
+        .map_or(0, |ago| ago.min(us));
+    LIST_OF_FRAME[crate::list::thin::STAND_TRANSLATING].fetch_add(taken, Relaxed);
+    LIST_OF_FRAME[state].fetch_add(us - taken, Relaxed);
+}
+
+/// A present's job ended after `took` (the line's thread): the stands of the frame it closes go to
+/// the frames the present held or to the others, and once a minute the line says what it has.
+///
+/// A plain line on stdout, not through the log's filter: the player's is WARN, and this is not a
+/// fault. The launcher sends stdout to the run's log.
+fn frame_stands(took: Duration) {
+    let of_frame: [u64; LIST_STATES] = std::array::from_fn(|i| LIST_OF_FRAME[i].swap(0, Relaxed));
+    // (Loading screens are not the frames asked about.)
+    if !crate::freeze::in_world() {
+        return;
+    }
+    crate::heapfeed::frame_said();
+    let held = usize::from(took >= PRESENT_HOLDS);
+    LIST_FRAMES[held].fetch_add(1, Relaxed);
+    FRAME_COUNTERS[held].add(0);
+    for (i, us) in of_frame.into_iter().enumerate() {
+        if us != 0 {
+            LIST_US[held][i].fetch_add(us, Relaxed);
+            LIST_COUNTERS[held][i].add(us);
+        }
+    }
+    thread_local! {
+        static SAID: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = Instant::now();
+    match SAID.get() {
+        None => SAID.set(Some(now)),
+        Some(said) if now.duration_since(said) >= LIST_SAY => {
+            SAID.set(Some(now));
+            use std::io::Write as _;
+            // (A closed stdout must not end the line's thread, as `println!` would.)
+            let _ = writeln!(std::io::stdout(), "submit line:   {}", list_stands_text());
+        }
+        Some(_) => {}
+    }
+}
+
+/// The stands for a list translation since the world began, in words.
+fn list_stands_text() -> String {
+    let of = |held: usize| {
+        let frames = LIST_FRAMES[held].load(Relaxed);
+        let ms: [f64; LIST_STATES] =
+            std::array::from_fn(|i| LIST_US[held][i].load(Relaxed) as f64 / 1000.0 / frames.max(1) as f64);
+        format!(
+            "{frames} frames: {:.3} in the ready queue, {:.3} being translated, {:.3} parked at its close, {:.3} with no \
+             translator; {:.3} more behind a wait for something else",
+            ms[0], ms[1], ms[2], ms[3], ms[LIST_BEHIND]
+        )
+    };
+    format!(
+        "since the world began, ms a frame it stood for a list not translated, by where that list was. Present did not \
+         hold, {}. Present held (its job took {} ms or more), {}.",
+        of(0),
+        PRESENT_HOLDS.as_millis(),
+        of(1)
+    )
 }
 
 /// `VICTORY_LINE_SPIN=1` (off by default, live with `VICTORY_AB`): the line thread, standing at a
-/// wait nothing announces (a memory value the title's CPU writes: no call of ours tells the line), looks
+/// wait nothing announces (a memory value the title's CPU writes: no call of ours tells the line;
+/// [`Work::polled`], so not a stand at translations alone, which wake it), looks
 /// at the line again every [`SPIN_EVERY`] for the first `VICTORY_LINE_SPIN_US` (default 1500) of the
 /// stand, instead of a timed wait of 1 ms that comes back 1 to 2 ms later. Where the bytes are: none;
 /// this changes when the line looks at what it looked at before, and what it runs is what it ran, in the
@@ -1989,11 +2227,13 @@ pub(super) fn line(frames: f64) {
         "that thread stood {:.1} ms a frame with nothing in the line and {:.1} ms with entries in it that were not free to run \
          (a fence, memory value or translation not met), in waits of Lane::serve; its \"between submissions\" time with no \
          processor time is these (and the lane's looks); of the second, {:.2} ms were spent looking again without sleeping and \
-         {:.1} stands ended with an entry run (VICTORY_LINE_SPIN)",
+         {:.1} stands ended with an entry run (VICTORY_LINE_SPIN); {:.2} ms of the second were at translations alone, not looked \
+         at again without sleeping",
         ms(IDLE_EMPTY),
         ms(IDLE_STUCK),
         ms(SPUN),
-        s[STANDS] / frames
+        s[STANDS] / frames,
+        ms(STAND_ALONE)
     );
     tracing::info!(
         "stands of that thread by what its oldest entry stood at, ms a frame (stands ended with an entry run a frame): \
@@ -2011,6 +2251,7 @@ pub(super) fn line(frames: f64) {
         ms(STAND_LISTS_ANY),
         s[FENCE_LATE] / frames
     );
+    tracing::info!("that thread's stands for a translation: {}", list_stands_text());
     let n: Vec<f64> = NOT_JOINED.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions that took nothing more along, per frame, by why: {:.1} nothing behind them yet, {:.1} the next not translated yet,          {:.1} a memory value not met, {:.1} a fence not met, {:.1} the most parts, {:.1} the most lists, {:.1} the next writes title memory,          {:.1} the next reads what they write, {:.1} anything else (VICTORY_JOIN_PARTS, VICTORY_JOIN_LISTS)",

@@ -74,8 +74,9 @@ class ReplacementBuildTests(unittest.TestCase):
         self.assertEqual(self.metadata.read_text(encoding="utf-8"), "16")
 
     def test_success_replaces_binary_and_metadata(self):
-        self.compile_with(result=0, output=b"replacement output")
-        self.assertEqual(self.target.read_bytes(), b"replacement output")
+        empty = b"DXBC" + bytes(28)  # a container of no parts, which binds nothing
+        self.compile_with(result=0, output=empty)
+        self.assertEqual(self.target.read_bytes(), empty)
         self.assertEqual(self.metadata.read_text(encoding="utf-8"), "0")
 
 

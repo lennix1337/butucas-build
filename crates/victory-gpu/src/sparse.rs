@@ -63,10 +63,12 @@
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap
 //! slot shows, under the lock of what held it) and under `crate::pieces`' state (a piece's
-//! span taken and dropped), never before one; under it only the heaps'
-//! lock is taken (a chunk's piece taken or given back), and under that the list of what was
-//! made (nothing else). The submission lock is held around
-//! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
+//! span taken and dropped), never before one. No lock of `crate::heaps` is taken under it: a
+//! chunk's piece is taken and given back with it let go ([`Sparse::span`], `release`). Those
+//! locks come after what the caller of a span holds, which a heap being made therefore still
+//! holds: a kind's growth lock, held across `CreateHeap` and what records the new heap, and under
+//! it the table's, for short work on the table. The submission lock is held around [`send`] and
+//! never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -325,28 +327,42 @@ impl Sparse {
     /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
+    ///
+    /// The pieces are taken with [`SPARSE`]'s lock let go: a heap may be made for one, a driver call of tens of
+    /// milliseconds, and the submission ([`send`]) and every list reset that lets a span go take that lock. They are
+    /// installed all at once; one another thread installed meanwhile goes back.
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
-        let mut r = registry();
-        let Registry { buffers, to_map, .. } = &mut *r;
-        let entry = buffers.get_mut(&self.id)?;
-        for c in first..=last {
-            if let Some(k) = entry.chunks.get_mut(&c) {
-                k.users += 1;
-                k.idle_at = None;
-                continue;
-            }
-            match crate::heaps::tiles(&host.device, self.kind(), self.class.pool(), self.chunk) {
-                Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
-                    to_map.insert((self.id, c));
-                    HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
-                }
-                None => {
-                    if c > first {
-                        release(&mut r, self.id, first, c - 1);
+        // (Outlives each lock below, so that a piece not installed goes back with the lock let go.)
+        let mut taken: BTreeMap<u32, crate::heaps::Tiles> = BTreeMap::new();
+        loop {
+            let missing: Vec<u32> = {
+                let mut r = registry();
+                let Registry { buffers, to_map, .. } = &mut *r;
+                let entry = buffers.get_mut(&self.id)?;
+                let missing: Vec<u32> =
+                    (first..=last).filter(|c| !entry.chunks.contains_key(c) && !taken.contains_key(c)).collect();
+                if missing.is_empty() {
+                    for c in first..=last {
+                        if let Some(k) = entry.chunks.get_mut(&c) {
+                            k.users += 1;
+                            k.idle_at = None;
+                        } else if let Some(tiles) = taken.remove(&c) {
+                            entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                            to_map.insert((self.id, c));
+                            HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
+                        }
                     }
+                    if !to_map.is_empty() {
+                        PENDING.store(true, Ordering::Release);
+                    }
+                    return Some(Span { sparse: self.clone(), first, last });
+                }
+                missing
+            };
+            for c in missing {
+                let Some(tiles) = crate::heaps::tiles(&host.device, self.kind(), self.class.pool(), self.chunk) else {
                     REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
@@ -358,13 +374,10 @@ impl Sparse {
                         );
                     });
                     return None;
-                }
+                };
+                taken.insert(c, tiles);
             }
         }
-        if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
-        }
-        Some(Span { sparse: self.clone(), first, last })
     }
 }
 
@@ -373,13 +386,14 @@ impl Drop for Sparse {
     /// NULL at the next [`send`], and the buffer goes then. (No span of it is left: each holds
     /// it.)
     fn drop(&mut self) {
+        // (Their pieces go back past the lock.)
+        let unmapped: Vec<Chunk>;
         let ended = {
             let mut r = registry();
             let Some(entry) = r.buffers.get_mut(&self.id) else { return };
-            let before = entry.chunks.len() as u64;
-            entry.chunks.retain(|_, k| k.mapped);
-            let freed = before - entry.chunks.len() as u64;
-            HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
+            let keys: Vec<u32> = entry.chunks.iter().filter(|(_, k)| !k.mapped).map(|(&c, _)| c).collect();
+            unmapped = keys.iter().filter_map(|c| entry.chunks.remove(c)).collect();
+            HELD[self.class as usize].fetch_sub(unmapped.len() as u64 * self.chunk, Ordering::Relaxed);
             if entry.chunks.is_empty() {
                 RESERVED[self.class as usize].fetch_sub(self.width, Ordering::Relaxed);
                 BUFFERS[self.class as usize].fetch_sub(1, Ordering::Relaxed);
@@ -391,6 +405,7 @@ impl Drop for Sparse {
                 None
             }
         };
+        drop(unmapped);
         // (a submission running now may have used it)
         if let Some(resource) = ended {
             crate::host::retire(resource);
@@ -407,16 +422,21 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
-        release(&mut registry(), self.sparse.id, self.first, self.last);
+        // (A statement of its own: the pieces go back with the lock let go.)
+        let gone = release(&mut registry(), self.sparse.id, self.first, self.last);
+        drop(gone);
     }
 }
 
 /// Chunks `first` to `last` of buffer `id` count a user less (under [`SPARSE`]'s lock). One
 /// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
-/// stands idle from now.
-fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
+/// stands idle from now. The chunks that give their pieces back are returned: the caller drops
+/// them with the lock let go (a heap they empty goes to the heaps' own lock).
+#[must_use]
+fn release(r: &mut Registry, id: u64, first: u32, last: u32) -> Vec<Chunk> {
+    let mut gone = Vec::new();
     let Registry { buffers, to_map, idle, .. } = r;
-    let Some(entry) = buffers.get_mut(&id) else { return };
+    let Some(entry) = buffers.get_mut(&id) else { return gone };
     let now = crate::host::now_us();
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
@@ -429,11 +449,12 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             idle.push_back((now, id, c));
             PENDING.store(true, Ordering::Release);
         } else {
-            entry.chunks.remove(&c);
+            gone.extend(entry.chunks.remove(&c));
             to_map.remove(&(id, c));
             HELD[entry.class as usize].fetch_sub(entry.chunk, Ordering::Relaxed);
         }
     }
+    gone
 }
 
 /// What [`send`] asks of the host (to be implemented by `Host`; the fork's `Host::tiles_send` and
@@ -501,6 +522,12 @@ pub(crate) fn send(host: &impl Sends) {
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
+            #[cfg(feature = "diagnostics")]
+            if e.class == Class::Structures {
+                // SAFETY: a live buffer.
+                let at = unsafe { e.resource.GetGPUVirtualAddress() };
+                crate::replay::record::unmapped(at + u64::from(c) * e.chunk, e.chunk);
+            }
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
             let class = e.class as usize;
@@ -511,6 +538,11 @@ pub(crate) fn send(host: &impl Sends) {
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
+            #[cfg(feature = "diagnostics")]
+            if e.class == Class::Structures {
+                // SAFETY: a live buffer.
+                crate::replay::record::unmapped(unsafe { e.resource.GetGPUVirtualAddress() }, e.width);
+            }
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);

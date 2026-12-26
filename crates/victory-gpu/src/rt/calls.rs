@@ -91,8 +91,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
-            // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
+            // it allocated at the compacted size. An update with no structure to update needs a
+            // full build's.
             let standing = (job.flags & 0x20 != 0)
                 .then(|| {
                     // (a build of an earlier call may not be recorded yet)
@@ -101,12 +101,23 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                     coming.or(mapped)
                 })
                 .flatten();
+            // Nothing stands to update: this layer never built it, or refused or ended it. The
+            // title does not know and goes on updating in place (its source is its destination),
+            // and an update without a source is refused at the recording, so the structure
+            // stayed missing for good. It is built in full from the same inputs, where a full
+            // build has room ([`placed`], else a range of ours), and updates go on from it.
+            // `VICTORY_RT_UPDATE_BUILDS=0`: as before, the update is refused.
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
+                None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            match placed(dest, need, what) {
+            // (after `what`: a refusal here still says it was an update)
+            if job.flags & PERFORM_UPDATE != 0 && standing.is_none() && crate::toggled!("VICTORY_RT_UPDATE_BUILDS") {
+                job.flags &= !PERFORM_UPDATE;
+                C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+            }
+            match placed(dest, need) {
                 Ok((block, span)) => {
                     job.block = Some(block);
                     job.span = span.map(|s| (s, need));
@@ -114,9 +125,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 // A known guest allocation is too small for this host BLAS.
                 // The list worker reserves the slab range, or reuses its
                 // exact standing lease; no new allocation on this thread.
-                Err(PlacementFailure::TooSmall) if !job.top && lease_fallback_enabled() && need != 0
+                Err(PlacementFailure::TooSmall(_)) if !job.top && lease_fallback_enabled() && need != 0
                     && (lease_build_enabled() || map().as_ref().and_then(|m| m.get(&dest)).is_some_and(|s| !s.top && s.lease.is_some())) => {}
-                Err(_) => {
+                Err(why) => {
+                    match why {
+                        PlacementFailure::TooSmall(range) => no_room(dest, need, Some(range), what),
+                        PlacementFailure::Unplaced => lost(dest, "its address is in no range the title handed out"),
+                        PlacementFailure::Span => lost(dest, "no memory to map its range"),
+                    }
                     reservation.refuse();
                     continue;
                 }
@@ -207,9 +223,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
 /// The console DLL records work only in the compacting mode (D3D12's, 1).
-/// A compaction needs the same source recording and its current observed
-/// size at the title call and at translation, fitting the destination range.
-/// Refusal does not restore fidelity; in particular, never substitute CLONE.
+/// A compaction needs a recorded source built with ALLOW_COMPACTION and a destination
+/// of its compacted size, or of the source's size where that size is not known
+/// ([`copied`]). Refusal does not restore fidelity; in particular, never substitute CLONE.
 fn compact_copy_mode(mode: u32) -> bool {
     mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32
 }
@@ -245,15 +261,40 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let m = map();
         let p = pending();
         match m.as_ref().and_then(|m| m.get(&source)) {
-            Some(from) => CompactTicket::capture(from.copy_source(), p.source_unsettled(source, from.generation), || from.compacted_size()),
+            Some(from) => {
+                let now = from.copy_source();
+                CompactTicket::capture(now, p.source_unsettled(source, from.generation), || from.compacted_size())
+                    .or_else(|why| {
+                        // The compacted size is not known for the source as the title's order has it:
+                        // a build or update of it waits for its list's translation (a list with work of
+                        // ours is translated at its submission), or the card's answer has not landed.
+                        // A refusal here lost the structure: the title frees the source two frames
+                        // on, whether the copy was made or not. A compacted structure is never larger
+                        // than its source (D3D12), so it is compacted into a range of that size.
+                        if why != C_COMPACT_UNREAD || now.top {
+                            return Err(why);
+                        }
+                        let bytes = now.size.max(p.coming.get(&source).map_or(0, |c| c.size));
+                        COMPACTED_BOUND.fetch_add(1, Ordering::Relaxed);
+                        Ok(CompactTicket { source: CopySource { size: bytes, ..now }, bytes })
+                    })
+            }
             None if p.coming.contains_key(&source) => Err(C_COMPACT_UNREAD),
             None => Err(C_COPY_WITHOUT),
         }
     };
+    // (the overlap is looked at below, against the range written: the title's own range at
+    // `dest` is of the compacted size, which may end where the source begins)
     let compact = match sized {
-        Ok(compact) if compact.disjoint(dest) && dest != source => compact,
+        Ok(compact) if dest != source => compact,
         other => {
             C[other.err().unwrap_or(C_COPY_WITHOUT)].fetch_add(1, Ordering::Relaxed);
+            lost(dest, match other {
+                Err(C_COMPACT_UNFLAGGED) => "compaction of a source built without it",
+                Err(C_COMPACT_UNREAD) => "compaction of a source not recorded yet",
+                Err(_) => "compaction of a source that is not there",
+                Ok(_) => "compaction onto its own source",
+            });
             reservation.refuse();
             return;
         }
@@ -265,8 +306,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let destination = map().as_ref().and_then(|m| m.get(&dest))
         .map(|s| (s.generation, s.top, s.lease.clone()));
     let destination_generation = destination.as_ref().map(|s| s.0);
-    let placement = placed(dest, size, "a compaction copy");
-    let known = matches!(&placement, Ok(_) | Err(PlacementFailure::TooSmall));
+    let placement = placed(dest, size);
+    let known = matches!(&placement, Ok(_) | Err(PlacementFailure::TooSmall(_)));
+    let too_small = match &placement {
+        Err(PlacementFailure::TooSmall(range)) => Some(*range),
+        _ => None,
+    };
     let standing_lease = destination.as_ref().and_then(|s| s.2.as_ref());
     let backing = if lease_fallback && known && standing_lease.is_some() {
         standing_lease.filter(|l| l.len >= size && destination.as_ref().is_some_and(|s| !s.1))
@@ -274,7 +319,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     } else {
         match placement {
             Ok((block, span)) => Some((block, span, None, dest)),
-            Err(PlacementFailure::TooSmall) if lease_fallback && destination.is_none() =>
+            Err(PlacementFailure::TooSmall(_)) if lease_fallback && destination.is_none() =>
                 Lease::take(size).map(|l| {
                     let l = Arc::new(l);
                     (l.resource.clone(), None, Some(l.clone()), l.gpu)
@@ -283,11 +328,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
     };
     let Some((block, span, dest_lease, dest_gpu)) = backing else {
+        match too_small {
+            Some(range) => no_room(dest, size, Some(range), "a compaction copy"),
+            None => lost(dest, "compaction with no place for its destination"),
+        }
         reservation.refuse();
         return;
     };
     if !compact.disjoint(dest_gpu) {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+        lost(dest, "compaction onto its own source");
         reservation.refuse();
         return;
     }
@@ -313,8 +363,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             BUILT_BEHIND[1].fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let refused = |m: &mut BTreeMap<u64, Structure>| {
-            if !behind { gone(m, dest); }
+        let refused = |m: &mut BTreeMap<u64, Structure>, why: &'static str| {
+            if !behind {
+                lost(dest, why);
+                gone(m, dest);
+            }
             false
         };
         let current = m.get(&dest);
@@ -322,22 +375,28 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             && current.map(|s| s.generation) != destination_generation
         {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            return refused(m);
+            return refused(m, "compaction whose destination another recording took");
         }
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            return refused(m);
+            return refused(m, "compaction whose source was gone by its list's translation");
         };
         let top_source = from.top_backing.as_ref().and_then(|b| b.copy_source((from.incarnation, from.generation)));
-        let valid = {
+        // A bottom level updated since the call is still the one the copy reads: an update is in
+        // place, and one the title recorded before the copy was allowed for above. One the title
+        // gave back since its call is another, whatever stands at the address by now. A top level
+        // keeps the exact identity.
+        let valid = if from.top {
             let p = pending();
-            compact.matches(from.copy_source(), p.source_unsettled(source, from.generation), || from.compacted_size())
+            top_source.is_some()
+                && compact.matches(from.copy_source(), p.source_unsettled(source, from.generation), || from.compacted_size())
+        } else {
+            let released = pending().released_since(source, ticket.epoch);
+            !released && compact.same_place(from.copy_source(), || from.compacted_size())
         };
-        if !valid || (from.top && top_source.is_none()) {
-            // A new source at the same address, a pending writer, or a
-            // different/unavailable current size cannot use the old span.
+        if !valid {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            return refused(m);
+            return refused(m, "compaction whose source is another structure by its list's translation");
         }
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
@@ -355,7 +414,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let geometry_payload = from.geometry_payload;
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            return refused(m);
+            return refused(m, "compaction on a list without ray tracing");
         };
         let (resource, gpu) = (block, dest_gpu);
         // The copy's positions: the destination's own range again where it holds them, else a
@@ -390,7 +449,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         if top && range.is_none() {
             // No room for the instance array: no host structure.
-            return refused(m);
+            return refused(m, "no room for its instance array");
         }
         l.note_rt_write();
         l.used_pipeline("[layer: host ray-tracing compaction]");
@@ -399,6 +458,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l4.ResourceBarrier(&[uav_barrier()]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::replay::record::structure(&l.list, gpu, size, top);
         #[cfg(feature = "aftermath")]
         crate::aftermath::note(format_args!(
             "copy list={:x} dest={dest:x} gpu={gpu:x} size={size:x} source={source:x} from={from_gpu:x} top={top} epoch={} lease={}",
@@ -507,6 +568,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     }));
     if !done {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+        lost(dest, "compaction on a list that is not ours");
     }
 }
 

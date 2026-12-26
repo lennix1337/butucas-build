@@ -5,25 +5,17 @@
 use super::{Container, FourCC, HostShader, HwStage, NativeProgram, ir, io, lower, resource, structure};
 
 /// `VICTORY_EXEC_LOAD_SKIPS=1` (off): exact digest selection from the
-/// external title facts. Both the switch and list are cache-key inputs.
-fn kernels() -> &'static [[u8; 16]] {
-    static LIST: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| {
-        if std::env::var_os("VICTORY_EXEC_LOAD_SKIPS").is_none_or(|v| v != "1") {
-            return Vec::new();
-        }
-        victory_core::title::list("emit.exec_load_skips")
-            .into_iter()
-            .filter_map(|s| victory_core::title::hex(s)?.try_into().ok())
-            .collect()
-    })
+/// external title facts. The switch is asked only of a program the list names.
+fn listed(digest: &[u8; 16]) -> bool {
+    !crate::asked::by_digest("emit.exec_load_skips", digest).is_empty()
+        && crate::asked::is_one("VICTORY_EXEC_LOAD_SKIPS")
 }
 
 pub(super) fn selected(c: &Container, native: &NativeProgram) -> bool {
     native.stage == HwStage::Cs
         && native.wave64
         && lower::host_max_wave() == 32
-        && kernels().contains(&c.digest)
+        && listed(&c.digest)
         && !super::wide_kernel(c, native)
 }
 

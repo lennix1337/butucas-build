@@ -12,18 +12,19 @@ impl<'a> Lower<'a> {
     /// its block says, implies the header's EXEC bit (so a lane without it never leaves, and what it would do in the
     /// passes left out is nothing: its vector instructions are guarded by the same bit).
     pub(super) fn loop_live(&mut self, t: usize, b: usize) -> Option<V> {
-        if loop_lane_exit_mode() == 0 {
+        // (no wave intrinsic in a query loop: its lanes are at candidates of their own)
+        if loop_lane_exit_mode() == 0 || self.query_loops.heads.contains(&t) {
             return None;
         }
         match self.loop_live_why(t, b) {
             Ok(live) => {
-                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                if crate::asked::diag_set("VICTORY_WAVE_WHY") {
                     super::super::wave_why!("LOOP-LANE-EXIT yes (loop at IR block {t})");
                 }
                 Some(live)
             }
             Err(why) => {
-                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                if crate::asked::diag_set("VICTORY_WAVE_WHY") {
                     super::super::wave_why!("LOOP-LANE-EXIT no (loop at IR block {t}): {why}");
                 }
                 None
@@ -263,6 +264,8 @@ impl<'a> Lower<'a> {
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
         let limit = match super::super::loop_limit() {
+            // (the walk's own cap bounds the query loop: [`Lower::ray_proceed`])
+            _ if self.query_loops.capped.contains(&to) => u32::MAX,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
@@ -345,8 +348,8 @@ impl<'a> Lower<'a> {
         // stop by name with it (vehicle paint pixel shaders at "the first
         // half of an interpolation", foliage mesh shaders); until those are
         // lowered they keep drawing with that zero.
-        static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
+        static STRICT: crate::asked::Memo<bool> = crate::asked::Memo::new();
+        let strict = *STRICT.get(|| crate::asked::var_os("VICTORY_STRICT_JOINS").is_some());
         let mut work: Vec<Value> = if strict {
             self.read_phis.iter().copied().collect()
         } else {

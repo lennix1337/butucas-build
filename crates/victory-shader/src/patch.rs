@@ -11,7 +11,6 @@
 //! containers that differ only around it share a rule, and a program of another build is not touched.
 //! Part of the translation: the shader cache keys on the switch and on [`key`].
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const S_NOP: u32 = 0xBF80_0000;
@@ -33,22 +32,22 @@ pub fn applied() -> u64 {
 }
 
 pub fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PATCH").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SHADER_PATCH"))
 }
 
 /// `VICTORY_DECAL_DEFRAG_PATCH=1` (off): only restore the original compute
 /// containers of `shader.patch_runs` with one complete matching code rule.
 /// Never use the broad patch catalog on other programs for this switch.
 pub fn decal_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DECAL_DEFRAG_PATCH").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_DECAL_DEFRAG_PATCH"))
 }
 
 fn restore_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let off = |name| std::env::var_os(name).is_none_or(|v| v.is_empty() || v == "0");
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| {
+        let off = |name| crate::asked::var_os(name).is_none_or(|v| v.is_empty() || v == "0");
         (on() || decal_on()) && off("VICTORY_SHADER_REPLACE") && off("VICTORY_NATIVE_PASSES")
     })
 }
@@ -57,23 +56,24 @@ fn restore_enabled() -> bool {
 /// water tile lists' per-lane slot reservations. The other shader patches
 /// need not be enabled, and the normal translation still tracks all stores.
 pub fn tile_alloc_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WATER_TILE_ALLOC").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_WATER_TILE_ALLOC"))
 }
 
-/// The rules as written, for the key of cached translations; empty with the switch off.
+/// The rules as written, for [`crate::emit::title_key`]; empty with the switch off.
 pub(crate) fn key() -> String {
-    let mut key = if on() { victory_core::title::list("shader.patch").join(";") } else { String::new() };
+    let all = |list| crate::asked::list(list).join(";");
+    let mut key = if on() { all("shader.patch") } else { String::new() };
     if on() || decal_on() {
         use std::fmt::Write;
         let _ = write!(key, ";decal-defrag-v1:{}:{}:{}:{}:", decal_on(), restore_enabled(), restore_names().is_some(), restore_rules().is_some());
-        key.push_str(&victory_core::title::list("shader.patch_runs").join(";"));
+        key.push_str(&all("shader.patch_runs"));
         key.push(':');
-        key.push_str(&victory_core::title::list("shader.patch").join(";"));
+        key.push_str(&all("shader.patch"));
     }
     if tile_alloc_on() {
         key.push_str(";water-tile-alloc:");
-        key.push_str(&victory_core::title::list("shader.water_tile_alloc").join(";"));
+        key.push_str(&all("shader.water_tile_alloc"));
     }
     key
 }
@@ -89,27 +89,13 @@ fn parse(text: &str) -> Option<Rule> {
     fits.then_some(Rule { len, fnv, from, to, words })
 }
 
-fn rules() -> &'static [Rule] {
-    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let mut rules = Vec::new();
-        if on() {
-            rules.extend(victory_core::title::list("shader.patch").into_iter().filter_map(parse));
-        }
-        if tile_alloc_on() {
-            rules.extend(victory_core::title::list("shader.water_tile_alloc").into_iter().filter_map(parse));
-        }
-        rules
-    })
-}
-
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 fn restore_rules() -> Option<&'static [Rule]> {
-    static RULES: OnceLock<Option<Vec<Rule>>> = OnceLock::new();
-    RULES.get_or_init(|| parse_restore_rules(&victory_core::title::strict_list("shader.patch")?)).as_deref()
+    static RULES: crate::asked::Memo<Option<Vec<Rule>>> = crate::asked::Memo::new();
+    RULES.get(|| parse_restore_rules(&crate::asked::strict_list("shader.patch")?)).as_deref()
 }
 
 fn parse_restore_rules(text: &[&str]) -> Option<Vec<Rule>> {
@@ -127,16 +113,26 @@ fn restore_identity(bytes: &[u8], c: &crate::Container<'_>, names: &[&str]) -> b
 }
 
 fn restore_names() -> Option<&'static [&'static str]> {
-    static NAMES: OnceLock<Option<Vec<&'static str>>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        let names = victory_core::title::strict_list("shader.patch_runs")?;
+    static NAMES: crate::asked::Memo<Option<Vec<&'static str>>> = crate::asked::Memo::new();
+    NAMES.get(|| {
+        let names = crate::asked::strict_list("shader.patch_runs")?;
         names.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).then_some(names)
     }).as_deref()
 }
 
 pub(crate) fn restore_candidate(bytes: &[u8], c: &crate::Container<'_>) -> bool {
-    restore_enabled() && crate::emit::host_settings()[0] == 32
+    // (which programs are restored is asked of each; the switches only of those)
+    crate::emit::host_settings()[0] == 32
+        && crate::asked::restore(crate::emit::sites::hash(bytes))
+        && restore_enabled()
         && restore_names().is_some_and(|names| restore_identity(bytes, c, names))
+}
+
+/// The rules that restore the program of `hash`, if `shader.patch_runs` names it: what a
+/// translation takes of the two lists ([`crate::asked`]).
+pub(crate) fn restored_by(hash: u64) -> Option<Vec<&'static str>> {
+    let name = format!("{hash:016x}");
+    restore_names()?.contains(&name.as_str()).then(|| crate::asked::strict_list("shader.patch").unwrap_or_default())
 }
 
 fn restore_rule<'a>(programs: &[crate::NativeProgram], rules: &'a [Rule]) -> Option<&'a Rule> {
@@ -198,36 +194,45 @@ fn apply_rule(code: &mut [u8], rule: &Rule) {
 /// ([`crate::emit`] `title_rules`; no other program takes them, whatever its code). They pack the sun
 /// shadow's per-tile result into the word the tile store reads, with integer scalar code only: the
 /// result is exact for every input, and `s_nop` fills nothing. Not part of `VICTORY_SHADER_PATCH`.
-fn sun_tile_rules() -> &'static [Rule] {
-    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        if std::env::var("VICTORY_SUN_TILE_PACK").ok().as_deref().map(str::trim) == Some("0") {
-            return Vec::new();
-        }
-        victory_core::title::list("shader.sun_tile_pack").into_iter().filter_map(parse).collect()
-    })
+fn sun_tile_on() -> bool {
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::var("VICTORY_SUN_TILE_PACK").ok().as_deref().map(str::trim) != Some("0"))
 }
 
-/// The rules as written, for the cache key of the program that takes them.
+/// The rules as written, for the key of the program that takes them.
 pub(crate) fn sun_tile_key() -> String {
-    format!(";sun-tile-pack:{}", victory_core::title::list("shader.sun_tile_pack").join(";"))
+    format!(";sun-tile-pack:{}", crate::asked::list("shader.sun_tile_pack").join(";"))
+}
+
+/// The rules of `list` for code of `len` bytes, if `on`. The switch is asked only for a length a
+/// rule of the list is for, so that flipping it retranslates the programs of those lengths.
+fn rules_for(list: &'static str, len: usize, on: fn() -> bool, out: &mut Vec<Rule>) {
+    if crate::asked::lengths(list).contains(&len) && on() {
+        out.extend(crate::asked::rules(list, len).into_iter().filter_map(parse));
+    }
 }
 
 /// `code` (a program's GFX10 code as stored) with what the rules replace in it. Any thread that translates.
 pub(crate) fn apply(code: &mut [u8]) {
-    let rules = rules();
-    // (the sun tile rules are the program's own: the thread translating it says so)
-    let sun = if crate::emit::sun_tile_pack_now() { sun_tile_rules() } else { &[] };
     // (only for a host of 32-lane waves: with the console's waves the title's code has its form; asked
     // each time, as the host is known only once its device is made)
-    if crate::emit::host_settings()[0] != 32
-        || !rules.iter().chain(sun).any(|r| r.len == code.len())
-    {
+    if crate::emit::host_settings()[0] != 32 {
         return;
     }
-    let (len, fnv) = (code.len(), fnv1a(code));
+    let len = code.len();
+    let mut rules = Vec::new();
+    rules_for("shader.patch", len, on, &mut rules);
+    rules_for("shader.water_tile_alloc", len, tile_alloc_on, &mut rules);
+    // (the sun tile rules are the program's own: the thread translating it says so)
+    if crate::emit::sun_tile_pack_now() {
+        rules_for("shader.sun_tile_pack", len, sun_tile_on, &mut rules);
+    }
+    if rules.is_empty() {
+        return;
+    }
+    let fnv = fnv1a(code);
     let mut any = false;
-    for rule in rules.iter().chain(sun).filter(|r| r.len == len && r.fnv == fnv) {
+    for rule in rules.iter().filter(|r| r.fnv == fnv) {
         apply_rule(code, rule);
         any = true;
     }
@@ -334,7 +339,7 @@ mod tests {
     #[test]
     #[ignore = "requires external original container and title facts"]
     fn external_decal_container_admission_matches_decode() {
-        let path = std::path::PathBuf::from(std::env::var_os("VICTORY_DECAL_QUALIFY_CONTAINER")
+        let path = std::path::PathBuf::from(crate::asked::var_os("VICTORY_DECAL_QUALIFY_CONTAINER")
             .expect("set the external container path"));
         victory_core::ensure_outside_repo(&path).expect("external fixture only");
         assert!(decal_on() && !on() && restore_enabled(), "enable only the targeted patch");

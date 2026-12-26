@@ -27,20 +27,20 @@ use crate::resource::Source;
 /// Whether programs are translated with marks (`VICTORY_STORE_MARKS=1`; off by default, read
 /// once). The shader cache keys on it while it is on.
 pub fn asked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STORE_MARKS").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_STORE_MARKS"))
 }
 
 /// `VICTORY_STORE_MARKS_TYPED=1`: see `emit::store_marks_typed`.
 pub fn typed_asked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| asked() && std::env::var_os("VICTORY_STORE_MARKS_TYPED").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| asked() && crate::asked::is_one("VICTORY_STORE_MARKS_TYPED"))
 }
 
 /// Opt-in only, with a distinct shader cache key.
 pub fn coalesce_asked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| asked() && std::env::var_os("VICTORY_STORE_MARKS_WAVE_COALESCE").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| asked() && crate::asked::is_one("VICTORY_STORE_MARKS_WAVE_COALESCE"))
 }
 
 /// A physical wave may contain only a subset of the guest lanes. This

@@ -239,7 +239,7 @@ pub(super) struct ListViews {
 }
 
 /// What [`ListViews::persisted`] found of a record.
-enum Persisted {
+pub(super) enum Persisted {
     /// Made, and good for this recording.
     Hit,
     /// Not made by this thread (or let go).
@@ -310,7 +310,7 @@ impl ListViews {
         self.free.clear();
     }
 
-    fn drop_entry(&mut self, words: &[u32; 3]) {
+    pub(super) fn drop_entry(&mut self, words: &[u32; 3]) {
         self.stamp = next_stamp();
         if let Some(old) = self.made.remove(words) {
             self.free.push(old.at);
@@ -365,7 +365,7 @@ impl ListViews {
     /// after the read is met by the next call. The resource an entry shows
     /// is kept by the entry (`kept`), so a descriptor of a copy let go is a
     /// live resource still, and is remade the first time it is used after.
-    fn persisted(&mut self, words: &[u32; 3], recording: u64, (mark, gone): (u64, u64)) -> Persisted {
+    pub(super) fn persisted(&mut self, words: &[u32; 3], recording: u64, (mark, gone): (u64, u64)) -> Persisted {
         let Some(e) = self.made.get_mut(words) else {
             return Persisted::Absent;
         };
@@ -407,6 +407,7 @@ impl ListViews {
         }
         let twin = want_twin && twinned(&view);
         let kept = make_twinned(&view, self.slot(at), twin.then(|| self.slot(at + 1)), true, false)?;
+        super::source_count::made(*words, &view);
         let stride_word = view_stride_word(&view);
         let listed = Listed {
             kind: crate::draw::view_kind(&view),
@@ -554,7 +555,7 @@ pub(crate) fn tables_fast() -> bool {
 /// buffers made or let go, plus, with [`tables_fast`], the host textures made,
 /// replaced or let go and the levels shown (both only grow, so the sum moves
 /// when either does), and the records gone.
-fn persist_stamp() -> (u64, u64) {
+pub(super) fn persist_stamp() -> (u64, u64) {
     let textures = if tables_fast() { crate::resource::host_textures_changed() } else { 0 };
     (crate::shadow::copies_mark().wrapping_add(textures), crate::descriptor::views_gone())
 }

@@ -57,25 +57,24 @@ thread_local! {
 /// address not from a root parameter". Off by default, read once. A guess no
 /// oracle confirms: the host binds the memory directory for any draw whose
 /// translation asks for it (`draw.rs`), but no graphics program has run
-/// this way. It changes what a stage translates to, so the shader cache keys
-/// on it (`victory-gpu`'s `build`).
+/// this way. It changes what a stage translates to: asked through
+/// [`crate::asked`].
 pub fn raw_graphics() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_RAW_GRAPHICS").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SHADER_RAW_GRAPHICS"))
 }
 
 /// `VICTORY_SHADER_ADDR2=1`: an address of two computed terms (a table
 /// offset the code adds to an index, say) is traced as their sum instead of
 /// refused with "an address with two computed terms". Off by default, read
-/// once. It changes what a stage translates to, so the shader cache keys on
-/// it (`victory-gpu`'s `build`).
+/// once. It changes what a stage translates to: asked through [`crate::asked`].
 pub fn addr2() -> bool {
     #[cfg(test)]
     if let Some(on) = ADDR2_FOR_TESTS.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_ADDR2").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SHADER_ADDR2"))
 }
 
 /// [`Address::param`] of the program's own code: a constant table the
@@ -436,8 +435,8 @@ thread_local! {
 /// `VICTORY_WATERFALL_FORMS=1` (off by default; part of the shader cache's key): a waterfall
 /// loop proven in a program is taken as proven in its other forms ([`with_proven`]).
 pub fn waterfall_forms() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_FORMS").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_WATERFALL_FORMS"))
 }
 
 /// Runs `f`, which translates forms of a program in which `proven` was proven: the program with
@@ -674,6 +673,8 @@ pub fn track(
         .iter()
         .filter_map(|d| t.root_indexed_view(d, &out.scalar))
         .collect();
+    // (the candidate bodies of substituted walks: in every form of the program a retry makes)
+    crate::emit::sites::bodies::mark(p, &mut out);
     Ok(out)
 }
 

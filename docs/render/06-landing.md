@@ -102,7 +102,8 @@ Who waits for whom
   relay is told of new things on `RELAY_MOVED`. `LINE_MOVED` is the helper's word.
 - A waiter may hold the submission lock while it waits (the `HOLD_*` kinds,
   counted in `LOCK_HELD`). That is safe because the relay never takes that lock.
-  With `SETTLE_UNLOCKED` a settle outside a submission lets the lock go first.
+  A settle outside a submission lets the lock go first (`SETTLE_UNLOCKED`, on),
+  and a bake's upload list is waited for without it (`SYNC_FLOWN`, on; 05).
 - The relay joins its merge jobs: `land::each` returns when all ran
   (`Pool::each_with`; one batch at a time, `Pool::turn`).
 - Fetch order: on the drawing queue the relay reads `line().target` and then
@@ -169,8 +170,22 @@ fetch sent with the count at N ran behind sends 1..N and ahead of every later on
   and never landed).
 - `CardPlan.sent_as`: the `QUEUE_ORDER` number of the send the flight ran behind.
   `CardPlan.results`: its number in `CardWork.live`.
-- Every declared span is compared, every submission. `hot.rs` keeps history only;
-  `COMPARE_RARE` would narrow it and is unsound (tried.md, "Unsound or refused").
+- Every declared span is compared, every submission, but for pieces in memory that
+  was never committed (below). `hot.rs` keeps history only; `COMPARE_RARE` would
+  narrow the compare and is unsound (tried.md, "Unsound or refused").
+- `VICTORY_COMPARE_UNCOMMITTED` (on, `=0` off; `lazy/unread.rs`, needs
+  `LAZY_POOL_RESERVED`): a declared piece of the title's card-only pool that was
+  never committed is left on the card at its first declaration and left out of the
+  compare (`CardPlan.unread`). No processor code can see it without a fault that
+  commits it, and that lands it first; a commit by a call faults nowhere, so it
+  is told (`unread::committed_by_call`, `title_memory::pool_pages_committed`). A
+  flight that left it out looks again when it lands (`unread::owed`: committed
+  meanwhile, fetched), and a piece committed after it was left out is fetched at
+  every declaration, its hash being stale. A landing with nothing committed (a
+  change of mapping) is no touch: the piece is left again. Each copy keeps the
+  runs left so (`Held::reserved`), and the learned declarations count them as
+  written by shaders, nothing ever saying otherwise (`hot::assumed`).
+  ([findings](../findings-compare-less-2026-12-24.md))
 
 ### Relay's own fetch (`RelayFetch`)
 
@@ -210,7 +225,10 @@ Read-backs:
 - Textures: `texback.rs` copies the texture into a read-back buffer in the list;
   `texback::land` tiles the texels into title memory. With `REMAP_LAND_LATER` texels
   that meet a change of mapping are copied out and tiled by a later landing
-  (`texback::land_pending`).
+  (`texback::land_pending`). The water maps are up to 15 such landings a frame (3.7 MB). The
+  title makes them linear (tile mode 0, read in its code). The landing tiles into a buffer the
+  thread keeps, and reads title memory first only where the subresources are not all of the
+  allocation (else a byte of each page is looked at).
 
 Telling the title:
 - `Written::write` (`queue.rs`) stores the value (4 or 8 bytes, or a timestamp) into
@@ -238,6 +256,14 @@ page there.
   what is still missing counts in `MISSING`.
 - `LAND_NEWER` (`newer_kept`): a dword that is neither what the CPU side held nor what
   the card wrote was written by the title since; it stays, the older shader bytes do not land over it.
+  Where that look at the title's page fails (the page is not there, through the title's address), no
+  merge is tried: it would fail the same way. The retry after a change of mapping and the take stay,
+  and with no change since before the look the take is a copy from the fetched bytes (one access
+  violation a page that is not there, where it was three).
+  The fused pass (`LAND_NEWER_FUSED`, `safecopy::merge_newer`, through our own view) holds the same
+  predicate: a dword the title holds with the card's value already is no write of the title's, and the
+  CPU side takes it. Before 23/12 it left the CPU side behind, and the next new dword the card wrote
+  there was then read as the title's and never landed.
 - `LAND_TAKEN` (`Shadow::landed`): a block landed beside the guards whose bytes the
   copy already held is noted as up to date, so the next refresh does not copy it and send it again.
 - `LAND_ECHO` (`shadow/merge_back.rs::land_echo`): a refresh of watched memory compares only the
@@ -332,11 +358,15 @@ page there.
 8. (Before step 3, `VICTORY_EARLY_CLEAN_SIGNAL`: from the front of `items`, up to the
    first flight with `Flight::owes_nothing` false, each `Write` and `Signal` is told at
    once and skipped here; see the comment at `early_stop` in `relay_land`.)
-   In line order, per item. `Run`: `read_backs` per list, `fresh::own`, `card_done`
-   (the plan's lists back to the pools, `CardWork::read`), `own.landed()`,
-   `release_tables`. `Write`: `publish_relay_write` (retire the prediction from `in_hand`,
-   then write). `Signal`: `fence::set`. Stats `READ_BACKS`, `TOLD`.
-9. `texback::land_pending`, `FINISHED.store(last)`, `bury(last)`, `log_messages`. Stat `REST`.
+   In line order, per item. `Run`: `read_backs` per list, `fresh::own`. `Write`:
+   `publish_relay_write` (retire the prediction from `in_hand`, then write).
+   `Signal`: `fence::set`. Stats `READ_BACKS`, `TOLD`. What of a flight is our
+   own (`Host::put_away`: `card_done`, which gives the plan's lists back to the
+   pools and calls `CardWork::read`; `own.landed()`; `release_tables`) writes no
+   title memory and nothing the title is told hangs on it: with `LAND_SHORT`
+   (on) it waits for step 9, with `=0` it follows the flight's read-backs.
+9. `texback::land_pending`; then `put_away` for each flight of the batch, in
+   line order; then `FINISHED.fetch_max(last)`, `bury(last)`, `log_messages`. Stat `REST`.
 10. Under `LINE`: `landed_total += landing_n`, clear `in_hand` and `landing`, move the
     lists to `landed`, recompute `written` and `lists` from the flights still in the
     line, `settling = false`, `poke = true`. Notify `LINE_MOVED` and `LINE_LANDED`. The
@@ -391,13 +421,14 @@ set and not `0`, `asked_for!` is off unless `1`; the three are live only when
 | `VICTORY_LATE_WAIT` | no | 3 with the relay; 1, 2, 3 stages; 0 off | once |
 | `VICTORY_RELAY` | 2 | on (2); 1 first stage; 0 off | once |
 | `VICTORY_RELAY_COPY` | 1 | off; fetch on the copy queue | once |
+| `VICTORY_LAND_SHORT` | no | on; our own objects are put away after the title is told ([findings](../findings-cw-land-short-2026-12-24.md)) | toggled! |
 | `VICTORY_LATE_WAIT_LISTS` | no | 256 lists in the air before waiting; 1024 breaks the picture | once |
 | `VICTORY_LATE_WAIT_WRITES` | no | on; `0` settles a submission with bottom-of-pipe writes at once | once |
-| `VICTORY_SETTLE_UNLOCKED` | no | off; a settle outside a submission lets the lock go before it waits | asked_for! |
+| `VICTORY_SETTLE_UNLOCKED` | no | on; a settle outside a submission lets the lock go before it waits | toggled! |
 | `VICTORY_LAND_EARLY` | no | off; waiters for title memory released before read-backs and telling | toggled_off! |
 | `VICTORY_LATE_QUIET_WAKE`, `VICTORY_LATE_POKE_BATCH` | no | off; fewer wakes of the helper | toggled_off! |
 | `VICTORY_EARLY_SIGNAL` | 0 | off; 1 title fences set at the send, 2 bottom-of-pipe writes too | toggled_off! (the value 2 test: once) |
-| `VICTORY_RESULTS_RING` | no | off; results area goes around behind the oldest plan | toggled_off! |
+| `VICTORY_RESULTS_RING` | 1 | code default off; results area goes around behind the oldest plan | toggled_off! |
 | `VICTORY_CARD_WORK_SIDE` | 1 | off; the landing thread does not wait for `CARD_WORK` | toggled_off! |
 | `VICTORY_LAND` | no | on (needs `safecopy::on()` and `EXACT_BACK`); `0` merges piece by piece on the relay | once |
 | `VICTORY_LAND_THREADS` | no | processors / 4 clamped 1..4 (asked: 1..16) | once |
@@ -474,8 +505,10 @@ Known faults and what is not settled
   (`PLACED_FORWARD`, `RESULTS_RING`). A correction in the same section: the title's own
   clear removes most of that, and what is left is not explained ("what is left is the
   input of the culling"). `WC_NO_BACK` hides it but is not a fix (hair and plants gone
-  for stretches, so2). `EARLY_SIGNAL`, `MARKS`, `PLACED_FORWARD`, `RESULTS_RING` stay
-  off (tried.md, "On in the launchers" and "Measured 1/12").
+  for stretches, so2). `EARLY_SIGNAL`, `MARKS`,
+  `PLACED_FORWARD` stay off; `RESULTS_RING` is on again since 5/12: with
+  `THIN_VERIFY` on and `EARLY_SIGNAL` and `MARKS` off, the two others showed
+  nothing (fr1, 0 of 4,749 frames; findings.md, 1/12).
 - `LAND_NEWER` guards the part a landing can see: dwords the title wrote since stay.
   Where it keeps dwords in today's set (kw1): 3 or 4 pages of two small tables, none in the ring.
 - `LATE_WAIT_LISTS=1024` breaks the picture (gv1). `128` stopped the submitting thread
@@ -527,6 +560,10 @@ is to be looked through, copies in the card's memory, copies in the PC's memory,
 done with, read-backs, telling the title, fetching pieces, merging fetched pieces, the
 rest), `waiting for landings: ...` (by reason), and `waiting for the card: a landing's
 fetch` (copy queue variant too) and `... the relay's wait for a submission`.
+In every build's flight record: `landing: pieces left for the first time` (the copy's CPU side, list to go up and left
+pieces held by `lazy::defer`; `a` is how many pieces were tried), with `lazy: pieces asked about`, `lazy: region queries` and
+`lazy: us in region queries`; and a wait, on the submitting thread or its helpers, for one of those three locks, whoever
+holds it: `waiting for a copy's CPU side`, `... list to go up`, `... left pieces`.
 
 Probes: `VICTORY_AB=2,<switch>` (in-run A/B, `ab` build; 10-tools-and-debugging.md),
 `VICTORY_WAIT_SPLIT`, `VICTORY_CARD_STALL_TIME`
@@ -594,7 +631,8 @@ From docs/findings.md, as written there; none re-measured for this document.
   1/12 because of the flicker.
 - `RESULTS_RING`: alone +0.09 +-0.06 (g2ring); with `PLACED_FORWARD` p95 31.2 to 25.0
   (g5fwd) with the fences early; off.
-- `SETTLE_UNLOCKED`: noise (lock1-1127-1716); settles held the lock 0.0 ms there.
+- `SETTLE_UNLOCKED`: noise (lock1-1127-1716); settles held the lock 0.0 ms there. On since
+  22/12: in the flight records of 20/12 a list thread's fence wait held it 16 to 23 ms at a time.
 - `HOST_READ_WAIT`: -0.10 and -0.10 ms median (abfast-1128-0950, abnight1); on.
 - `PRESENT_BEHIND`: -0.53 ms in es3, mixed in others (tried.md).
 - `WC_NO_BACK`: 360 of 730 MB a frame of compared ranges lay in write-combined memory and
@@ -753,7 +791,10 @@ holds now.
 Fault cost guard. Reused, not rewritten: a copy that was touched is not left
 again (`Held::touched`), or with `VICTORY_LAND_ONLY_READ` the 64 KiB cells that
 were read (`Held::read`); the line says how many pieces were refused for that
-(`pieces fetched as before after a touch`).
+(`pieces fetched as before after a touch`, copies left through views only).
+Neither mark expires. A landing the layer asks for itself (`aliased::land_range`,
+`land_for_kernel`, `forget`) marks as a touch does; the census counts it apart from
+the faults and names the instruction or our line once.
 
 The layer's own readers and writers of title memory, and how each is handled:
 - user-mode reads through a title address (refresh compares and snapshots,

@@ -46,6 +46,7 @@ mod heap_buffers;
 mod marks;
 mod bind;
 mod dispatch;
+mod mesh_compute;
 mod describe;
 mod ready;
 mod calls;
@@ -115,6 +116,8 @@ thread_local! {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// `VICTORY_MESH_COMPUTE`: what a converted draw's bind set, and the views a new list is given again.
+    mesh: Option<Box<mesh_compute::Notes>>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -237,10 +240,12 @@ pub(crate) struct State {
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none) → dynamic slot, and the host copy the slot
-    /// shows: later draws of the list bring that one up to date, whatever
-    /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// address; 0 for none) → dynamic slot, the host copy the slot shows
+    /// (later draws of the list bring that one up to date, whatever copy the
+    /// address would find by then, `shadow.rs` `tails`) and the word the
+    /// shader adds. Where one view serves a whole copy (`draw/bind.rs`
+    /// `copy_view_word`), the copy has an entry of its own too, by its number.
+    root_srv_slots: std::collections::HashMap<(usize, u64), SrvSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
@@ -263,6 +268,7 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.flush_dedupe();
         for &(heap, id, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
@@ -462,7 +468,7 @@ fn root_dedupe() -> bool {
 /// Since the last stats line, with [`root_dedupe`] on: root argument calls
 /// skipped and recorded, then vertex and index buffer calls skipped and
 /// recorded.
-static DEDUPE_CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static DEDUPE_CALLS: [crate::sharded::Counter; 4] = [const { crate::sharded::Counter::new() }; 4];
 
 /// The periodic stats line of [`root_dedupe`], per frame (nothing with it
 /// off).
@@ -471,7 +477,7 @@ pub(crate) fn dedupe_line(frames: f64) {
         return;
     }
     let [roots_skipped, roots_set, input_skipped, input_set] =
-        [0, 1, 2, 3].map(|i| DEDUPE_CALLS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        [0, 1, 2, 3].map(|i| DEDUPE_CALLS[i].take() as f64 / frames);
     let share = |skipped: f64, set: f64| if skipped + set > 0.0 { 100.0 * skipped / (skipped + set) } else { 0.0 };
     tracing::info!(
         "VICTORY_ROOT_DEDUPE per frame: root argument calls {roots_set:.0} recorded and {roots_skipped:.0} left out ({:.0}%); \
@@ -512,8 +518,11 @@ pub(crate) fn dropped_ever() -> u64 {
     DROPPED_BEFORE.load(Ordering::Relaxed) + DROPPED.load(Ordering::Relaxed)
 }
 static DROPPED_BEFORE: AtomicU64 = AtomicU64::new(0);
-/// A root SRV's dynamic slot in a list, and the host copy it shows.
+/// A root UAV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+/// A root SRV's: likewise, and the word its shader adds to offsets
+/// (`victory_shader::emit::USER_VIEW_BIAS`; 0 for a view at the address).
+type SrvSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>, u32);
 
 mod heap_sweep;
 #[cfg(test)]
@@ -692,6 +701,15 @@ impl State {
     /// sets it is left out. If not, it is remembered: the caller records it.
     /// Called after the root signature of the list is the draw's.
     fn root_hit(&mut self, compute: bool, param: u32, kind: u8, value: u64) -> bool {
+        if !compute {
+            use crate::host::mesh_compute::Bound;
+            self.mesh_note(param, || match kind {
+                dedupe::TABLE => Bound::Table(value),
+                dedupe::CBV => Bound::Cbv(value),
+                dedupe::SRV => Bound::Srv(value),
+                _ => Bound::Uav(value),
+            });
+        }
         #[cfg(feature = "diagnostics")]
         if !compute && let Some(probe) = interface::ui_probe_event() {
             tracing::info!(probe, param, kind, value, "Frame Warp UI probe: resolved host root argument");
@@ -706,6 +724,9 @@ impl State {
 
     /// As [`State::root_hit`], for the root constants of `param`.
     fn consts_hit(&mut self, compute: bool, param: u32, values: &[u32]) -> bool {
+        if !compute {
+            self.mesh_note(param, || crate::host::mesh_compute::Bound::Constants(values.to_vec()));
+        }
         #[cfg(feature = "diagnostics")]
         if !compute && let Some(probe) = interface::ui_probe_event() {
             tracing::info!(probe, param, ?values, "Frame Warp UI probe: resolved host root constants");
@@ -718,7 +739,8 @@ impl State {
         d.count(0, hit)
     }
 
-    /// The counts of [`root_dedupe`] into the stats, once per draw.
+    /// The counts of [`root_dedupe`] into the stats, once a state (it kept them per draw:
+    /// four shared adds a bind of every list thread).
     fn flush_dedupe(&mut self) {
         if let Some(d) = self.dedupe.as_mut() {
             let (skipped, recorded) = d.take();
@@ -887,6 +909,7 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
+        self.mesh_note_targets(&views, dsv.as_ref().map(|(texture, record)| (*texture, record.depth_desc())));
         let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
@@ -1465,3 +1488,6 @@ mod batch_tests;
 
 #[cfg(all(test, windows, feature = "ab"))]
 mod cbv_tests;
+
+#[cfg(all(test, windows))]
+mod tables_bench;

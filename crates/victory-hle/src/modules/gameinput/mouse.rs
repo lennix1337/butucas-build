@@ -176,6 +176,14 @@ impl WheelTo {
     }
 }
 
+/// Whether the wheel answers at once: a turn back drops what still waits the
+/// other way, and nothing turned before the mouse was let go plays afterwards
+/// (on by default; `VICTORY_WHEEL_TURN=0` plays every notch in its order).
+fn wheel_turn() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WHEEL_TURN").is_none_or(|v| v != "0"))
+}
+
 /// Wheel notches as taps of a button: each held long enough for a title that
 /// reads once a frame, with a gap between two.
 #[derive(Default)]
@@ -191,6 +199,14 @@ impl Wheel {
     /// notch not yet whole stays in `rest`) and gives the wheel bit held at
     /// `now` (milliseconds).
     pub(super) fn step(&mut self, delta: i32, rest: &mut i32, now: u64) -> u8 {
+        // A turn back drops the taps still waiting the other way and its part
+        // of a notch: the wheel answers at once, not after them.
+        if delta != 0 && wheel_turn() {
+            if rest.signum() == -delta.signum() {
+                *rest = 0;
+            }
+            self.waiting.retain(|&up| up == (delta > 0));
+        }
         *rest += delta;
         while rest.abs() >= 120 {
             if self.waiting.len() < TAPS_MAX {
@@ -321,12 +337,12 @@ mod host {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
-        RID_INPUT, RIM_TYPEMOUSE, RegisterRawInputDevices,
+        GetRegisteredRawInputDevices, RID_INPUT, RIM_TYPEMOUSE, RegisterRawInputDevices,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         self as wm, ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, MSG,
-        PostMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow, WNDCLASSW,
+        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, IsWindow,
+        MSG, PostMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow, SetTimer, WNDCLASSW,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::core::w;
@@ -490,20 +506,20 @@ mod host {
                         std::ptr::null_mut(),
                         std::ptr::null(),
                     );
-                    let mouse = RAWINPUTDEVICE {
-                        usUsagePage: 1,
-                        usUsage: 2,
-                        dwFlags: RIDEV_INPUTSINK,
-                        hwndTarget: window,
-                    };
-                    if window.is_null()
-                        || RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0
-                    {
+                    if window.is_null() || !register_raw(window) {
                         tracing::warn!(id = "E-HLE-GAMEINPUT-MOUSE-RAW-MOUSE-INPUT-UNAVAILABLE", "raw mouse input unavailable; the mouse does not look");
                         return;
                     }
+                    SetTimer(window, RAW_CHECK_TIMER, RAW_CHECK_MS, None);
+                    let mut hold = RawHold::default();
                     let mut message = MSG::default();
                     while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                        if message.message == wm::WM_TIMER && message.hwnd == window && message.wParam == RAW_CHECK_TIMER {
+                            let game = WINDOW.load(Ordering::SeqCst) as HWND;
+                            let front = !game.is_null() && GetForegroundWindow() == game && IsIconic(game) == 0;
+                            keep_raw(window, game, front, &mut hold);
+                            continue;
+                        }
                         DispatchMessageW(&message);
                     }
                 }
@@ -512,6 +528,81 @@ mod host {
                 tracing::warn!(id = "E-HLE-GAMEINPUT-MOUSE-RAW-MOUSE-INPUT-THREAD", "raw mouse input thread not started; the mouse does not look");
             }
         });
+    }
+
+    /// The timer of the raw input window, and how often it looks at who holds the mouse.
+    const RAW_CHECK_TIMER: usize = 1;
+    const RAW_CHECK_MS: u32 = 1000;
+    /// How often the mouse is taken from a place that is alive before it is left there, and at how many looks in a row
+    /// it has to be ours for that count to start over.
+    const RAW_TAKES: u8 = 3;
+    const RAW_HELD_AGAIN: u8 = 2;
+
+    /// What [`keep_raw`] remembers from one look to the next.
+    #[derive(Clone, Copy, Default)]
+    struct RawHold {
+        takes: u8,
+        held: u8,
+    }
+
+    /// Makes `window` the process's target of raw mouse input.
+    ///
+    /// # Safety
+    /// `window` is a window of this process.
+    unsafe fn register_raw(window: HWND) -> bool {
+        let mouse = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: window };
+        // SAFETY: one device, of the size we say.
+        unsafe { RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+    }
+
+    /// The window the process's raw mouse input goes to (null: it follows the keyboard focus), none if no one is
+    /// registered for the mouse. `Err` when Windows did not say.
+    fn raw_target() -> Result<Option<HWND>, ()> {
+        let mut devices = [RAWINPUTDEVICE { usUsagePage: 0, usUsage: 0, dwFlags: 0, hwndTarget: std::ptr::null_mut() }; 16];
+        let mut count = devices.len() as u32;
+        // SAFETY: room for `count` devices of the size we say.
+        let got = unsafe { GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut count, size_of::<RAWINPUTDEVICE>() as u32) };
+        if got == u32::MAX {
+            return Err(());
+        }
+        Ok(devices.iter().take(got as usize).find(|d| d.usUsagePage == 1 && d.usUsage == 2).map(|d| d.hwndTarget))
+    }
+
+    /// Takes the raw mouse back when nobody reads it. Windows keeps one target a process, and an overlay that takes the
+    /// mouse for itself does not always put it back: it may leave no one registered, close the window it named, or hand
+    /// the mouse to the title's window `game` (or to whatever has the keyboard focus), none of which reads it, and the
+    /// camera stops for the rest of the run. No one registered and a closed window are taken back at once. The title's
+    /// window and the focus are taken back while that window is in front (`front`), [`RAW_TAKES`] times at most, so
+    /// that whoever keeps putting it there is not fought for ever. Another live window is another's and is left to it.
+    /// Called on the raw input thread, about once a second. From the fork VODKA (ff08ad609, GPL-3.0-or-later), written
+    /// anew.
+    ///
+    /// # Safety
+    /// `window` is the raw input thread's window.
+    unsafe fn keep_raw(window: HWND, game: HWND, front: bool, hold: &mut RawHold) {
+        let Ok(target) = raw_target() else { return };
+        if target == Some(window) {
+            hold.held = hold.held.saturating_add(1);
+            if hold.held >= RAW_HELD_AGAIN {
+                hold.takes = 0;
+            }
+            return;
+        }
+        hold.held = 0;
+        // SAFETY: a plain handle check; a stale handle answers no.
+        let nobody = target.is_none_or(|t| !t.is_null() && unsafe { IsWindow(t) } == 0);
+        if !nobody {
+            let unread = target.is_some_and(|t| t.is_null() || t == game);
+            if !unread || !front || hold.takes >= RAW_TAKES {
+                return;
+            }
+            hold.takes += 1;
+        }
+        // SAFETY: forwarded.
+        if unsafe { register_raw(window) } {
+            static SAID: Once = Once::new();
+            SAID.call_once(|| tracing::info!("raw mouse input was read by nobody and is ours again (an overlay moved it)"));
+        }
     }
 
     extern "system" fn raw_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -568,6 +659,9 @@ mod host {
         wheel: Wheel,
         wheel_to: WheelTo,
         rest: i32,
+        /// The mouse was ours at the last look, and was let go at this one.
+        ours: bool,
+        let_go: bool,
         last: Option<Instant>,
         start: Instant,
     }
@@ -580,9 +674,16 @@ mod host {
                 wheel: Wheel::default(),
                 wheel_to: WheelTo::from_env(),
                 rest: 0,
+                ours: false,
+                let_go: false,
                 last: None,
                 start: Instant::now(),
             }
+        }
+
+        /// Whether the last look ([`Mouse::pad`]) let the mouse go.
+        pub(in crate::modules::gameinput) fn let_go(&self) -> bool {
+            self.let_go
         }
 
         /// The mouse's part of the stand-in pad at this poll, given the
@@ -601,9 +702,83 @@ mod host {
                 let mut capture = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
                 (capture.taken(), capture.take_prompt_motion())
             };
+            self.let_go = std::mem::replace(&mut self.ours, ours) && !ours;
+            if !ours && wheel_turn() {
+                // Nothing turned before the mouse was let go plays afterwards.
+                (self.wheel, self.rest) = (Wheel::default(), 0);
+            }
             let taps = self.wheel.step(if ours { turn } else { 0 }, &mut self.rest, (now - self.start).as_millis() as u64);
             let stick = self.look.feed(if ours { dx } else { 0 }, if ours { dy } else { 0 }, dt);
             (pad(if ours { held | taps } else { 0 }, stick, self.wheel_to), prompt_motion)
+        }
+    }
+
+    #[cfg(test)]
+    mod raw_tests {
+        use super::*;
+        use windows_sys::Win32::UI::Input::RIDEV_REMOVE;
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        use windows_sys::w;
+
+        #[test]
+        fn a_raw_mouse_nobody_reads_is_taken_back_and_a_held_one_is_left() {
+            // SAFETY: message-only windows of a system class, made and destroyed on this thread.
+            unsafe {
+                let make = || {
+                    let null = std::ptr::null_mut();
+                    let w = CreateWindowExW(0, w!("STATIC"), w!("raw"), 0, 0, 0, 0, 0, HWND_MESSAGE, null, null, std::ptr::null());
+                    assert!(!w.is_null());
+                    w
+                };
+                // `game` stands for the title's window
+                let (ours, overlay, game) = (make(), make(), make());
+                let mut hold = RawHold::default();
+                let look = |front: bool, hold: &mut RawHold| {
+                    keep_raw(ours, game, front, hold);
+                    raw_target()
+                };
+                let by_focus = |flags| {
+                    let mouse = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: flags, hwndTarget: std::ptr::null_mut() };
+                    assert_ne!(RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32), 0);
+                };
+                assert!(register_raw(ours));
+                // the overlay takes it and stays: it is left to it
+                assert!(register_raw(overlay));
+                assert_eq!(look(true, &mut hold), Ok(Some(overlay)));
+                // moved to the title's window, or to follow the focus: ours while that window is in front
+                assert!(register_raw(game));
+                assert_eq!(look(false, &mut hold), Ok(Some(game)));
+                assert_eq!(look(true, &mut hold), Ok(Some(ours)));
+                by_focus(0);
+                assert_eq!(look(false, &mut hold), Ok(Some(std::ptr::null_mut())));
+                assert_eq!(look(true, &mut hold), Ok(Some(ours)));
+                // put there again every time: left there after a few takes
+                hold = RawHold::default();
+                for _ in 0..RAW_TAKES {
+                    assert!(register_raw(game));
+                    assert_eq!(look(true, &mut hold), Ok(Some(ours)));
+                }
+                assert!(register_raw(game));
+                assert_eq!(look(true, &mut hold), Ok(Some(game)));
+                // ours for long enough: the count starts over
+                assert!(register_raw(ours));
+                for _ in 0..RAW_HELD_AGAIN {
+                    assert_eq!(look(true, &mut hold), Ok(Some(ours)));
+                }
+                assert!(register_raw(game));
+                assert_eq!(look(true, &mut hold), Ok(Some(ours)));
+                // nobody's is taken back whatever is in front and however often it was taken before
+                hold.takes = RAW_TAKES;
+                by_focus(RIDEV_REMOVE);
+                assert_eq!(raw_target(), Ok(None));
+                assert_eq!(look(false, &mut hold), Ok(Some(ours)));
+                assert!(register_raw(overlay));
+                assert_ne!(DestroyWindow(overlay), 0);
+                assert_eq!(look(false, &mut hold), Ok(Some(ours)));
+                by_focus(RIDEV_REMOVE);
+                DestroyWindow(ours);
+                DestroyWindow(game);
+            }
         }
     }
 }
@@ -705,10 +880,8 @@ mod tests {
         assert_eq!(w.step(-120, &mut rest, 40), WHEEL_UP, "held");
         assert_eq!(w.step(0, &mut rest, 80), 0, "gap");
         assert_eq!(w.step(0, &mut rest, 119), 0);
-        assert_eq!(w.step(0, &mut rest, 120), WHEEL_UP, "the second");
+        assert_eq!(w.step(0, &mut rest, 120), WHEEL_DOWN, "the turn back dropped the second up");
         assert_eq!(w.step(0, &mut rest, 200), 0);
-        assert_eq!(w.step(0, &mut rest, 240), WHEEL_DOWN, "the third");
-        assert_eq!(w.step(0, &mut rest, 320), 0);
         assert_eq!(w.step(0, &mut rest, 1000), 0, "nothing more");
     }
 

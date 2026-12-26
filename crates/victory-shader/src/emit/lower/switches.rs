@@ -54,6 +54,8 @@ pub struct LowerMode {
     pub idle_lds_reads: bool,
     pub mask_ops_on_numbers: bool,
     pub bfm64: bool,
+    /// Set for a program with host ray queries ([`with_f16_nearest`]).
+    pub f16_nearest: bool,
 }
 
 /// Per-translation diagnostics collected during lowering (blocks needing every
@@ -76,6 +78,7 @@ thread_local! {
         idle_lds_reads: false,
         mask_ops_on_numbers: false,
         bfm64: false,
+        f16_nearest: false,
     }) };
     static LOWER_DIAG: std::cell::RefCell<LowerDiagnostics> = const { std::cell::RefCell::new(LowerDiagnostics {
         needs: Vec::new(),
@@ -88,7 +91,8 @@ thread_local! {
 }
 
 /// Runs `f` with `config` active on this thread, restoring the previous config even on panic.
-pub fn with_translate_config<R>(config: TranslateConfig, f: impl FnOnce() -> R) -> R {
+#[cfg(test)]
+pub(crate) fn with_translate_config<R>(config: TranslateConfig, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<TranslateConfig>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -157,8 +161,8 @@ pub(super) fn raw_cbv_diamond_on() -> bool {
     }
     #[cfg(test)]
     if let Some(on) = TEST_RAW_CBV_DIAMOND.get() { return on }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_CBV_DIAMOND").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_RAW_CBV_DIAMOND"))
 }
 
 #[cfg(test)]
@@ -180,8 +184,8 @@ pub(crate) fn loop_lane_exit_mode() -> u8 {
     if let Some(mode) = ACTIVE_CONFIG.with_borrow(|c| c.as_ref().map(|c| c.loop_lane_exit)) {
         return mode;
     }
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_LOOP_LANE_EXIT").as_deref() {
+    static MODE: crate::asked::Memo<u8> = crate::asked::Memo::new();
+    *MODE.get(|| match crate::asked::var("VICTORY_LOOP_LANE_EXIT").as_deref() {
         Ok("1") => 1,
         Ok("2") => 2,
         _ => 0,
@@ -204,8 +208,8 @@ pub(crate) fn counted_loops() -> bool {
     if let Some(on) = ACTIVE_CONFIG.with_borrow(|c| c.as_ref().map(|c| c.counted_loops)) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| counted_loops_enabled(std::env::var("VICTORY_COUNTED_LOOPS").ok().as_deref()))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| counted_loops_enabled(crate::asked::var("VICTORY_COUNTED_LOOPS").ok().as_deref()))
 }
 
 /// `VICTORY_SELF_MUL=1` (off by default, read once; part of the shader cache key): a legacy multiply of a source
@@ -216,8 +220,16 @@ pub(super) fn self_mul() -> bool {
     if let Some(on) = ACTIVE_CONFIG.with_borrow(|c| c.as_ref().map(|c| c.self_mul)) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_SELF_MUL").is_ok_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::var("VICTORY_SELF_MUL").is_ok_and(|v| v == "1"))
+}
+
+/// `VICTORY_GEOMETRY_VIEW=1` (off by default, read once; part of the shader cache key): the loads of the title's
+/// root SRVs add a word to their byte offsets (`shader.rs` `USER_VIEW_BIAS`), so that the host shows each host copy
+/// through one view instead of one for every address. Asked only by programs that read a root SRV.
+pub(super) fn geometry_view() -> bool {
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_GEOMETRY_VIEW"))
 }
 
 /// Loops left without the guard and legacy multiplies left without it, in the programs translated by this
@@ -353,6 +365,14 @@ pub(in crate::emit) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     update_lower_mode(|m| m.local_waves = true, f)
 }
 
+/// Runs `f` with [`f16_nearest_on`] true, whatever the switch says: for a program whose
+/// structure walks became host queries. Its console code sets the rounding mode to nearest, the
+/// proof of these programs was made with it, and a program left to the walks keeps the switch's
+/// choice.
+pub(in crate::emit) fn with_f16_nearest<R>(f: impl FnOnce() -> R) -> R {
+    update_lower_mode(|m| m.f16_nearest = true, f)
+}
+
 /// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
 /// `v_mul_f16`, `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
 /// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
@@ -360,6 +380,9 @@ pub(in crate::emit) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
 /// Off by default: it is exact but untried in a game run, and adds instructions to every
 /// such operation. The wave sum of 16-bit floats ([`Lower::half_sum`]) is always exact.
 pub(super) fn f16_nearest_on() -> bool {
+    if LOWER_MODE.with_borrow(|m| m.f16_nearest) {
+        return true;
+    }
     if let Some(on) = ACTIVE_CONFIG.with_borrow(|c| c.as_ref().map(|c| c.f16_nearest)) {
         return on;
     }
@@ -367,8 +390,8 @@ pub(super) fn f16_nearest_on() -> bool {
     if let Some(on) = TEST_F16_NEAREST.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_F16_NEAREST"))
 }
 
 #[cfg(test)]
@@ -399,8 +422,8 @@ pub(super) fn filter_3d_on() -> bool {
     if let Some(on) = TEST_FILTER_3D.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FILTER_3D").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_FILTER_3D"))
 }
 
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
@@ -409,8 +432,8 @@ pub(super) fn own_bits_on() -> bool {
     if let Some(on) = ACTIVE_CONFIG.with_borrow(|c| c.as_ref().map(|c| c.own_bits)) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::not_zero("VICTORY_WAVE_OWN_BITS"))
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -497,7 +520,7 @@ pub(super) fn ticket_on() -> bool {
     if let Some(on) = ACTIVE_CONFIG.with_borrow(|c| c.as_ref().map(|c| c.ticket)) {
         return on;
     }
-    std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0")
+    crate::asked::not_zero("VICTORY_THREAD_TICKET")
 }
 
 pub(in crate::emit) fn host_max_wave() -> u32 {
@@ -520,8 +543,8 @@ pub(crate) fn bfm64_allowed() -> bool {
     if let Some(on) = ACTIVE_CONFIG.with_borrow(|c| c.as_ref().map(|c| c.bfm64_allowed)) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_BFM64").is_some_and(|v| v == "1"))
+    static ON: crate::asked::Memo<bool> = crate::asked::Memo::new();
+    *ON.get(|| crate::asked::is_one("VICTORY_SHADER_BFM64"))
 }
 
 /// Only for programs whose inactive lanes can reach a widened LDS read with

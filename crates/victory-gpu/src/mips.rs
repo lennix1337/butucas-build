@@ -505,6 +505,7 @@ struct Memory {
 // requests' destinations (each request its own bytes) and read by the
 // detiling once every byte has landed.
 unsafe impl Send for Memory {}
+// SAFETY: same as `Send`: disjoint worker writes, read only after every byte lands.
 unsafe impl Sync for Memory {}
 
 impl Memory {
@@ -573,6 +574,16 @@ struct Mips {
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+
+/// For the memory owners line: textures the store holds by name, those of
+/// them no handle shows (the cache), the cache's bytes, and the handles
+/// alive. `None` while another thread is at the handles.
+pub(crate) fn owned_now() -> Option<(usize, usize, u64, usize)> {
+    let g = MIPS.try_lock().ok()?;
+    Some(g.as_ref().map_or((0, 0, 0, 0), |m| {
+        (m.store.by_name.len(), m.store.kept.len(), m.store.kept_bytes, m.slots.len().saturating_sub(m.free.len()))
+    }))
+}
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -684,6 +695,17 @@ fn levels_of(r: &Record) -> u32 {
     crate::texevents::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
 }
 
+/// The first title level `r` will hold once its open changes are complete:
+/// the shown texture's (none for a texture the host could not make), moved on
+/// by each change [`complete`] will publish, one answered from the store or
+/// one whose kept levels are all in its predecessor. Coarser than `r.target`
+/// after a change that was not published.
+fn will_hold(r: &Record) -> u32 {
+    let shown = r.shown.as_ref().filter(|(_, _, hosted)| !hosted.unmade());
+    let shown = shown.map_or_else(|| levels_of(r), |(first, ..)| *first);
+    r.changes.iter().fold(shown, |held, c| if c.found || c.new.1 >= held { c.first } else { held })
+}
+
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
@@ -770,16 +792,26 @@ fn free(m: &mut Mips, handle: u64) -> Option<Unsent> {
 /// shows its levels as before until the change is complete. A change may be
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
-pub fn set_levels(handle: u64, first: u32) {
+///
+/// Returns the level the growth's reads stop short of: they bring
+/// `[first, end)`. That is the level set asked for before, unless a change
+/// was not published (a failed read, no upload memory, no texture): then
+/// the levels the handle lacks are asked for again with the new ones. Once
+/// per request of the title, so a host short of memory is not asked again
+/// by itself. A drop returns `first`, a handle not known 0.
+pub fn set_levels(handle: u64, first: u32) -> u32 {
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return 0;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return 0 };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
-    });
+        let end = if first < before { before.max(will_hold(r)) } else { first };
+        open_change(&mut m.store, r, first, (first, end));
+        end
+    })
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -2495,6 +2527,12 @@ pub(crate) fn object_mapped(handle: u64) {
 /// made final; this layer's final ranges are not told apart by kind, so a
 /// texture is counted only when its own thread's place ends.)
 pub(crate) fn arena_texture(address: u64, view: bool, desc: &[u32; 14]) {
+    // Word 0 is the dimension. A buffer is no texture: resources' chunks hold geometry too, and the
+    // views of its buffers were counted as broken premises (88,065 times in one run of 19/12, and 137
+    // warnings in one player session).
+    if desc[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 {
+        return;
+    }
     ARENA_NOTES.with(|n| {
         let mut n = n.borrow_mut();
         if n.len() == ARENA_NOTED {
@@ -2705,6 +2743,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 reader_saved(2, bytes.len() as u64);
                 bytes
             } else {
+                // SAFETY: the same held upload owns every footprint for this read.
                 unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) }.into()
             };
             drop(audit);
@@ -4055,20 +4094,40 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
-    // Said when a count moved since the line last said them: the counts
-    // only rise, so their sum tells.
+    // Said again when another kind is wrong or the counts have doubled since the line was
+    // last said (they only rise). At any move of a count it was a warning a second.
     static SAID: AtomicU64 = AtomicU64::new(0);
+    static SAID_KINDS: AtomicU64 = AtomicU64::new(0);
     let wrong: [u64; PREMISES] = std::array::from_fn(|i| WRONG[i].load(Relaxed));
     let sum: u64 = wrong.iter().sum();
-    if sum != SAID.swap(sum, Relaxed) {
+    let kinds = wrong.iter().enumerate().fold(0u64, |m, (i, &n)| m | u64::from(n > 0) << i);
+    if premises_due(sum, kinds, SAID.load(Relaxed), SAID_KINDS.load(Relaxed)) {
+        SAID.store(sum, Relaxed);
+        SAID_KINDS.store(kinds, Relaxed);
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!(
             premises = all.join("; "),
             id = "E-GPU-MIPS-PREMISES",
-            "mip handles: premises found wrong since the start (each said once)"
+            "mip handles: premises found wrong since the start (said at a new kind and at each doubling)"
         );
     }
+}
+
+/// Whether the line of wrong premises is said: `sum` wrong of the `kinds` (a bit a kind) now,
+/// against what was last said.
+fn premises_due(sum: u64, kinds: u64, said: u64, said_kinds: u64) -> bool {
+    kinds & !said_kinds != 0 || (sum > said && sum >= said.saturating_mul(2))
+}
+
+#[cfg(test)]
+#[test]
+fn the_premises_line_is_said_at_a_new_kind_and_at_a_doubling() {
+    assert!(!premises_due(0, 0, 0, 0));
+    assert!(premises_due(2, 1, 0, 0));
+    assert!(!premises_due(3, 1, 2, 1));
+    assert!(premises_due(4, 1, 2, 1));
+    assert!(premises_due(3, 3, 2, 1));
 }
 
 #[cfg(test)]
@@ -4591,6 +4650,7 @@ mod kept_cap_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod unsent_reap_tests {
     use super::{Kind, Loading, Range, Record, Slot, STALE, UnsentReap, handle_of, record_in, take_finished_upload, upload_finished};
     use std::collections::{BTreeMap, VecDeque};

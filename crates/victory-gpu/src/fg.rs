@@ -267,7 +267,10 @@ unsafe extern "C" fn log_to_tracing(kind: u32, message: *const c_char) {
     let line = line.trim_end();
     match runtime::told(kind, line) {
         runtime::Told::Error => tracing::error!(id = "E-GPU-FG-SL-STREAMLINE", "Streamline: {line}"),
-        runtime::Told::Warn => tracing::warn!(id = "E-GPU-FG-SL-STREAMLINE", "Streamline: {line}"),
+        runtime::Told::Warn => match runtime::said(line) {
+            Some(times) => tracing::warn!(id = "E-GPU-FG-SL-STREAMLINE", times, "Streamline: {line}"),
+            None => tracing::debug!("Streamline: {line}"),
+        },
         runtime::Told::Debug => tracing::debug!("Streamline: {line}"),
     }
 }
@@ -305,7 +308,7 @@ pub(crate) fn wants_ui_copy(frame: u64, size: [u32; 2], scene: &ID3D12Resource, 
 /// default), at most what the card does.
 fn frames_asked() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| crate::switch::parsed::<u32>("VICTORY_FRAME_GEN_FRAMES").unwrap_or(1).clamp(1, 5))
+    *N.get_or_init(|| crate::mfg::kept(crate::switch::parsed::<u32>("VICTORY_FRAME_GEN_FRAMES").unwrap_or(1).clamp(1, 5) + 1) - 1)
 }
 
 /// Resolve the DLL folder shared by frame generation and NGX. An explicit SDK root
@@ -373,6 +376,7 @@ fn init(device: &ID3D12Device) -> Result<Ready, String> {
     if !bin.join("sl.interposer.dll").is_file() {
         return Err(format!("{} has no Streamline (scripts/streamline/fetch.sh puts it there)", bin.display()));
     }
+    crate::mfg::install(frames_asked() + 1);
     // SAFETY: NVIDIA's signed DLLs from the SDK folder (the fetch script checks their signatures).
     let mut sl = unsafe { Sl::load(&bin) }?;
     // Streamline may keep what the preferences point at: it is given to the process for good.
@@ -955,7 +959,7 @@ fn record_mode_if_accepted(
     size: [u32; 2],
     render: [u32; 2],
 ) -> bool {
-    if !crate::streamline::fg_options_applied(code) {
+    if !crate::streamline::fg_call_done(code) {
         return false;
     }
     (*on, *told, *told_render) = (asked, size, render);
@@ -1002,11 +1006,17 @@ pub(crate) fn present_start(frame: u64, size: [u32; 2], buffers: u32) {
         TOLD.call_once(|| tracing::warn!(id = "E-GPU-FG-FRAME-GENERATION-PRESENTS-UPSCALE", "frame generation: {} presents and no upscale of the title reached it (no depth or motion vectors): generation stays off; DLSS must serve the title's FidelityFX (VICTORY_DLSS=ngx, and DLSS there, see the log's first lines)", c.presents));
     }
     if c.generated == 0 {
-        // The most this card generates for a rendered frame, as DLSS-G says (2 times on Ada).
+        // The most this card generates for a rendered frame, as DLSS-G says (more on Ada once
+        // `crate::mfg` unlocked it).
+        if frames_asked() > 1 {
+            crate::mfg::ask_more();
+        }
         c.generated = match r.sl.dlssg_state() {
             Ok(s) if s.num_frames_to_generate_max > 0 => {
-                tracing::info!(target: "victory_gpu::frames", max = s.num_frames_to_generate_max, asked = frames_asked(), "frame generation: frames DLSS-G generates for each rendered frame, at most");
-                frames_asked().min(s.num_frames_to_generate_max)
+                let most = crate::mfg::highest(s.num_frames_to_generate_max);
+                crate::mfg::report(most);
+                tracing::info!(target: "victory_gpu::frames", max = most - 1, asked = frames_asked(), "frame generation: frames DLSS-G generates for each rendered frame, at most");
+                frames_asked().min(most - 1)
             }
             _ => 1,
         };

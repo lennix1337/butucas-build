@@ -294,8 +294,12 @@ pub(super) struct Reader {
     /// The last motor levels sent to the writer thread (8 bits each; low,
     /// high, left trigger, right trigger).
     last: Mutex<(u8, u8, u8, u8)>,
-    motors: std::sync::mpsc::Sender<(u16, u16, u16, u16)>,
+    motors: std::sync::mpsc::Sender<Motors>,
 }
+
+/// Levels for the writer thread (low, high, left trigger, right trigger), and
+/// whom to tell once they are written.
+type Motors = ((u16, u16, u16, u16), Option<std::sync::mpsc::Sender<()>>);
 
 impl Reader {
     /// Starts the thread that looks for a pad and reads it, and the one that
@@ -342,14 +346,15 @@ impl Reader {
         if let Err(error) = spawned {
             tracing::warn!(%error, id = "E-HLE-GAMEINPUT-DS4-DUALSHOCK-4-THREAD", "no DualShock 4 thread");
         }
-        let (motors, levels) = std::sync::mpsc::channel::<(u16, u16, u16, u16)>();
+        let (motors, levels) = std::sync::mpsc::channel::<Motors>();
         let writer = std::thread::Builder::new()
             .name("victory dualshock 4 motors".into())
             .spawn(move || {
-                while let Ok(mut levels_now) = levels.recv() {
+                while let Ok((mut levels_now, mut done)) = levels.recv() {
                     // Only the latest level matters.
-                    while let Ok(newer) = levels.try_recv() {
+                    while let Ok((newer, waiting)) = levels.try_recv() {
                         levels_now = newer;
+                        done = done.or(waiting);
                     }
                     let out = lock(&output).clone();
                     if let Some(out) = out {
@@ -362,6 +367,9 @@ impl Reader {
                             &out.path,
                             &output_report(out.dualsense, out.bluetooth, out.length, low, high),
                         );
+                    }
+                    if let Some(done) = done {
+                        let _ = done.send(());
                     }
                     // At most about a hundred reports a second to the pad.
                     std::thread::sleep(Duration::from_millis(10));
@@ -388,7 +396,17 @@ impl Reader {
         if *last != now {
             *last = now;
             // A closed channel means the writer thread never started.
-            let _ = self.motors.send((low, high, left, right));
+            let _ = self.motors.send(((low, high, left, right), None));
+        }
+    }
+
+    /// Stops the motors and waits, for 200 ms at most (a write can wait on
+    /// Bluetooth), until the report is written.
+    pub(super) fn stop(&self) {
+        let (done, answer) = std::sync::mpsc::channel();
+        *lock(&self.last) = (0, 0, 0, 0);
+        if self.motors.send(((0, 0, 0, 0), Some(done))).is_ok() {
+            let _ = answer.recv_timeout(Duration::from_millis(200));
         }
     }
 }

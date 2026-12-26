@@ -30,7 +30,9 @@ check against an independent reference before you change a console format or lay
   `VICTORY_*` switch, off by default.
 - **The flight recorder** (`docs/render/10-tools-and-debugging.md`, section 5.5) logs at INFO, target
   `victory_gpu::flight`, so a failure to write a dump has no WARN id: read the `flight recorder: ... not
-  written` line, and the `flight: ...` lines for the card and the counters.
+  written` line, and the `flight: ...` lines for the card and the counters. Two warnings are its own:
+  `E-GPU-FLIGHT-NO-DISPATCH` (Windows refused thread profiling: long spans will not say why they waited) and
+  `E-GPU-FLIGHT-NO-SAMPLER` (no stacks of stalls).
 - **Replaying a visual fault.** Speckle, a wrong colour on skin or a flicker
   is not in the ledger: use `scripts/capture/visual-bug.sh` (see the section
   above and `docs/replay.md`) to record the frame and name the pass, then

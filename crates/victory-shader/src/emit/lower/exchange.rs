@@ -583,6 +583,7 @@ impl<'a> Lower<'a> {
     /// 11.9 ms a frame for a heap defragmentation program alone.) The code
     /// after it is in a new block ([`Self::cur`]).
     pub(super) fn meet(&mut self) {
+        self.meets_in(self.cur);
         // (the halves have met after it: [`Self::lds_seen`] starts again)
         self.lds_seen = (false, false);
         if self.pairs.is_none() {
@@ -718,8 +719,17 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// Notes a meeting of the host waves asked in the host block `block` of a ray query's
+    /// loop (`query_loops`).
+    fn meets_in(&mut self, block: usize) {
+        if let Some(b) = self.s.m.owner_of(block).filter(|&b| self.query_loops.holds(b)) {
+            self.met_in_query_loop.get_or_insert(b);
+        }
+    }
+
     /// A group barrier with an LDS fence in `block`.
     pub(super) fn group_sync(&mut self, block: usize) -> V {
+        self.meets_in(block);
         if block == self.cur {
             self.lds_seen = (false, false);
         }
@@ -974,10 +984,13 @@ impl<'a> Lower<'a> {
             // the proof guarantees all its writes are inactive.
             return Ok(self.s.m.bool(any));
         }
-        if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
-            // The host's waves are the console's: the wave's own answer. The lanes that are
-            // elsewhere have no bit set, as on the console, so "some lane" needs no one but
-            // the lanes here, and "every lane's bit is clear" is true of the others anyway.
+        let hosts = self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console;
+        let halved = self.x.native.wave64 && super::host_max_wave() == 32;
+        if hosts || halved && super::masks::halves_alone(self.x.p, self.x.st, b) {
+            // The host's waves are the console's, or nothing one half decides reaches the
+            // other: the wave's own answer. The lanes that are elsewhere have no bit set, as
+            // on the console, so "some lane" needs no one but the lanes here, and "every
+            // lane's bit is clear" is true of the others anyway.
             let c = self.cur;
             let mine = self.boolean(when, c)?;
             let i1t = self.s.t.i1;
@@ -1186,7 +1199,7 @@ impl<'a> Lower<'a> {
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
+            if !fits(mesh) && crate::asked::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);

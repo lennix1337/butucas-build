@@ -92,7 +92,8 @@ fn windows() -> bool {
 /// recorded before it, and the pass waits for all of it, exactly as the
 /// clamp of its own did. Between two executions of a batch is no wait of
 /// ours: there is nothing between them to wait for but draws that store to
-/// no buffer.
+/// no buffer, and executions that read the title's record where it lies
+/// under the title's own wait ([`batch_kept`]).
 ///
 /// `VICTORY_INDIRECT_BATCH=2`: a dispatch does not end the batch before the
 /// title waits for it (a barrier, or a pipeline sync) or draws: what a
@@ -107,6 +108,32 @@ pub(super) fn batches() -> u8 {
         Ok("2") => 2,
         _ => 1,
     })
+}
+
+/// Whether an open batch ([`batches`]) stays open behind an execution that reads the title's record where it lies with
+/// the title's own wait (`VICTORY_CLAMP_PROVED`, `VICTORY_CLAMP_GONE`; on unless `VICTORY_INDIRECT_BATCH_KEEP=0`).
+/// That execution writes nothing and records nothing of ours, so what a later execution of the batch reads is what it
+/// read before: everything that ends a batch still does (a draw or a copy that writes buffers, at once; a dispatch or
+/// an indirect dispatch, at the title's next wait or draw).
+///
+/// Before, each such execution ended the batch, and the next clamped one recorded a pass of its own between two
+/// changes of state of the scratch buffer. In the recorded turning frame with rays (24/12, replay, RTX 4070 SUPER) 46
+/// of a title frame's 132 passes stood there, all 132 together reading 0.53 ms of the card with a stamp a command.
+fn batch_kept() -> bool {
+    crate::toggled!("VICTORY_INDIRECT_BATCH_KEEP")
+}
+
+/// One of the list's own scratch buffers, lent: no reference of its own, so none is counted.
+pub(super) type Lent = std::mem::ManuallyDrop<ID3D12Resource>;
+
+/// `buffer` lent to the execution being recorded. Only for a buffer the host list holds from its
+/// making for as long as it records (`HostList::batch_place`, `HostList::indirect_scratch`): a
+/// reference taken and let go at every clamped execution is two locked writes and two calls
+/// through the driver, 4.9 % of the list threads' running samples in the list bench.
+fn lent(buffer: &ID3D12Resource) -> Lent {
+    // SAFETY: a copy of the interface's pointer that is never released; the list's reference
+    // keeps the object while the copy is used.
+    std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(buffer) })
 }
 
 /// The records clamped by the pass opened last ([`batches`]).
@@ -461,7 +488,7 @@ impl State {
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
-    ) -> Option<(ID3D12Resource, u64, u32, bool)> {
+    ) -> Option<(Lent, u64, u32, bool)> {
         const SLOT: u32 = crate::indirect::batch::SLOT;
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
@@ -477,7 +504,7 @@ impl State {
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
-            return Some((b.scratch.clone(), at, SLOT, false));
+            return Some((lent(&b.scratch), at, SLOT, false));
         }
         self.batch = None;
         // An impossible first job must not record an empty clamp and
@@ -489,12 +516,17 @@ impl State {
         self.host_pipeline = 0;
         self.forget_roots(Some(1));
         let at = table.place(id, offset, kind)?;
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
-        Some((scratch, at, SLOT, true))
+        let records = lent(&scratch);
+        self.batch = Some(Batch { table, scratch, wrote: false });
+        Some((records, at, SLOT, true))
     }
 
     /// Prepares the argument records an indirect execution will read,
     /// using the current batch, a window, or a clamp of this call's own.
+    /// The buffer they are in (`None`: the title's own copy, `args`; else a
+    /// scratch buffer of the list's: both lent, not cloned, as an interface's
+    /// count is a locked write at every execution), their offset and step
+    /// there, and whether a clamp was recorded.
     pub(super) fn indirect_arguments(
         &mut self,
         list: &HostList,
@@ -503,7 +535,7 @@ impl State {
         arguments: u64,
         counter: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64)>,
         stores: impl FnOnce() -> bool,
-    ) -> Option<(ID3D12Resource, u64, u32, bool)> {
+    ) -> Option<(Option<Lent>, u64, u32, bool)> {
         const DISPATCH: u32 = 2;
         let len = u64::from(stride) * u64::from(max.max(1));
         // VICTORY_CLAMP_SKIP: the record is read where it lies (`indirect::straight`).
@@ -528,12 +560,15 @@ impl State {
                     crate::indirect::straight::unwritable();
                 }
                 args.refresh(list, arguments, len);
-                // What a batch or a window holds was copied before this call: left behind.
-                self.batch = None;
+                // What a window holds was copied before this call: left behind.
                 self.window = None;
+                // An open batch stays with the title's own wait ([`batch_kept`]). With ours (below), it is left.
+                if !(gone && batch_kept()) {
+                    self.batch = None;
+                }
                 if gone {
                     // The title's own barrier made it visible: nothing of ours to record.
-                    return Some((args.buffer.clone(), at, stride, false));
+                    return Some((None, at, stride, false));
                 }
                 // Another list, or this one after its reset, knows nothing of what was waited for.
                 if list.first_use(usize::MAX - 0x79) {
@@ -544,7 +579,7 @@ impl State {
                     crate::indirect::straight::wait(list, &args.buffer);
                     self.straight = Some(args.id());
                 }
-                return Some((args.buffer.clone(), at, stride, false));
+                return Some((None, at, stride, false));
             }
         }
         // One record without a count: clamped in a batch (`batches`).
@@ -562,7 +597,7 @@ impl State {
             // VICTORY_INDIRECT_BATCH_FAST_RETURN=1 (off): measure the
             // avoided window bookkeeping independently of clamp admission.
             if crate::asked_for!("VICTORY_INDIRECT_BATCH_FAST_RETURN") {
-                return batch;
+                return batch.map(|(scratch, at, step, clamped)| (Some(scratch), at, step, clamped));
             }
         }
         // A window of records clamped in one pass (`windows`): for single
@@ -587,7 +622,7 @@ impl State {
             .as_ref()
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base).is_multiple_of(u64::from(w.step)) && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
-            .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
+            .map(|w| (lent(&w.scratch), offset - w.base, w.step, false));
         // The scratch buffer, the record's offset there, the step to the
         // next record there, and whether a clamp pass was recorded for it.
         let (bounded, at, step, clamped) = match batch.or(hit) {
@@ -639,6 +674,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.forget_roots(Some(1));
+                let out = lent(&bounded);
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -646,12 +682,12 @@ impl State {
                     step,
                     base: offset,
                     records,
-                    scratch: bounded.clone(),
+                    scratch: bounded,
                 });
-                (bounded, 0, step, true)
+                (out, 0, step, true)
             }
         };
-        Some((bounded, at, step, clamped))
+        Some((Some(bounded), at, step, clamped))
     }
 
     /// Indirect execution of a one-argument signature of `kind` (PC
@@ -801,7 +837,7 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
-        let Some((bounded, at, step, clamped)) = self.indirect_arguments(
+        let Some((records, at, step, clamped)) = self.indirect_arguments(
             list, (kind, stride, max), &args, arguments, counter.as_ref(),
             || p.stages.iter().any(|stage| stage.translated().stores),
         ) else {
@@ -811,6 +847,7 @@ impl State {
         // Resource identity distinguishes the title backing from both newly
         // clamped and reused scratch records. The clamped flag means only
         // that this selection opened a pass.
+        let bounded: &ID3D12Resource = records.as_deref().unwrap_or(&args.buffer);
         let straight_backing = bounded.as_raw() == args.buffer.as_raw();
         // Joined to the run before it, or weighed for the frame line
         // (`crate::indirect::merge`).
@@ -823,7 +860,9 @@ impl State {
             single: max == 1 && count.is_none(),
             // The recovered packed owner must remain leased through the
             // physical ExecuteIndirect; do not move it into a held run.
-            alone: p.packed_vertex || crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
+            alone: p.packed_vertex
+                || crate::pipeline::is_builder(self.pipeline as This)
+                || kind == MESH && (mesh_test() == 2 || p.mesh_compute.is_some()),
             clamped,
             epoch: list.epoch(),
             buffer: bounded.as_raw() as usize,
@@ -840,9 +879,12 @@ impl State {
         if let Some(trace) = trace.as_mut() {
             trace.inputs = crate::indirect::trace::inputs(list, &self.user);
         }
+        // With joining off the run is only counted for the frame line of `ab` builds: a
+        // player's build holds nothing, so it keeps no run.
         let joining = merge::on();
-        let verdict;
-        let joined = {
+        let weighed = joining || cfg!(feature = "ab");
+        let mut verdict = merge::Verdict::First;
+        let joined = weighed && {
             let mut run = list.indirect_run();
             verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &call);
             // One record more for the execution held back, recorded with a
@@ -880,7 +922,9 @@ impl State {
             }
             joined
         };
-        merge::count(verdict, joined);
+        if weighed {
+            merge::count(verdict, joined);
+        }
         if joined { decal_capture::producer_outcome(exact_producer, "indirect producer joined an existing held run; no post-state receipt"); }
         if !joined {
             let immediate = !(joining && call.single && !call.alone);
@@ -897,12 +941,13 @@ impl State {
             // that exact lease and require it to match the earlier owner;
             // do not change which owner the ordinary path chooses.
             let mut recovered_owner = None;
+            if p.mesh_compute.is_some() {
+                self.mesh_note_start();
+            }
             let ran = match kind {
                 DRAW | INDEXED | MESH if p.packed_vertex || draw_bind_lean() => {
                     // The kind and diagnostics skip were checked above, before the clamp.
-                    let ready = self.prepare_with(list, p, kind == INDEXED);
-                    self.flush_dedupe();
-                    ready
+                    self.prepare_with(list, p, kind == INDEXED)
                 }
                 DRAW | INDEXED if p.recovered_proof != 0 => {
                     recovered_owner = self.prepare_owner(list, kind == INDEXED, false);
@@ -912,6 +957,17 @@ impl State {
                 MESH => self.prepare_for(list, false, true),
                 DISPATCH => self.bind(list, p, true),
                 _ => false,
+            };
+            // `VICTORY_MESH_COMPUTE`: the draw's work by a dispatch of its own record, which the run's
+            // compute list holds. A draw of a count or of more records keeps it in its mesh program.
+            let dispatch = p.mesh_compute.as_ref().and_then(|_| host_signature(DISPATCH, stride));
+            let ran = ran && {
+                use super::mesh_compute::Groups;
+                let groups = match dispatch.as_deref() {
+                    Some(signature) if max == 1 && counter.is_none() => Groups::Indirect { signature, records: bounded, at },
+                    _ => Groups::Body,
+                };
+                self.mesh_compute(list, p, groups)
             };
             if !ran {
                 #[cfg(feature = "diagnostics")]
@@ -950,7 +1006,7 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 if let Some(trace) = trace.take() {
-                    trace.record(list, &bounded, (at, stride, max));
+                    trace.record(list, bounded, (at, stride, max));
                 }
                 #[cfg(feature = "diagnostics")]
                 let stats = if kind == MESH {
@@ -973,16 +1029,21 @@ impl State {
                     && matches!(kind, DRAW | INDEXED | DISPATCH)
                     && recovered_owner.as_deref().is_none_or(|actual| std::ptr::eq(actual, p)))
                     .then(|| list.begin_recovered(p, self.host_pipeline)).flatten();
+                // (`VICTORY_MESH_COMPUTE`: a draw that writes no buffer does not end the run.)
+                let holds = kind != DISPATCH && self.mesh_run_holds(list, Some(p));
+                // SAFETY: open list with pipeline/state set; argument and counter buffers are
+                // kept alive by the list, and `signature` is cached for this indirect kind.
                 unsafe {
                     list.list.ExecuteIndirect(
                         signature.as_ref(),
                         max,
-                        &bounded,
+                        bounded,
                         at,
                         counter.as_ref().map(|(s, _)| &s.buffer),
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                    self.mesh_run_held(list, holds);
                     #[cfg(feature = "diagnostics")]
                     if matches!(kind, DRAW | INDEXED | MESH) {
                         self.ui_writer_recorded(list, p, "indirect graphics", &[kind, max, stride, step, u32::from(counter.is_some())]);
@@ -1020,7 +1081,10 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
-                {
+                if p.mesh_compute.is_some() {
+                    self.mesh_drawn(list, p);
+                }
+                if weighed {
                     let mut run = list.indirect_run();
                     match run.as_mut() {
                         Some((r, _)) if verdict == merge::Verdict::Joins => r.join(&call, epoch),

@@ -128,6 +128,7 @@ mod shown;
 mod calls;
 mod describe;
 mod record;
+mod spare;
 mod passes;
 mod census;
 mod instance_index;
@@ -143,6 +144,11 @@ pub(crate) use describe::*;
 use record::*;
 use passes::*;
 pub(crate) use census::*;
+#[cfg(feature = "diagnostics")]
+pub(crate) use passes::instance_pass;
+
+/// The sweep's look at the spare buffers of builds ([`spare`]).
+pub(crate) use spare::trim as trim_spares;
 
 #[cfg(test)]
 mod indexed_tables_tests {
@@ -171,6 +177,7 @@ mod indexed_tables_tests {
 
 // Isolated real DXR fixture; does not enable the title's native interposition.
 #[cfg(all(test, feature = "diagnostics"))]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod rt_gpu_receipt_tests {
     use super::*;
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};

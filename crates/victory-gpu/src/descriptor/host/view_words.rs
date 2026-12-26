@@ -204,10 +204,15 @@ pub(super) fn entered_address(view: &View) -> u64 {
 /// `scripts/compile-replace-shaders.py`. After VODKA's `SHIFT_STRUCTURE` (GPL-3.0-or-later).
 pub(super) const STRUCTURE_WORD: u32 = 1 << 29;
 
-/// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
+/// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`: a buffer
+/// view's stride and kind, 0 for a constant buffer view and for nothing else
+/// ([`victory_shader::emit::VIEW_NOT_CONSTANT`]).
 pub(super) fn view_stride_word(view: &View) -> u32 {
     let (stride, kind) = view_stride_and_kind(view);
-    stride.unwrap_or(0) | kind
+    match stride.unwrap_or(0) | kind {
+        0 if !matches!(view, View::Constant(..)) => victory_shader::emit::VIEW_NOT_CONSTANT,
+        word => word,
+    }
 }
 
 #[cfg(test)]

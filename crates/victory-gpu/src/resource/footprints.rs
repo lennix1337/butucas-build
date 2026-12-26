@@ -46,26 +46,80 @@ impl PlacedFootprint {
         Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
     }
 
-    /// Width, height and depth in texels.
-    pub(crate) fn extent(&self) -> [u32; 3] {
-        [self.width, self.height, self.depth]
-    }
-
-    /// For a read back through a host buffer: this footprint at offset 0
-    /// with its rows pitched as the host wants them (multiples of 256
-    /// bytes), then the bytes that buffer needs, the bytes of a row, the
-    /// rows, and the title's own pitch.
-    pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
+    /// For a read back through a host buffer of ours: what a copy of `size`
+    /// source blocks (width, height, depth) writes at `corner` (texels) of
+    /// this footprint. Returns the footprint of our buffer (that region alone,
+    /// at offset 0, rows pitched as the host wants them), the bytes that
+    /// buffer needs, and the rows to land. `None`: an unknown format, an empty
+    /// region, a corner inside a block, or a region outside the footprint.
+    /// Every byte the rows name lies within [`Self::bytes`].
+    pub(crate) fn host_rows(&self, corner: [u32; 3], size: [u32; 3]) -> Option<(PlacedFootprint, u64, ReadbackRows)> {
         let (element, block) = element(self.format)?;
-        let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
-        let row = u64::from(self.width).div_ceil(block) * element;
-        let pitch = row.max(1).next_multiple_of(256);
+        let [x, y, z] = corner.map(u64::from);
+        let [w, h, d] = size.map(u64::from);
+        let lines = u64::from(self.height).div_ceil(block);
+        if w == 0 || h == 0 || d == 0 || !x.is_multiple_of(block) || !y.is_multiple_of(block)
+            || x / block + w > u64::from(self.width).div_ceil(block)
+            || y / block + h > lines
+            || z + d > u64::from(self.depth)
+        {
+            return None;
+        }
+        let row = w * element;
+        let pitch = row.next_multiple_of(256);
         let host = PlacedFootprint {
             offset: 0,
+            width: u32::try_from(w * block).ok()?,
+            height: u32::try_from(h * block).ok()?,
+            depth: u32::try_from(d).ok()?,
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        let title_pitch = u64::from(self.row_pitch);
+        let rows = ReadbackRows {
+            row: row as usize,
+            rows: h as usize,
+            slices: d as usize,
+            host_pitch: pitch as usize,
+            first: ((z * lines + y / block) * title_pitch + x / block * element) as usize,
+            title_pitch: title_pitch as usize,
+            title_slice: (lines * title_pitch) as usize,
+        };
+        Some((host, pitch * h * d, rows))
+    }
+}
+
+/// What a read back lands: the rows its copy wrote and no other byte of the
+/// title's footprint, whose pitch and slice distance both stay the title's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadbackRows {
+    /// Bytes of a row, rows of a slice, slices.
+    pub(crate) row: usize,
+    pub(crate) rows: usize,
+    pub(crate) slices: usize,
+    host_pitch: usize,
+    /// From the footprint's start in title memory to the first byte written.
+    first: usize,
+    title_pitch: usize,
+    title_slice: usize,
+}
+
+impl ReadbackRows {
+    /// Row by row: where it lies in our buffer, and where it goes from the
+    /// title footprint's start.
+    pub(crate) fn offsets(self) -> impl Iterator<Item = (usize, usize)> {
+        (0..self.slices).flat_map(move |slice| {
+            (0..self.rows).map(move |line| {
+                ((slice * self.rows + line) * self.host_pitch, self.first + slice * self.title_slice + line * self.title_pitch)
+            })
+        })
+    }
+
+    /// The title range landing at the footprint `at` writes into, the gaps
+    /// between its rows included (an order held over them is only stricter).
+    pub(crate) fn range(self, at: usize) -> (usize, usize) {
+        let from = at + self.first;
+        (from, from + self.slices.saturating_sub(1) * self.title_slice + self.rows.saturating_sub(1) * self.title_pitch + self.row)
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);

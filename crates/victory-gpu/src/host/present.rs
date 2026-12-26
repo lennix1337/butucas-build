@@ -232,6 +232,10 @@ impl Host {
             settle_now(WHY_SYNC);
             // (And a Present queued on the send thread, which settling does not wait for.)
             send_thread::wait_presented();
+            // (And what the frame pacer holds or copies into the buffers.)
+            if let Some(pace) = &p.pace {
+                pace.flush();
+            }
             let streamline_off = crate::streamline::resizing();
             if !resize_allowed(fg_off, streamline_off) {
                 return None;
@@ -293,11 +297,22 @@ impl Host {
         let mut xess_timing = crate::xess::PresentTiming::new(p.xess.is_some());
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
-            // VICTORY_PRESENT_BEHIND: the index is the one after the last Present.
-            send_thread::wait_presented();
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                return None;
+            // With the frame pacer the frame is composed into a picture of its own, in the back
+            // buffer's state; the pacer copies it to the back buffer when it presents.
+            let (back, picture_of_pacer) = match &p.pace {
+                Some(pace) => {
+                    let (index, picture) = pace.take(self, width, height, format)?;
+                    (picture, Some(index))
+                }
+                None => {
+                    // VICTORY_PRESENT_BEHIND: the index is the one after the last Present.
+                    send_thread::wait_presented();
+                    let index = p.swap_chain.GetCurrentBackBufferIndex();
+                    let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                        return None;
+                    };
+                    (back, None)
+                }
             };
             xess_timing.mark(0);
             // Sent ahead ([`late_free_present`]) unless the frame is to be
@@ -544,18 +559,19 @@ impl Host {
             xess_timing.mark(1);
             stamps::finish(marks, list);
             copy.close();
-            let flown = match slot {
+            // `flown` is the flight's number, `fenced` the host fence's value behind it.
+            let (flown, fenced) = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let (flown, fenced) = self.execute_own_fenced(copy);
                     p.ahead[i].1 = flown;
-                    flown
+                    (flown, fenced)
                 }
                 None => {
                     self.execute(&[copy]);
                     if p.xess.is_some() {
                         copy.release_xess_snapshots();
                     }
-                    0
+                    (0, 0)
                 }
             };
             xess_timing.mark(2);
@@ -615,16 +631,22 @@ impl Host {
             // VICTORY_PRESENT_BEHIND: the call is queued behind the copy on the send
             // thread (send_thread.rs); not with frame generation, Reflex marks, or a
             // frame read back at once (no slot).
-            let behind = slot.is_some()
+            let behind = p.pace.is_none()
+                && slot.is_some()
                 && streamline_ready
                 && presenting.is_none()
                 && !crate::fg::wanted()
                 && p.xess.is_none()
                 && send_thread::present_behind()
                 && send_thread::queue_present(p.swap_chain.clone(), frame);
+            // The frame pacer presents from its own thread and queue, when the card has finished
+            // the composite and at the frame's beat.
+            if let (Some(pace), Some(index)) = (&p.pace, picture_of_pacer) {
+                pace.hand(index, p.swap_chain.clone(), fenced, frame, crate::frame::present_deadline());
+            }
             // An async Present has no result here; only a failed direct call
             // can make this frame's return value None.
-            let (direct_present_ok, presented) = if !behind {
+            let (direct_present_ok, presented) = if !behind && p.pace.is_none() {
                 xess_timing.mark(3);
                 send_thread::wait_idle();
                 xess_timing.mark(4);
@@ -731,6 +753,9 @@ impl Host {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // With frame generation on, the factory is Streamline's proxy of it.
             let factory = if crate::xess::asked() { factory } else { crate::fg::factory(&self.device, factory) };
+            // The frame pacer's swap chain is on a queue of its own (`pace_thread.rs`).
+            let pace = pace_thread::eligible().then(|| pace_thread::Chain::new(self)).flatten();
+            let queue = pace.as_ref().map_or(&self.queue, |p| p.queue());
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -782,7 +807,7 @@ impl Host {
                 // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame
                 // generation: Streamline's proxy of it, for its present hook.)
                 None => {
-                    let chain = factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
+                    let chain = factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
                     no_alt_enter(&chain, &factory, hwnd);
                     crate::streamline::present_hooked(chain)
                 }
@@ -796,6 +821,7 @@ impl Host {
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                pace,
                 swap_chain,
                 width,
                 height,

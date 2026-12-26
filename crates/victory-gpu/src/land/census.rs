@@ -6,7 +6,10 @@
 //! bytes put into title memory, how many pieces `crate::lazy` left on the
 //! card and why it did not leave the rest, and the faults that landed a
 //! piece for a CPU that touched it (read or write, from the fault's own
-//! record). Nothing here moves or changes a byte: it adds to counters
+//! record). The landings the layer asks for itself (a change of mapping, a
+//! kernel write, a merge through our view) are counted apart: they end the
+//! leaving of a piece as a touch does. Each instruction or line of ours that
+//! landed one is written once. Nothing here moves or changes a byte: it adds to counters
 //! under one lock and asks Windows once per copy what kind of memory it is.
 //!
 //! What it is for: the copy-back brings 14.8 MB a frame and puts 3.3 MB of it
@@ -16,7 +19,8 @@
 //! view (the title's page pool) shows as `not private`: that is the part
 //! `VICTORY_LAND_ONLY_READ` cannot reach.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::panic::Location;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -71,10 +75,26 @@ struct Row {
     put: u64,
     by_why: [u64; 10],
     faults: [u64; 2],
+    ours: u64,
     cells: u64,
 }
 
 static ROWS: Mutex<Option<HashMap<u64, Row>>> = Mutex::new(None);
+
+/// Who had a piece left on the card landed.
+#[derive(Clone, Copy)]
+pub(crate) enum By {
+    /// An access that faulted: the address of its instruction.
+    Fault(usize),
+    /// A call of the layer's, with no fault: the line that made it.
+    Layer(&'static Location<'static>),
+}
+
+/// Distinct landers kept and written.
+const ORIGINS: usize = 64;
+
+/// The landers seen, and those not yet written.
+static SEEN: Mutex<(BTreeSet<(usize, bool)>, Vec<String>)> = Mutex::new((BTreeSet::new(), Vec::new()));
 
 /// What a copy's title memory is, asked once per copy: its address, size,
 /// the kind of memory (private, mapped, image) and whether it is
@@ -129,14 +149,33 @@ pub(crate) fn why(shadow: &Shadow, bytes: &[u64; 10]) {
     }
 }
 
-/// The CPU touched a piece left on the card (`write`: a write; else a read),
-/// and `cells` 64 KiB cells of it are landed and not left again.
-pub(crate) fn fault(shadow: &Shadow, write: bool, cells: u64) {
-    if on() {
-        with(shadow, |r| {
-            r.faults[usize::from(write)] += 1;
-            r.cells += cells;
-        });
+/// A piece left on the card is landed for `by` (`write`: a write; else a read),
+/// and `cells` 64 KiB cells of it are not left again. May run in the fault
+/// handler: it adds to counters and writes no line.
+pub(crate) fn touch(shadow: &Shadow, by: By, write: bool, cells: u64) {
+    if !on() {
+        return;
+    }
+    let mut copy = String::new();
+    with(shadow, |r| {
+        match by {
+            By::Fault(_) => r.faults[usize::from(write)] += 1,
+            By::Layer(_) => r.ours += 1,
+        }
+        r.cells += cells;
+        copy.clone_from(&r.label);
+    });
+    let key = match by {
+        By::Fault(at) => (at, write),
+        By::Layer(line) => (std::ptr::from_ref(line) as usize, write),
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.0.len() < ORIGINS && seen.0.insert(key) {
+        let who = match by {
+            By::Fault(at) => format!("the instruction at {at:#x} ({})", if write { "a write" } else { "a read" }),
+            By::Layer(line) => format!("the layer at {}:{}", line.file(), line.line()),
+        };
+        seen.1.push(format!("copy-back census: first landing by {who}, of copy {copy}"));
     }
 }
 
@@ -144,6 +183,10 @@ pub(crate) fn fault(shadow: &Shadow, write: bool, cells: u64) {
 pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;
+    }
+    let new = std::mem::take(&mut SEEN.lock().unwrap_or_else(|e| e.into_inner()).1);
+    for line in new {
+        tracing::info!("{line}");
     }
     let Some(rows) = ROWS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
@@ -170,13 +213,14 @@ pub(crate) fn line(frames: f64) {
             .map(|(i, b)| format!("{} {:.3}", WHY[i], *b as f64 / frames / 1e6))
             .collect();
         tracing::info!(
-            "  copy {}: fetched {:.3} MB, put {:.3} MB; changed pieces by what lazy did, MB: {}; touch faults {:.2} reads {:.2} writes, {:.2} cells landed for good",
+            "  copy {}: fetched {:.3} MB, put {:.3} MB; changed pieces by what lazy did, MB: {}; touch faults {:.2} reads {:.2} writes, {:.2} landings by the layer itself, {:.2} cells landed for good",
             r.label,
             r.fetched as f64 / frames / 1e6,
             r.put as f64 / frames / 1e6,
             if reasons.is_empty() { "none asked".to_owned() } else { reasons.join(", ") },
             r.faults[0] as f64 / frames,
             r.faults[1] as f64 / frames,
+            r.ours as f64 / frames,
             r.cells as f64 / frames,
         );
     }

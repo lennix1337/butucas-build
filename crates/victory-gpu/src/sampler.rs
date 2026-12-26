@@ -5,6 +5,18 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// Whether the device filters anisotropically with point mips (`D3D12_OPTIONS19`), asked once. A runtime that does
+/// not know the query answers no. The translated shaders' own samplers and the title's heap samplers both ask.
+pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: the feature query writes the structure of the given size.
+        unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, (&raw mut options).cast(), size_of_val(&options) as u32) }.is_ok()
+            && options.AnisoFilterWithPointMipSupported.as_bool()
+    })
+}
+
 /// The quality switches of the samplers, read once.
 ///
 /// `VICTORY_UPSCALE_MIP_BIAS=<lod>|auto` (off by default): adds this LOD bias
@@ -89,7 +101,8 @@ pub(crate) fn tuned(
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
-    /// Point 0, bilinear 1, anisotropic point 2, anisotropic bilinear 3.
+    /// Point 0, bilinear 1, anisotropic point 2, anisotropic bilinear 3. The title's own converter writes 1 for a
+    /// linear filter, 3 for an anisotropic one and 2 for a point one, with an anisotropy of 1 (read in its code).
     mag: u32,
     min: u32,
     /// None 0, point 1, linear 2.
@@ -108,9 +121,14 @@ struct Fields {
 }
 
 impl Fields {
-    fn host(&self) -> D3D12_SAMPLER_DESC {
+    /// `aniso_point_mip`: the host has the anisotropic filter with point mips ([`aniso_point_mip`]).
+    fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // The hardware takes more than one sample only up to the sampler's anisotropy: at 1 the anisotropic point
+        // filter is a point filter and the anisotropic bilinear one a bilinear filter. The host's anisotropic filter
+        // is linear whatever its maximum, so it is only for a sampler that asks for more than 1. The title's point
+        // samplers come as anisotropic point at 1: taken for anisotropic, all of them were drawn bilinear.
+        let aniso = (self.mag >= 2 || self.min >= 2) && self.anisotropy > 1;
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -149,6 +167,16 @@ impl Fields {
             bias,
             anisotropy,
         );
+        // An anisotropic sampler keeps the console's point (or no) mip filter where the host has that filter
+        // (0x54), as the translated shaders' own samplers do; elsewhere the mips stay linear. Applied after
+        // `tuned`, so which samplers the quality switches take for materials does not change, and a forced
+        // anisotropy keeps the linear mips it asks for. From the fork Clancy-Larp (d6e5fa8b4, GPL-3.0-or-later).
+        let point_mips = aniso && self.mip != 2 && aniso_point_mip && quality().aniso <= 1;
+        let filter = if point_mips { filter & !1 } else { filter };
+        if point_mips {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("samplers: the title has an anisotropic sampler with point mips; it keeps them"));
+        }
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER(filter),
             AddressU: address_mode(self.address[0]),
@@ -267,7 +295,7 @@ fn level_bias(primary: f32, secondary: f32, use_secondary: bool) -> f32 {
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
-pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
     note_flags(words[0]);
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
@@ -283,7 +311,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
+    .host(aniso_point_mip)
 }
 
 #[cfg(test)]
@@ -298,16 +326,16 @@ mod tests {
         w[3] = 2; // linear mips
         w[6..9].copy_from_slice(&[3, 3, 3]);
         w[10] = 1000.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!(d.Filter.0, 0x5, "min point, mag and mip linear");
         assert_eq!(d.AddressW, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
         assert_eq!(d.MaxLOD, 1000.0);
         // A less-or-equal test makes a comparison sampler; never does not.
         w[16] = 4;
-        assert_eq!(console(&w).Filter.0, 0x85);
-        assert_eq!(console(&w).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+        assert_eq!(console(&w, false).Filter.0, 0x85);
+        assert_eq!(console(&w, false).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
         w[16] = 1;
-        assert_eq!(console(&w).Filter.0, 0x5);
+        assert_eq!(console(&w, false).Filter.0, 0x5);
     }
 
     #[test]
@@ -316,42 +344,78 @@ mod tests {
         w[3] = 0; // mip none
         w[9] = 3.0f32.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
 
         w[9] = f32::NAN.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
 
         w[9] = f32::INFINITY.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
 
         w[3] = 2; // linear mips
         w[9] = 4.0f32.to_bits();
         w[10] = 1.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!((d.MinLOD, d.MaxLOD), (4.0, 4.0));
 
         w[9] = f32::NAN.to_bits();
         w[10] = f32::INFINITY.to_bits();
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!((d.MinLOD, d.MaxLOD), (0.0, D3D12_FLOAT32_MAX));
 
         w[9] = 2.5f32.to_bits();
         w[10] = f32::NAN.to_bits();
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!((d.MinLOD, d.MaxLOD), (2.5, 2.5));
 
         w[9] = f32::NEG_INFINITY.to_bits();
         w[10] = f32::NEG_INFINITY.to_bits();
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!(
             (d.MinLOD, d.MaxLOD),
             (-D3D12_FLOAT32_MAX, -D3D12_FLOAT32_MAX)
         );
+    }
+
+    #[test]
+    fn anisotropic_point_mips_where_the_host_has_them() {
+        let mut w = [0u32; 27];
+        (w[1], w[2], w[13]) = (3, 3, 8);
+        w[10] = 12.0f32.to_bits();
+        for (mip, with, without) in [(0, 0x54, 0x55), (1, 0x54, 0x55), (2, 0x55, 0x55)] {
+            w[3] = mip;
+            assert_eq!(console(&w, true).Filter.0, with, "mip {mip}");
+            assert_eq!(console(&w, false).Filter.0, without, "mip {mip}");
+        }
+        // comparison and reduction bits stay
+        (w[3], w[16]) = (1, 4);
+        assert_eq!(console(&w, true).Filter.0, 0xd4);
+        // a sampler that is not anisotropic is as before
+        (w[1], w[2], w[3], w[16]) = (1, 1, 2, 0);
+        assert_eq!(console(&w, true).Filter, console(&w, false).Filter);
+    }
+
+    #[test]
+    fn anisotropy_of_one_leaves_the_filter_point_or_bilinear() {
+        let mut w = [0u32; 27];
+        w[10] = 12.0f32.to_bits();
+        // the words the title's converter writes: point, bilinear and anisotropic, each with point and linear mips
+        for (xy, anisotropy, filters) in [(2, 1, [0x00, 0x01]), (1, 1, [0x14, 0x15]), (3, 1, [0x14, 0x15]), (3, 8, [0x54, 0x55])] {
+            (w[1], w[2], w[13]) = (xy, xy, anisotropy);
+            for (mip, filter) in [1, 2].into_iter().zip(filters) {
+                w[3] = mip;
+                let d = console(&w, true);
+                assert_eq!((d.Filter.0, d.MaxAnisotropy), (filter, anisotropy), "xy {xy} mip {mip}");
+            }
+        }
+        // linear magnification, point minification
+        (w[1], w[2], w[3], w[13]) = (1, 2, 1, 1);
+        assert_eq!(console(&w, true).Filter.0, 0x04);
     }
 
     #[test]
@@ -371,7 +435,7 @@ mod tests {
         w[6..9].copy_from_slice(&[0, 6, 3]);
         w[11] = 24.0f32.to_bits();
         w[16] = 99;
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],
@@ -382,7 +446,7 @@ mod tests {
         w[11] = (-24.0f32).to_bits();
         w[5] = 1; // minimum reduction
         w[16] = 4; // less-or-equal, ignored when reduction != 1
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
 
@@ -390,7 +454,7 @@ mod tests {
         w[5] = 0; // plain mode, reduction == 1 from compare == 4
         w[6..9].copy_from_slice(&[1, 4, 5]);
         w[16] = 4;
-        let d = console(&w);
+        let d = console(&w, false);
         assert_eq!(d.MipLODBias, 0.0);
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],

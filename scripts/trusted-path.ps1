@@ -32,6 +32,7 @@ function Test-TrustedExecutable([string]$path) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "'$object' is a link, so it can point anywhere" }
         $acl = Get-Acl -LiteralPath $object
         $owner = try { $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { '' }
+        if (-not $owner) { return "the owner of '$object' is unknown" }
         $rules = foreach ($a in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
             [pscustomobject]@{ Sid = $a.IdentityReference.Value; Rights = [int]$a.FileSystemRights; Allow = ($a.AccessControlType -eq 'Allow'); InheritOnly = [bool]($a.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) }
         }
@@ -97,7 +98,7 @@ function Copy-Pinned([IO.Stream]$source, [string]$destination) {
 # kept when the elevated recorder copies user settings into its world-readable output folder.
 $script:AllowedPanelKeys = @(
     'engine', 'console', 'res', 'sr', 'dlss', 'model', 'mip', 'aniso', 'light', 'water', 'hdr', 'screen', 'monitor',
-    'vsync', 'aspect', 'cap', 'fg', 'lsfg', 'xessui', 'xessdefer', 'fgui', 'lod', 'card', 'prompts', 'mouse', 'sens',
+    'vsync', 'aspect', 'cap', 'pacer', 'fg', 'lsfg', 'xessui', 'xessdefer', 'fgui', 'lod', 'card', 'prompts', 'mouse', 'sens',
     'inverty', 'rt', 'reflex', 'framewarp', 'tudo', 'fps', 'stats', 'measure', 'log', '_zoom', '_larpVersion'
 )
 

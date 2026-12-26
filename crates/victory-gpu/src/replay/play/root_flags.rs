@@ -89,3 +89,47 @@ pub(super) fn restyle(blob: &[u8], bits: u32) -> Option<Vec<u8>> {
         Some(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec())
     }
 }
+
+/// `VICTORY_REPLAY_LATE` (`late.rs`): the blob with one more root constant at its end, in a register space of
+/// `space`'s own, which no program reads. The parameters the lists set keep their places; the driver has never seen it.
+pub(super) fn another(blob: &[u8], space: u32) -> Option<Vec<u8>> {
+    // SAFETY: as `restyle`.
+    unsafe {
+        let mut d: Option<ID3D12VersionedRootSignatureDeserializer> = None;
+        D3D12CreateVersionedRootSignatureDeserializer(
+            blob.as_ptr().cast(),
+            blob.len(),
+            &<ID3D12VersionedRootSignatureDeserializer as Interface>::IID,
+            std::ptr::from_mut(&mut d).cast(),
+        )
+        .ok()?;
+        let d = d?;
+        let desc = d.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1).ok()?;
+        let desc = &desc.as_ref()?.Anonymous.Desc_1_1;
+        let n = desc.NumParameters as usize;
+        let mut params = if n == 0 { Vec::new() } else { std::slice::from_raw_parts(desc.pParameters, n).to_vec() };
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: space, Num32BitValues: 1 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+        let new = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: desc.NumStaticSamplers,
+                    pStaticSamplers: desc.pStaticSamplers,
+                    Flags: desc.Flags,
+                },
+            },
+        };
+        let mut b: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        D3D12SerializeVersionedRootSignature(&new, &mut b, None).ok()?;
+        let b = b?;
+        Some(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec())
+    }
+}

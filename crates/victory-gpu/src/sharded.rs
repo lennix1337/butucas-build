@@ -109,13 +109,22 @@ impl<T> DerefMut for WriteGuard<'_, T> {
     }
 }
 
-/// A count that six list threads add to on every draw: one 128-byte line a thread (a shard taken
-/// by the thread's first count, round robin) in place of one shared line passed from core to
-/// core. From VODKA 45c0aaf (sharded draw counters), GPL-3.0-or-later. The sum is read at the
-/// frame line only, so a read racing an add is as stale as it was with one atomic. There is no
-/// switch: the total is the same number.
+/// Threads that count and own a 128-byte line in every [`Counter`]; those past them share one.
+const OWNERS: usize = 48;
+
+/// A count that six list threads add to on every draw: one 128-byte line a thread (taken by the
+/// thread's first count) in place of one shared line passed from core to core. From VODKA 45c0aaf
+/// (sharded draw counters), GPL-3.0-or-later. The sum is read at the frame line only, so a read
+/// racing an add is as stale as it was with one atomic. There is no switch: the total is the same
+/// number.
+///
+/// A line of one thread's own is added to with a load and a store, no locked add: those held
+/// 2.3 % of the list threads' samples in the list bench (by inference each waits for the writes
+/// the thread has pending, the driver's into its command memory among them). So no one else writes
+/// a line: taking the count notes what was taken in place of clearing.
 pub(crate) struct Counter {
-    shards: [CounterShard; SHARDS],
+    shards: [CounterShard; OWNERS + 1],
+    taken: std::sync::atomic::AtomicU64,
 }
 
 #[repr(align(128))]
@@ -123,7 +132,10 @@ struct CounterShard(std::sync::atomic::AtomicU64);
 
 impl Counter {
     pub(crate) const fn new() -> Counter {
-        Counter { shards: [const { CounterShard(std::sync::atomic::AtomicU64::new(0)) }; SHARDS] }
+        Counter {
+            shards: [const { CounterShard(std::sync::atomic::AtomicU64::new(0)) }; OWNERS + 1],
+            taken: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     /// Adds `by`; the ordering is relaxed, as the counts it replaces were.
@@ -133,17 +145,35 @@ impl Counter {
         thread_local! {
             static SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
         }
+        // (A thread's number is never given again: a line of its own stays its own.)
         let at = SHARD.with(|c| {
             if c.get() == usize::MAX {
-                c.set(NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS);
+                c.set(NEXT.fetch_add(1, Ordering::Relaxed).min(OWNERS));
             }
             c.get()
         });
-        self.shards[at].0.fetch_add(by, Ordering::Relaxed);
+        let line = &self.shards[at].0;
+        if at < OWNERS {
+            line.store(line.load(Ordering::Relaxed).wrapping_add(by), Ordering::Relaxed);
+        } else {
+            line.fetch_add(by, Ordering::Relaxed);
+        }
     }
 
-    /// The sum of the shards.
-    pub(crate) fn load(&self, _order: Ordering) -> u64 {
+    /// All that was ever added. The lines only grow.
+    fn sum(&self) -> u64 {
         self.shards.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
+    }
+
+    /// What was added since the last take: what a stats line takes.
+    pub(crate) fn take(&self) -> u64 {
+        let sum = self.sum();
+        // (The greater of the two, so that of two takes at once neither counts below zero.)
+        sum.saturating_sub(self.taken.fetch_max(sum, Ordering::Relaxed))
+    }
+
+    /// What was added and not taken.
+    pub(crate) fn load(&self, _order: Ordering) -> u64 {
+        self.sum().saturating_sub(self.taken.load(Ordering::Relaxed))
     }
 }

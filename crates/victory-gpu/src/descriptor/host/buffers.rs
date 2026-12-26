@@ -367,6 +367,10 @@ fn fits_desc(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, uno
         }
         return Some(d);
     }
+    // (A texture made castable to the view's format: `crate::resource::cast_texture`.)
+    if family(view) != family(own) && !unordered && view == 67 && own == 42 && crate::resource::is_cast(texture) {
+        return Some(d);
+    }
     if family(view) != family(own) {
         once!(view, own, id = "E-GPU-DESCRIPTOR-HOST-VIEW-FORMAT-ANOTHER-FAMILY", "view format of another family");
         return None;
@@ -767,7 +771,7 @@ pub(super) fn make_twinned(
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -865,7 +869,16 @@ impl HostHeap {
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
-        self.buffers.all(|slot| slot % parts == part)
+        if 64 % parts == 0 {
+            self.buffers.part(part, parts)
+        } else {
+            self.buffers.all(|slot| slot % parts == part)
+        }
+    }
+
+    /// Whether title slot `index` holds a buffer view ([`HostHeap::buffer_slots`]).
+    pub(crate) fn is_buffer_slot(&self, index: u32) -> bool {
+        index < self.count && self.buffers.has(index)
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -979,8 +992,9 @@ impl HostHeap {
                 }
             }
         }
-        let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
-        self.write_stride(index, stride.unwrap_or(0) | kind, view.map_or(0, entered_address));
+        let stride = view.and_then(|view| view_stride_and_kind(view).0);
+        let word = view.map_or(victory_shader::emit::VIEW_NOT_CONSTANT, view_stride_word);
+        self.write_stride(index, word, view.map_or(0, entered_address));
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -993,7 +1007,7 @@ impl HostHeap {
         stale
     }
 
-    /// Writes `word` (stride | format kind, or [`STRUCTURE_WORD`]) for view-heap slot `index` into
+    /// Writes `word` ([`view_stride_word`]'s, or [`STRUCTURE_WORD`]) for view-heap slot `index` into
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table, and `address`
     /// ([`entered_address`]) into the view addresses after it.
     #[inline]

@@ -80,6 +80,60 @@ impl Shadow {
             .collect()
     }
 
+    /// Of the ranges `busy` (title addresses) the stale pass is to look at
+    /// within `[from, to)`, those not left on the card (`crate::lazy`), as
+    /// [`Shadow::update`] leaves them out of a refresh.
+    ///
+    /// Where the bytes are: a piece is left there only when title memory and
+    /// the CPU's side hold the same of it and nothing of it is to go up, and
+    /// its pages are then closed to the CPU, so that any access lands the
+    /// card's bytes first. The title has therefore written nothing there
+    /// that the copy lacks, and a comparison would find no run. Reading it to
+    /// find that out faulted: the card's bytes were fetched on this thread,
+    /// behind everything given to the card, with the submission lock and the
+    /// copy's merge lock held (2.5 to 3.5 ms a piece, 15 to 18 ms in a pass
+    /// in the flight records of 20/12), and the piece was not left again.
+    ///
+    /// What another thread leaves there after this look is read as before
+    /// (a fault lands it: only slower). `VICTORY_UNDER_SKIP_LEFT=0` reads
+    /// all of it, as before.
+    fn without_left(&self, busy: Vec<(usize, usize)>, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if !crate::toggled!("VICTORY_UNDER_SKIP_LEFT") {
+            return busy;
+        }
+        let left = crate::lazy::held_in(self, from, to);
+        if left.is_empty() {
+            return busy;
+        }
+        UNDER_NS[7].fetch_add(left.len() as u64, Ordering::Relaxed);
+        busy.into_iter().flat_map(|(a, e)| crate::shadow::outside(a, e, left.clone())).collect()
+    }
+
+    /// The merge lock held shared, as a landing holds it; a wait for it has
+    /// a span of its own.
+    pub(super) fn merge_shared(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        match self.merging.try_read() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _wait = crate::timeline::span("waiting for a copy's merge lock");
+                self.merging.read().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    }
+
+    /// [`Shadow::merge_shared`], held alone.
+    pub(super) fn merge_alone(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        match self.merging.try_write() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _wait = crate::timeline::span("waiting for a copy's merge lock");
+                self.merging.write().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    }
+
     /// Census (`crate::declare`): offsets `[lo, hi)` of this copy were
     /// fetched from the card as changed by a flight.
     pub(crate) fn census_fetched(&self, lo: usize, hi: usize) {
@@ -230,6 +284,10 @@ impl Shadow {
         let busy = if crate::watch::light() { joined(busy) } else { busy };
         let base = start / PAGE;
         UNDER_NS[9].fetch_add(1, Ordering::Relaxed);
+        let busy = self.without_left(busy, from, to);
+        if busy.is_empty() {
+            return false;
+        }
         // Many parts of one copy (`crate::host::hot::learned`): asked as one, per stretch of parts that
         // holds no card-memory arena (a range over one is refused by the kernel and goes to the guards,
         // which walk and protect all of it: 60 to 90 ms a frame in the wide layout's load).
@@ -298,8 +356,8 @@ impl Shadow {
             // reference under the same lock, and a page read before
             // such a merge and compared after it would take the card's
             // bytes for the title's.
-            let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
-            let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            let merging = self.merge_alone();
+            let mut before = crate::lazy::waited(&self.before, crate::lazy::WAIT_SIDE);
             let held = if self.card.is_some() {
                 self.data as usize
             } else {

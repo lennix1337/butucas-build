@@ -52,6 +52,8 @@ mod thunks;
 mod tls;
 #[cfg(windows)]
 pub mod title_detour;
+#[cfg(windows)]
+pub mod node_lock;
 // Patches and detours for more recording threads (`VICTORY_SUBRENDER_WORKERS`), ported from the fork
 // CNF-Larp (NOTICE.md).
 #[cfg(windows)]
@@ -62,6 +64,8 @@ mod detour;
 mod relocate;
 #[cfg(windows)]
 mod replay;
+#[cfg(windows)]
+pub mod title_pools;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]

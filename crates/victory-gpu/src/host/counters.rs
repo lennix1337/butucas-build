@@ -57,6 +57,15 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
+/// What the runtime does right before the layer ends the process on the
+/// player's word (the F1 menu's restart).
+pub(super) static ON_QUIT: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what is done before such an end.
+pub fn on_quit(last: fn()) {
+    let _ = ON_QUIT.set(last);
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).

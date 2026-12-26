@@ -28,9 +28,14 @@
 //! landing makes the pages accessible again and puts the bytes in, every
 //! other thread is suspended: none can read them in between.
 //!
-//! shortcut: the kernel's own accesses (a file read into such memory) fail
-//! instead of faulting, and a title's own change of protection there is not
-//! seen.
+//! The kernel's accesses do not come to the handler. The writes we are told of
+//! before they are made (a file read, `crate::watch::kernel_writing`) land what
+//! is left there first ([`land_for_kernel`]), and no piece is left where one is
+//! under way.
+//!
+//! shortcut: the kernel's reads of such memory (the title writing a file
+//! straight from it) fail instead of faulting, and a title's own change of
+//! protection there is not seen.
 //!
 //! Pieces in view memory that the title shows at several addresses are the
 //! business of [`aliased`] (`VICTORY_LAZY_LANDING_ALIASED`): the same rule
@@ -38,14 +43,20 @@
 //! landed first.
 
 use std::collections::BTreeMap;
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect,
+    VirtualQuery,
+};
 
+use crate::land::census::By;
 use crate::shadow::Shadow;
 
 pub(crate) mod aliased;
+pub(crate) mod unread;
 
 /// The kernel's page: the unit of protection.
 const KERNEL_PAGE: usize = 4096;
@@ -136,12 +147,38 @@ pub(crate) struct Held {
     /// The copy has had a piece left through aliased views
     /// ([`aliased`]): what it is refused after is counted as demoted.
     aliased: AtomicBool,
+    /// Of `runs`, what lies in uncommitted pool memory and is not landing, in
+    /// order and apart: [`unread`] asks it of every declared piece. Taken after
+    /// `runs` where both are held.
+    reserved: Mutex<Vec<(usize, usize)>>,
+    /// A word per piece of the copy for [`unread`].
+    unread: Mutex<Vec<u32>>,
     /// One landing of the copy at a time. Held across the fetch, which
     /// takes the card's time: `runs` is not, so that what goes up and what
     /// refreshes look at it meanwhile (the pieces stay in it, and so cut
     /// from going up, until their bytes are in).
     landing: Mutex<()>,
 }
+
+/// `lock`, with a span named `wait` in the flight record if another thread holds it. For the locks [`defer`] holds
+/// while it leaves pieces (the copy's CPU side, its list to go up, its left pieces), where the submitting thread and
+/// its helpers take them. Others hold them too (a landing's merge, a refresh): the span says which lock was waited
+/// for, and what ran beside it says who had it.
+pub(crate) fn waited<'a, T>(lock: &'a Mutex<T>, wait: &'static str) -> std::sync::MutexGuard<'a, T> {
+    match lock.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _wait = crate::timeline::span(wait);
+            lock.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
+
+/// The names of those waits.
+pub(crate) const WAIT_SIDE: &str = "waiting for a copy's CPU side";
+pub(crate) const WAIT_UP: &str = "waiting for a copy's list to go up";
+const WAIT_LEFT: &str = "waiting for a copy's left pieces";
 
 /// Title memory left on the card, by piece: its first address, its end and
 /// the copy. What the fault handler looks in.
@@ -321,6 +358,70 @@ pub(crate) fn fetching<T>(pieces: &mut Vec<T>, of: impl Fn(&T) -> (Arc<Shadow>, 
     });
 }
 
+/// What `VirtualQuery` said of title memory during one [`defer`]. A query walks all of the region it
+/// finds from the address on: about 3 us a MiB (0.4 ms in a region of 128 MiB, 9800X3D), where the rest
+/// of leaving a piece takes 5 us, and many pieces of one large heap can be asked about at once. A query
+/// answers from the address asked upward, so an answer serves the pieces at or above it: ask in address
+/// order. Not kept past the call, nor past a change of what title memory shows
+/// ([`crate::watch::changes`]): a plan through views takes that count before it looks, and its answers
+/// must not be older. `VICTORY_LAZY_REGIONS=0` asks for each piece, as before.
+#[derive(Default)]
+pub(super) struct Regions {
+    known: Vec<Region>,
+    /// [`crate::watch::changes`] before any of `known` was asked.
+    changes: u64,
+    /// The queries made, and the time in them while the flight recorder runs.
+    queries: u32,
+    query_ns: u64,
+}
+
+/// A region a query reported: `[from, to)`, its state, type and protection.
+#[derive(Clone, Copy)]
+struct Region {
+    from: usize,
+    to: usize,
+    state: u32,
+    kind: u32,
+    protect: u32,
+}
+
+impl Regions {
+    /// The region `at` lies in: one known to this call, else asked.
+    fn holding(&mut self, at: usize) -> Option<Region> {
+        let changes = crate::watch::changes();
+        if changes != self.changes || !crate::toggled!("VICTORY_LAZY_REGIONS") {
+            self.known.clear();
+            self.changes = changes;
+        }
+        if let Some(&region) = self.known.iter().find(|r| r.from <= at && at < r.to) {
+            return Some(region);
+        }
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let asked = crate::flight::on().then(std::time::Instant::now);
+        self.queries += 1;
+        // SAFETY: a valid out pointer of the right size; queries the process's own address space.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if let Some(asked) = asked {
+            self.query_ns += asked.elapsed().as_nanos() as u64;
+        }
+        if got == 0 {
+            return None;
+        }
+        let from = info.BaseAddress as usize;
+        let region = Region { from, to: from.saturating_add(info.RegionSize), state: info.State, kind: info.Type, protect: info.Protect };
+        self.known.push(region);
+        Some(region)
+    }
+
+    /// Whether `[at, at + n)` is one region of that state and type, and of protection `protect` if given.
+    pub(super) fn whole(&mut self, at: usize, n: usize, state: u32, kind: u32, protect: Option<u32>) -> bool {
+        self.holding(at).is_some_and(|r| {
+            r.state == state && r.kind == kind && protect.is_none_or(|p| r.protect == p) && r.to >= at.saturating_add(n)
+        })
+    }
+}
+
 /// Of `pieces` (offsets `[lo, hi)`) of copy `shadow`, which a compare found
 /// changed on the card, which stay there: for each, whether it does (then
 /// it is not to be fetched). A piece left there before stays.
@@ -374,13 +475,25 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
         }
     };
     let mut newly = Vec::new();
+    let mut in_pool: Vec<(usize, usize)> = Vec::new();
     // The views of the pieces to leave through them, by piece.
     let mut plans: std::collections::HashMap<usize, aliased::Plan> = std::collections::HashMap::new();
+    let mut regions = Regions::default();
     // Held, in this order: the CPU's side, what is to go up, the runs.
     shadow.card_side_held(|dirty| {
         let mut runs = held.runs.lock().unwrap_or_else(|e| e.into_inner());
         let mut fresh: Vec<usize> = Vec::new();
-        for (i, &(lo, hi)) in pieces.iter().enumerate() {
+        // How long these locks are held for leaving pieces, in the flight record: the submitting thread stands behind
+        // them and behind the protection changes made under them. Written when pieces were tried or a region was
+        // asked (a call whose pieces all prove unfit asks too); beside it the pieces asked about, the region queries
+        // and the time in them, since the held time over the pieces tried does not say what a query cost.
+        let began = crate::flight::span_begin();
+        let mut tried = 0;
+        // In address order, for `regions`: a query answers for what is above it alone.
+        let mut order: Vec<usize> = (0..pieces.len()).collect();
+        order.sort_unstable_by_key(|&i| pieces[i].0);
+        for i in order {
+            let (lo, hi) = pieces[i];
             let bytes = (hi - lo) as u64;
             if only && read_before(held, lo, hi) {
                 tally[Why::Read as usize] += bytes;
@@ -413,10 +526,10 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
             // protection call tells): guarded blocks, other copies' held
             // pages and decommitted ones are not.
             let fit = lo < hi && whole && !dirty.iter().any(|&(a, b)| a < hi && b > lo);
-            if fit && copy_private && crate::inplace::private_whole(start + lo, hi - lo) {
+            if fit && copy_private && regions.whole(start + lo, hi - lo, MEM_COMMIT, MEM_PRIVATE, Some(PAGE_READWRITE)) {
                 fresh.push(i);
             } else if fit && through_views
-                && let Some(plan) = aliased::plan(start + lo, hi - lo)
+                && let Some(plan) = aliased::plan(start + lo, hi - lo, &mut regions)
             {
                 // Every view of its pages is read-write view memory, unguarded, and none is
                 // in the runtime's books alone: the same bytes the card holds are in each.
@@ -449,7 +562,9 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
                     true
                 });
             }
-            ANY.store(true, Ordering::Release);
+            tried = fresh.len() as u64;
+            // (Before the look for a kernel write below: [`land_for_kernel`].)
+            ANY.store(true, Ordering::SeqCst);
             crate::watch::install();
             for &i in &fresh {
                 let (lo, hi) = pieces[i];
@@ -462,9 +577,19 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
                         left[i] = true;
                         newly.push((at, n, plan.guarded()));
                         runs.push((lo, hi));
+                        if plan.reserved() {
+                            in_pool.push((lo, hi));
+                        }
                         held.aliased.store(true, Ordering::Relaxed);
                         STATS[HELD].fetch_add(n as u64, Ordering::Relaxed);
                     }
+                    continue;
+                }
+                // A kernel write listed before the piece was noted does not
+                // look for it, and must not have its pages taken away under
+                // it; one listed from here on finds the piece and waits for
+                // the locks held here ([`land_for_kernel`]).
+                if crate::watch::kernel_busy(at, at + n) {
                     continue;
                 }
                 // Its pages count as written, as a copy-back's write makes
@@ -504,17 +629,20 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
                     aliased::forget_primaries(start + pieces[i].0, start + pieces[i].1);
                 }
             }
-            runs.sort_unstable();
-            let joined = runs.iter().fold(Vec::<(usize, usize)>::with_capacity(runs.len()), |mut out, &(a, b)| {
-                match out.last_mut() {
-                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                    _ => out.push((a, b)),
-                }
-                out
-            });
-            *runs = joined;
+            join_runs(&mut runs);
+            if !in_pool.is_empty() {
+                let mut reserved = held.reserved.lock().unwrap_or_else(|e| e.into_inner());
+                reserved.append(&mut in_pool);
+                join_runs(&mut reserved);
+            }
         }
         held.any.store(!runs.is_empty(), Ordering::Release);
+        if tried != 0 || regions.queries != 0 {
+            crate::flight::value("lazy: pieces asked about", pieces.len() as u64);
+            crate::flight::value("lazy: region queries", u64::from(regions.queries));
+            crate::flight::value("lazy: us in region queries", regions.query_ns / 1000);
+            crate::flight::span_end_with_arg("landing: pieces left for the first time", began, tried);
+        }
     });
     // What a copy-back tells besides (`Shadow::card_merge`'s write): placed
     // textures there, guards, the pages shaders wrote lately.
@@ -545,6 +673,18 @@ pub(crate) fn defer(shadow: &Arc<Shadow>, pieces: &[(usize, usize)]) -> Vec<bool
         census::why(shadow, &tally);
     }
     left
+}
+
+/// Puts runs `[lo, hi)` in order and joins those that touch.
+fn join_runs(runs: &mut Vec<(usize, usize)>) {
+    runs.sort_unstable();
+    runs.dedup_by(|next, last| {
+        let joins = next.0 <= last.1;
+        if joins {
+            last.1 = last.1.max(next.1);
+        }
+        joins
+    });
 }
 
 /// Counts one landing of the copy's changed pieces; whether `after` of them
@@ -582,7 +722,7 @@ pub(crate) fn held_in(shadow: &Shadow, from: usize, to: usize) -> Vec<(usize, us
         return Vec::new();
     }
     let start = shadow.span().0 as usize;
-    let runs = shadow.lazy.runs.lock().unwrap_or_else(|e| e.into_inner());
+    let runs = waited(&shadow.lazy.runs, WAIT_LEFT);
     runs.iter().map(|&(a, b)| (start + a, start + b)).filter(|&(a, b)| a < to && b > from).collect()
 }
 
@@ -592,6 +732,7 @@ pub(crate) fn cut(shadow: &Shadow, ranges: Vec<(usize, usize)>) -> Vec<(usize, u
     if ranges.is_empty() || !shadow.lazy.any.load(Ordering::Acquire) {
         return ranges;
     }
+    // No wait to name here: the caller has the copy's list to go up, which [`defer`] holds around `runs`.
     let runs = shadow.lazy.runs.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::with_capacity(ranges.len());
     let mut cut = 0;
@@ -613,8 +754,9 @@ pub(crate) fn cut(shadow: &Shadow, ranges: Vec<(usize, usize)>) -> Vec<(usize, u
 /// the card, every piece of that copy left there is landed. Whether it did
 /// lie there (then the access is to be made again).
 /// With [`only_read`] only the piece the access lies in lands, and only it
-/// is not left again. `write`: the access is a write (for the census).
-pub(crate) fn fault(at: usize, write: bool) -> bool {
+/// is not left again. `write`: the access is a write; `from`: the address of
+/// its instruction (both for the census).
+pub(crate) fn fault(at: usize, write: bool, from: usize) -> bool {
     if !ANY.load(Ordering::Acquire) {
         return false;
     }
@@ -632,7 +774,7 @@ pub(crate) fn fault(at: usize, write: bool) -> bool {
     let Some(found) = found_at(at).or_else(|| aliased::translate(at).and_then(found_at)) else {
         return false;
     };
-    land_found(found, write);
+    land_found(found, write, By::Fault(from));
     true
 }
 
@@ -647,28 +789,62 @@ fn found_at(at: usize) -> Option<(usize, usize, Arc<Shadow>)> {
 /// fault at it does (`aliased::land_range`); `touch` is what the title
 /// does that the handler does not see (a change of mapping, a write by the
 /// kernel), counted with the faults.
-fn land_primary(primary: usize, write: bool) {
+fn land_primary(primary: usize, write: bool, by: By) {
     if let Some(found) = found_at(primary) {
-        land_found(found, write);
+        land_found(found, write, by);
     }
 }
 
-fn land_found(found: (usize, usize, Arc<Shadow>), write: bool) {
+fn land_found(found: (usize, usize, Arc<Shadow>), write: bool, by: By) {
     let (from, end, shadow) = found;
     let start = shadow.span().0 as usize;
+    // The thread that made the access stands for a fetch from the card, behind
+    // all that was given to it: in the flight record, and counted a second.
+    let _touched = crate::timeline::span("a touch lands what was left on the card");
+    // In a fault's record this is its landing: at the hook's own landing or inside the opening of a block.
+    let _landing = crate::watch::names::landing();
+    crate::tally!("lazy.landed_at_a_touch");
     if aliased::is_primary(from) {
         STATS[ALIASED_FAULTS].fetch_add(1, Ordering::Relaxed);
     }
-    if only_read() {
+    if unread::on() && unread::unbacked(from, end) {
+        // No page of it is committed: nothing is fetched and nobody can have read it. Not noted as a
+        // touch, or a change of mapping would end the leaving of the piece for the life of the copy.
+        crate::land::census::touch(&shadow, by, write, 0);
+        land_taking(&shadow, Scope::Only(from - start, end - start));
+    } else if only_read() {
         // Noted before the landing: a deferral meanwhile finds the piece read.
         let (lo, hi) = (from - start, end - start);
         let cells = (lo >> 16)..=((hi - 1) >> 16);
         shadow.lazy.read.lock().unwrap_or_else(|e| e.into_inner()).extend(cells.clone());
-        crate::land::census::fault(&shadow, write, cells.count() as u64);
+        crate::land::census::touch(&shadow, by, write, cells.count() as u64);
         land_taking(&shadow, Scope::Only(lo, hi));
     } else {
-        crate::land::census::fault(&shadow, write, 0);
+        crate::land::census::touch(&shadow, by, write, 0);
         land(&shadow);
+    }
+}
+
+/// The kernel is about to write title memory `[from, to)` without coming to
+/// the fault handler: what is left on the card there lands first, through its
+/// views ([`aliased::land_range`]) or in private memory. The caller has listed
+/// the write (`crate::watch::kernel_writing`), and [`defer`] looks at that
+/// list after it has noted a piece: one of the two sees the other, so no
+/// piece is left there again before the write ends.
+#[track_caller]
+pub(crate) fn land_for_kernel(from: usize, to: usize) {
+    if !ANY.load(Ordering::SeqCst) {
+        return;
+    }
+    aliased::land_range(from, to);
+    // What is left there now is private memory. (Pieces do not overlap.)
+    let private: Vec<usize> = {
+        let all = LEFT.read().unwrap_or_else(|e| e.into_inner());
+        all.range(..to).rev().take_while(|(_, (end, _))| *end > from).map(|(&at, _)| at).collect()
+    };
+    let by = By::Layer(Location::caller());
+    for at in private {
+        land_primary(at, true, by);
     }
 }
 
@@ -691,6 +867,7 @@ pub(crate) fn overlaps(from: usize, to: usize) -> bool {
 /// Title memory `[at, end)` is let go: what was left on the card there is
 /// nothing of the title's any more. What of a piece lies outside it is
 /// landed (the title still has those pages, no-access until now).
+#[track_caller]
 pub(crate) fn forget(at: usize, end: usize) {
     if !ANY.load(Ordering::Acquire) {
         return;
@@ -707,6 +884,7 @@ pub(crate) fn forget(at: usize, end: usize) {
         }
     }
     for shadow in copies {
+        crate::land::census::touch(&shadow, By::Layer(Location::caller()), true, 0);
         shadow.lazy.touched.store(true, Ordering::Release);
         land_taking(&shadow, Scope::Freed(at, end));
     }
@@ -765,6 +943,13 @@ fn land_taking(shadow: &Arc<Shadow>, scope: Scope) {
         if done.is_empty() {
             // Landed by another thread meanwhile.
             break;
+        }
+        // From here on these are not left in memory nothing can read ([`unread`]).
+        {
+            let mut reserved = held.reserved.lock().unwrap_or_else(|e| e.into_inner());
+            if !reserved.is_empty() {
+                *reserved = reserved.iter().flat_map(|&(a, b)| crate::shadow::outside(a, b, done.clone())).collect();
+            }
         }
         // Cut where a piece left through views ends (each is a region of view memory of its own,
         // which one protection call cannot span); what is not such a piece is as it was.
@@ -908,6 +1093,10 @@ fn land_taking(shadow: &Arc<Shadow>, scope: Scope) {
                 "title memory {start:#x}+{:#x} left on the card (VICTORY_LAZY_LANDING) could not be made accessible again",
                 shadow.span().1
             ));
+        }
+        // No store of the title's told renderer port 2 of these bytes.
+        for &(lo, hi) in &wanted {
+            crate::port_descriptors::landed(start + lo, hi - lo);
         }
         {
             let mut left = LEFT.write().unwrap_or_else(|e| e.into_inner());
@@ -1106,8 +1295,9 @@ fn protect(at: usize, n: usize, to: PAGE_PROTECTION_FLAGS) -> Option<PAGE_PROTEC
 }
 
 /// Runs `f` with every other thread of the process suspended, one such run
-/// at a time (two that suspended each other would never resume). `f` must
-/// not allocate or take a lock: a suspended thread may hold it.
+/// at a time and none while another thread of ours holds one suspended
+/// ([`crate::freeze::SUSPENDING`]). `f` must not allocate or take a lock: a
+/// suspended thread may hold it.
 ///
 /// A suspension is a request: one that is running on a processor is waited
 /// for until it has taken hold (its context is asked for). A thread that
@@ -1135,21 +1325,15 @@ fn others_held<R>(f: impl FnOnce() -> R) -> R {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtGetNextThread(process: Handle, after: Handle, access: u32, attributes: u32, flags: u32, next: *mut Handle) -> i32;
-        fn NtQueryInformationThread(thread: Handle, class: i32, info: *mut core::ffi::c_void, len: u32, returned: *mut u32) -> i32;
     }
     /// `GetThreadContext` wants a 16-byte aligned context.
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
-    /// Whether the thread is on a processor (`ThreadSystemThreadInformation`: 80 bytes as in
-    /// `SystemProcessInformation`, the state at byte 68; 2: running), or cannot be asked.
+    /// Whether the thread is on a processor, or cannot be asked.
     fn runs(thread: Handle) -> bool {
-        let mut info = [0u32; 20];
-        // SAFETY: a buffer of the 80 bytes of that answer.
-        let status = unsafe { NtQueryInformationThread(thread, 40, info.as_mut_ptr().cast(), 80, std::ptr::null_mut()) };
-        status < 0 || info[17] == 2
+        crate::freeze::scheduled(thread).is_none_or(|(state, _)| state == 2)
     }
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = crate::freeze::SUSPENDING.lock().unwrap_or_else(|e| e.into_inner());
     let _phase = crate::freeze::enter("a landing on demand: every other thread held");
     let mut threads: Vec<Handle> = Vec::with_capacity(512);
     // SAFETY: handles of threads of this process, each closed below; the one before is open while
@@ -1213,6 +1397,7 @@ pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;
     }
+    unread::line(frames);
     let per = |i: usize| STATS[i].swap(0, Ordering::Relaxed) as f64 / frames;
     let (deferred, landed, faults, cut, placed, landing) = (per(DEFERRED), per(LANDED), per(FAULTS), per(CUT), per(PLACED), per(LANDING_US));
     let (a_pieces, a_bytes, a_faults, demoted) = (per(ALIASED_PIECES), per(ALIASED_BYTES), per(ALIASED_FAULTS), per(DEMOTED));

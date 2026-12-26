@@ -199,6 +199,7 @@ pub(super) unsafe fn vector_sparse(seen: &[u8], held: &[u8], card: &[u8], patche
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

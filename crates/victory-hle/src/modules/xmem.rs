@@ -129,6 +129,7 @@ fn note_large_reservation(at: *mut c_void, size: usize, kind: u32, asked_kind: u
         return;
     }
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    // SAFETY: `MEMORY_BASIC_INFORMATION` is plain data and all zeros is valid before `VirtualQueryEx` fills it.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: the current process and a writable buffer of exactly the queried structure's size.
     let queried = unsafe { VirtualQueryEx(GetCurrentProcess(), at, &mut info, std::mem::size_of_val(&info)) };
@@ -316,14 +317,14 @@ fn XMemVirtualAllocWork(base: *mut c_void, size: usize, kind: u32, flags: u64, p
             }
             (!at.is_null()).then_some(at)
         });
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
     let at = if let Some(at) = front {
         at
     } else {
         let _mutation = victory_gpu::title_memory::invalidate_pool_commit_range(base as usize, size);
         let _writer = (!base.is_null() && kind & MEM_COMMIT != 0)
             .then(|| victory_gpu::title_memory::PoolCommit::begin_commit_writer(None));
+        // SAFETY: the title's own arguments, cleaned of console bits; `parameter`
+        // points at `requirements`, which outlives the call.
         unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
@@ -768,6 +769,10 @@ impl Section {
             let run = (page..index + n).take_while(|&p| missing(p)).count();
             if run == 0 {
                 continue; // another worker committed it meanwhile
+            }
+            // (A commit by us, which faults nowhere: said before it.)
+            if self.pool {
+                victory_gpu::title_memory::pool_pages_committed();
             }
             if !commit_backing(base + page * PAGE, run * PAGE, self.pool_commit.as_deref().map(|audit| (audit, page * PAGE))) {
                 return None;
@@ -4052,6 +4057,7 @@ extern "system" fn title_virtual_alloc(address: *const c_void, size: usize, kind
         // SAFETY: preserve VirtualAlloc's last-error slot across the notification.
         let after = unsafe { GetLastError() };
         victory_gpu::title_memory::title_memory_allocated(result as usize, size);
+        // SAFETY: restores the last-error value saved immediately after `VirtualAlloc`.
         unsafe { SetLastError(after) };
     }
     result
@@ -4066,6 +4072,7 @@ fn audit_free_extent(at: usize, len: usize) -> usize {
     for _ in 0..4096 {
         // SAFETY: plain data queried in this process.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a writable local `MEMORY_BASIC_INFORMATION` of the given size in this process.
         if unsafe { VirtualQuery(cursor as _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
             return 0;
         }
@@ -4193,10 +4200,10 @@ extern "system" fn audited_virtual_protect(address: *const c_void, size: usize, 
         // SAFETY: the title's original arguments, as without the audit.
         return unsafe { VirtualProtect(address, size, protect, old) };
     }
-    // SAFETY: preserve the incoming thread error across the audit, and pass
-    // the title's original arguments unchanged to the native API.
+    // SAFETY: reads this thread's last-error slot so the audit cannot disturb it.
     let error = unsafe { GetLastError() };
     let _mutation = victory_gpu::title_memory::invalidate_pool_commit_range(address as usize, size);
+    // SAFETY: restores the incoming thread error and passes the title's original arguments unchanged.
     unsafe { SetLastError(error); VirtualProtect(address, size, protect, old) }
 }
 
@@ -4241,6 +4248,7 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

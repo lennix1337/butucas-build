@@ -168,7 +168,8 @@ pub(crate) fn heap_placed(start: u64) {
 /// for this range).
 fn frame_memory() -> Option<(u64, u64)> {
     let start = PLACED.load(Ordering::Relaxed);
-    (start != 0 && start >> 32 == 0).then_some((start, start + (185 << 20)))
+    // (With `VICTORY_NATIVE_R2=2` the block is longer by the table ring.)
+    (start != 0 && start >> 32 == 0).then_some((start, start + (185 << 20) + victory_core::r2gap::grown() as u64))
 }
 
 /// Whether `address` is in it.
@@ -557,9 +558,9 @@ impl State {
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
                     && known.stamp == ready_stamp(list)
-                    && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
+                    && let Some(depth) = known.ready.get(reader)
                 {
-                    if *depth {
+                    if depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
                     made.push((slot, first * 32));
@@ -605,7 +606,7 @@ impl State {
             if census {
                 native_census::add(&native_census::TABLES, 2);
             }
-            self.fresh_tables.insert(key, FreshTable { first, made: wanted, stamp: (0, 0, 0, 0), ready: Vec::new(), written });
+            self.fresh_tables.insert(key, FreshTable { first, made: wanted, stamp: (0, 0, 0, 0), ready: Default::default(), written });
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
             if let Some(title) = title_first {
                 for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {

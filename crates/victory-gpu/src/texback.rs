@@ -277,10 +277,13 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 /// into the title's memory by the next landing that can, in the order they
 /// were made. Otherwise the landing thread stands in that wait with every
 /// fence the title waits for behind it, which showed as a frozen frame.
-/// What a title read in between sees is the frame before, as the shortcut
-/// above says of any read in between; a mapping change that touched the
-/// allocation meanwhile invalidates the ticket, and the texels are dropped
-/// as they are when that happens after the list ran.
+/// The price: the title is told the list ran while the texels are still
+/// held, and until a landing finds the lock free it reads what was there
+/// before the change. That is as old as the lock stays taken, not one frame:
+/// several to tens of frames in the waits above, longer if changes follow
+/// each other. A mapping change that touched the allocation meanwhile
+/// invalidates the ticket, and the texels are dropped as they are when that
+/// happens after the list ran.
 fn land_later() -> bool {
     crate::asked_for!("VICTORY_REMAP_LAND_LATER")
 }
@@ -436,37 +439,66 @@ fn land_texels(
     }
     let (at, end) = (ticket.at, ticket.end);
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return;
-    }
-    for (i, (footprint, &rows)) in footprints.iter().zip(rows).enumerate() {
-        let (mip, slice) = (i as u32 % mips, i as u32 / mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * rows as usize * f.Depth as usize;
-        let linear = &texels[footprint.Offset as usize..footprint.Offset as usize + len];
-        if let Err(e) = layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static FAILED: AtomicU64 = AtomicU64::new(0);
-            let failed = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
-            if failed.is_power_of_two() {
-                let d = &layout.desc;
-                tracing::warn!(
-                    ?e, mip, slice, failed,
-                    width = d.width, height = d.height, swizzle = d.swizzle.0,
-                    id = "E-TEXBACK-NOT-TILED",
-                    "a texture copied back could not be tiled"
-                );
-            }
+    // Title bytes the subresources do not cover are kept: read first, where there are any. Where their texels are as
+    // many bytes as the allocation they are all of it (each element has an address of its own), and it is only asked
+    // whether it can be read, which is what the read asked besides.
+    let written: u64 = (0..footprints.len() as u32)
+        .filter_map(|i| layout.mips.get((i % mips) as usize))
+        .map(|m| u64::from(m.width) * u64::from(m.height) * u64::from(m.depth) * u64::from(layout.desc.element_bytes))
+        .sum();
+    let whole = written == size as u64;
+    TILED.with_borrow_mut(|kept| {
+        // Grown only: what a longer map left there is read over or tiled over, so nothing is zeroed again.
+        if kept.len() < size {
+            kept.resize(size, 0);
+        }
+        let tiled = &mut kept[..size];
+        let readable = match whole {
+            true => readable(at, size),
+            false => crate::host::read_into(at as *const u8, tiled),
+        };
+        if !readable {
             return;
         }
-    }
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-    if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
-    }
+        for (i, (footprint, &rows)) in footprints.iter().zip(rows).enumerate() {
+            let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let len = pitch * rows as usize * f.Depth as usize;
+            let linear = &texels[footprint.Offset as usize..footprint.Offset as usize + len];
+            if let Err(e) = layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+                static FAILED: AtomicU64 = AtomicU64::new(0);
+                let failed = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if failed.is_power_of_two() {
+                    let d = &layout.desc;
+                    tracing::warn!(
+                        ?e, mip, slice, failed,
+                        width = d.width, height = d.height, swizzle = d.swizzle.0,
+                        id = "E-TEXBACK-NOT-TILED",
+                        "a texture copied back could not be tiled"
+                    );
+                }
+                return;
+            }
+        }
+        crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+        let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+        if copied == 1 || copied.is_multiple_of(128) {
+            tracing::info!(copied, bytes = size, "texture readback landed");
+        }
+    });
+}
+
+thread_local! {
+    /// What a landing tiles into, kept by the thread that lands: 13 to 15 water maps a frame of up to 512 KiB, each of
+    /// which a new buffer would zero and fault in again.
+    static TILED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether every page of `[at, at + len)` of title memory can be read, a byte of each looked at.
+fn readable(at: usize, len: usize) -> bool {
+    let mut byte = [0u8];
+    (at..at + len).step_by(4096).chain([at + len - 1]).all(|page| crate::host::read_into(page as *const u8, &mut byte))
 }
 
 
@@ -507,6 +539,65 @@ mod tests {
         let ok = Layout::new(&desc(Swizzle::SW_64KB_S, 1)).unwrap();
         assert!(ok.addressable());
         assert!(Layout::new(&desc(Swizzle::LINEAR, 1)).unwrap().addressable());
+    }
+
+    /// The water maps' landing as a run of gameplay makes it (13 to 15 a
+    /// frame of these four kinds: 256x256 R32 and R32G32, 64x64 R32G32,
+    /// 128x128 R16G16; linear, the tile mode 0 the title makes them with),
+    /// into view memory noted as the title's. A measurement:
+    /// `cargo test -p victory-gpu --lib --profile quick -- --ignored --nocapture what_a_water_map`.
+    #[test]
+    #[ignore]
+    fn what_a_water_map_costs_to_land() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
+        assert!(crate::safecopy::on());
+        // (side, element bytes, landings a frame: by the sizes of the read-backs of a run)
+        let kinds = [(256u32, 4u32, 5usize), (256, 8, 5), (64, 8, 3), (128, 4, 1)];
+        let mut maps = Vec::new();
+        for (side, element_bytes, times) in kinds {
+            let layout = Layout::new(&Desc { width: side, height: side, element_bytes, ..desc(Swizzle::LINEAR, 1) }).unwrap();
+            let size = layout.size as usize;
+            // SAFETY: a pagefile section of our own and a view of it, noted as the runtime notes the title's.
+            let at = unsafe {
+                let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, size.max(1 << 16) as u32, std::ptr::null());
+                let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size).Value as usize;
+                crate::inplace::title_memory_section(section as usize, size.max(1 << 16) as u64, true);
+                crate::title_memory::title_memory_remapped(at, size);
+                crate::inplace::title_memory_view(at, size, section as usize, 0);
+                at
+            };
+            let pitch = (side * element_bytes).next_multiple_of(256);
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32_FLOAT, Width: side, Height: side, Depth: 1, RowPitch: pitch },
+            };
+            let texels: Vec<u8> = (0..pitch as usize * side as usize).map(|i| (i * 7 + i / 4096) as u8).collect();
+            let ticket = track(1000 + maps.len(), at, at + size);
+            maps.push((ticket, layout, [footprint], [side], texels, times));
+        }
+        let mut rounds = Vec::new();
+        for _ in 0..41 {
+            let began = std::time::Instant::now();
+            for (ticket, layout, footprints, rows, texels, times) in &maps {
+                for _ in 0..*times {
+                    land_texels(ticket, layout, footprints, rows, 1, texels);
+                }
+            }
+            rounds.push(began.elapsed().as_secs_f64() * 1e3);
+        }
+        rounds.sort_by(f64::total_cmp);
+        println!("a frame's water maps (14 landings): median {:.3} ms, best {:.3}, 9th of 10 {:.3}", rounds[20], rounds[0], rounds[36]);
+        // What landed is what the layout says.
+        for (ticket, layout, footprints, rows, texels, _) in &maps {
+            let size = ticket.end - ticket.at;
+            let mut want = vec![0u8; size];
+            let pitch = footprints[0].Footprint.RowPitch as usize;
+            layout.tile(&mut want, 0, 0, texels, pitch, pitch * rows[0] as usize).unwrap();
+            // SAFETY: the view.
+            let got = unsafe { std::slice::from_raw_parts(ticket.at as *const u8, size) };
+            assert!(got == want, "{:?}", layout.desc);
+        }
     }
 
     #[test]

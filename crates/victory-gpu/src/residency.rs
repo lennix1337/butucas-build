@@ -99,7 +99,13 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is initialized with its exact size and writable for the call.
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+}
+
+/// The PC's free physical memory and the commit left, in bytes.
+pub(crate) fn free_and_commit_left() -> Option<(u64, u64)> {
+    memory_status().map(|s| (s.ullAvailPhys, s.ullAvailPageFile))
 }
 
 pub(crate) fn total_physical_ram() -> Option<u64> {

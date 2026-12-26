@@ -9,6 +9,7 @@
 //! slots cycled over a wide range so that the destination is not always in
 //! cache (COLD=0 keeps one slot: the hot floor). Not the layer's own mix: it
 //! says which call to remove first, and how much a call is worth.
+#![allow(clippy::undocumented_unsafe_blocks)]
 use std::time::Instant;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
@@ -341,6 +342,25 @@ fn main() -> windows::core::Result<()> {
             list.Dispatch(1, 1, 1)
         });
         let _ = Interface::as_raw(&list);
+        // An upload buffer of the size the pieces' bytes are cut from: made, mapped and let go, all three in the time.
+        // One filled again costs none of it (`victory_gpu::pieces`, `UPLOAD_KEPT`).
+        time("CreateCommittedResource upload 32 MiB + Map + Release", 50, |_| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 32 << 20,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r).unwrap();
+            let mut data = std::ptr::null_mut();
+            r.unwrap().Map(0, None, Some(&mut data)).unwrap();
+        });
     }
     Ok(())
 }

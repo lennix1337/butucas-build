@@ -12,6 +12,14 @@ pub(super) fn late_line(frames: f64) {
     crate::video_planes::log(frames);
     crate::capacities::log();
     crate::title_tables::log(frames);
+    // (Here and not in [`log_blame`]: the build the player runs prints this one.)
+    let owed = place::OWED_PAID.swap(0, Ordering::Relaxed);
+    if owed > 0 {
+        tracing::info!(
+            "copies left to the card that a step of the submission needed in title memory (VICTORY_PLACED_OWED): {:.1} a frame",
+            owed as f64 / frames
+        );
+    }
     if !late() {
         return;
     }
@@ -178,6 +186,7 @@ pub(super) fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    first_part_log(frames);
     crate::port::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);

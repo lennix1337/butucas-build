@@ -32,7 +32,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
@@ -42,6 +42,11 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 #[cfg(feature = "ab")]
 mod replay;
 pub(crate) mod census;
+/// What the title's list calls cost written down, a measurement.
+#[cfg(test)]
+mod put_bench;
+#[cfg(all(test, windows))]
+mod list_bench;
 
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
@@ -410,6 +415,66 @@ impl Ready {
     }
 }
 static WORK: Condvar = Condvar::new();
+
+/// Where a recording the submit line stands for is ([`stand_state`]): in [`READY`] with no thread
+/// on it; being translated; parked at its close; with no translator at all (a recording that waits
+/// for its submission, which one in the line has had).
+pub(crate) const STAND_IN_READY: usize = 0;
+pub(crate) const STAND_TRANSLATING: usize = 1;
+pub(crate) const STAND_PARKED: usize = 2;
+pub(crate) const STAND_UNSCHEDULED: usize = 3;
+
+/// The recording the line last found in [`READY`] (its address; 0: none yet), and when a list
+/// thread took it from there ([`priority_now`]; 0: not since that look). Costs a list thread one
+/// relaxed load a recording it takes.
+static WATCHED: AtomicUsize = AtomicUsize::new(0);
+static WATCHED_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// For the line's stats of stands: where the first of `recordings` that is not translated is
+/// (`None`: all are). Called by the line's thread, only when nothing is free to run, with no lock
+/// of the line's held. Locks in [`Ready::yield_to_older`]'s order, `Inner` then [`READY`]; an
+/// `Inner` someone holds is its translator's (verifying, or moving a chunk) and is not waited for.
+pub(crate) fn stand_state(recordings: &[Arc<Recording>]) -> Option<usize> {
+    let recording = recordings.iter().find(|r| !r.done())?;
+    let inner = match recording.inner.try_lock() {
+        Ok(inner) => inner,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return Some(STAND_TRANSLATING),
+    };
+    if recording.done() {
+        return None;
+    }
+    if inner.parked_close {
+        return Some(STAND_PARKED);
+    }
+    if !inner.scheduled {
+        return Some(STAND_UNSCHEDULED);
+    }
+    let ready = held(&READY);
+    if !ready.entries.iter().any(|r| Arc::ptr_eq(r, recording)) {
+        return Some(STAND_TRANSLATING);
+    }
+    // Under `READY`'s lock: a thread that takes it after this sees what is watched.
+    WATCHED_TAKEN.store(0, Relaxed);
+    WATCHED.store(Arc::as_ptr(recording) as usize, Relaxed);
+    Some(STAND_IN_READY)
+}
+
+/// A list thread took `recording` from [`READY`].
+fn note_taken(recording: &Arc<Recording>) {
+    if WATCHED.load(Relaxed) == Arc::as_ptr(recording) as usize {
+        WATCHED_TAKEN.store(priority_now(), Relaxed);
+    }
+}
+
+/// How long ago, in microseconds, the recording [`stand_state`] last found in [`READY`] was taken
+/// from it (`None`: it was not). Told once: the line cuts its wait there, so that a wait of 1 to
+/// 2 ms that the take fell in is not all counted as time in [`READY`].
+pub(crate) fn watched_taken_us_ago() -> Option<u64> {
+    let at = WATCHED_TAKEN.swap(0, Relaxed);
+    (at != 0).then(|| priority_now().saturating_sub(at) / 1000)
+}
+
 /// Translating threads waiting on [`WORK`] (counted under [`READY`]'s lock).
 static IDLE: AtomicUsize = AtomicUsize::new(0);
 /// Lists of ours nobody uses, closed.
@@ -512,6 +577,8 @@ struct Inner {
     /// With [`verify`]: the title submitted it; what was translated before that was looked at again.
     submitted: bool,
     verified: bool,
+    /// The look found a change: the stream is translated again from its beginning.
+    redone: bool,
     /// The descriptor records read by what was translated before the submission.
     looked: Vec<(u64, [u32; 3])>,
     /// `VICTORY_THIN_RING_LOOKS`: the slabs of the table ring a record was read in, and the lap each had then.
@@ -653,6 +720,7 @@ impl Recording {
                                 super::close(inner.back as This);
                             }
                             inner.closed = false;
+                            inner.redone = true;
                             for words in std::mem::take(&mut inner.kept).into_iter().rev() {
                                 inner.chunks.push_front(words);
                             }
@@ -726,6 +794,9 @@ impl Recording {
                 });
             }
             let census = census::begin();
+            // (In the flight record a long chunk says what its thread did, and one that
+            // stands has its stack taken: `flight::sampler`.)
+            let watched = crate::flight::sampler::watch();
             let spent = crate::timeline::span("translating a list's calls");
             victory_core::ring::translating(self.closer.load(Relaxed));
             crate::draw::set_inplace_veto(veto);
@@ -757,6 +828,7 @@ impl Recording {
             crate::draw::set_inplace_veto(false);
             victory_core::ring::translating(0);
             spent.end();
+            drop(watched);
             drop(census);
             let us = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
@@ -767,6 +839,20 @@ impl Recording {
             let mut inner = held(&self.inner);
             if let Some(chunk) = chunk {
                 inner.kept.push(chunk);
+            }
+            // In the flight record, the chunks that ended after the title had submitted their
+            // list and their microseconds: translated on the chain, at least in part, while the
+            // line may stand for them. Apart by why they were left until then: the records had
+            // changed (all is translated again), the stream holds words that run once (our work,
+            // upload memory), or the translating threads had not reached them.
+            if inner.submitted {
+                if inner.redone {
+                    crate::tally!("thin.after_submit_anew_us", us);
+                } else if self.once.load(Acquire) {
+                    crate::tally!("thin.after_submit_once_us", us);
+                } else {
+                    crate::tally!("thin.after_submit_behind_us", us);
+                }
             }
             if looks {
                 LOOKED.with_borrow_mut(|l| {
@@ -1083,6 +1169,17 @@ pub(crate) fn looked_at(handle: u64, words: [u32; 3]) {
     LOOKED.with_borrow_mut(|l| l.look(handle, words));
 }
 
+/// For the list benches: what `work` reads of the title's descriptor records, taken and looked at
+/// again as a submitted recording's is ([`verify`]). The records kept and whether they held.
+#[cfg(test)]
+pub(crate) fn bench_looks(work: impl FnOnce()) -> (usize, bool) {
+    LOOKED.with_borrow_mut(Looked::begin);
+    work();
+    let mut looked = Vec::new();
+    LOOKED.with_borrow_mut(|l| l.end(&mut looked));
+    (looked.len(), records_match(&looked, record_now))
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -1170,6 +1267,7 @@ fn start() {
                         }
                     }
                 };
+                note_taken(&recording);
                 #[cfg(feature = "ab")]
                 crate::burn::spin(crate::toggled_off!("VICTORY_BURN_LIST"), 1);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
@@ -1818,6 +1916,8 @@ fn translate(
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
+        #[cfg(all(test, windows))]
+        let _timed = list_bench::Timed::new(op);
         if calls % 64 == 0 {
             skip = left();
         }
@@ -2008,6 +2108,7 @@ const MINE: [(usize, *const ()); 50] = [
 ];
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

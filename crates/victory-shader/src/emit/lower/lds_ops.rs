@@ -134,9 +134,20 @@ impl<'a> Lower<'a> {
         // can be outside the group's memory. For the selected programs,
         // redirect only those inactive reads to dword zero (as in LARP).
         let idle = guard.filter(|_| is_idle_lds_reads() && name.starts_with("ds_read"));
-        // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        // The console reads 0 and drops writes (atomics too) past the group's
+        // allocation, the header's: the dwords behind it are the translation's
+        // own, and past the array the host's access is undefined. The title
+        // relies on it (a program that indexes LDS by its dispatch-wide thread
+        // number writes far past the end from every group but the first).
+        let allocated = match &self.x.native.io {
+            StageIo::Cs(cs) => cs.lds_bytes() / 4,
+            StageIo::Ms(ms) => ms.lds_bytes.div_ceil(4),
+            _ => self.s.lds_dwords,
+        };
+        // The element, and where the address is not a constant inside the
+        // allocation, whether it is inside (the access must then ask).
+        // shortcut: LDS addresses are taken as dword-aligned.
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
@@ -149,8 +160,35 @@ impl<'a> Lower<'a> {
                 }
                 None => index,
             };
+            let inside = match l.s.m.int_value(index) {
+                Some(k) if (0..i64::from(allocated)).contains(&k) => None,
+                _ => {
+                    let n = l.s.m.i32(allocated);
+                    Some(l.s.m.cmp(c, pred::IULT, index, n))
+                }
+            };
+            // (a load outside reads dword 0, and its value is not used)
+            let index = match inside {
+                Some(inside) => {
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(c, inside, index, zero)
+                }
+                None => index,
+            };
             let lds = l.s.lds();
-            l.s.m.element(c, lds, index)
+            (l.s.m.element(c, lds, index), inside)
+        };
+        // What a load at such an element gives: 0 outside.
+        let load = |l: &mut Self, (p, inside): (V, Option<V>)| -> V {
+            let c = l.cur;
+            let x = l.s.m.load(c, p);
+            match inside {
+                Some(inside) => {
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(c, inside, x, zero)
+                }
+                None => x,
+            }
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -184,7 +222,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -193,7 +231,7 @@ impl<'a> Lower<'a> {
             let mask = self.s.m.i32((1u32 << bits) - 1);
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
-                let w = self.s.m.load(c, p);
+                let w = load(self, (p, inside));
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -237,8 +275,10 @@ impl<'a> Lower<'a> {
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::super::bitcode::Rmw;
                 let at = self.begin_guarded(guard);
+                let bounded = self.begin_guarded(inside);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
+                self.end_guarded(bounded, &[]);
                 self.end_guarded(at, &[]);
             }
             return Ok(());
@@ -256,7 +296,7 @@ impl<'a> Lower<'a> {
             for (off, w) in elements {
                 for k in 0..w {
                     let p = dword(self, off + 4 * k);
-                    let x = self.s.m.load(self.cur, p);
+                    let x = load(self, p);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -280,8 +320,10 @@ impl<'a> Lower<'a> {
             }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
+                let (p, inside) = dword(self, off);
+                let bounded = self.begin_guarded(inside);
                 self.s.m.store(self.cur, p, x);
+                self.end_guarded(bounded, &[]);
             }
             self.end_guarded(at, &[]);
             return Ok(());
@@ -316,14 +358,18 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        let (p, inside) = dword(self, offset);
+        // (what an atomic returns outside the allocation)
+        let none = self.s.m.i32(0);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
             _ => None,
         } {
             let at = self.begin_guarded(guard);
+            let bounded = self.begin_guarded(inside);
             let r = self.lds_float_min_max(p, v0, max);
+            let r = self.end_guarded(bounded, &[(r, none)])[0];
             let r = self.end_guarded(at, &[(r, outside)])[0];
             if let Some(reg) = dst_reg {
                 self.write(inst, Reg::V(reg), r, None);
@@ -331,6 +377,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let at = self.begin_guarded(guard);
+        let bounded = self.begin_guarded(inside);
         let r = match rmw {
             Some(op) => {
                 // The paired joint form merges masked writes before extracting their value;
@@ -355,6 +402,7 @@ impl<'a> Lower<'a> {
                 .m
                 .cmpxchg(self.cur, p, v0, v1.ok_or("an LDS compare")?),
         };
+        let r = self.end_guarded(bounded, &[(r, none)])[0];
         let r = self.end_guarded(at, &[(r, outside)])[0];
         if let Some(reg) = dst_reg {
             self.write(inst, Reg::V(reg), r, None);

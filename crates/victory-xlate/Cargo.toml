@@ -1,0 +1,38 @@
+[package]
+name = "victory-xlate"
+description = "A recorded frame's shaders translated and nothing else: a translator experiment without the whole program."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Nothing here may depend on victory-gpu, victory-hle or `windows`: a change of the translator then builds
+# the translator, this crate and a link.
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+memchr.workspace = true
+walkdir.workspace = true
+mimalloc = { workspace = true, optional = true }
+victory-core.workspace = true
+victory-game.workspace = true
+victory-shader.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# What `victory replay` is built with, so that the tool writes the same bytes: the translator's diagnostics
+# build counts and watches things a player's build does not. `victory` turns this on in the translator
+# itself; only the tool asks for it here. mimalloc: translation is mostly small allocations.
+diagnostics = ["victory-core/diagnostics", "victory-shader/diagnostics", "dep:mimalloc"]
+
+[[bin]]
+name = "xlate"
+path = "src/main.rs"
+required-features = ["diagnostics"]
+
+[lints]
+workspace = true

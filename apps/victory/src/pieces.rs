@@ -107,12 +107,14 @@ static FILLS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// # Safety
 /// `at` is readable for `T`.
 unsafe fn get<T: Copy>(at: usize) -> T {
+    // SAFETY: caller guarantees `at` is readable for `T`.
     unsafe { (at as *const T).read_unaligned() }
 }
 
 /// # Safety
 /// `at` is writable for `T`.
 unsafe fn put<T>(at: usize, value: T) {
+    // SAFETY: caller guarantees `at` is writable for `T`.
     unsafe { (at as *mut T).write_unaligned(value) }
 }
 

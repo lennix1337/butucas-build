@@ -95,10 +95,61 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The handle of the title's root SRV of `rp` (a constant buffer read as raw
+    /// bytes is one too). With `VICTORY_GEOMETRY_VIEW=1` its loads add the word
+    /// the host computes (`shader.rs` `USER_VIEW_BIAS`).
+    pub(super) fn title_root_srv(&mut self, rp: crate::native::RootParam) -> V {
+        let handle = self.s.root_srv_handle(rp.slot);
+        // (A program with a spilled user-data table keeps a view at the
+        // address: its user data is not counted from dword 0.)
+        if geometry_view()
+            && !crate::spill::is_spilled(self.x.native)
+            && !self.s.view_words.iter().any(|w| w.0 == handle)
+        {
+            use super::super::shader::USER_VIEW_BIAS;
+            let root = RootType::Other(USER_VIEW_BIAS);
+            // The word goes in a dword the console's layout gives a root view's
+            // address: no translated program reads one as a word
+            // ([`Lower::user`]: a root descriptor is missing there). The lowest
+            // free one adds the least to the root constants; with none,
+            // `host_word` puts it past the layout.
+            let free = self
+                .x
+                .native
+                .layout
+                .iter()
+                .filter(|e| e.root == RootType::Descriptor)
+                .flat_map(|e| u32::from(e.user_data)..u32::from(e.user_data) + e.sgprs)
+                .filter(|at| !self.user_reads.contains_key(at))
+                .min();
+            if let Some(index) = free {
+                self.user_reads.insert(
+                    index,
+                    UserData {
+                        index,
+                        slot: rp.slot,
+                        root,
+                        dword: 0,
+                    },
+                );
+            }
+            // The word must not be what settles where `VICTORY_USER_ZERO` takes its zero (the first
+            // row read): where its row has no free dword for one, the program's own first read still
+            // chooses, as without the word. (The word itself is then read unguarded.)
+            let undecided = self.user_zero.is_none();
+            let word = self.host_word(root, rp.slot, 0);
+            if undecided && self.user_zero == Some(None) {
+                self.user_zero = None;
+            }
+            self.s.view_words.push((handle, word));
+        }
+        handle
+    }
+
     /// For a root view the host binds as a raw view that may begin before
     /// the title's address (`shader.rs` `USER_VIEW_BIAS`): the bytes to add
-    /// to offsets through it. Every root UAV (root SRVs keep the views they
-    /// have).
+    /// to offsets through it, where the lowering adds them: every root UAV
+    /// (root SRVs: [`Lower::title_root_srv`]).
     pub(super) fn root_bias(&mut self, param: usize) -> Option<V> {
         use super::super::shader::USER_VIEW_BIAS;
         let rp = *self.x.native.layout.get(param)?;
@@ -206,9 +257,7 @@ impl<'a> Lower<'a> {
                     (RootType::Descriptor, Some(ResourceType::Cbv) | None, 13) => {
                         Ok(self.s.root_cbv_handle(rp.slot))
                     }
-                    (RootType::Descriptor, Some(ResourceType::Srv), 11) => {
-                        Ok(self.s.root_srv_handle(rp.slot))
-                    }
+                    (RootType::Descriptor, Some(ResourceType::Srv), 11) => Ok(self.title_root_srv(rp)),
                     // A root UAV: a raw buffer whether the access reads
                     // (11) or writes (11 with the UAV bit). Indexed
                     // accesses reach here as raw ones at index times the
@@ -226,7 +275,9 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                // (in a candidate body the lanes may have taken different ways)
+                let per_lane = self.query_loops.body(self.cur_ir);
+                Ok(self.s.heap_handle_at(self.cur, index, sampler, per_lane, props, bounded))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -245,7 +296,8 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let per_lane = self.query_loops.body(self.cur_ir);
+                Ok(self.s.heap_handle_at(self.cur, index, sampler, per_lane, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -494,7 +546,7 @@ impl<'a> Lower<'a> {
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::super::shader::SLOT_STRIDES`] for `ResourceHeap`,
     /// [`super::super::shader::SLOT_TABLE_STRIDES`] for `Table` when `allow_table`).
-    fn slot_word(&mut self, src: &Source, allow_table: bool) -> Result<Option<V>, Why> {
+    pub(super) fn slot_word(&mut self, src: &Source, allow_table: bool) -> Result<Option<V>, Why> {
         let (srv_slot, key, slot) = match src {
             Source::Loaded { load, first } => {
                 let srv_slot = match self

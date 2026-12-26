@@ -55,7 +55,7 @@ impl Shadow {
         if runs.peek().is_none() {
             return;
         }
-        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dirty = crate::lazy::waited(&card.dirty, crate::lazy::WAIT_UP);
         dirty.reserve(most);
         for (from, to) in runs {
             crate::declare::sent(self.len, self.start as usize + from, to - from);
@@ -82,7 +82,7 @@ impl Shadow {
         }
         let Some(card) = &self.card else { return };
         if runs.is_empty() { return; }
-        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dirty = crate::lazy::waited(&card.dirty, crate::lazy::WAIT_UP);
         // The census observes every original nonempty range, not its union.
         if crate::declare::census() {
             for &(from, to) in &runs {
@@ -290,9 +290,8 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
-        // SAFETY: inside the mapping (checked above); only the submitting
-        // thread writes it.
         self.note_read(8, gpu.len());
+        // SAFETY: `at + gpu.len() <= self.len` checked above; only the submitting thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
         let Some(first) = first_difference(gpu, old) else {
             return 0;
@@ -357,11 +356,8 @@ impl Shadow {
             return 0;
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: inside the mapping (checked above). The offsets are in a
-        // range declared and not done with, which no refresh writes; what
-        // does write it (the title's bytes put in under shader writes)
-        // holds the lock held here.
         self.note_read(8, gpu.len());
+        // SAFETY: `at + gpu.len() <= self.len` checked above; `self.before` lock excludes concurrent writes.
         let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
         let Some(first) = first_difference(gpu, held) else {
             return 0;

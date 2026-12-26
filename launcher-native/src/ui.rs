@@ -101,7 +101,23 @@ fn preset_captions(lang: Lang) -> [&'static str; 4] {
     }
 }
 const LOG_LIMIT: u64 = 96 * 1024;
-thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    // Borrow ordering: acquire STATE before PENDING_UPDATE_CHECK, never the reverse.
+    static PENDING_UPDATE_CHECK: RefCell<Option<(bool, UpdateCheckResult)>> = const { RefCell::new(None) };
+}
+
+fn drain_pending_update_check() {
+    STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut()
+            && let Some(s) = b.as_mut()
+            && let Some((manual, result)) =
+                PENDING_UPDATE_CHECK.with(|slot| slot.borrow_mut().take())
+        {
+            s.finish_update_check(manual, result);
+        }
+    });
+}
 
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -232,6 +248,16 @@ fn current(combo: HWND) -> Option<usize> {
 }
 fn add(combo: HWND, s: &str) {
     send(combo, CB_ADDSTRING, 0, w(s).as_ptr() as isize);
+}
+
+/// The choices a combo lists: of frame generation, no DLSS factor above what
+/// the chosen card can do.
+fn listed_choices<'a>(o: &'a OptionDef, root: &std::path::Path, home: &std::path::Path, settings: &Settings) -> Vec<&'a Choice> {
+    let card = (o.id == "fg").then(|| config::fg_card(root, home, config::get(settings, "card")));
+    o.values
+        .iter()
+        .filter(|c| card.as_ref().is_none_or(|card| config::framegen_listed(card, &c.key)))
+        .collect()
 }
 
 pub fn add_devices(defs: &mut [OptionDef]) {
@@ -434,10 +460,10 @@ impl State {
         ));
         self.permanent.push(self.control(
             "BUTTON",
-            "Verificar atualizações",
+            update::check_updates_label(self.lang),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             CHECK_UPDATES,
-            (906, 48, 170, 28),
+            (906, 48, update::CHECK_UPDATES_W, 28),
         ));
         self.update_btn = self.control(
             "BUTTON",
@@ -654,13 +680,20 @@ impl State {
                     (312, y + 47, 764, 18),
                 ));
             }
-            let sdk_ok = config::sdk(&self.root, &self.home).is_some();
+            let card = config::fg_card(&self.root, &self.home, config::get(&self.settings, "card"));
+            let no_unlocker = card.arch.needs_unlocker() && !card.unlocker && card.unlock != victory_policy::gpu::Unlock::Off;
+            let sdk_ok = config::sdk(&self.root, &self.home).is_some() && !no_unlocker;
             let sdk_id = if sdk_ok {
                 theme::STATUS_OK_BASE as u16 + 4
             } else {
                 theme::STATUS_WARN_BASE as u16 + 4
             };
-            let sdk_msg = if sdk_ok {
+            let sdk_msg = if no_unlocker {
+                self.lang.t(
+                    "Geração de quadros em RTX 30/20: falta o MFG Unlocker (dashdogy, não oficial). Clique em Baixar arquivos da NVIDIA.",
+                    "Frame generation on RTX 30/20: MFG Unlocker (dashdogy, unofficial) missing. Click Download NVIDIA files.",
+                )
+            } else if sdk_ok {
                 self.lang.t(
                     "Arquivos da NVIDIA (DLSS / Streamline): instalados.",
                     "NVIDIA files (DLSS / Streamline): installed.",
@@ -746,7 +779,10 @@ impl State {
                 FIELD + i as u16,
                 (x, y + 19, 372, 250),
             );
-            for c in &o.values {
+            let fg_card = (o.id == "fg")
+                .then(|| config::fg_card(&self.root, &self.home, config::get(&self.settings, "card")));
+            let listed = listed_choices(o, &self.root, &self.home, &self.settings);
+            for c in &listed {
                 if o.id == "framewarp"
                     && c.key == "qualify"
                     && config::warp_runtime_for(self.lang, &self.root).is_err()
@@ -758,12 +794,13 @@ impl State {
                             "Qualification (unavailable)",
                         ),
                     );
+                } else if let Some(card) = &fg_card {
+                    add(combo, &config::framegen_label(self.lang, card, c));
                 } else {
                     add(combo, &config::choice_label_for(self.lang, &o.id, c));
                 }
             }
-            let selected = o
-                .values
+            let selected = listed
                 .iter()
                 .position(|c| c.key == config::get(&self.settings, &o.id))
                 .unwrap_or(0);
@@ -818,6 +855,15 @@ impl State {
                 (312, 398, 760, 36),
             ));
         }
+        // Why the card stays at 2x, on the page that has the frame-generation list.
+        if self.fields.iter().any(|(n, _, _)| self.defs[*n].id == "fg")
+            && let Some(said) = config::held_note(
+                self.lang,
+                &config::fg_card(&self.root, &self.home, config::get(&self.settings, "card")),
+            )
+        {
+            text(self.note, &said);
+        }
     }
     fn choose(&mut self, i: usize) {
         let Some((_, _, combo)) = self.fields.iter().find(|(n, _, _)| *n == i).copied() else {
@@ -830,22 +876,25 @@ impl State {
             InvalidateRect(combo, null(), 0);
         }
         let o = &self.defs[i];
-        let Some(c) = o.values.get(n) else {
+        let listed = listed_choices(o, &self.root, &self.home, &self.settings);
+        let Some(&c) = listed.get(n) else {
             return;
         };
         let id = o.id.clone();
         let key = c.key.clone();
+        let held = (o.id == "fg")
+            .then(|| config::fg_card(&self.root, &self.home, config::get(&self.settings, "card")))
+            .and_then(|card| config::held_note(self.lang, &card));
         text(
             self.note,
-            &format!("{} — {}", o.label, c.note.trim_start_matches(['!', '$'])),
+            &held.unwrap_or_else(|| format!("{} — {}", o.label, c.note.trim_start_matches(['!', '$']))),
         );
         if config::get(&self.settings, &id) == key {
             return;
         }
         if let Some(reason) = config::classic_only_reason_for(self.lang, &id, &key) {
             if self.probe {
-                let previous = o
-                    .values
+                let previous = listed
                     .iter()
                     .position(|c| c.key == config::get(&self.settings, &id))
                     .unwrap_or(0);
@@ -871,8 +920,7 @@ impl State {
                     message(self.hwnd, &e.to_string());
                 }
             } else {
-                let previous = o
-                    .values
+                let previous = listed
                     .iter()
                     .position(|c| c.key == config::get(&self.settings, &id))
                     .unwrap_or(0);
@@ -890,8 +938,7 @@ impl State {
         }
         if id == "framewarp" && key == "qualify" {
             if let Err(e) = config::warp_runtime_for(self.lang, &self.root) {
-                let previous = o
-                    .values
+                let previous = listed
                     .iter()
                     .position(|c| c.key == config::get(&self.settings, &id))
                     .unwrap_or(0);
@@ -959,7 +1006,45 @@ impl State {
             self.status,
             self.lang.t("Alterações não salvas.", "Unsaved changes."),
         );
+        if id == "fg" {
+            config::note_framegen_choice(&self.home, &key);
+        }
+        if id == "card" {
+            self.fit_framegen();
+            self.refill_framegen();
+        }
         self.refresh_summary();
+    }
+    /// The frame-generation list again, for the card now chosen (where its
+    /// combo is on this page).
+    fn refill_framegen(&mut self) {
+        let Some(&(i, _, combo)) = self.fields.iter().find(|(n, _, _)| self.defs[*n].id == "fg") else {
+            return;
+        };
+        let card = config::fg_card(&self.root, &self.home, config::get(&self.settings, "card"));
+        send(combo, CB_RESETCONTENT, 0, 0);
+        let listed = listed_choices(&self.defs[i], &self.root, &self.home, &self.settings);
+        for c in &listed {
+            add(combo, &config::framegen_label(self.lang, &card, c));
+        }
+        let selected = listed
+            .iter()
+            .position(|c| c.key == config::get(&self.settings, "fg"))
+            .unwrap_or(0);
+        send(combo, CB_SETCURSEL, selected, 0);
+    }
+    /// A saved frame-generation factor the card cannot do falls to its
+    /// highest; said in the note.
+    fn fit_framegen(&mut self) {
+        let card = config::fg_card(&self.root, &self.home, config::get(&self.settings, "card"));
+        if let Some(said) = config::fit_framegen(self.lang, &self.home, &card, &mut self.settings) {
+            self.dirty = true;
+            if !self.changed_settings.iter().any(|v| v == "fg") {
+                self.changed_settings.push("fg".to_owned());
+            }
+            text(self.note, &said);
+            self.refresh_summary();
+        }
     }
     fn save(&mut self) -> Result<()> {
         if self.probe {
@@ -1004,8 +1089,12 @@ impl State {
         if self.probe {
             return Ok(());
         }
-        if crate::keybinds_dialog::show(self.hwnd, &self.home, &self.root)? {
-            text(self.status, "Teclas salvas em controls.txt.");
+        if crate::keybinds_dialog::show(self.hwnd, self.lang, &self.home, &self.root)? {
+            text(
+                self.status,
+                self.lang
+                    .t("Teclas salvas em controls.txt.", "Keys saved to controls.txt."),
+            );
         }
         Ok(())
     }
@@ -1173,13 +1262,30 @@ impl State {
                 .into());
         }
         let escaped = script.to_string_lossy().replace('/', "\\").replace('\'', "''");
+        // The unlocker is not NVIDIA's: only a yes that names it fetches it.
+        let card = config::fg_card(&self.root, &self.home, config::get(&self.settings, "card"));
+        let wants = card.arch.needs_unlocker() && card.unlock != victory_policy::gpu::Unlock::Off && !card.unlocker;
+        let unlocker = wants
+            && confirm(
+                self.hwnd,
+                "MFG Unlocker",
+                self.lang.t(
+                    "Para a geração de quadros nesta RTX 30/20 falta também o MFG Unlocker 1.7.3, de dashdogy (licença MIT, não oficial, não é da NVIDIA), do GitHub dele (6 MB). O menu dele abre com F8.\n\nBaixar o MFG Unlocker?",
+                    "Frame generation on this RTX 30/20 card also needs MFG Unlocker 1.7.3, by dashdogy (MIT licence, unofficial, not NVIDIA's), from its GitHub (6 MB). Its menu opens with F8.\n\nDownload MFG Unlocker?",
+                ),
+                MB_ICONQUESTION | MB_DEFBUTTON2,
+            );
+        if wants {
+            config::note_unlocker_answer(&self.home, unlocker);
+        }
+        let more = if unlocker { " -Unlocker" } else { "" };
         Command::new("powershell.exe")
             .args([
                 "-NoProfile",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
-                &format!("& '{escaped}'; Read-Host 'Enter'"),
+                &format!("& '{escaped}'{more}; Read-Host 'Enter'"),
             ])
             .current_dir(&self.root)
             .spawn()?;
@@ -1190,10 +1296,15 @@ impl State {
         );
         text(
             self.note,
-            self.lang.t(
+            if unlocker {
+                self.lang.t(
+                    "Baixando numa janela separada os arquivos da NVIDIA e o MFG Unlocker (de dashdogy, não é da NVIDIA; o menu dele abre com F8). Depois clique em Atualizar status.",
+                    "Downloading in a separate window NVIDIA's files and MFG Unlocker (by dashdogy, not NVIDIA's; its menu opens with F8). Then click Refresh status.",
+                )
+            } else { self.lang.t(
                 "Baixando os arquivos da NVIDIA numa janela separada. Quando terminar, clique em Atualizar status.",
                 "Downloading NVIDIA files in a separate window. When it finishes, click Refresh status.",
-            ),
+            ) },
         );
         Ok(())
     }
@@ -1274,20 +1385,31 @@ impl State {
             if manual {
                 text(
                     self.status,
-                    "Instalação de desenvolvimento: atualização automática indisponível.",
+                    self.lang.t(
+                        "Instalação de desenvolvimento: atualização automática indisponível.",
+                        "Development install: automatic updates are unavailable.",
+                    ),
                 );
             }
             return Ok(());
         }
         if self.checking_updates {
             if manual {
-                text(self.status, "Verificando atualizações...");
+                text(
+                    self.status,
+                    self.lang
+                        .t("Verificando atualizações...", "Checking for updates..."),
+                );
             }
             return Ok(());
         }
         self.checking_updates = true;
         if manual {
-            text(self.status, "Verificando atualizações...");
+            text(
+                self.status,
+                self.lang
+                    .t("Verificando atualizações...", "Checking for updates..."),
+            );
         }
         let root = self.root.clone();
         let hwnd_raw = self.hwnd as usize;
@@ -1315,13 +1437,19 @@ impl State {
         match result {
             UpdateCheckResult::Available(info) => {
                 let sub = if info.summary.is_empty() {
-                    "Clique para atualizar automaticamente"
+                    self.lang.t(
+                        "Clique para atualizar automaticamente",
+                        "Click to update automatically",
+                    )
                 } else {
                     info.summary.as_str()
                 };
                 text(
                     self.update_btn,
-                    &format!("Atualizar para {}\n{}", info.tag, sub),
+                    &match self.lang {
+                        Lang::Pt => format!("Atualizar para {}\n{}", info.tag, sub),
+                        Lang::En => format!("Update to {}\n{}", info.tag, sub),
+                    },
                 );
                 if self.log_edit.is_null() {
                     unsafe {
@@ -1331,11 +1459,20 @@ impl State {
                     if !info.summary.is_empty() {
                         text(
                             self.note,
-                            &format!("Nova versão {} — {}", info.tag, info.summary),
+                            &match self.lang {
+                                Lang::Pt => format!("Nova versão {} — {}", info.tag, info.summary),
+                                Lang::En => format!("New version {} — {}", info.tag, info.summary),
+                            },
                         );
                     }
                 }
-                text(self.status, &format!("Nova versão disponível: {}", info.tag));
+                text(
+                    self.status,
+                    &match self.lang {
+                        Lang::Pt => format!("Nova versão disponível: {}", info.tag),
+                        Lang::En => format!("New version available: {}", info.tag),
+                    },
+                );
                 self.available_update = Some(info);
             }
             UpdateCheckResult::UpToDate { current_tag } => {
@@ -1345,11 +1482,24 @@ impl State {
                 }
                 if manual {
                     if current_tag.is_empty() {
-                        text(self.status, "Você já está na versão mais recente.");
+                        text(
+                            self.status,
+                            self.lang.t(
+                                "Você já está na versão mais recente.",
+                                "You are already on the latest version.",
+                            ),
+                        );
                     } else {
                         text(
                             self.status,
-                            &format!("Você já está na versão mais recente ({current_tag})."),
+                            &match self.lang {
+                                Lang::Pt => {
+                                    format!("Você já está na versão mais recente ({current_tag}).")
+                                }
+                                Lang::En => {
+                                    format!("You are already on the latest version ({current_tag}).")
+                                }
+                            },
                         );
                     }
                 }
@@ -1358,7 +1508,10 @@ impl State {
                 if manual {
                     text(
                         self.status,
-                        "Não foi possível verificar atualizações no GitHub.",
+                        self.lang.t(
+                            "Não foi possível verificar atualizações no GitHub.",
+                            "Could not check for updates on GitHub.",
+                        ),
                     );
                 }
             }
@@ -1372,10 +1525,17 @@ impl State {
             return Ok(());
         };
         if self.child.is_some() || game_running()? {
-            return Err("O jogo está aberto. Feche o jogo antes de atualizar.".into());
+            return Err(self
+                .lang
+                .t(
+                    "O jogo está aberto. Feche o jogo antes de atualizar.",
+                    "The game is running. Close it before updating.",
+                )
+                .into());
         }
         self.save()?;
-        let staged = update::stage_self_update_script(&self.root, &std::env::temp_dir())?;
+        let staged =
+            update::stage_self_update_script(self.lang, &self.root, &std::env::temp_dir())?;
         let args = update::self_update_args(&staged, &self.root, &rel.tag, std::process::id());
         Command::new("powershell.exe")
             .args(args)
@@ -1443,25 +1603,14 @@ impl State {
                 )
                 .into());
         }
-        if config::get(&self.settings, "fg") != "0"
-            && (!hags()
-                || !(card.contains("RTX 40")
-                    || card.contains("RTX 50")
-                    || card.contains("RTX PRO 40")
-                    || card.contains("RTX PRO 50")))
-        {
+        // (Which factors the card can do was checked by `validate_for`.)
+        if config::get(&self.settings, "fg") != "0" && !hags() {
             return Err(self
                 .lang
                 .t(
-                    "DLSS FG exige RTX compatível e agendamento de GPU por hardware.",
-                    "DLSS FG requires a compatible RTX card and hardware-accelerated GPU scheduling.",
+                    "DLSS FG exige agendamento de GPU por hardware.",
+                    "DLSS FG requires hardware-accelerated GPU scheduling.",
                 )
-                .into());
-        }
-        if matches!(config::get(&self.settings, "fg"), "3" | "4") && !card.contains("RTX 50") {
-            return Err(self
-                .lang
-                .t("DLSS 3×/4× exige RTX 50.", "DLSS 3×/4× requires an RTX 50.")
                 .into());
         }
         let game = config::local(&self.root, "VICTORY_GAME_DIR")
@@ -1648,35 +1797,38 @@ impl State {
         send(self.log_edit, EM_SETLIMITTEXT, LOG_LIMIT as usize * 2, 0);
         self.log_status = self.control(
             "STATIC",
-            "Acompanhando execução em last-run.log.",
+            self.lang.t(
+                "Acompanhando execução em last-run.log.",
+                "Following session output in last-run.log.",
+            ),
             SS_LEFT,
             theme::LOG_STATUS as u16,
             (24, 626, 1052, 36),
         );
         self.control(
             "BUTTON",
-            "Copiar diagnóstico",
+            self.lang.t("Copiar diagnóstico", "Copy diagnostic"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             COPY_DIAG,
             (24, 668, 190, 36),
         );
         self.control(
             "BUTTON",
-            "Abrir pasta dos logs",
+            self.lang.t("Abrir pasta dos logs", "Open logs folder"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             OPEN_LOGS_DIR,
             (224, 668, 190, 36),
         );
         self.control(
             "BUTTON",
-            "Abrir último log",
+            self.lang.t("Abrir último log", "Open latest log"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             OPEN_LOG,
             (424, 668, 170, 36),
         );
         self.control(
             "BUTTON",
-            "Fechar",
+            self.lang.t("Fechar", "Close"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             CLOSE,
             (946, 668, 130, 36),
@@ -1709,7 +1861,10 @@ impl State {
         if self.log_bytes.is_empty() {
             text(
                 self.log_edit,
-                "Nenhum log foi gravado para esta execução.",
+                self.lang.t(
+                    "Nenhum log foi gravado para esta execução.",
+                    "No log was written for this session.",
+                ),
             );
         }
         let zip = config::latest_support_zip(&self.home.join("logs"), self.launch_time);
@@ -1717,15 +1872,17 @@ impl State {
             .as_deref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
-        let title = match exit_code {
-            Some(c) => format!("VIctory | Jogo encerrado com erro (código {c})"),
-            None => "VIctory | Jogo encerrado com erro".to_owned(),
+        let title = match (exit_code, self.lang) {
+            (Some(c), Lang::Pt) => format!("VIctory | Jogo encerrado com erro (código {c})"),
+            (Some(c), Lang::En) => format!("VIctory | Game closed with an error (code {c})"),
+            (None, Lang::Pt) => "VIctory | Jogo encerrado com erro".to_owned(),
+            (None, Lang::En) => "VIctory | Game closed with an error".to_owned(),
         };
         text(self.hwnd, &title);
         theme::crash_mode(self.hwnd, exit_code);
         text(
             self.log_status,
-            &config::crash_status_message(exit_code, zip.as_deref()),
+            &config::crash_status_message(self.lang, exit_code, zip.as_deref()),
         );
         // SAFETY: hwnd is owned by this UI thread and remains valid until WM_DESTROY.
         unsafe {
@@ -1934,6 +2091,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     message(hwnd, &e.to_string());
                 }
             });
+            drain_pending_update_check();
             0
         }
         WM_TIMER => {
@@ -1944,18 +2102,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.tick();
                 }
             });
+            drain_pending_update_check();
             0
         }
         WM_UPDATE_CHECK_DONE => {
             if lp != 0 {
                 // SAFETY: `lp` was created via `Box::into_raw` in `start_update_check`.
-                let result = unsafe { Box::from_raw(lp as *mut UpdateCheckResult) };
+                let mut result = Some(*unsafe { Box::from_raw(lp as *mut UpdateCheckResult) });
                 let manual = wp != 0;
                 STATE.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut()
-                        && let Some(s) = b.as_mut()
-                    {
-                        s.finish_update_check(manual, *result);
+                    let busy = match cell.try_borrow_mut() {
+                        Ok(mut b) => {
+                            if let Some(s) = b.as_mut()
+                                && let Some(r) = result.take()
+                            {
+                                s.finish_update_check(manual, r);
+                            }
+                            false
+                        }
+                        Err(_) => true,
+                    };
+                    // Queue instead of dropping when a modal loop holds STATE.
+                    if busy && let Some(r) = result.take() {
+                        PENDING_UPDATE_CHECK.with(|slot| {
+                            let mut pending = slot.borrow_mut();
+                            let prev_manual = pending.as_ref().is_some_and(|(m, _)| *m);
+                            *pending = Some((prev_manual || manual, r));
+                        });
                     }
                 });
             }
@@ -1985,6 +2158,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DESTROY => {
+            PENDING_UPDATE_CHECK.with(|slot| {
+                slot.borrow_mut().take();
+            });
             unsafe {
                 KillTimer(hwnd, 1);
                 PostQuitMessage(0);
@@ -2110,6 +2286,8 @@ pub fn run(
             probe,
         };
         s.build();
+        s.fit_framegen();
+        s.refill_framegen();
         if !probe && update::is_prebuilt_install(&s.root) {
             let _ = s.start_update_check(false);
         }

@@ -1,15 +1,23 @@
 //! Background GitHub release check and staging bridge for `scripts/self-update.ps1`.
+use crate::i18n::Lang;
 use std::{
     ffi::OsString,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+pub const CHECK_UPDATES_W: i32 = 170;
+
+pub const fn check_updates_label(lang: Lang) -> &'static str {
+    lang.t("Verificar atualizações", "Check for updates")
+}
 
 pub const DEFAULT_RELEASE_API: &str =
     "https://api.github.com/repos/lennix1337/butucas-build/releases/latest";
 pub const USER_AGENT: &str = "butucas-build-launcher";
-pub const TEMP_SCRIPT_NAME: &str = "butucas-self-update.ps1";
+const STAGE_DIR_PREFIX: &str = "butucas-update-";
+const STAGED_SCRIPT_NAME: &str = "self-update.ps1";
 const SUMMARY_MAX_CHARS: usize = 110;
 #[cfg(windows)]
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -133,12 +141,19 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     if host.is_empty() {
         return Err("empty host".into());
     }
+    if !https && !is_loopback_host(host) {
+        return Err("plain HTTP is only allowed for loopback hosts".into());
+    }
     Ok(ParsedUrl {
         https,
         host: host.to_owned(),
         port,
         path_and_query,
     })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "::1") || host.eq_ignore_ascii_case("localhost")
 }
 
 /// Parses an RFC 3339 / ISO 8601 timestamp (e.g. `2026-06-15T18:30:00Z`) to UTC Unix seconds.
@@ -224,6 +239,9 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
 pub fn is_valid_tag(tag: &str) -> bool {
     !tag.is_empty()
         && tag.len() <= 128
+        && !tag.contains("..")
+        && !tag.starts_with('.')
+        && !tag.ends_with('.')
         && tag
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
@@ -282,16 +300,99 @@ pub fn evaluate_release_json(
     }
 }
 
-/// Copies `scripts/self-update.ps1` to `<temp_dir>\butucas-self-update.ps1` so the
-/// updater can safely overwrite files in the install root after the launcher exits.
-pub fn stage_self_update_script(root: &Path, temp_dir: &Path) -> Result<PathBuf, String> {
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Copies `scripts/self-update.ps1` into a newly created unique folder under `temp_dir`
+/// so the updater can safely overwrite files in the install root without using a fixed path.
+pub fn stage_self_update_script(
+    lang: Lang,
+    root: &Path,
+    temp_dir: &Path,
+) -> Result<PathBuf, String> {
     let src = root.join("scripts/self-update.ps1");
     if !src.is_file() {
-        return Err("Script scripts\\self-update.ps1 não encontrado.".into());
+        return Err(lang
+            .t(
+                "Script scripts\\self-update.ps1 não encontrado.",
+                "Script scripts\\self-update.ps1 not found.",
+            )
+            .into());
     }
-    let dst = temp_dir.join(TEMP_SCRIPT_NAME);
-    fs::copy(&src, &dst)
-        .map_err(|e| format!("Não foi possível copiar scripts\\self-update.ps1: {e}"))?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut dir = None;
+    for attempt in 0..64u32 {
+        let candidate = temp_dir.join(format!("{STAGE_DIR_PREFIX}{pid}-{nanos}-{attempt}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                dir = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(match lang {
+                    Lang::Pt => {
+                        format!("Não foi possível criar pasta temporária para atualização: {e}")
+                    }
+                    Lang::En => {
+                        format!("Could not create temporary update folder: {e}")
+                    }
+                });
+            }
+        }
+    }
+    let dir = dir.ok_or_else(|| {
+        lang.t(
+            "Não foi possível criar pasta temporária única para atualização.",
+            "Could not create a unique temporary update folder.",
+        )
+        .to_owned()
+    })?;
+    let meta = fs::symlink_metadata(&dir).map_err(|e| match lang {
+        Lang::Pt => format!("Não foi possível inspecionar pasta temporária: {e}"),
+        Lang::En => format!("Could not inspect temporary folder: {e}"),
+    })?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(lang
+            .t(
+                "Pasta temporária de atualização é um link/reparse point.",
+                "Temporary update folder is a symlink or reparse point.",
+            )
+            .into());
+    }
+    let dst = dir.join(STAGED_SCRIPT_NAME);
+    let copy_res = (|| -> io::Result<()> {
+        let mut reader = fs::File::open(&src)?;
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst)?;
+        io::copy(&mut reader, &mut writer)?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(match lang {
+            Lang::Pt => format!("Não foi possível copiar scripts\\self-update.ps1: {e}"),
+            Lang::En => format!("Could not copy scripts\\self-update.ps1: {e}"),
+        });
+    }
     Ok(dst)
 }
 
@@ -542,8 +643,23 @@ mod tests {
         assert_eq!(ipv6.port, 8080);
         assert_eq!(ipv6.path_and_query, "/api");
 
+        assert!(parse_url("https://example.com/releases/latest").is_ok());
+        assert!(parse_url("http://example.com/releases/latest").is_err());
         assert!(parse_url("file:///etc/passwd").is_err());
         assert!(parse_url("https://").is_err());
+    }
+
+    #[test]
+    fn is_valid_tag_rejects_traversal_and_leading_or_trailing_dots() {
+        assert!(is_valid_tag("v2026.06.01"));
+        assert!(is_valid_tag("v1.0.0-rc.1+build.2"));
+        assert!(!is_valid_tag(""));
+        assert!(!is_valid_tag(".."));
+        assert!(!is_valid_tag("v1..2"));
+        assert!(!is_valid_tag(".hidden"));
+        assert!(!is_valid_tag("v1.0."));
+        assert!(!is_valid_tag("v1/2"));
+        assert!(!is_valid_tag("v1.0; calc.exe"));
     }
 
     #[test]
@@ -662,12 +778,41 @@ mod tests {
         fs::create_dir_all(root.join("scripts")).unwrap();
         fs::create_dir_all(&temp).unwrap();
 
-        assert!(stage_self_update_script(&root, &temp).is_err());
+        let err_pt = stage_self_update_script(Lang::Pt, &root, &temp).unwrap_err();
+        assert_eq!(err_pt, "Script scripts\\self-update.ps1 não encontrado.");
+        let err_en = stage_self_update_script(Lang::En, &root, &temp).unwrap_err();
+        assert_eq!(err_en, "Script scripts\\self-update.ps1 not found.");
 
         fs::write(root.join("scripts/self-update.ps1"), "# updater\n").unwrap();
-        let staged = stage_self_update_script(&root, &temp).unwrap();
-        assert_eq!(staged, temp.join(TEMP_SCRIPT_NAME));
+
+        let missing_temp = dir.join("missing-parent").join("temp");
+        let dir_err_pt = stage_self_update_script(Lang::Pt, &root, &missing_temp).unwrap_err();
+        assert!(
+            dir_err_pt.starts_with("Não foi possível criar pasta temporária para atualização:"),
+            "{dir_err_pt}"
+        );
+        let dir_err_en = stage_self_update_script(Lang::En, &root, &missing_temp).unwrap_err();
+        assert!(
+            dir_err_en.starts_with("Could not create temporary update folder:"),
+            "{dir_err_en}"
+        );
+
+        let staged = stage_self_update_script(Lang::Pt, &root, &temp).unwrap();
+        let staged_dir = staged.parent().unwrap();
+        assert_eq!(staged_dir.parent(), Some(temp.as_path()));
+        assert!(
+            staged_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(STAGE_DIR_PREFIX)
+        );
+        assert_eq!(staged.file_name().unwrap(), STAGED_SCRIPT_NAME);
         assert_eq!(fs::read_to_string(&staged).unwrap(), "# updater\n");
+
+        let staged_second = stage_self_update_script(Lang::En, &root, &temp).unwrap();
+        assert_ne!(staged_second, staged);
+        assert_ne!(staged_second.parent(), staged.parent());
 
         let args = self_update_args(&staged, &root, "v2026.06.01", 4321);
         let strings: Vec<String> = args
@@ -692,5 +837,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_updates_button_labels_fit_within_logical_width() {
+        let pt = check_updates_label(Lang::Pt);
+        let en = check_updates_label(Lang::En);
+        assert_eq!(pt, "Verificar atualizações");
+        assert_eq!(en, "Check for updates");
+        // Segoe UI 14px (~7px average glyph width) inside CHECK_UPDATES_W (170px) minus 12px padding.
+        let max_px = CHECK_UPDATES_W - 12;
+        for label in [pt, en] {
+            let est_px = label.chars().count() as i32 * 7;
+            assert!(
+                est_px <= max_px,
+                "label {label:?} estimated {est_px}px exceeds {max_px}px"
+            );
+        }
     }
 }

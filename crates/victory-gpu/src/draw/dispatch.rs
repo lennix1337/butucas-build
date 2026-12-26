@@ -263,10 +263,10 @@ impl State {
             decal_capture::suppressed(if recorded { "ordered diagnostic gather recorded" } else { "capture refused" });
             return;
         }
-        // SAFETY: an open list with everything set.
         if !null_gpu(false) {
             let recovered = (p.recovered_proof != 0 && x != 0 && y != 0 && z != 0)
                 .then(|| list.begin_recovered(p, self.host_pipeline)).flatten();
+            // SAFETY: open command list with compute pipeline and root state bound.
             unsafe { list.list.Dispatch(x, y, z) };
             if let Some(sample) = recovered {
                 list.recovered_recorded(p, sample, "dispatch", [x.into(), y.into(), z.into(), 0, 0, 0]);
@@ -683,8 +683,18 @@ impl State {
         self.proved_written();
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let owner = if mesh_test() != 1 && mesh_kept(self.pipeline) { self.prepare_owner(list, false, true) } else { None };
-        let ran = owner.is_some() && match list.list.mesh_list() {
+        let kept = mesh_test() != 1 && mesh_kept(self.pipeline);
+        // `VICTORY_MESH_COMPUTE`: what the draw's bind sets is kept, for the dispatch in front of it.
+        if kept && crate::host::mesh_compute::on() {
+            self.mesh_note_start();
+        }
+        let owner = if kept { self.prepare_owner(list, false, true) } else { None };
+        let prepared = owner
+            .as_deref()
+            .is_some_and(|p| self.mesh_compute(list, p, super::mesh_compute::Groups::Direct(x)));
+        // (Asked before the list's mesh interface is taken, which counts as work of the list.)
+        let holds = prepared && self.mesh_run_holds(list, owner.as_deref());
+        let ran = prepared && match list.list.mesh_list() {
                 Some(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -701,9 +711,10 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let stats = crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p|
                         crate::indirect::stats::begin(list, &p, crate::indirect::stats::Operation::Direct(x.min(65_535))));
-                    // SAFETY: an open list with everything set.
                     if !null_gpu(true) {
+                        // SAFETY: open command list with mesh pipeline and root state bound.
                         unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                        self.mesh_run_held(list, holds);
                         #[cfg(feature = "diagnostics")]
                         if let Some(p) = owner.as_deref() {
                             self.ui_writer_recorded(list, p, "mesh", &[x.min(65_535), 1, 1]);
@@ -722,6 +733,9 @@ impl State {
                     }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This).as_deref());
                     self.mesh_scissor(list, false);
+                    if let Some(p) = owner.as_deref().filter(|p| p.mesh_compute.is_some()) {
+                        self.mesh_drawn(list, p);
+                    }
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }

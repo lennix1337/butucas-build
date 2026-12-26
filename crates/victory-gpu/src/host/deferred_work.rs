@@ -14,6 +14,9 @@ use super::*;
 pub(super) struct Deferred {
     /// Destination, source, bytes.
     pub(super) copies: Steps,
+    /// One for each [`Step::Run`] of `copies`, in their order (steps spliced in later are refreshes, never runs):
+    /// where it reads, writes and how many bytes, if it says ([`HostList::defer`]).
+    pub(super) run_reads: Vec<Option<(usize, usize, usize)>>,
     /// Buffer, its mapping, its size ([`upload_class`]) and whether it is a
     /// shared buffer ([`Host::shared_buffer`]) and not an upload one.
     pub(super) uploads: Vec<(ID3D12Resource, usize, u64, bool)>,
@@ -25,6 +28,9 @@ pub(super) struct Deferred {
     /// With `VICTORY_COPY_SKIP`: the host copies (by address) the list took
     /// to a state something writes in, as it recorded them.
     pub(super) wrote: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// With `VICTORY_ASYNC_READS`: the host copies (by address) whose state a command of the list moves. A move and
+    /// back leaves no trace in the list's first and last states, and another queue may not sample through it.
+    pub(super) moved: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// With `VICTORY_COPY_SKIP`: the alias copies the prelude records if the
     /// stamps say they are due ([`crate::texture::alias`]).
     pub(super) aliases: Vec<crate::texture::AliasCopy>,
@@ -92,6 +98,8 @@ pub(super) struct Deferred {
     /// table made afresh holds of constant buffers is as of its place among
     /// them ([`HostList::written_over`]).
     pub(super) written: Vec<(usize, usize)>,
+    /// What copies and shaders of the list write on the card so far (`host/card_order.rs`).
+    pub(super) card_writes: super::card_order::CardWrites,
     /// With `VICTORY_TABLES_INPLACE` (`host/inplace_notes.rs`): the constant buffers (address,
     /// end) the list's draws read in place, and whether a write recorded after one touched it.
     pub(super) inplace: Vec<(usize, usize)>,
@@ -105,7 +113,7 @@ pub(super) struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    pub(super) backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    pub(super) backs: Vec<(ID3D12Resource, usize, crate::resource::ReadbackRows)>,
     /// GPU argument snapshots owned by this recording through its last use.
     #[cfg(feature = "diagnostics")]
     pub(super) indirect_trace: crate::indirect::trace::Recording,
@@ -218,6 +226,55 @@ impl Drop for Deferred {
             let textures = std::mem::take(&mut self.texture_backs).into_iter().map(crate::texback::Back::into_buffer);
             give_read_backs(backs.chain(textures));
         }
+    }
+}
+
+/// A placed copy whose source the title's CPU wrote into the card's memory is not read back over the bus at its step
+/// (`VICTORY_PLACED_NO_BAR_READ`), so title memory lacks it until the run has landed. A step of the same submission that
+/// reads its destination on the CPU (a constant buffer of a table, a texture's staging) then had the bytes of the copy
+/// before, a frame old: before a step reads or writes `[from, to)`, the copies owed that write there are made in title
+/// memory, in their order; the others stay owed, so no byte crosses the bus for a copy nothing asks for. Where a flight
+/// may write source or destination a copy is left to the landing, as one at its step is. Called on the thread that
+/// prepares the submission.
+fn pay_owed(batch: &mut Batch, air: &[(usize, usize)], from: usize, to: usize) {
+    if !batch.owed.iter().any(|p| p.dst < to && from < p.dst + p.len) {
+        return;
+    }
+    // Those that write into the range, and every earlier one that writes where a chosen later one does: made after
+    // it, it would stand over the later one's bytes.
+    let mut chosen = vec![false; batch.owed.len()];
+    let mut later: Vec<(usize, usize)> = Vec::new();
+    for (i, p) in batch.owed.iter().enumerate().rev() {
+        let (a, b) = (p.dst, p.dst + p.len);
+        if (a < to && from < b) || later.iter().any(|&(x, y)| a < y && x < b) {
+            chosen[i] = true;
+            later.push((a, b));
+        }
+    }
+    for (p, now) in std::mem::take(&mut batch.owed).into_iter().zip(chosen) {
+        if !now {
+            batch.owed.push(p);
+            continue;
+        }
+        if touches(air, p.src, p.src + p.len) || touches(air, p.dst, p.dst + p.len) {
+            continue;
+        }
+        send_thread::wait_taken_of(p.dst, p.dst + p.len);
+        // The fills noted so far go first: one that reads this destination stood before the copy (one behind it
+        // would have paid), so it gets the bytes of before, as it should.
+        batch.fill();
+        batch.wait_writes();
+        let over = lean::title_write_range().then(|| crate::watch::written_ranges(p.dst, p.len));
+        batch.title_written(lean::Cause::Placed, over.as_deref());
+        // (As at the copy's own step: a round of a heap's records asked before this write did not see it.)
+        if crate::descriptor::in_shader_heap(p.dst, p.len) {
+            crate::port_journal::prep_wrote();
+        }
+        if let Some(bytes) = p.prepare(true) {
+            batch.placed.push((p.shadow.clone(), p.dst, bytes));
+        }
+        batch.kept_checked();
+        place::OWED_PAID.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -366,12 +423,12 @@ impl HostList {
         }
     }
 
-    /// A read back: once the list has run, `rows` rows of `row` bytes go
-    /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
-    /// to title memory at `dst`, pitched `pitch`. The buffer lives until
-    /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    /// A read back: once the list has run, the rows the copy wrote go from
+    /// `buffer` (see `PlacedFootprint::host_rows`) to title memory in the
+    /// footprint at `dst`, and no other byte there is touched. The buffer
+    /// lives until the list is reset.
+    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, rows: crate::resource::ReadbackRows) {
+        self.deferred().backs.push((buffer, dst as usize, rows));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -383,14 +440,31 @@ impl HostList {
         }
         self.deferred().writes.push((dst as usize, what, bytes));
     }
+
+    /// The values this list writes at the bottom of the pipe: address and
+    /// value. For the frame recorder (`crate::replay`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn value_writes(&self) -> Vec<(usize, u64)> {
+        self.deferred()
+            .writes
+            .iter()
+            .filter_map(|&(at, what, _)| match what {
+                crate::queue::Written::Value(value) => Some((at, value)),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 impl HostList {
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write `len` bytes of title memory at `to` (refreshes after
-    /// it copy again).
-    pub(crate) fn defer(&self, to: usize, len: usize, work: impl Fn() + Send + 'static) {
+    /// it copy again). `from`: the `len` bytes of title memory it reads, if
+    /// it reads nothing else of it: only the copies owed there and at `to`
+    /// are then made before it ([`pay_owed`]); with `None`, all of them.
+    pub(crate) fn defer(&self, to: usize, len: usize, from: Option<usize>, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
+        deferred.run_reads.push(from.map(|from| (from, to, len)));
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written(to, to.saturating_add(len));
         drop(deferred);
@@ -498,6 +572,8 @@ impl HostList {
         // under this guard; do not acquire the list a second time or build
         // a front/span plan merely to count the very steps we walk here.
         let counted = summary::walk_kinds(&deferred, summary::list_summary());
+        // The `Step::Run`s met so far, for `Deferred::run_reads`.
+        let mut runs_met = 0;
         for (i, step) in deferred.copies.iter().enumerate() {
             if counted.is_none() {
                 kinds[step.kind() as usize] += 1;
@@ -513,6 +589,8 @@ impl HostList {
             }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
+                    pay_owed(batch, air, src, src + len);
+                    pay_owed(batch, air, dst, dst + len);
                     send_thread::wait_taken_of(dst, dst + len);
                     let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
@@ -575,6 +653,7 @@ impl HostList {
                         bytes += len as u64;
                         continue;
                     }
+                    pay_owed(batch, air, src, src + len);
                     if wide_fills() {
                         if workload_on { workload.note(6, len); }
                         batch.note_fill(dst, src, len);
@@ -601,6 +680,13 @@ impl HostList {
                     // over the BAR on the submitting thread (`native_r2::stream_read`, ~5.9% of submit).
                     let skip_bar = p.on_card_source()
                         && crate::toggled_off!("VICTORY_PLACED_NO_BAR_READ");
+                    if !skip_bar {
+                        pay_owed(batch, air, p.src, p.src + p.len);
+                        pay_owed(batch, air, p.dst, p.dst + p.len);
+                    } else if crate::toggled!("VICTORY_PLACED_OWED") {
+                        // `VICTORY_PLACED_OWED=0`: as before, title memory takes it at the landing alone ([`pay_owed`]).
+                        batch.owed.push(p.owed());
+                    }
                     let free = !skip_bar && !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     if beside {
                         batch.fill_before((p.dst, p.len), (p.src, p.len));
@@ -635,6 +721,21 @@ impl HostList {
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
+                    match step {
+                        Step::Host(_, (from, to)) => pay_owed(batch, air, *from, *to),
+                        _ => {
+                            let reads = deferred.run_reads.get(runs_met).copied().flatten();
+                            runs_met += 1;
+                            match reads {
+                                Some((from, to, len)) => {
+                                    pay_owed(batch, air, from, from.saturating_add(len));
+                                    pay_owed(batch, air, to, to.saturating_add(len));
+                                }
+                                // (It may read and write anywhere.)
+                                None => pay_owed(batch, air, 0, usize::MAX),
+                            }
+                        }
+                    }
                     batch.fill();
                     batch.wait_writes();
                     #[cfg(feature = "diagnostics")]
@@ -694,6 +795,8 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    pay_owed(batch, air, at, at + len);
                     if batch.texture_due(staging) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
@@ -702,7 +805,8 @@ impl HostList {
                     }
                     continue;
                 }
-                Step::Plane((_, len), fill) => {
+                Step::Plane((at, len), fill) => {
+                    pay_owed(batch, air, *at, at.saturating_add(*len));
                     let started = std::time::Instant::now();
                     fill();
                     PREPARING[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);

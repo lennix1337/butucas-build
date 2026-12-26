@@ -36,12 +36,15 @@ pub(super) enum RecordSource {
     Current(u64),
     Draw(DrawRecord),
     Remake(crate::rt::SlotPublication),
+    /// The current record, made again though it has not changed: the host copy that
+    /// answers for its memory has ([`HostHeap::follow_copy`]).
+    Again(u64),
 }
 
 impl RecordSource {
     pub(super) fn handle(self) -> u64 {
         match self {
-            Self::Current(handle) => handle,
+            Self::Current(handle) | Self::Again(handle) => handle,
             Self::Draw(record) => record.handle,
             Self::Remake(publication) => publication.handle,
         }
@@ -49,7 +52,7 @@ impl RecordSource {
 
     pub(super) fn words(self) -> [u32; 3] {
         match self {
-            Self::Current(_) | Self::Remake(_) => {
+            Self::Current(_) | Self::Remake(_) | Self::Again(_) => {
                 // SAFETY: callers supply a descriptor slot in title memory.
                 unsafe { (crate::native_r2::seen(self.handle()) as *const [u32; 3]).read_unaligned() }
             }
@@ -57,6 +60,35 @@ impl RecordSource {
         }
     }
 }
+
+/// A slot that waits to be made again ([`HostHeap::follow_copy`]).
+#[derive(Clone, Copy)]
+struct Follow {
+    /// The host buffer it waits to show (its address).
+    copy: usize,
+    /// The frame a pass last asked about it.
+    seen: u64,
+    /// From this frame on, the lists recorded before are sent.
+    sent: u64,
+    /// The last submission begun or queued by then.
+    until: Option<u64>,
+    /// Made again and still not showing that copy.
+    refused: bool,
+}
+
+/// By host heap and slot.
+static FOLLOWING: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), Follow>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Frames for a list recorded now to be sent (the swap chain's buffers).
+const FOLLOW_FRAMES: u64 = 3;
+/// Frames after which a wait no pass asked about is over.
+const FOLLOW_FORGET: u64 = 8;
+/// Waits kept before the old ones are dropped.
+const FOLLOWING_MOST: usize = 4096;
+
+/// Slots made again since the start because their memory had another host copy.
+pub(crate) static HEAP_SLOTS_FOLLOWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl HostHeap {
     /// `VICTORY_DIRECT_COPY_BATCH=1` (off by default, read once): batch `mirror_listed`
@@ -185,9 +217,15 @@ impl HostHeap {
                         views.reset();
                     }
                 }
+                let stamp = if persist { persist_stamp() } else { (0, 0) };
                 for slot in need_list.iter_mut().take(n_need) {
                     let Some((out_idx, index, key, record)) = slot.take() else { continue };
                     let words = record.words();
+                    // A view carried from an earlier recording is taken only if it still stands, as on the
+                    // lists' path (`ListViews::persisted`).
+                    if persist && matches!(views.persisted(&words, recording, stamp), Persisted::Stale(_)) {
+                        views.drop_entry(&words);
+                    }
                     if let Some(made) = views.made.get(&words) {
                         ready[n_ready] = Some(Ready {
                             out_idx,
@@ -209,7 +247,7 @@ impl HostHeap {
                         continue;
                     };
                     lc::add(Metric::StageBuild, 1);
-                    let Some(made) = views.build(&words, at, recording, (0, 0), false, want_twin) else {
+                    let Some(made) = views.build(&words, at, recording, stamp, persist, want_twin) else {
                         views.release(at);
                         fallbacks[n_fallbacks] = Some((out_idx, index, record));
                         n_fallbacks += 1;
@@ -353,6 +391,10 @@ impl HostHeap {
                 }
             }
             let want_twin = !self.twins.is_empty() || !crate::toggled_off!("VICTORY_NO_DEAD_TWINS");
+            let stamp = if persist { persist_stamp() } else { (0, 0) };
+            if persist && matches!(views.persisted(&words, recording, stamp), Persisted::Stale(_)) {
+                views.drop_entry(&words);
+            }
             if let Some(made) = views.made.get(&words) {
                 let src = views.slot(made.at);
                 let twin_src = made.twin.then(|| views.slot(made.at + 1));
@@ -364,7 +406,7 @@ impl HostHeap {
             }
             let at = views.alloc(recording)?;
             lc::add(Metric::StageBuild, 1);
-            let Some(made) = views.build(&words, at, recording, (0, 0), false, want_twin) else {
+            let Some(made) = views.build(&words, at, recording, stamp, persist, want_twin) else {
                 views.release(at);
                 return None;
             };
@@ -504,7 +546,7 @@ impl HostHeap {
         }
         let handle = source.handle();
         let [mut tag, mut i, mut generation] = source.words();
-        let force = matches!(source, RecordSource::Remake(_));
+        let force = matches!(source, RecordSource::Remake(_) | RecordSource::Again(_));
         // Generations start at 1, so a made slot's key is never 0.
         let mut key = u64::from(generation) << 32 | u64::from(i);
         // Made from this record, and nothing has changed it: most of the
@@ -708,10 +750,69 @@ impl HostHeap {
         self.made.get(index).is_some_and(|key| key != 0)
     }
 
+    /// The heap pass found that `copy` answers for the memory of the buffer view slot `index`
+    /// was made from (the record at `handle`). A slot is made once for each record the title
+    /// writes, and the copy can change under a record that stands: a buffer registered or
+    /// released over the memory, a window cut again. The slot then went on showing the old
+    /// copy, with the bytes of that moment (or nothing), until the title wrote the record again.
+    ///
+    /// Such a slot is made again, once no list can still run that was recorded before the pass
+    /// that found the new copy brought it up to date: a few frames for the lists recorded to be
+    /// sent, then every submission begun or queued by then. True while it waits: the slot is
+    /// among the changes then, so the next pass asks again. `VICTORY_HEAP_SLOT_FOLLOW=0`
+    /// leaves such slots as they are. (Constant buffer views picked by index are not followed,
+    /// and bytes only the card wrote into the old copy are not carried over.)
+    ///
+    /// The idea is `recompdev/tequila` e50b3a2's.
+    pub(crate) fn follow_copy(&self, index: u32, handle: u64, copy: &ID3D12Resource) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.shows(index, copy) == Some(true)
+            || !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SLOT_FOLLOW").is_none_or(|v| v != "0"))
+        {
+            return false;
+        }
+        let frame = crate::frame::current();
+        let (started, finished) = crate::host::submissions();
+        let wanted = windows::core::Interface::as_raw(copy) as usize;
+        let key = (self.id, index);
+        let mut following = FOLLOWING.lock().unwrap_or_else(|e| e.into_inner());
+        if following.len() >= FOLLOWING_MOST {
+            following.retain(|_, f| frame.saturating_sub(f.seen) <= FOLLOW_FORGET);
+        }
+        let anew = Follow { copy: wanted, seen: frame, sent: frame + FOLLOW_FRAMES, until: None, refused: false };
+        let wait = following.entry(key).or_insert(anew);
+        // (Another copy, or a wait nobody asked about since: it starts anew.)
+        if wait.copy != wanted || frame.saturating_sub(wait.seen) > FOLLOW_FORGET {
+            *wait = anew;
+        }
+        wait.seen = frame;
+        if wait.refused {
+            return false;
+        }
+        if frame < wait.sent || *wait.until.get_or_insert_with(|| started + crate::queue::queued()) > finished {
+            self.changed.put(index);
+            return true;
+        }
+        drop(following);
+        self.mirror_inner(index, RecordSource::Again(handle), true, true);
+        let shown = self.shows(index, copy) == Some(true);
+        let mut following = FOLLOWING.lock().unwrap_or_else(|e| e.into_inner());
+        if shown {
+            following.remove(&key);
+            let n = HEAP_SLOTS_FOLLOWED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(n, slot = index, "heap views: a slot made again, its memory had another host copy (said at 1, 2, 4, 8 ...)");
+            }
+        } else if let Some(wait) = following.get_mut(&key) {
+            // (A view the host refuses: not made again and again.)
+            wait.refused = true;
+        }
+        false
+    }
+
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
+    /// resource (a buffer view's slot must show the host copy that is
+    /// brought up to date for it).
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let shown = self.kept_in(index)?;
         Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))

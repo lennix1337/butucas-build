@@ -15,6 +15,7 @@
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{Clamp, uav_barrier};
+use crate::host::rec::Waits;
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -366,7 +367,7 @@ impl Drop for Table {
 #[cfg(test)]
 pub(super) fn record(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    l: &impl Waits,
     to: (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
@@ -382,7 +383,7 @@ pub(super) fn record(
 /// and recorded nothing since), before what reads the clamped records.
 pub(super) fn record_after(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    l: &impl Waits,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
@@ -401,18 +402,19 @@ pub(super) fn record_after(
             uav_barrier(),
             transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ];
-        l.ResourceBarrier(&first[usize::from(!wait)..]);
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
+        l.waits(&first[usize::from(!wait)..]);
+        let cmds = l.works();
+        cmds.SetComputeRootSignature(&c.root);
+        cmds.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
-            l.SetComputeRootShaderResourceView(i as u32, source);
+            cmds.SetComputeRootShaderResourceView(i as u32, source);
         }
-        l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
-        l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        cmds.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
+        cmds.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
+        cmds.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        cmds.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
-        l.ResourceBarrier(&[after]);
+        l.waits(&[after]);
     }
 }

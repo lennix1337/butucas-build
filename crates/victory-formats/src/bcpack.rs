@@ -9,7 +9,7 @@
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
-//! kept in a file of the user's, `bcpack-tables.bin` in the title folder (`victory_core::title`), never in the
+//! kept in `bcpack-tables.bin`, one of the approved inputs (`victory_core::title`), and nowhere else in the
 //! repository ([`Tables::builtin`]).
 
 use std::fmt;
@@ -166,14 +166,14 @@ impl Reader<'_> {
 }
 
 impl Tables {
-    /// The tables from the title folder. Without that file there is nothing to decode with: the error says which
+    /// The tables in use (`victory_core::title`). Without that file there is nothing to decode with: the error says which
     /// file is missing, and it is logged once.
     pub fn builtin() -> Result<Tables, Error> {
         static FILE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
         let bytes = FILE.get_or_init(|| {
             let found = victory_core::title::file("bcpack-tables.bin");
             if found.is_none() {
-                eprintln!("bcpack-tables.bin is not in the title folder (VICTORY_TITLE_DIR, or title in the data folder): BCPack is off");
+                eprintln!("no bcpack-tables.bin in the title inputs: BCPack is off");
             }
             found
         });

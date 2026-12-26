@@ -2,7 +2,7 @@
 # so a player who starts the program from another launcher gets the same layer.
 # NAME=VALUE per line, `#` for a comment. A variable already set in the shell wins (the .cmd) and so does
 # `--set NAME=VALUE` or the F1 menu's saved choice (`victory play`).
-# Not here: paths of a PC (VICTORY_GAME_DIR, _DATA_DIR, _CACHE_DIR, _TITLE_DIR), the console, and DLSS (each launcher
+# Not here: paths of a PC (VICTORY_GAME_DIR, _DATA_DIR, _CACHE_DIR), the console, and DLSS (each launcher
 # decides it from what is installed).
 
 # The frame rate: letters half seen through in the top right corner (2), the box in the left one (1) or nothing (0).
@@ -605,7 +605,13 @@ VICTORY_DIRECT_COPY_BATCH=1
 # Host DXR 1.1 ray tracing with per-slot store_marks in out/rt shaders and root CBVs preserved
 # (rt-host-marks-check-1214-1214-1452: CHECK 0.00 misses, pieces_whole 59,336 -> ~455/frame,
 # p50 31.7 -> 29.8 ms, p95 46.1 -> 39.0 ms, p99 59.3 -> 48.2 ms, 0 world freezes, VRAM 9.4 -> 8.1 GB, RAM 14.4 -> 12.8 GB).
+# It takes effect only where every known walk is covered: by the replacement pack of a local build, or by
+# VICTORY_RT_AUTO=1, which has the translator make host ray queries of the walks in the player's own files (all 64
+# walking programs, a preload first; the two that came out wrong on the card were mended on 24/12,
+# docs/rt-host-plan.md). A program the pack replaces is translated as without it. Elsewhere it stays off and the run
+# says so.
 VICTORY_RT_HOST=1
+VICTORY_RT_AUTO=1
 # The local hand-written programs of the water group beside those of ray tracing, where their folder is there (see pipeline/replace.rs; without it nothing changes). Measured with one program, the water's tiled light with local lights, against its wave-wide translation: Series X with ray tracing, three rounds of short spinning runs of one executable, p50 32.4, 31.9, 32.2 against 33.6, 33.5, 34.3 ms; p95 not better (47.3, 43.6, 51.3 against 45.4, 41.3, 48.5). The compute and pixel groups showed no gain and stay out (docs/findings-rt60-2026-12-19.md).
 VICTORY_SHADER_REPLACE=water
 VICTORY_RT_HOST_ROOT_CBV=1
@@ -639,10 +645,10 @@ VICTORY_CARD_COMPARE_SHARE=1
 # Round 5: cache reads and refusal-only recovery (global paired lanes stay off).
 VICTORY_SHADER_CACHE_DIRECT_READ=1
 VICTORY_PAIRED_REFUSAL=1
-# Round 6: private input chunks, immutable RT uploads and root payloads.
+# Round 6: private input chunks and immutable RT uploads. VICTORY_ROOT_WORD_PAYLOADS is not set: its memo hit 1.3 of
+# 1,490 lookups a frame in the game logs, so it only cost.
 VICTORY_DSTORAGE_PRIVATE_ZLIB_CHUNKS=1
 VICTORY_RT_LIST_LIVE_UPLOAD=1
-VICTORY_ROOT_WORD_PAYLOADS=1
 # Round 7: reload coalescing, stock scratch, learned waits and RT holds.
 VICTORY_SHADER_RELOAD_SINGLE_FLIGHT=1
 VICTORY_MESH_STOCK_BACKED=1
@@ -658,3 +664,14 @@ VICTORY_BCPACK_FUSED_BC7=1
 # Under memory pressure, reclaim only cold, GPU-retired card-step backing
 # that no descriptor or other owner still retains. Keep two warm spares.
 VICTORY_CARD_STEPS_IDLE_TRIM=1
+# A host list's sets of ids keep their room from one recording to the next (looked up in, never walked;
+# not above 112 entries, nor under memory pressure). In the list bench their growth was 1.7 % of the list
+# threads' samples, gone with this (22/12; not run in the title).
+VICTORY_DEFERRED_REUSE=1
+# In daily use on the owner's PC since 12/12/2026, now for every start: one shared copy of a mesh pipeline's stock,
+# unused texture memory given back while the card is full, a middle step for scratch memory, and the exact
+# recovery of the pixel programs the translator refuses.
+VICTORY_MESH_STOCK_SHARED=1
+VICTORY_TEXTURE_VIRGIN_VRAM_TRIM=1
+VICTORY_SCRATCH_MIDDLE=1
+VICTORY_GRAPHICS_EXACT_RECOVERY=1

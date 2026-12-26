@@ -6,8 +6,8 @@
 //! dropped only once no tile is mapped to it and no submission may use it.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces. The driver call that makes a heap is made
-//! with no lock held; the heap is installed under the lock afterwards ([`take`]). A heap is released after the lock is
-//! let go ([`put_back`]).
+//! with that lock let go; the heap is installed under the lock afterwards ([`take`]). A heap that goes is let go by
+//! the thread that buries, never by the one that gave its last piece back ([`put_back`]).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -174,6 +174,10 @@ static POOLS: Mutex<[Pool; 2]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false, retry_at: 0 },
 ]);
 
+/// By [`Kind`], held while a heap of it is made: a second taker short of room waits and cuts from that one, and does not
+/// make a second. Never held together with `POOLS` across the driver call.
+static GROWING: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 2]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -183,16 +187,17 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 2]> {
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
-/// `POOLS` protects the table only: the heap is made with no lock held, so
+/// `POOLS` protects the table only: the heap is made with it let go, so
 /// that a creation (a driver call of 128 MiB) never holds up the buffers the
 /// host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Of the takes short of room at once, one makes the heap
+/// of its kind and the others wait for it ([`GROWING`]).
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    // A piece of what is there; `Some(None)`: none, and no heap is to be made.
+    let cut = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -209,11 +214,16 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
-            return Some((h.heap.clone(), i, at));
+            return Some(Some((h.heap.clone(), i, at)));
         }
-        if !pool.can_grow(crate::host::coarse_ms()) {
-            return None;
-        }
+        (!pool.can_grow(crate::host::coarse_ms())).then_some(None)
+    };
+    if let Some(found) = cut() {
+        return found;
+    }
+    let _growing = GROWING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = cut() {
+        return found;
     }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: kind.heap_size(),
@@ -224,8 +234,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let made = {
+        let _call = crate::freeze::call("CreateHeap (tiles of reserved buffers)", kind.heap_size());
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }
+    };
     let Some(heap) = made.as_ref().ok().and(heap) else {
         let error = made.err();
         let out_of_memory = error.as_ref().is_some_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY);
@@ -274,11 +287,21 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    // Not here: a piece goes back on whichever thread let it go, a list's reset among them, and the release of a heap
+    // is a call into the driver's kernel side. The thread that buries makes it.
     if let Some(h) = released {
         crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
-        drop(h);
+        crate::host::retire(h.heap);
     }
+}
+
+/// For the memory owners line: by [`Kind`], the bytes of its heaps and the
+/// bytes of them no piece holds. `None` while the table is taken. The tiles
+/// counted by pool (`crate::hostmem`) do not say which size of heap they lie
+/// in, so they do not say how much of either stands free.
+pub(crate) fn room_now() -> Option<[[u64; 2]; 2]> {
+    let pools = POOLS.try_lock().ok()?;
+    Some(pools.each_ref().map(|p| p.heaps.iter().flatten().fold([0, 0], |[all, free], h| [all + h.size, free + h.free.bytes])))
 }
 
 fn spare_pressure(memory: Option<[u64; 4]>) -> bool {

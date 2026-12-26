@@ -22,6 +22,9 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 pub(super) const BUFFERS: u32 = 2;
 
 pub(super) struct Presenter {
+    /// The frame pacer's queue and pictures, with a swap chain made on that queue
+    /// (`pace_thread.rs`). First, so that what it holds is presented before the rest goes.
+    pub(super) pace: Option<pace_thread::Chain>,
     pub(super) swap_chain: IDXGISwapChain3,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -51,8 +54,8 @@ pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::at
 pub(super) struct Meter {
     pub(super) since: std::time::Instant,
     pub(super) frames: u32,
-    #[cfg(feature = "diagnostics")]
-    pub(super) copy_stats_frames: u64,
+    /// Frames since the lines of the five-second block were last written.
+    pub(super) logged_frames: u64,
     pub(super) drawn: u64,
     /// Draws counted at the frame before, for the per-frame count the warm
     /// pass reads (`VICTORY_HEAP_PASS_WARM`).
@@ -71,8 +74,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
-            #[cfg(feature = "diagnostics")]
-            copy_stats_frames: 0,
+            logged_frames: 0,
             drawn: crate::draw::drawn(),
             drawn_before: crate::draw::drawn(),
             logged: now,
@@ -97,10 +99,7 @@ impl Meter {
         crate::copystat::presented();
         let qpc = crate::frames::presented();
         self.frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.copy_stats_frames += 1;
-        }
+        self.logged_frames += 1;
         if crate::draw::warm_on() {
             // (Switch first: with it off nothing here runs.)
             let now = crate::draw::drawn();
@@ -178,6 +177,7 @@ impl Meter {
         card_clock_line(frames, ms);
         upq::line(frames);
         rec::line(frames);
+        super::mesh_compute::line(frames);
         two_queues::line(frames);
         async_compute::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -297,6 +297,9 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // A count taken only in this block has gathered since its last run, not over the
+            // one window `frames` counts: it is divided by the frames of that whole time.
+            let logged_frames = std::mem::take(&mut self.logged_frames) as f64;
             crate::pipeline::pieces::stock_flight_line();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
@@ -574,16 +577,16 @@ impl Meter {
                     per_frame(12)
                 );
             }
-            if let Some(line) = crate::shadow::hot_line(frames) {
+            if let Some(line) = crate::shadow::hot_line(logged_frames) {
                 tracing::info!("{line}");
             }
-            if let Some(line) = crate::copyskip::stats_line(frames) {
+            if let Some(line) = crate::copyskip::stats_line(logged_frames) {
                 tracing::info!("{line}");
             }
-            if let Some(line) = crate::texture::alias_cast_census_line(frames) {
+            if let Some(line) = crate::texture::alias_cast_census_line(logged_frames) {
                 tracing::info!("{line}");
             }
-            if let Some(line) = crate::finals::stats_line(frames) {
+            if let Some(line) = crate::finals::stats_line(logged_frames) {
                 tracing::info!("{line}");
             }
             if let Some(line) = crate::resource::console_formats_line() {
@@ -596,7 +599,7 @@ impl Meter {
                 tracing::info!("{line}");
             }
             #[cfg(feature = "diagnostics")]
-            tracing::info!("{}", crate::prompts::stats_line(frames));
+            tracing::info!("{}", crate::prompts::stats_line(logged_frames));
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
@@ -631,7 +634,7 @@ impl Meter {
             );
             #[cfg(feature = "diagnostics")]
             {
-                let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / logged_frames);
                 tracing::info!(
                     "what shaders wrote put into title memory per frame (VICTORY_EXACT_BACK): {:.0} pieces in {:.0} writes, {:.1} MB; {:.0} pieces joined over gaps",
                     put[0],
@@ -639,11 +642,11 @@ impl Meter {
                     put[2] / 1e6,
                     put[3]
                 );
-                crate::lazy::line(frames);
-                super::subpage::log(frames);
-                traffic::line(self.copy_stats_frames as f64);
-                card_time::line(self.copy_stats_frames as f64);
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                crate::lazy::line(logged_frames);
+                super::subpage::log(logged_frames);
+                traffic::line(logged_frames);
+                card_time::line(logged_frames);
+                crate::copystat::log(logged_frames);
                 tracing::info!("{}", crate::pipeline::queue_line());
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(

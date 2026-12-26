@@ -42,8 +42,8 @@ pub(crate) use writers::{last_told, tell_line};
 use notes::{SHARD_SHIFT, SHARDS, Shard, pieces};
 use notes::{ASKED, Ahead, Notes, PORT7, PageHash, next_asking, shards_of, shards_of_pages};
 mod journal;
+pub(crate) mod names;
 mod asking;
-mod engine;
 mod standing;
 mod noted_writes;
 mod block_state;
@@ -91,6 +91,15 @@ pub(crate) mod test_books;
 
 #[cfg(test)]
 mod parts_tests;
+
+/// What a write into a guarded block costs, a measurement.
+#[cfg(test)]
+mod fault_bench;
+
+/// The title's ring of descriptor tables written by several threads while its lists are submitted: nothing missed,
+/// and what the writing costs.
+#[cfg(test)]
+mod table_ring_tests;
 
 /// Serializes tests across modules that drive the process-wide
 /// `ask_once`/`ask_ahead` submission state.

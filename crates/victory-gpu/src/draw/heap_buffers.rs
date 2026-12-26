@@ -54,11 +54,15 @@ pub(crate) struct BufferSweep {
     // changes and has not looked at yet; the next real pass looks at them.
     // Empty with the switch off.
     backlog: Vec<u32>,
-    // With `VICTORY_HEAP_INCREMENTAL`: per slot, the record key its range
-    // was found from and the mark ([`copies_mark`]) it was found at; and the
-    // refreshes the last pass returned, which the next one returns again
-    // while no range changed. Empty / None with the switch off.
-    verdict: Vec<[AtomicU64; 2]>,
+    // Per slot, the record key its range was found from ([`heap_verdicts`],
+    // `VICTORY_HEAP_INCREMENTAL`): 8 bytes a slot up to the highest buffer
+    // slot, some 10 MB at most.
+    verdict: Vec<AtomicU64>,
+    // With `VICTORY_HEAP_INCREMENTAL`: per slot, the mark ([`copies_mark`]) its
+    // range was found at; and the refreshes the last pass returned, which the
+    // next one returns again while no range changed. Empty / None with the
+    // switch off.
+    verdict_marks: Vec<AtomicU64>,
     cache: Option<Vec<crate::host::aside::Refresh>>,
     published: Option<PublishedRefresh>,
     incremental: bool,
@@ -166,6 +170,25 @@ fn published_clamp_preserves_identity_when_possible_and_order_when_needed() {
 /// picked writes (they read what each look found).
 fn heap_incremental() -> bool {
     crate::asked_for!("VICTORY_HEAP_INCREMENTAL")
+}
+
+/// Whether a slot of the pass's own round (not one written since the last pass) is left as it stands where nothing its
+/// range was found from can have changed: its record is the one the range was found from and still the one its host
+/// slot was made from, the view the record names lives, no draw's table holds it, and its copy is not dead. What a full
+/// look would find again is what the slot shows: a host descriptor is made again only for another record, and then the
+/// slot is among the written ones. A slot is still looked at in full at every [`RELOOK`]th of its rounds, so every 256th
+/// pass where it was every 16th. On, but for the bench and the test that compare both ([`pass_bench`]).
+///
+/// The title writes a buffer view's record when it makes the view; the console's card read it where it lay. The round
+/// looked at a sixteenth of 65,000 to 93,000 slots a pass in full (4,400 looks a pass, of some 6,000). The bench of the
+/// pass (70,000 views of 3,600 buffers, 1,500 written a pass, the player's switches) takes 0.8 to 1.4 thread ms less, a
+/// fifth to a third; not measured in the game.
+fn heap_verdicts() -> bool {
+    #[cfg(test)]
+    if let Some(on) = pass_bench::VERDICTS.get() {
+        return on;
+    }
+    true
 }
 
 /// Whether a slot's range is as it was.
@@ -378,6 +401,9 @@ pub(crate) fn warm_log() {
 }
 
 #[cfg(test)]
+pub(super) mod pass_bench;
+
+#[cfg(test)]
 mod warm_tests {
     use super::*;
 
@@ -459,7 +485,7 @@ fn heap_buffer_pass_with(
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched, backlog, verdict, cache, published, incremental } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, backlog, verdict, verdict_marks, cache, published, incremental } = &mut *kept;
     let indexed = indexed_heap_spans();
     if ranges.is_indexed() != indexed {
         #[cfg(feature = "diagnostics")]
@@ -473,14 +499,18 @@ fn heap_buffer_pass_with(
             "heap span backend changed"
         );
     }
-    let changed = host.buffer_changes();
+    let mut changed = host.buffer_changes();
     let all = warm.is_none() && (*passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread()));
     let inc = warm.is_none() && heap_incremental() && !crate::picked::on();
-    if inc != *incremental {
+    // The ranges stay from pass to pass, with what each was found from: for the marks of
+    // `heap_incremental`, or for [`heap_verdicts`].
+    let verdicts = warm.is_none() && !inc && heap_verdicts() && !crate::picked::on();
+    let keep = inc || verdicts;
+    if keep != *incremental {
         // A flip: what the verdicts say of the ranges is not known.
-        verdict.iter().for_each(|v| v[0].store(0, Ordering::Relaxed));
+        verdict.iter().for_each(|v| v.store(0, Ordering::Relaxed));
         *cache = None;
-        *incremental = inc;
+        *incremental = keep;
     }
     // Whether any slot's range changed in this pass.
     let mut dirty = all || warm.is_some() || !inc;
@@ -492,26 +522,26 @@ fn heap_buffer_pass_with(
             ranges.clear();
             backlog.extend(host.buffer_slots());
         }
-        backlog.extend(changed);
+        backlog.append(&mut changed);
         Vec::new()
     } else if all {
         ranges.clear_for_rebuild();
         // (No range stands now: no verdict either.)
-        verdict.iter().for_each(|v| v[0].store(0, Ordering::Relaxed));
+        verdict.iter().for_each(|v| v.store(0, Ordering::Relaxed));
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
         let mut slots;
-        if inc {
+        if keep {
             // The ranges stay; those of the part that hold no buffer view
             // now are the ones `forget_part` would have dropped for good.
             slots = host.buffer_slots_of(part, parts);
             for index in (part as usize..ranges.slot_len()).step_by(parts as usize) {
-                if ranges.get(index as u32).is_some() && slots.binary_search(&(index as u32)).is_err() {
+                if !host.is_buffer_slot(index as u32) && ranges.get(index as u32).is_some() {
                     ranges.set(index as u32, None);
                     if let Some(v) = verdict.get(index) {
-                        v[0].store(0, Ordering::Relaxed);
+                        v.store(0, Ordering::Relaxed);
                     }
                     dirty = true;
                 }
@@ -520,16 +550,20 @@ fn heap_buffer_pass_with(
             ranges.forget_part(part, parts);
             slots = host.buffer_slots_of(part, parts);
         }
-        slots.extend(changed);
+        slots.extend_from_slice(&changed);
         slots
     } else {
-        changed
+        changed.clone()
     };
     if warm.is_none() && !backlog.is_empty() {
         // What the warm pass did not get to.
+        if verdicts {
+            changed.extend_from_slice(backlog);
+            changed.sort_unstable();
+        }
         slots.extend(std::mem::take(backlog));
     }
-    if heap_quiet() || inc {
+    if heap_quiet() || keep {
         // A slot written twice since the last pass is made once.
         slots.sort_unstable();
         slots.dedup();
@@ -540,14 +574,18 @@ fn heap_buffer_pass_with(
     // The mark the verdicts of this pass are made at, read before any look:
     // what changes during the pass is looked at again by the next.
     let mark = if inc { crate::shadow::copies_mark().wrapping_add(crate::descriptor::views_gone()) } else { 0 };
-    if inc && let Some(&last) = slots.last() {
+    if keep && let Some(&last) = slots.last() {
         // (Sorted: the last is the highest.)
         let need = last as usize + 1;
         if verdict.len() < need {
             verdict.resize_with(need, Default::default);
         }
+        if inc && verdict_marks.len() < need {
+            verdict_marks.resize_with(need, Default::default);
+        }
     }
-    let verdict: &[[AtomicU64; 2]] = verdict;
+    let verdict: &[AtomicU64] = verdict;
+    let verdict_marks: &[AtomicU64] = verdict_marks;
     let round = *passes / HEAP_ROUND;
     // Slots skipped, looked at in full, and skipped but looked at in full.
     let (mut skipped, mut looked_full, mut relooked) = (0u64, 0u64, 0u64);
@@ -573,7 +611,9 @@ fn heap_buffer_pass_with(
     let quiet = heap_quiet() || warm.is_some();
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
-    let full = |index: u32| {
+    // `waits` is set for a slot that shows another copy than its memory's and is to be asked
+    // about again ([`crate::descriptor::host::HostHeap::follow_copy`]).
+    let full = |index: u32, waits: &mut bool| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
             return None;
@@ -591,6 +631,10 @@ fn heap_buffer_pass_with(
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
+        // (The warm pass's slots were made now, on the copies of now.)
+        if warm.is_none() {
+            *waits = host.follow_copy(index, handle, &shadow.buffer);
+        }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         #[cfg(feature = "diagnostics")]
         {
@@ -604,10 +648,10 @@ fn heap_buffer_pass_with(
     // nothing marked since ([`heap_incremental`]), stands as it is. The
     // verdict (key, mark) is cleared before a full look and set after it only
     // if the record did not change under the look and was found to be made.
-    let skipping = inc && !all;
+    let skipping = keep && !all;
     let look = |index: u32, force: bool| -> Looked {
         let Some(v) = verdict.get(index as usize) else {
-            return Looked::Now(full(index));
+            return Looked::Now(full(index, &mut false));
         };
         if skipping
             && !force
@@ -616,21 +660,32 @@ fn heap_buffer_pass_with(
             && let Some(handle) = heap.handle(index)
             && let Some(key) = crate::descriptor::host::HostHeap::record_key(handle)
             && host.made_from(index, key)
-            && v[0].load(Ordering::Relaxed) == key
-            && v[1].load(Ordering::Relaxed) == mark
+            && v.load(Ordering::Relaxed) == key
+            && if inc {
+                verdict_marks.get(index as usize).is_some_and(|m| m.load(Ordering::Relaxed) == mark)
+            } else {
+                // A slot written since the last pass is looked at in full. One of the round
+                // whose view was freed with no write is made null by the full look.
+                changed.binary_search(&index).is_err() && crate::descriptor::view_lives(key)
+            }
         {
             return Looked::Same;
         }
-        v[0].store(0, Ordering::Relaxed);
+        v.store(0, Ordering::Relaxed);
         let before = heap.handle(index).and_then(crate::descriptor::host::HostHeap::record_key);
-        let found = full(index);
-        if found.is_some()
+        let mut waits = false;
+        let found = full(index, &mut waits);
+        // (No verdict for a slot that waits: it is looked at in full again.)
+        if !waits
+            && found.is_some()
             && let Some(key) = before
             && heap.handle(index).and_then(crate::descriptor::host::HostHeap::record_key) == Some(key)
             && host.made_from(index, key)
         {
-            v[1].store(mark, Ordering::Relaxed);
-            v[0].store(key, Ordering::Relaxed);
+            if let Some(m) = verdict_marks.get(index as usize) {
+                m.store(mark, Ordering::Relaxed);
+            }
+            v.store(key, Ordering::Relaxed);
         }
         Looked::Now(found)
     };
@@ -638,7 +693,7 @@ fn heap_buffer_pass_with(
     let mut run = |slots: &[u32], piece: usize| {
         let parts: Vec<&[u32]> = slots.chunks(piece).collect();
         let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
-        crate::land::each_view(false, parts.len(), &|n| {
+        let one = |n: usize| {
             let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index, false))).collect();
             // (After each piece while the device lives: a cheap query.)
             if alive
@@ -654,7 +709,8 @@ fn heap_buffer_pass_with(
                 crate::host::log_removal_context();
             }
             let _ = found[n].set(looked);
-        });
+        };
+        crate::land::each_view(false, parts.len(), &one);
         for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
             let shows = match shows {
                 Looked::Same => match ranges.get(index) {

@@ -285,6 +285,10 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let name = inst.name();
+        #[cfg(feature = "diagnostics")]
+        {
+            (self.count.0, self.count.1) = (guard, None);
+        }
         let c = self.cur;
         let f = |l: &mut Self, k| l.fsrc(inst, k);
         let s = |l: &mut Self, k| l.src(inst, k);
@@ -733,6 +737,10 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                     _ => {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            self.count.1 = Some(acc);
+                        }
                         let m = self.legacy_mul(inst, a, bb);
                         // (the watch can end the block: add where the product is)
                         self.s.m.bin(self.cur, Bin::Add, m, acc)
@@ -743,6 +751,10 @@ impl<'a> Lower<'a> {
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_fma_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let m = if name == "v_fma_legacy_f32" {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        self.count.1 = Some(cc);
+                    }
                     self.legacy_mul(inst, a, bb)
                 } else {
                     self.s.m.bin(c, Bin::Mul, a, bb)
@@ -1292,8 +1304,8 @@ impl<'a> Lower<'a> {
                         // first lane, exact when the value is the same in every lane of
                         // the console wave (the ray-tracing builder's scans read a sum of
                         // scalars this way, inside a loop whose exit is per console wave).
-                        static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        if *OWN.get_or_init(|| std::env::var_os("VICTORY_FIRSTLANE_OWN").is_some_and(|v| v == "1")) {
+                        static OWN: crate::asked::Memo<bool> = crate::asked::Memo::new();
+                        if *OWN.get(|| crate::asked::is_one("VICTORY_FIRSTLANE_OWN")) {
                             return int(self, mine);
                         }
                         need(self.cur_ir);

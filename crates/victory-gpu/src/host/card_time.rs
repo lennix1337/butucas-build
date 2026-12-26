@@ -1,7 +1,13 @@
 //! The card's time per host list, cheaply (`VICTORY_GPU_TIMING_LISTS=1`,
 //! read in [`on`]; diagnostics builds only, off by default, live through
 //! `VICTORY_AB`; also on with `VICTORY_GPU_TIMING` or
-//! `VICTORY_GPU_TIMING_LITE`).
+//! `VICTORY_GPU_TIMING_LITE`). `ab` builds stamp the same way for
+//! `VICTORY_AB_SHADERS` alone, which takes the queues' busy time of each
+//! phase ([`phase_begin`], [`phase_busy_ms`]) and prints none of the lines here.
+//! In a diagnostics build the preludes a send thread records
+//! (`VICTORY_RECORD_BEHIND`) are not stamped, as that switch is then off; in an
+//! `ab` build it stays as the player has it, and those preludes' time is in
+//! neither arm's sum.
 //!
 //! `VICTORY_GPU_TIMING` runs and times each list on its own, which makes the
 //! frame it measures another frame, and both it and the lite mode stamp and
@@ -56,7 +62,11 @@ use super::{HostList, async_compute, host, two_queues};
 /// `VICTORY_GPU_TIMING_LISTS=1`, or either per-command timing: the stamps
 /// above go into every host list recorded from then on.
 pub(crate) fn on() -> bool {
-    crate::asked_for!("VICTORY_GPU_TIMING_LISTS") || super::timing() || super::stamps::pass_trace()
+    #[cfg(feature = "diagnostics")]
+    if crate::asked_for!("VICTORY_GPU_TIMING_LISTS") || super::timing() || super::stamps::pass_trace() {
+        return true;
+    }
+    crate::pipeline::ab_shaders::on()
 }
 
 /// The list's start stamp is in its current recording.
@@ -129,6 +139,7 @@ impl HostList {
         }
         if let Some((heap, _)) = self.list_stamps() {
             // the switch is on here: start making `card_split`'s stamp lists
+            #[cfg(feature = "diagnostics")]
             super::card_split::prepare();
             // SAFETY: an open, empty list and our heap.
             unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
@@ -140,6 +151,7 @@ impl HostList {
     /// two resolved. Only if its start was stamped: a list begun with the
     /// switch off (a live flip) has nothing to measure from.
     pub(super) fn stamp_end(&self) {
+        #[cfg(feature = "diagnostics")]
         if self.marked.swap(false, Ordering::AcqRel) {
             // SAFETY: an open list with an event of `VICTORY_MARKS` open.
             unsafe { self.list.EndEvent() };
@@ -304,6 +316,13 @@ fn ran(queue: usize, prelude: bool, start: u64, end: u64, what: impl FnOnce() ->
     if start == 0 || end < start || queue > 1 {
         return;
     }
+    if let Some(spans) = PHASE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        spans[queue].push((start, end));
+    }
+    // (only a diagnostics build prints the sums, and drains them by it)
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     let ticks = end - start;
     let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
     let q = &mut sums[queue];
@@ -318,6 +337,36 @@ fn ran(queue: usize, prelude: bool, start: u64, end: u64, what: impl FnOnce() ->
     if super::stamps::pass_trace() {
         q.trace.push((start, end, prelude));
     }
+}
+
+/// The spans read since [`phase_begin`], direct then compute; `None` while no phase is counted.
+static PHASE: Mutex<Option<[Vec<(u64, u64)>; 2]>> = Mutex::new(None);
+
+/// A counted phase of a comparison of shader sets begins (`VICTORY_AB_SHADERS`).
+pub(crate) fn phase_begin() {
+    *PHASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Default::default());
+}
+
+/// No phase is counted (a comparison is held): nothing is kept.
+pub(crate) fn phase_drop() {
+    *PHASE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Each queue's busy ms (the union of its spans) in what was read since [`phase_begin`]; `None` if
+/// no span was. A list is read when it lands, so the first and last of a phase are some frames off,
+/// the same at both ends.
+pub(crate) fn phase_busy_ms() -> Option<[f64; 2]> {
+    let spans = PHASE.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    if spans.iter().all(Vec::is_empty) {
+        return None;
+    }
+    let mut queue = 0;
+    Some(spans.map(|spans| {
+        let mut q = Queue { spans, ..Queue::new() };
+        let ms = frequency(queue).map_or(0.0, |rate| q.union().0 as f64 * 1e3 / rate as f64);
+        queue += 1;
+        ms
+    }))
 }
 
 /// The ticks a second of `queue`'s timestamps (the queues may differ).
@@ -442,7 +491,10 @@ pub(crate) fn line(frames: f64) {
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
     super::card_split::line(frames, direct);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = direct;
 }
 
 #[cfg(test)]

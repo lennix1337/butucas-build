@@ -16,7 +16,9 @@
 //!
 //! Every hand-out is from free space and every release is checked against what is live; a mismatch is refused and
 //! said (`E-HLE-PAGER-BREACH`). `VICTORY_STREAM_BUDGET_MB` lowers the title's pool budget and its large category
-//! budgets in the same ratio, retaining small category budgets up to the pool limit (off without it).
+//! budgets in the same ratio, retaining small category budgets up to the pool limit (off without it). It is no cache
+//! limit: where the lowered budget binds, the title lowers the levels of low-priority entries (that these are its
+//! streamed textures is an inference), and the picture would be coarser.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -930,12 +932,18 @@ fn line() {
             "stream pager: the lowered streaming budget refused thousands of resource maps in the reporting interval; models or textures may remain missing or lower-detail. If memory permits, raise VICTORY_STREAM_BUDGET_MB or leave it unset for the title's budget");
     }
     let (counted, resting, resting_small) = state().as_ref().map_or((0, 0, 0), |s| (s.counted, s.resting.len(), s.resting_small.len()));
+    // The title's own pool, used of budget. Its count takes these hand-outs (the CPU's chunks too) and what the level
+    // changes of its mips add and give back: used less "MB handed out" is the mip levels at the console's sizes. The
+    // used figure alone says nothing of card memory or of levels. Read without the title's lock: a figure for the log.
+    let t = title();
+    // SAFETY: the title's pool count and budget, eight bytes each in its mapped image.
+    let [pool_used, pool_budget] = [t.used, t.budget].map(|at| unsafe { (at as *const u64).read_volatile() });
     println!(
         "stream pager:  last minute: blocks {}/{} given back {}/{} (cpu/gpu), slot runs {}/{} given back {}/{}, small pages {} new {} emptied {} made, \
-         {} trims; refused {} budget {} maps {} room; {} blocks rested under a read ({resting} resting now), {} slots of shared pages ({resting_small} pages with some now); {} MB handed out, {} MB committed; {} broken invariants",
+         {} trims; refused {} budget {} maps {} room; {} blocks rested under a read ({resting} resting now), {} slots of shared pages ({resting_small} pages with some now); {} MB handed out, {} MB committed; {} broken invariants; the title's pool {} MB of {} MB",
         c[BLOCKS_CPU], c[BLOCKS_GPU], c[FREED_CPU], c[FREED_GPU], c[SLOTS_CPU], c[SLOTS_GPU], c[FREED_SLOTS_CPU], c[FREED_SLOTS_GPU],
         c[SMALL_PAGES], c[SMALL_EMPTIED], c[MADE_SMALL], c[TRIMS], c[REFUSED_BUDGET], c[REFUSED_MAPS], c[REFUSED_ROOM], c[RESTED], c[RESTED_SLOTS],
-        counted >> 20, COMMITTED.load(Relaxed) >> 20, BREACHES.load(Relaxed),
+        counted >> 20, COMMITTED.load(Relaxed) >> 20, BREACHES.load(Relaxed), pool_used >> 20, pool_budget >> 20,
     );
 }
 

@@ -21,6 +21,18 @@ host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
 
+# The source fingerprint takes tokens, not bytes (`build_sources.rs`).
+[build-dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+
 [[bench]]
 name = "guard_runs"
 harness = false

@@ -559,19 +559,19 @@ mod record_hash_tests {
 
     #[test]
     fn fresh_reader_stamp_invalidates_both_resource_generations_and_bounds_entries() {
-        let mut table = super::FreshTable { first: 0, made: 0, stamp: (0, 0, 0, 0), ready: Vec::new(), written: 0 };
+        let mut table = super::FreshTable { first: 0, made: 0, stamp: (0, 0, 0, 0), ready: Default::default(), written: 0 };
         let stamp = (1, 1, 1, 1);
         for i in 0..32 {
             table.remember_ready(stamp, (i, 0, false, 0), false);
         }
-        assert_eq!(table.ready.len(), 16);
+        assert_eq!(table.ready.all().len(), 16);
         let reader = (0, 0, false, 0);
         table.remember_ready(stamp, reader, true);
-        assert_eq!(table.ready[0], (reader, true));
+        assert_eq!(table.ready.all()[0], (reader, true));
         for next in [(1, 1, 2, 1), (1, 1, 2, 2), (1, 2, 2, 2), (2, 2, 2, 2)] {
             table.remember_ready(next, reader, false);
             assert_eq!(table.stamp, next);
-            assert_eq!(table.ready, [(reader, false)]);
+            assert_eq!(table.ready.all(), [(reader, false)]);
         }
     }
 

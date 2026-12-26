@@ -171,8 +171,8 @@ pub struct Span {
     name: &'static str,
     /// When it began (0: nothing is recorded).
     began: u64,
-    /// The same moment for the flight recorder ([`crate::flight::now`]).
-    flight: u64,
+    /// The same moment for the flight recorder.
+    flight: crate::flight::Began,
     /// The thread's phase for the freeze catcher, put back when it ends.
     phase: crate::freeze::Held,
 }
@@ -216,7 +216,7 @@ impl Span {
 impl Drop for Span {
     #[inline(always)]
     fn drop(&mut self) {
-        if self.began != 0 || self.flight != 0 {
+        if self.began != 0 || self.flight.tsc != 0 {
             self.close();
         }
     }

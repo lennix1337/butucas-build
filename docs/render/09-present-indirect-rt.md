@@ -31,8 +31,11 @@ Five things live here, each with its own entry point, and they share one frame:
   execution, not indirect light.
 - **D. The stand-in for the title's indirect light** (`ambient.rs`), and the other compute passes of ours that are
   recorded into lists.
-- **E. Ray tracing.** The title's own builder and traversal run as translated shaders on title memory by address
-  (`memory.rs`); the host does not use DXR beyond a probe of sizes (`rt_host.rs`). Off in the launcher.
+- **E. Ray tracing.** With `VICTORY_RT_HOST=1` (set by `play-defaults.txt`) and every walk covered (by the
+  replacement pack, or by the translator from the player's files, `VICTORY_RT_AUTO=1`), the host builds D3D12
+  structures in place of the title's builder (`bvh.rs`, `rt.rs`, `rt/`) and the programs that walk them query them ([rt-host-plan.md](../rt-host-plan.md)). Without it the launcher leaves the title's builder
+  out (`VICTORY_BVH_BUILDER=0`); with `1` there, the title's own builder and traversal run as translated shaders on
+  title memory by address (`memory.rs`).
 
 `VICTORY_DRAW_BIND_LEAN=1` also reuses the pipeline already checked by the
 indirect call and borrows cached signatures for common command strides.
@@ -137,6 +140,7 @@ fills (`host/card_work.rs::make_card_work`, `host/card_steps.rs`; [05-submission
 | List threads (`victory-list-N`, `VICTORY_THIN_THREADS`, 6 in the launcher) | translate the title's list calls: the indirect clamp and batch, the ambient passes, the DLSS evaluate and the frame-generation tags (they are closures `crate::external` runs on the thread that records the list), `memory::ready` | the lock of `memory::MEMORY` (one mutex, see 7), the `TAGGED` mutex of `fg.rs` in `tag_upscale`; with Streamline the `calls()` mutex shared with the present. Without `VICTORY_THIN=1` the title's own recording thread does this at the call (stated in `external.rs` and `ambient.rs`) |
 | `victory-submit` (the line's thread) | prepares and sends submissions; with `behind::on()` it also runs the present job: `present_planes_with`, the composer, `execute_own`, and (when not queued behind) `Present` itself, `fg::present_start` / `present_end`, the Streamline begin and end | `Host.presenter` mutex held across the whole of `present_planes_with`; the line lock in `execute_own`; `send_thread::wait_presented` (waits for the send thread's last `Present`) before it asks the swap chain for a back buffer |
 | `victory-send` | sends submissions; with `VICTORY_PRESENT_BEHIND` calls `swap_chain.Present(0, 0)` in order, after the jobs handed over before it (the present's copy is one of them) | takes none of the host's locks except a brief one; `PRESENT_RAN` / `IDLE` wake the waiters; `queue::release_present` lowers the line's count of presents in the air |
+| `victory-pace` (only with `VICTORY_FRAME_PACER`) | waits for the card to finish each composite, holds it to its beat, copies it to the back buffer and calls `Present`, on a queue of its own (`host/pace_thread.rs`) | none of the host's locks; the presenting thread waits for it (`Chain::flush`) before a resize or the chain's end, and for a free picture (`Chain::take`) |
 | `victory-window` / `victory-caption` | the window's message loop; the caption text | none that matter here |
 
 Who waits for whom:
@@ -327,9 +331,43 @@ Key structures:
 12. `fg::present_start` (DLSS-G mode and the frame's markers) and `streamline::present_begins` (Streamline path).
 13. The call. `behind` (slot, no Streamline presenting, no frame generation, `send_thread::present_behind()`, queued):
     `queue_present` puts it behind the jobs on the send thread and the presenting thread goes on. Else: `wait_idle`,
-    `Present(0, 0)` here, inside `freeze::call("Present")`.
+    `Present(0, 0)` here, inside `freeze::call("Present")`. With the frame pacer (5.1.1) neither: `Chain::hand`
+    queues the frame for `victory-pace` where `queue_present` would queue the `Present`.
 14. `streamline::present_ends`, `fg::present_end` (end marker, DLSS-G state, the five-second line, Reflex sleep for
     the next frame), then `panel.frame`, `menu.frame`, `meter.frame` (frame-rate lines).
+
+### 5.1.1 The frame pacer (`VICTORY_FRAME_PACER`, off by default; the player's choice)
+
+A finished frame that came early is held until the beat, so long and short frames come out even; it adds about 7 ms of
+delay on average (15 at p95, never more than half a beat: 29 ms at most on the three newest sessions) on the recorded
+sessions. Three intervals in a row of 2.5 beats or more are a new pace, learnt anew. Controller: `pacer.rs` (times in, release time out, unit
+tested); what it was chosen from and its figures: [../findings-frame-pacer-2026-12-22.md](../findings-frame-pacer-2026-12-22.md);
+offline: `scripts/lab/pacer-sim.py`. Thread: `host/pace_thread.rs`.
+
+- **The swap chain is on a direct queue of the pacer's own** (high priority). A `Present` held back on the host's queue
+  would sit behind the next frame's lists, or starve the card if the send thread held it.
+- Steps 9 to 11 compose into one of three pictures of ours (common state, the back buffer's size and format) instead of
+  the back buffer. `victory-pace` waits for the composite's fence (the frame is *ready*; the fence's value from
+  `execute_own_fenced`, not the flight's number: they count apart), holds with a high-resolution
+  timer at time-critical priority and a short spin, cuts the hold when the next frame is ready (never two held), copies
+  the picture to the back buffer on its queue and calls `Present`.
+- **The title is let go at the same moment as without it**: the hand-over is queued on the send thread and the line's
+  present stays counted until it runs, as for `VICTORY_PRESENT_BEHIND`. A hold is not in the title's frame.
+- While the frames meet a cap (the title's own interval, or the display's refresh where that is longer) nothing is
+  held (the clock or the display paces) and the flip tick of `VICTORY_PRESENT_DEADLINE` is applied on
+  `victory-pace` instead of the send thread.
+- Not with frame generation (frame generation loaded ready but off is not loaded then, so it is turned on at the next
+  start), Reflex or V-Sync: the chain is made on the host's queue as before.
+- **The screen shows it coarser.** The chain has no tearing flag and `Present(0, 0)`, so there is no variable refresh
+  and a present appears at the display's next tick: intervals on screen are whole refreshes (the model:
+  `pacer-sim.py --refresh`).
+- Statistics: every 5 s an info line `frame pacer, 5 s:` with the ready and the presented percentiles (the `Present`
+  calls, not the screen) side by side and the added wait; the F1 menu shows the p95 of both. The layer's own frame times, perf-drop lines and captures stay those
+  of the unpaced frames (taken where the frame is composed). `VICTORY_FRAME_PACER_OFF=1` keeps it off whatever the
+  menu says: `capture.sh` (unless `PACER=1`) and the launcher's measurement set it, because PresentMon sees only the
+  presents.
+- Not run in the title yet: what the card's scheduler does with the pacer queue's copy while the host's queue is busy,
+  and Streamline's present hook on a chain of that queue, are unverified.
 
 ### 5.2 One upscale (NGX path)
 
@@ -363,7 +401,7 @@ the compute queue (the list is pinned to direct lists; `VICTORY_ASYNC_COMPUTE`),
    `host_pipeline = 0` and the roots are forgotten (the clamp replaced them).
 6. The execution is recorded against the scratch buffer with a host signature of the kind (`host_signature`); or
    joined to the run before it (`merge::verdict`, only with `VICTORY_INDIRECT_MERGE=1`; with it off the verdict is
-   counted for the frame line).
+   counted for the frame line in `ab` builds only: a player's build keeps no run).
 7. Anything that may change arguments ends the batch or window: a dispatch (`synced` drops a batch marked `wrote` when
    the title waits or draws; with `BATCH=2` a dispatch alone does not), a draw that stores, a count call, another host
    list (`first_use`).
@@ -433,6 +471,8 @@ Clock and present:
 | `VICTORY_ASYNC_SUBMIT` | not set | the same line without THIN | once; live in `ab` |
 | `VICTORY_SEND_THREAD` | set, 1 | `victory-send` exists | once |
 | `VICTORY_PRESENT_BEHIND` | set, 1 | `Present` is called by the send thread, queued behind the copy | `toggled_off!` |
+| `VICTORY_FRAME_PACER` | not set; F1 "SMOOTH FRAMES", launcher "Frame pacing" | early frames are held to an even beat on a thread and queue of their own (5.1.1) | once (`pacer::asked`) |
+| `VICTORY_FRAME_PACER_OFF` | not set; captures and the launcher's measurement set 1 | the pacer stays off whatever the above says | once |
 | `VICTORY_SUBMIT_FRAMES` | not set (1) | presents allowed in the line when a present call returns | once |
 | `VICTORY_SUBMIT_DEPTH` | not set (64) | submissions allowed in the line when a submit call returns | once |
 | `VICTORY_HDR` | not set | HDR10 swap chain and conversion of every plane but a lone PQ one; needs the display to report it | once (`hdr::asked`, `display`) |
@@ -494,7 +534,7 @@ Argument clamp:
 | `VICTORY_INDIRECT_BATCH_FAST_RETURN` | not set (off) | Skips window bookkeeping after a successful batch has cleared the window; leaves recorded commands, scratch ownership and refresh unchanged | asked_for |
 | `VICTORY_INDIRECT_PATH_CENSUS` | not set (off) | Counts host indirect recordings and maximum record counts by argument backing, including merged runs; not a GPU completion receipt | asked_for |
 | `VICTORY_INDIRECT_WINDOW` | set, 1 | clamp a window of records a pass at a time | once (only the value 1) |
-| `VICTORY_INDIRECT_MERGE` | not set | join adjacent one-record executions into one (the counters run with it off) | once |
+| `VICTORY_INDIRECT_MERGE` | not set | join adjacent one-record executions into one (with it off the counters run in `ab` builds only) | once |
 | `VICTORY_INDIRECT_WIDE` | not set | on by default; 0 keeps 65,535 groups in x. Only an AMD card gets 2^20 | at pipeline make |
 | `VICTORY_INDIRECT_REST` | not set | 1: a record that does not fit takes the rest of the budget | at pipeline make |
 | `VICTORY_INDIRECT_ALL_FIT` | not set (off) | pre-sum a group's work with sticky saturation and skip the second lane-order walk only if its whole charge fits; original refusal order otherwise | once, at pipeline make |
@@ -523,8 +563,11 @@ Ray tracing and memory by address:
 |---|---|---|---|
 | `VICTORY_BVH_BUILDER` | set, 0 | 1: the title's builder and traversal run; the ambient stand-in steps aside | once (`make::builder_asked`) |
 | `VICTORY_RT_NATIVE` | not set | 1: asks for the builder too, and interposes the title's builder DLL (counts) | once |
-| `VICTORY_RT_HOST` | not set | `probe`: interposes the builder DLL and asks the host's prebuild of what the title asks to be built (`rt_host.rs`); builds nothing. `build`: also records host bottom-level builds that nothing reads ([rt-host-plan.md](../rt-host-plan.md)) | once |
+| `VICTORY_RT_AUTO` | set, 1 | With `VICTORY_RT_HOST=1`: `1` also reads the walks of a program that `rt_sites.toml` does not list from its console code (`emit/sites/recognise.rs`) and makes them host ray queries; `only` reads every program so. All walks of a program or none: a refused one says `RT-HOST <hash>: translated with its walks: walk at ..: <why>`. A program a replacement is taken for is translated without it | once |
+| `VICTORY_RT_PACK` | not set | which `rt` replacements are taken: unset or `1` all, `0` none, a comma list of hashes: those stay ours | once, with the replacements |
+| `VICTORY_RT_HOST` | set, 1 | `1`: host structures and ray queries in place of the title's builds and walks, only where every known walk is covered (a build with the replacement pack, or `VICTORY_RT_AUTO` after a preload that translated every walking program it met; else off, one line says why: [rt-host-plan.md](../rt-host-plan.md), all or none). `probe`: interposes the builder DLL and asks the host's prebuild of what the title asks to be built (`rt_host.rs`); builds nothing. `build`: also records host bottom-level builds that nothing reads ([rt-host-plan.md](../rt-host-plan.md)) | once |
 | `VICTORY_RT_HOST_BLAS_LEASE_BUILD` | not set (off) | With `VICTORY_RT_HOST_LEASE_FALLBACK`, admits new full BLAS builds for known undersized guest allocations. Compatible updates retain existing backing and capacity; unknown placement and new TLAS leases are excluded. | asked_for |
+| `VICTORY_RT_UPDATE_BUILDS` | not set (on) | An update of a structure this layer does not hold is built in full from the same inputs, where a full build has room (the title's range, else a range of ours); updates go on from it. `0`: the update is refused and the structure stays missing. | `toggled!` (live in `ab`) |
 | `VICTORY_BVH_QUARANTINE` | not set | the builder's stores stay out of title memory | once |
 | `VICTORY_BVH_ONE_ARENA`, `_FAST_MEM`, `_SIZES_SYNC`, `_FAULTS_ALL` | set (1, 1, 1, 16384) only with the builder | one reserved arena with direct dirty uploads; read-only fast path for trace shaders; sync compaction bursts; fault page budget | `switch::on` at make; `SIZES_SYNC` is `toggled_off!` |
 | `VICTORY_CARD_ROOM_FOR_ARENA` | set, 1 | the texture queue leaves room for the arena; has effect only with `BVH_ONE_ARENA` too | once |
@@ -635,10 +678,30 @@ Ray tracing and memory by address:
   ([how it was found](../findings-rt60-2026-12-19.md)).
 - **An update keeps the compacted size of the build** (`plain_update`, `VICTORY_RT_UPDATE_PLAIN`, NVIDIA): no query and no
   `ALLOW_COMPACTION`.
+- **A bottom level's compaction copy is made also where its compacted size is not known** (`rt/calls.rs::copied`). The title
+  frees the source two frames after it asks for the copy, so a refused copy loses the structure. Where the size is not the
+  source's as the title's order has it (an update of it waits for its list's translation, or the card's answer has not
+  landed), the copy goes into a range of ours of the source's size (`VICTORY_RT_HOST_LEASE_FALLBACK`). A source the title
+  gave back since the call is refused, whatever stands at its address. Every other loss says `E-GPU-RT-STRUCTURE-LOST` (or
+  `-NO-ROOM`) with its path
+  ([structure loss](../findings-structure-loss-2026-12-24.md)).
 - **Bit 29 of a slot's stride word says the view is a structure** (`STRUCTURE_WORD`). Replacement programs mask the kinds out
   of the stride: a new executable and a set compiled by the script of the same commit go together.
+- **A walk whose structure is picked from the view heap** (`sites::View::Heap`) is traced through
+  `ResourceDescriptorHeap[slot]`, the slot the title's code computes; `HostShader::heap_structures` makes the host keep what
+  the slots show for each list that binds it (`rt/shown.rs`). A slot past the host's view heap is not traced.
+- **The committed hit's data a query does not give** (`emit/sites/hostdata.rs`): the vertex positions come from the pool and
+  the instance arrays (`u254`, `u244+k`), under the code's own triangle test, which becomes "this lane has a copy";
+  ObjectToWorld3x4 from the committed getter; the header's frame word and the triangle's order word are constants of the
+  format. The title's code then does the normal and the facing test itself.
 - BLAS geometry-range reuse requires the exact native resource and address, sufficient capacity and a non-array BLAS range. `VICTORY_RT_COMPACT_PAYLOAD=1` (off) can limit compaction's auxiliary geometry copy/new allocation to the source generation's checked 16-byte-rounded logical payload, rather than older allocation capacity; TLAS arrays and unknown payloads retain the old extent. The source range cannot be shared indefinitely because later builds may overwrite it.
 - **The builder is all or none.** A half-working builder wrote garbage bounds into title memory and crashed the title.
+- **A record's decoded inputs, instance descriptions and build scratch are in kept buffers** (`rt/spare.rs`): the
+  list's until its reset, then spare while asked for again within 10 s (128 MiB a pool), and let go by `victory-bury`.
+  With the card from 80 % of its budget a pool keeps at most 4 scratches, or 16 inputs and 32 MiB; with the PC's memory
+  short, none (`VICTORY_RT_SPARES_KEEP=0`: as before, the 4 largest scratches whatever the memory, 16 inputs and 32 MiB,
+  released by the thread that reset the list). They are never cleared: a pass that reads one must have written every byte
+  it reads in that same record, as they do today.
 - **Structures and scratch stay on the card.** Only what the builder stores in title buffers of at most 256 KiB comes
   back. Title memory must not go over an arena's page: of a page the title wrote, only the dwords that changed since
   they were last taken go up. A packed structure goes up whole when the builder comes to it.
@@ -678,7 +741,8 @@ Log lines (grep these words; most need `VICTORY_LOG=info` or an `VICTORY_LOG=war
 - Streamline path: `DLSS per frame:`, `DLSS Frame Generation:`, `DLSS Frame Generation, time per frame:`, `Reflex
   state:` (every ten seconds). `VICTORY_STREAMLINE_LOG=<folder>` for Streamline's own log. `victory upscaler-check`
   (`streamline::check`) tests the hand-over and the teardown.
-- Indirect: `indirect executions per frame:` (joinable runs and why the others are not), `indirect mesh dispatches:
+- Indirect: `indirect executions per frame:` (joinable runs and why the others are not; `ab` builds, or with the
+  joining on), `indirect mesh dispatches:
   the largest group count asked for` (and the records that ran empty for want of budget), `no argument clamp: indirect
   execution dropped` (warn), `indirect draw dropped: pipeline does not match the command`.
 - Ambient: `a stand-in for the indirect light` (first five times), `no stand-in for the indirect light: ...` (warn,
@@ -745,7 +809,9 @@ All on the RTX 4070 SUPER box. A run name is the one findings.md gives.
   points buffer is shared by two roles. `AMBIENT_OVERLAP` remains on by default. A live lighting comparison
   is still required; see the v11 long-session findings.
 - `fg::present_end` sleeps for Reflex with the `Control` lock held, on the thread that presented (inferred:
-  `victory-submit` when the line is on).
+  `victory-submit` when the line is on). No other thread waits for it: `fg::resizing`, `present_start` and
+  `present_end` are its only takers, all called from `present_planes_with` under the `Host.presenter` mutex, and
+  the only other taker of that mutex is `drop_presenter` (`victory upscaler-check`).
 - On a card that is not AMD the title's tile lists above 65,535 groups lose their tail (`indirect.rs::widest`).
 
 ## Long-session recovery (2026-12-07)
@@ -843,6 +909,10 @@ layout, stale source generation, different backing/address or insufficient
 ticket extent. This is not proof of unchanged index contents or guest
 allocation ownership. Overlapping same-batch AS destinations are ordered
 with a UAV barrier; no new cross-queue assumption is made.
+
+The title updates in place (the source is the destination) and does not learn of a refusal. So an update with
+nothing standing at its destination is turned into a full build at the call (`rt/calls.rs::built`), before it is
+placed: it is never a larger build inside a compacted range ([clean log](../findings-clean-log-2026-12-24.md)).
 
 The cached table of bottom levels (`rt/structures.rs` `LIVE`) is retired by the
 1 s sweep when a bottom level changed since it was made and no top-level build

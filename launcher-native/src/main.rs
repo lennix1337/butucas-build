@@ -56,6 +56,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             config::set(&mut s, id, value);
         }
+        let card = config::fg_card(&root, &home, config::get(&s, "card"));
+        let _ = config::fit_framegen(lang, &home, &card, &mut s);
         let vars = config::vars(&root, &home, &s)?;
         std::fs::write(
             dest,

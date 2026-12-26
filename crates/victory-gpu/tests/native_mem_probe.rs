@@ -10,7 +10,7 @@
 //! MiB of the other two kinds, and leaves the card alone otherwise. Each pattern
 //! is timed five times; the median is printed.
 #![cfg(windows)]
-#![allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+#![allow(clippy::too_many_lines, clippy::cast_precision_loss, clippy::undocumented_unsafe_blocks)]
 
 use std::arch::x86_64::*;
 use std::hint::black_box;

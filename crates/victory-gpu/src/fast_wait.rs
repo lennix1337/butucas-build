@@ -156,8 +156,8 @@ fn real(i: usize) -> usize {
         // SAFETY: NUL-terminated names of modules every process has.
         let module = unsafe { GetModuleHandleA(dll.as_ptr().cast()) };
         let name = std::ffi::CString::new(NAMES[i]).expect("a plain name");
-        // SAFETY: as above.
         if !module.is_null()
+            // SAFETY: `module` is a live loaded system DLL handle and `name` is a NUL-terminated CString.
             && let Some(f) = unsafe { GetProcAddress(module, name.as_ptr().cast()) }
         {
             REAL[i].store(f as *const () as usize, Relaxed);
@@ -388,6 +388,7 @@ mod wrappers {
     }
 
     unsafe extern "system" fn CreateEventW(a: H, manual: i32, initial: i32, name: *const u16) -> H {
+        // SAFETY: REAL[0] is the resolved non-null CreateEventW address; forwards caller arguments.
         let h = unsafe { real!(0, unsafe extern "system" fn(H, i32, i32, *const u16) -> H)(a, manual, initial, name) };
         if manual == 0 && name.is_null() {
             track(h, EVENT, 0);
@@ -396,6 +397,7 @@ mod wrappers {
     }
 
     unsafe extern "system" fn CreateEventA(a: H, manual: i32, initial: i32, name: *const u8) -> H {
+        // SAFETY: REAL[1] is the resolved non-null CreateEventA address; forwards caller arguments.
         let h = unsafe { real!(1, unsafe extern "system" fn(H, i32, i32, *const u8) -> H)(a, manual, initial, name) };
         if manual == 0 && name.is_null() {
             track(h, EVENT, 0);
@@ -404,6 +406,7 @@ mod wrappers {
     }
 
     unsafe extern "system" fn CreateEventExW(a: H, name: *const u16, flags: u32, access: u32) -> H {
+        // SAFETY: REAL[2] is the resolved non-null CreateEventExW address; forwards caller arguments.
         let h = unsafe { real!(2, unsafe extern "system" fn(H, *const u16, u32, u32) -> H)(a, name, flags, access) };
         // (Flag 1: manual reset.)
         if flags & 1 == 0 && name.is_null() {
@@ -413,6 +416,7 @@ mod wrappers {
     }
 
     unsafe extern "system" fn CreateEventExA(a: H, name: *const u8, flags: u32, access: u32) -> H {
+        // SAFETY: REAL[3] is the resolved non-null CreateEventExA address; forwards caller arguments.
         let h = unsafe { real!(3, unsafe extern "system" fn(H, *const u8, u32, u32) -> H)(a, name, flags, access) };
         if flags & 1 == 0 && name.is_null() {
             track(h, EVENT, 0);
@@ -421,6 +425,7 @@ mod wrappers {
     }
 
     unsafe extern "system" fn CreateSemaphoreW(a: H, initial: i32, max: i32, name: *const u16) -> H {
+        // SAFETY: REAL[4] is the resolved non-null CreateSemaphoreW address; forwards caller arguments.
         let h = unsafe { real!(4, unsafe extern "system" fn(H, i32, i32, *const u16) -> H)(a, initial, max, name) };
         if name.is_null() && max > 0 {
             track(h, SEMAPHORE, max);
@@ -429,6 +434,7 @@ mod wrappers {
     }
 
     unsafe extern "system" fn CreateSemaphoreExW(a: H, initial: i32, max: i32, name: *const u16, flags: u32, access: u32) -> H {
+        // SAFETY: REAL[5] is the resolved non-null CreateSemaphoreExW address; forwards caller arguments.
         let h = unsafe { real!(5, unsafe extern "system" fn(H, i32, i32, *const u16, u32, u32) -> H)(a, initial, max, name, flags, access) };
         if name.is_null() && max > 0 {
             track(h, SEMAPHORE, max);
@@ -449,6 +455,7 @@ mod wrappers {
             }
             return 1;
         }
+        // SAFETY: REAL[6] is the resolved non-null SetEvent address; forwards caller handle.
         unsafe { real!(6, unsafe extern "system" fn(H) -> i32)(h) }
     }
 
@@ -456,11 +463,13 @@ mod wrappers {
         if let Some(slot) = lookup(h) {
             slot.pending.store(0, SeqCst);
         }
+        // SAFETY: REAL[7] is the resolved non-null ResetEvent address; forwards caller handle.
         unsafe { real!(7, unsafe extern "system" fn(H) -> i32)(h) }
     }
 
     unsafe extern "system" fn PulseEvent(h: H) -> i32 {
         to_kernel(h);
+        // SAFETY: REAL[8] is the resolved non-null PulseEvent address; forwards caller handle.
         unsafe { real!(8, unsafe extern "system" fn(H) -> i32)(h) }
     }
 
@@ -492,22 +501,27 @@ mod wrappers {
         if let Some(slot) = lookup(h) {
             flush(slot, h, slot.kind.load(SeqCst));
         }
+        // SAFETY: REAL[9] is the resolved non-null ReleaseSemaphore address; forwards caller arguments.
         unsafe { real!(9, unsafe extern "system" fn(H, i32, *mut i32) -> i32)(h, n, before) }
     }
 
     unsafe extern "system" fn WaitForSingleObject(h: H, ms: u32) -> u32 {
+        // SAFETY: REAL[10] is the resolved non-null WaitForSingleObject address; forwards caller arguments.
         wait_one(h, ms, false, || unsafe { real!(10, unsafe extern "system" fn(H, u32) -> u32)(h, ms) })
     }
 
     unsafe extern "system" fn WaitForSingleObjectEx(h: H, ms: u32, alertable: i32) -> u32 {
+        // SAFETY: REAL[11] is the resolved non-null WaitForSingleObjectEx address; forwards caller arguments.
         wait_one(h, ms, alertable != 0, || unsafe { real!(11, unsafe extern "system" fn(H, u32, i32) -> u32)(h, ms, alertable) })
     }
 
     unsafe extern "system" fn WaitForMultipleObjects(count: u32, objects: *const H, all: i32, ms: u32) -> u32 {
+        // SAFETY: REAL[12] is the resolved non-null WaitForMultipleObjects address; forwards caller arguments.
         wait_many(count, objects, || unsafe { real!(12, unsafe extern "system" fn(u32, *const H, i32, u32) -> u32)(count, objects, all, ms) })
     }
 
     unsafe extern "system" fn WaitForMultipleObjectsEx(count: u32, objects: *const H, all: i32, ms: u32, alertable: i32) -> u32 {
+        // SAFETY: REAL[13] is the resolved non-null WaitForMultipleObjectsEx address; forwards caller arguments.
         wait_many(count, objects, || unsafe {
             real!(13, unsafe extern "system" fn(u32, *const H, i32, u32, i32) -> u32)(count, objects, all, ms, alertable)
         })
@@ -516,6 +530,7 @@ mod wrappers {
     unsafe extern "system" fn SignalObjectAndWait(signal: H, wait: H, ms: u32, alertable: i32) -> u32 {
         // (What is pending of the one signalled is given too: it is the kernel's that is set.)
         to_kernel(signal);
+        // SAFETY: REAL[14] is the resolved non-null SignalObjectAndWait address; forwards caller arguments.
         wait_many(1, &raw const wait, || unsafe { real!(14, unsafe extern "system" fn(H, H, u32, i32) -> u32)(signal, wait, ms, alertable) })
     }
 
@@ -531,21 +546,25 @@ mod wrappers {
                 slot.handle.store(0, SeqCst);
             }
         }
+        // SAFETY: REAL[15] is the resolved non-null CloseHandle address; forwards caller handle.
         unsafe { real!(15, unsafe extern "system" fn(H) -> i32)(h) }
     }
 
     unsafe extern "system" fn DuplicateHandle(from: H, h: H, to: H, out: *mut H, access: u32, inherit: i32, options: u32) -> i32 {
         to_kernel(h);
+        // SAFETY: REAL[16] is the resolved non-null DuplicateHandle address; forwards caller arguments.
         unsafe { real!(16, unsafe extern "system" fn(H, H, H, *mut H, u32, i32, u32) -> i32)(from, h, to, out, access, inherit, options) }
     }
 
     unsafe extern "system" fn RegisterWaitForSingleObject(out: *mut H, h: H, callback: H, context: H, ms: u32, flags: u32) -> i32 {
         to_kernel(h);
+        // SAFETY: REAL[17] is the resolved non-null RegisterWaitForSingleObject address; forwards caller arguments.
         unsafe { real!(17, unsafe extern "system" fn(*mut H, H, H, H, u32, u32) -> i32)(out, h, callback, context, ms, flags) }
     }
 
     unsafe extern "system" fn SetThreadpoolWait(wait: H, h: H, timeout: H) {
         to_kernel(h);
+        // SAFETY: REAL[18] is the resolved non-null SetThreadpoolWait address; forwards caller arguments.
         unsafe { real!(18, unsafe extern "system" fn(H, H, H))(wait, h, timeout) }
     }
 
@@ -553,6 +572,7 @@ mod wrappers {
         if ms == 0 && paused() {
             return;
         }
+        // SAFETY: REAL[19] is the resolved non-null Sleep address; forwards caller arguments.
         unsafe { real!(19, unsafe extern "system" fn(u32))(ms) }
     }
 
@@ -560,6 +580,7 @@ mod wrappers {
         if ms == 0 && alertable == 0 && paused() {
             return 0;
         }
+        // SAFETY: REAL[20] is the resolved non-null SleepEx address; forwards caller arguments.
         unsafe { real!(20, unsafe extern "system" fn(u32, i32) -> u32)(ms, alertable) }
     }
 
@@ -568,6 +589,7 @@ mod wrappers {
             // (As the system answers when no other thread is ready.)
             return 0;
         }
+        // SAFETY: REAL[21] is the resolved non-null SwitchToThread address.
         unsafe { real!(21, unsafe extern "system" fn() -> i32)() }
     }
 }

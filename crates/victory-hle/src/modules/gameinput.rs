@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -129,6 +129,9 @@ trait Source: Send {
     fn rumble_triggers(&mut self, slot: usize, low: u16, high: u16, _left: u16, _right: u16) {
         self.rumble(slot, low, high);
     }
+    /// Zeroes every motor, on the pads by the time it returns (a bounded
+    /// wait), and drops later rumble calls: the process is about to end.
+    fn stop_rumble(&mut self) {}
     /// Whether the host can really move trigger motors (or stand in for
     /// them): only then are they reported to the title.
     fn supports_trigger_rumble(&self) -> bool {
@@ -149,6 +152,12 @@ trait Source: Send {
     fn mouse_pad(&mut self) -> (PadState, bool) {
         (PadState::default(), false)
     }
+    /// Whether input was taken from the title since the last look (the F1 menu
+    /// opened, our window went out of front, the mouse was let go): a press the
+    /// title has not read by then is no longer for it.
+    fn interrupted(&mut self) -> bool {
+        false
+    }
     /// The explicit capture trigger has latched; force the published pad's right stick.
     fn capture_camera(&self) -> bool {
         false
@@ -156,6 +165,7 @@ trait Source: Send {
 }
 
 pub(crate) mod mouse;
+mod taps;
 
 /// The kind of device the player touched last: what the title's button
 /// prompts follow (`VICTORY_PROMPTS=auto`).
@@ -268,6 +278,14 @@ fn merged(a: PadState, b: PadState) -> PadState {
         right_x: further(a.right_x, b.right_x),
         right_y: further(a.right_y, b.right_y),
     }
+}
+
+/// Whether a press that falls between two of the title's reads is kept for the
+/// next one (on by default; `VICTORY_PAD_TAPS=0` shows the host's state as it
+/// is at each look).
+fn pad_taps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAD_TAPS").is_none_or(|v| v != "0"))
 }
 
 /// Whether the title sees one pad that is always there, fed by the keyboard
@@ -469,6 +487,8 @@ struct Slot {
 
 struct State {
     slots: [Slot; DEVICES],
+    /// Per device, the pad presses the title has not taken ([`taps`]).
+    taps: [taps::Taps; DEVICES],
     camera_acknowledged: bool,
     capture_move: Option<(Instant, u8)>,
     callbacks: Vec<Registration>,
@@ -524,6 +544,7 @@ impl Hub {
             touch: Mutex::new(Touch::default()),
             state: Mutex::new(State {
                 slots: Default::default(),
+                taps: Default::default(),
                 camera_acknowledged: false,
                 capture_move: None,
                 callbacks: Vec::new(),
@@ -567,18 +588,23 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, sony, mouse, (stand_in, mouse_motion), capture_camera) = {
+        let (pads, keys, sony, mouse, (stand_in, mouse_motion), capture_camera, interrupted) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let sony: [bool; PADS] = std::array::from_fn(|slot| source.sony(slot));
-            (pads, source.keys(), sony, source.mouse(), source.mouse_pad(), source.capture_camera())
+            // (The interruption after the mouse's look, which is where it is let go.)
+            (pads, source.keys(), sony, source.mouse(), source.mouse_pad(), source.capture_camera(), source.interrupted())
         };
         if let Some(used) = lock(&self.touch).update(&pads, sony, &keys, mouse, mouse_motion) {
             used.announce();
         }
-        let (events, acknowledge_camera) = self.state().poll(
-            &self.devices, self.one_pad, pads, keys, stand_in, capture_camera,
-        );
+        let (events, acknowledge_camera) = {
+            let mut state = self.state();
+            if interrupted {
+                state.taps.iter_mut().for_each(taps::Taps::forget);
+            }
+            state.poll(&self.devices, self.one_pad, pads, keys, stand_in, capture_camera)
+        };
         if acknowledge_camera {
             #[cfg(windows)]
             victory_gpu::fg::camera_motion_acknowledged();
@@ -710,6 +736,15 @@ impl State {
         now: u64,
         events: &mut Vec<Event>,
     ) {
+        let value = match value {
+            Some(Value::Pad(pad)) if pad_taps() => Some(Value::Pad(self.taps[index].poll(pad, now))),
+            None => {
+                // (A pad that comes back brings no old press with it.)
+                self.taps[index] = Default::default();
+                None
+            }
+            value => value,
+        };
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
@@ -766,7 +801,33 @@ fn host() -> Box<dyn Source> {
     Box::new(Nothing)
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    let hub = Hub::start(host());
+    let _ = STARTED.set(hub);
+    hub
+});
+
+/// [`HUB`] once it exists, for [`stop_rumble`], which must not start it.
+static STARTED: OnceLock<&'static Hub> = OnceLock::new();
+
+/// Stops every pad's motors for good. Every way out of the process calls
+/// this: a pad keeps its last levels after the process that set them is gone.
+/// Gives up after 200 ms of another thread in the source, so that no way out
+/// can hang here.
+pub(crate) fn stop_rumble() {
+    let Some(hub) = STARTED.get() else {
+        return;
+    };
+    let until = Instant::now() + Duration::from_millis(200);
+    loop {
+        match hub.source.try_lock() {
+            Ok(mut source) => return source.stop_rumble(),
+            Err(TryLockError::Poisoned(poisoned)) => return poisoned.into_inner().stop_rumble(),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::yield_now(),
+            Err(TryLockError::WouldBlock) => return,
+        }
+    }
+}
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -848,7 +909,7 @@ extern "system" fn current_reading(
         victory_gpu::streamline::input_sampling();
     }
     let hub = hub(this);
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -884,6 +945,14 @@ extern "system" fn current_reading(
         "current reading"
     );
     let result = hand(out, found);
+    // The pad state the title now has: its presses are taken.
+    let taken = found.and_then(|r| match &r.value {
+        Value::Pad(pad) => hub.index(r.device).map(|i| (i, *pad)),
+        Value::Keys(_) => None,
+    });
+    if result == S_OK && let Some((i, pad)) = taken {
+        state.taps[i].read(&pad);
+    }
     drop(state);
     #[cfg(windows)]
     victory_gpu::frame::native_reflex_input_end(native_ticket, result == S_OK);
@@ -1516,6 +1585,11 @@ mod host {
         /// A DualShock 4 was there at the start: its body motors stand in
         /// for the triggers it lacks.
         dualshock4: bool,
+        /// The process is ending ([`Source::stop_rumble`]): the title's
+        /// threads still run, and their rumble calls no longer reach a pad.
+        quiet: bool,
+        /// The F1 menu was open, and no window of ours in front, at the last look.
+        away: [bool; 2],
     }
 
     impl Host {
@@ -1624,6 +1698,14 @@ mod host {
             matches!(self.camera, CaptureCamera::Active)
         }
 
+        fn interrupted(&mut self) -> bool {
+            // The moment it happens, not for as long as it lasts: a pad is
+            // read without the focus too, and keeps its presses there.
+            let away = [victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed), !focused()];
+            let was = std::mem::replace(&mut self.away, away);
+            self.mouse.as_ref().is_some_and(super::mouse::Mouse::let_go) || away.iter().zip(was).any(|(&is, was)| is && !was)
+        }
+
         fn mouse(&mut self) -> u8 {
             if !focused() {
                 return 0;
@@ -1647,7 +1729,27 @@ mod host {
             self.rumble_triggers(slot, low, high, 0, 0);
         }
 
+        fn stop_rumble(&mut self) {
+            self.quiet = true;
+            // The two threads that write motors first, each waited for; then
+            // XInput for every slot, from here.
+            if let Some(triggers) = &self.triggers {
+                triggers.stop();
+            }
+            if let Some(ds4) = &self.ds4 {
+                ds4.stop();
+            }
+            let still = XINPUT_VIBRATION::default();
+            for slot in 0..PADS {
+                // SAFETY: a valid vibration; an empty slot just fails.
+                unsafe { XInputSetState(slot as u32, &still) };
+            }
+        }
+
         fn rumble_triggers(&mut self, slot: usize, low: u16, high: u16, left: u16, right: u16) {
+            if self.quiet {
+                return;
+            }
             // A Sony pad in its stand-in slot is not one of XInput's.
             if self.sony[slot] {
                 if let Some(ds4) = &self.ds4 {
@@ -2175,15 +2277,58 @@ mod tests {
         assert_eq!(key_named("Nothing"), None);
     }
 
+    /// A press let go before the title read is in its next reading, two are
+    /// two, and a held button and a release pass as they are.
+    #[test]
+    fn a_press_between_two_reads_reaches_the_title_once() {
+        let (hub, host) = fake_with(true);
+        let press = |buttons, right_trigger| {
+            host.lock().unwrap().pads[0] = Some(PadState { buttons, right_trigger, ..Default::default() });
+            hub.poll();
+        };
+        let read = || {
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let state = pad(r);
+            release(r);
+            (state.buttons, state.right_trigger)
+        };
+        assert_eq!(read(), (0, 0.0));
+        press(A, 0.8);
+        press(0, 0.0);
+        assert_eq!(read(), (A, 0.8));
+        press(0, 0.0);
+        assert_eq!(read(), (0, 0.0));
+        press(B, 0.0);
+        press(0, 0.0);
+        press(B, 0.0);
+        press(0, 0.0);
+        let seen: Vec<u32> = (0..4)
+            .map(|_| {
+                let (buttons, _) = read();
+                hub.poll();
+                buttons
+            })
+            .collect();
+        assert_eq!(seen, [B, 0, B, 0]);
+        press(A, 0.0);
+        assert_eq!(read(), (A, 0.0));
+        press(A, 0.0);
+        assert_eq!(read(), (A, 0.0));
+        press(0, 0.0);
+        assert_eq!(read(), (0, 0.0));
+    }
+
     #[test]
     fn a_host_pad_feeds_the_one_pad_which_never_goes() {
         let (hub, host) = fake_with(true);
         let log = Log::default();
         register(hub, GAMEPAD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
-        let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
-            Value::Pad(p) => *p,
-            Value::Keys(_) => unreachable!(),
+        let pad = |hub: &Hub| {
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let state = pad(r);
+            release(r);
+            state
         };
         host.lock().unwrap().keys = vec![key(b'D')];
         hub.poll();

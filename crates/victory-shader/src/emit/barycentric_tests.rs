@@ -305,9 +305,13 @@ fn first_half_values_render_on_hardware_and_warp() {
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        heap_structures: false,
         table_cbvs: Vec::new(),
         root_indexed_views: Vec::new(),
         table_reads: Vec::new(),
+        writes_buffers: false,
+        stores_textures: false,
+        mesh_compute: None,
     };
     validate(&vs);
     // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

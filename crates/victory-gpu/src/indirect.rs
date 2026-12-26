@@ -38,6 +38,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
+use crate::host::rec::Waits;
 use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
@@ -521,8 +522,8 @@ fn make_configured(device: &ID3D12Device, source: &str, rest: u32, census: bool,
             },
             ..Default::default()
         })?;
-        #[cfg(feature = "diagnostics")]
-        crate::host::name(&pso, || crate::replay::play::CLAMP.into());
+        #[cfg(feature = "ab")]
+        crate::host::name(&pso, || crate::replay::CLAMP.into());
         Ok(Clamp { root, pso })
     }
 }
@@ -653,7 +654,7 @@ fn first_wait(list: &HostList) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    l: &impl Waits,
     to: (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     from: (&ID3D12Resource, u64),
@@ -674,7 +675,7 @@ fn record_clamp_as(
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_after(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    l: &impl Waits,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -755,10 +756,13 @@ fn record_clamp_after(
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     )];
     let skip = usize::from(!waits);
+    // SAFETY: open command list; live buffers/pipeline with valid GPU virtual addresses and
+    // transition states matching `before`.
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        l.waits(&first[skip..]);
         if records > 0 {
+            let l = l.works();
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
             l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
@@ -768,7 +772,7 @@ fn record_clamp_after(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second);
+        l.waits(&second);
     }
     true
 }
@@ -797,6 +801,15 @@ fn batch_clamp() -> Option<&'static Clamp> {
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
 /// clamp is not available.
+///
+/// With a run of converted mesh draws open (`VICTORY_MESH_COMPUTE`) the pass
+/// goes ahead of the run and leaves it whole ([`crate::host::rec::Rec::run_front`]):
+/// it reads what was there before the run and writes a place nothing in the
+/// run reads. It stays where it is, and ends the run, where its place is one
+/// the run reads (the slots used again, `VICTORY_INDIRECT_BATCH_REUSE_SCRATCH`:
+/// the eighth batch from the one opened last before the run,
+/// [`crate::host::HostList::next_batch_unread_by_run`]) or before the budget
+/// is zeroed.
 pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
@@ -811,6 +824,10 @@ pub(crate) fn open_batch(
     // Once batch_place succeeds, this recording must transition that slot.
     let source_gpu = gpu(source.1)?;
     let (jobs, at) = list.scratch(batch::TABLE)?;
+    let front = list
+        .list
+        .run_front()
+        .filter(|_| list.budget_zeroed() && list.next_batch_unread_by_run());
     let budget = list.budget()?;
     let (dst, base, before) = list.batch_place()?;
     // A source there is none of is the first again, which no job names.
@@ -828,9 +845,17 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    let wait = first_wait(list);
-    batch::record_after(c, &list.list, (&dst, before), budget, sources, jobs, wait);
-    list.list.clamped();
+    match front {
+        Some(front) => {
+            batch::record_after(c, front, (&dst, before), budget, sources, jobs, true);
+            crate::host::mesh_compute::clamp_moved();
+        }
+        None => {
+            let wait = first_wait(list);
+            batch::record_after(c, &list.list, (&dst, before), budget, sources, jobs, wait);
+            list.list.clamped();
+        }
+    }
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }.tracked(), dst))
@@ -856,6 +881,7 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub(crate) mod tests {
     use super::*;
     use windows::Win32::Foundation::HANDLE;

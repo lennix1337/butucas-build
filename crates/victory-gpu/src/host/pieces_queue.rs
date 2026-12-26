@@ -341,8 +341,8 @@ pub(super) fn send(host: &Host, number: u64) -> u64 {
         if let Some(p) = profile.as_mut() {
             p.tiles_fence_waited = tiles;
         }
-        // SAFETY: our queue and fence, at a value whose signal is on the graphics queue.
         let wait_at = profile.as_ref().map(|_| Instant::now());
+        // SAFETY: our queue and fence, at a value whose signal is on the graphics queue.
         if let Err(e) = unsafe { q.queue.Wait(&q.tiles, tiles) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
@@ -406,8 +406,8 @@ pub(super) fn send(host: &Host, number: u64) -> u64 {
         p.record_execute_enqueue_us = at.elapsed().as_micros() as u64;
     }
     let value = SENT.load(Ordering::Relaxed) + 1;
-    // SAFETY: our queue and fence.
     let signal_at = profile.as_ref().map(|_| Instant::now());
+    // SAFETY: our queue and fence.
     if let Err(e) = unsafe { q.queue.Signal(&q.fence, value) } {
         fail(format_args!("the pieces' copy fence could not be signalled ({e})"));
     }
@@ -419,9 +419,9 @@ pub(super) fn send(host: &Host, number: u64) -> u64 {
     let retire_at = profile.as_ref().map(|_| Instant::now());
     crate::pieces::sent(&copies);
     // Until this submission has finished (it is counted started), whose queues run behind the copies: a piece's own
-    // buffer may be let go before the copy into it has run.
+    // buffer may be let go before the copy into it has run. Its upload buffer is filled again only past this too.
     for c in copies {
-        super::retire((c.from, c.to));
+        super::retire((c.from, c.to, c.held));
     }
     if let (Some(p), Some(at)) = (profile.as_mut(), retire_at) {
         p.retire_us = at.elapsed().as_micros() as u64;
@@ -439,8 +439,8 @@ pub(super) fn behind(queue: &ID3D12CommandQueue, value: u64) {
 }
 
 fn behind_copy(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) {
-    // SAFETY: a plain query.
     let query_at = profile_on().then(Instant::now);
+    // SAFETY: live fence; plain completion query.
     let completed = unsafe { fence.GetCompletedValue() };
     let query_us = query_at.map_or(0, |at| at.elapsed().as_micros() as u64);
     if completed >= value {
@@ -458,8 +458,8 @@ fn behind_copy(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) {
         }
         return;
     }
-    // SAFETY: a host queue and our fence, at a value whose signal is on the copy queue.
     let wait_at = query_at.map(|_| Instant::now());
+    // SAFETY: a host queue and our fence, at a value whose signal is on the copy queue.
     if let Err(e) = unsafe { queue.Wait(fence, value) } {
         fail(format_args!("a host queue could not be told to wait for the pieces' copy queue ({e})"));
     }

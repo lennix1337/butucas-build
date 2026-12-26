@@ -45,6 +45,9 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_DLSS_DIR",
     "VICTORY_XESS_DIR",
+    // The unlock of multi frame generation (`victory_gpu::mfg`).
+    "VICTORY_MFG_UNLOCK",
+    "VICTORY_MFG_UNLOCKER_DLL",
     "VICTORY_LOG",
     "VICTORY_PRELOAD_AUTO",
 ];
@@ -106,7 +109,7 @@ pub(crate) struct Play {
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
-    /// Print the settings and the title's folder this start would use, and stop: nothing is
+    /// Print the settings this start would use, and stop: nothing is
     /// written and the title is not started.
     #[arg(long)]
     dry_run: bool,
@@ -118,6 +121,7 @@ pub(crate) fn explain_preload() {
     println!("Preloading shaders: every shader of the title is translated, then the pipelines the game");
     println!("made in earlier runs are built, and those it needs while loading are stored where it loads");
     println!("them from at the start, so it does not stop to make them while you play.");
+    println!("At the end the graphics driver is given time for its own best code of them.");
     println!("This takes a while, and possibly a long time, depending on your hardware (CPU above all).");
     println!("What is done is kept: stopped (close this window), the next preload goes on from there.");
     println!("A later update of this build, or a new graphics driver, may need a new preload.");
@@ -294,6 +298,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    // `--set VICTORY_TITLE_DIR` is not passed on either (`drop_title_dir`): a start uses what the executable holds.
+    s.remove("VICTORY_TITLE_DIR");
     // After the saved switches and explicit overrides: only one present proxy can own the swap chain.
     let xess = s.get("VICTORY_XESS_FG").is_some_and(|v| v == "1");
     let xess_sr = s.get("VICTORY_XESS_SR").is_some_and(|v| v == "1") && dlss != "off";
@@ -379,30 +385,128 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 }
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
-fn fetch(to: &Path) -> Result<()> {
+fn fetch(to: &Path, adapter: Option<&str>) -> Result<()> {
+    run_fetcher(to, adapter, &[])?;
+    anyhow::ensure!(
+        has_streamline(&to.join("Streamline").join("bin").join("x64")),
+        "NVIDIA's files did not arrive (see above); the title runs without DLSS and frame generation"
+    );
+    Ok(())
+}
+
+/// What the fetch script dot-sources: the unlocker's rules and the card table.
+const FETCH_ARCH: &str = include_str!("../../../scripts/gpu-arch.ps1");
+const FETCH_TABLE: &str = include_str!("../../../scripts/gpu-arch.txt");
+
+/// The fetch script, run with `more` after its folder and the card. It fetches
+/// nothing that is not NVIDIA's unless `more` says `-Unlocker`.
+fn run_fetcher(to: &Path, adapter: Option<&str>, more: &[&str]) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     let script = to.join("get-nvidia-sdks.ps1");
-    std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
+    let beside = [(to.join("gpu-arch.ps1"), FETCH_ARCH), (to.join("gpu-arch.txt"), FETCH_TABLE)];
+    for (file, text) in std::iter::once(&(script.clone(), FETCH)).chain(&beside) {
+        std::fs::write(file, text).with_context(|| format!("writing {}", file.display()))?;
+    }
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-To")
         .arg(to)
+        // The card `VICTORY_ADAPTER` names: the script would take the first one.
+        .arg("-Card")
+        .arg(card_arch(adapter).name())
+        .args(more)
         .status()
         .context("starting Windows PowerShell")?;
-    let _ = std::fs::remove_file(&script);
-    anyhow::ensure!(
-        status.success() && has_streamline(&to.join("Streamline").join("bin").join("x64")),
-        "NVIDIA's files did not arrive (see above); the title runs without DLSS and frame generation"
-    );
+    for file in std::iter::once(&script).chain(beside.iter().map(|(file, _)| file)) {
+        let _ = std::fs::remove_file(file);
+    }
+    anyhow::ensure!(status.success(), "the download script failed (see above)");
     Ok(())
+}
+
+/// The generation of the NVIDIA card, or of the one `adapter` names
+/// (`victory_gpu::mfg::nvidia_card`; nothing is kept).
+fn card_arch(adapter: Option<&str>) -> victory_policy::gpu::Arch {
+    #[cfg(windows)]
+    return victory_gpu::mfg::nvidia_card(adapter).arch;
+    #[cfg(not(windows))]
+    {
+        let _ = adapter;
+        victory_policy::gpu::Arch::Other
+    }
+}
+
+/// What a start's settings say of `key`: the computed ones (the menu's file,
+/// `--set`), else the environment's where a start keeps it.
+fn said(s: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    s.get(key)
+        .cloned()
+        .or_else(|| KEPT.contains(&key).then(|| std::env::var(key).ok()).flatten())
+        .filter(|v| !v.is_empty())
+}
+
+/// Whether the card needs the MFG Unlocker (`victory_gpu::mfg`), the unlock is
+/// not off and the unlocker is not here.
+fn unlocker_wanted(s: &BTreeMap<String, String>) -> bool {
+    use victory_policy::gpu::Unlock;
+    // The player's own file as it is; ours only if it is the pinned release's.
+    let there = match said(s, "VICTORY_MFG_UNLOCKER_DLL") {
+        Some(own) => PathBuf::from(own).is_file(),
+        None => home().is_ok_and(|h| pinned_unlocker(&h.join("mfg-unlocker").join("MFGUnlocker.dll"))),
+    };
+    !there
+        && Unlock::parse(said(s, "VICTORY_MFG_UNLOCK").as_deref()) != Unlock::Off
+        && card_arch(said(s, "VICTORY_ADAPTER").as_deref()).needs_unlocker()
+}
+
+fn pinned_unlocker(file: &Path) -> bool {
+    #[cfg(windows)]
+    return victory_gpu::mfg::is_pinned_unlocker(file);
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+/// Asks for the one file that is not NVIDIA's, naming it; only a typed yes
+/// fetches it. A no is kept and not asked again at a start (`asked_for`:
+/// `get-dlss`, which the player ran to fetch, asks all the same).
+fn offer_unlocker(s: &BTreeMap<String, String>, asked_for: bool) {
+    let Ok(to) = nvidia_home() else { return };
+    let declined = to.join("unlocker-declined");
+    if !unlocker_wanted(s) || (declined.exists() && !asked_for) || !std::io::stdin().is_terminal() {
+        return;
+    }
+    println!("For this RTX 30/20 card, DLSS frame generation needs one more file, which is not NVIDIA's:");
+    println!("MFG Unlocker 1.7.3 by dashdogy (MIT licence, unofficial), from github.com/dashdogy/MFG-Unlocker (6 MB).");
+    print!("Download MFG Unlocker now? Frame generation stays off until you choose it. [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if !answer.trim().to_ascii_lowercase().starts_with('y') {
+        let _ = std::fs::create_dir_all(&to);
+        let _ = std::fs::write(&declined, "asked once; `victory get-dlss` asks again\r\n");
+        return;
+    }
+    let adapter = said(s, "VICTORY_ADAPTER");
+    match run_fetcher(&to, adapter.as_deref(), &["-UnlockerOnly", "-Unlocker"]) {
+        Ok(()) => drop(std::fs::remove_file(&declined)),
+        Err(e) => println!("{e:#}"),
+    }
 }
 
 /// `victory get-dlss`.
 pub(crate) fn get_dlss() -> Result<()> {
     let to = nvidia_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
-    fetch(&to)
+    // What a start would use: the menu's file, else the environment.
+    let mut s: BTreeMap<String, String> = std::env::vars().filter(|(k, _)| k.starts_with("VICTORY_")).collect();
+    s.extend(parse_menu(&std::fs::read_to_string(home()?.join("victory-settings.txt")).unwrap_or_default()));
+    fetch(&to, said(&s, "VICTORY_ADAPTER").as_deref())?;
+    offer_unlocker(&s, true);
+    Ok(())
 }
 
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
@@ -423,25 +527,9 @@ fn offer_dlss() {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `victory get-dlss` fetches them\r\n");
         println!("Not downloaded. `victory get-dlss` does it later; the title runs with its own upscaling.");
-    } else if let Err(e) = fetch(&to) {
+    } else if let Err(e) = fetch(&to, None) {
         println!("{e:#}");
     }
-}
-
-/// Optional local compatibility input override and auxiliary files. The executable contains a default pair.
-fn title_dir(here: &Path, game: Option<&Path>, named: Option<PathBuf>) -> Result<PathBuf> {
-    let named = named.or_else(|| std::env::var_os("VICTORY_TITLE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
-    let has = |d: &Path| d.join("title.toml").is_file() && d.join("bcpack-tables.bin").is_file();
-    if let Some(dir) = named {
-        return Ok(dir);
-    }
-    let data = std::env::var_os("VICTORY_DATA_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| victory_core::Config::load().ok().map(|c| c.data_dir));
-    let package = here.ends_with("target/release").then(|| here.ancestors().nth(2)).flatten();
-    let places: Vec<PathBuf> = [data.map(|d| d.join("title")), game.map(|d| d.join("title")), game.map(Path::to_path_buf), Some(here.join("title")), package.map(|d| d.join("title"))].into_iter().flatten().collect();
-    Ok(places.iter().find(|d| has(d)).cloned().or_else(|| places.first().cloned()).unwrap_or_else(|| here.join("title")))
 }
 
 /// What a start needs once its settings are in the environment.
@@ -451,10 +539,23 @@ pub(crate) struct Ready {
     pub(crate) ps5_pro: bool,
 }
 
+/// A `VICTORY_TITLE_DIR` saved by an earlier launcher must not put an older copy of the title's facts or files in
+/// place of the executable's own: as `Play-VIctory.cmd` does, a start drops it.
+fn drop_title_dir() {
+    if std::env::var_os("VICTORY_TITLE_DIR").is_none() {
+        return;
+    }
+    // SAFETY: the first thing this process does: no other thread of ours runs yet.
+    unsafe { std::env::remove_var("VICTORY_TITLE_DIR") };
+    println!("VICTORY_TITLE_DIR is not passed on: the title facts are the executable's own.");
+}
+
 /// Finds the title, puts the settings into the environment and names the
 /// log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
 /// ours is started and before logging is set up.
 pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+    // Before anything reads the title facts: they are chosen once.
+    drop_title_dir();
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let in_game_dir = std::env::var_os("VICTORY_GAME_DIR").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join(GAME));
@@ -492,6 +593,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    let with_streamline = streamline.is_some();
     validate_xess_settings(&s, victory_gpu::dlss::built_in())?;
     if xess {
         let repo = here.parent().and_then(Path::parent).unwrap_or(&here);
@@ -517,24 +619,34 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("VICTORY_DLSS_DIR".to_owned(), path.to_string_lossy().into_owned());
         }
     }
-    let title = title_dir(&here, exe.parent(), s.get("VICTORY_TITLE_DIR").map(PathBuf::from))?;
-    s.insert("VICTORY_TITLE_DIR".to_owned(), title.to_string_lossy().into_owned());
     if o.dry_run {
         for (k, v) in &s {
             println!("{k}={v}");
         }
         std::process::exit(0);
     }
-    crate::title_check::run(&title, &exe)?;
+    // After the settings: the menu's file and `--set` say the card and the switch.
+    if wants_dlss && !xess && with_streamline {
+        offer_unlocker(&s, false);
+    }
+    // A factor given on this command line is a choice made now (`victory_gpu::mfg`).
+    let set_factor = o.more.iter().filter_map(|m| m.split_once('=')).rev().find(|(k, _)| k.trim() == "VICTORY_FRAMEGEN_X");
+    if let Some(factor) = set_factor.and_then(|(_, v)| v.trim().parse().ok()).or(o.framegen) {
+        #[cfg(windows)]
+        victory_gpu::mfg::chose(factor);
+        #[cfg(not(windows))]
+        let _: u32 = factor;
+    }
+    crate::title_check::run(&exe)?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
-    let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
+    let mut menu_args = vec!["play".to_owned(), exe.to_string_lossy().into_owned()];
+    if o.no_framegen_ready {
+        menu_args.push("--no-framegen-ready".to_owned());
+    }
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
-    s.insert(
-        "VICTORY_MENU_ARGS".to_owned(),
-        format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
-    );
+    s.insert("VICTORY_MENU_ARGS".to_owned(), json_string_array(&menu_args));
     let log = log_file(&home.join("logs"))?;
     let ps5_pro = s.get("VICTORY_MENU_CONSOLE").is_some_and(|c| c == "ps5-pro");
     let console = if series_s { "series-s" } else if ps5_pro { "ps5-pro" } else { "series-x" };
@@ -558,6 +670,36 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     Ok(Ready { exe, series_s, ps5_pro })
+}
+
+/// Encodes `items` as a compact JSON string array without pulling in `serde_json`.
+fn json_string_array(items: &[String]) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for ch in item.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\x08' => out.push_str("\\b"),
+                '\x0c' => out.push_str("\\f"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
 }
 
 /// After a start that went wrong in a window of its own (a double click):
@@ -770,6 +912,10 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), None);
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+        // a title folder named there does not reach the run
+        o.more = vec!["VICTORY_TITLE_DIR=t".to_owned()];
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(s.get("VICTORY_TITLE_DIR"), None);
     }
 
     #[test]
@@ -804,5 +950,20 @@ mod tests {
         assert_eq!(stamp(0), "19700101-000000");
         assert_eq!(stamp(1_795_753_200), "20261127-042000");
         assert_eq!(stamp(951_782_400), "20000229-000000");
+    }
+
+    #[test]
+    fn json_string_array_escapes_paths_and_quotes() {
+        let args = vec![
+            "play".to_owned(),
+            r#"C:\Games\Title's Folder\a "quoted"\exe.exe"#.to_owned(),
+            "--no-framegen-ready".to_owned(),
+            "line1\n\t\x01".to_owned(),
+        ];
+        assert_eq!(
+            json_string_array(&args),
+            r#"["play","C:\\Games\\Title's Folder\\a \"quoted\"\\exe.exe","--no-framegen-ready","line1\n\t\u0001"]"#
+        );
+        assert_eq!(json_string_array(&[]), "[]");
     }
 }

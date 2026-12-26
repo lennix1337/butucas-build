@@ -761,6 +761,237 @@ mod tests {
         unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec()
     }
 
+    /// A slot a bake needs pointed at a new texture while a list in the air
+    /// reads it (`Host::behind_the_card`,
+    /// `HostHeap::show_later_than_the_card`): that list reads what the slot
+    /// held, the list sent after reads the new texture's bytes, which went
+    /// behind the first, and nobody waits for the card. The control writes
+    /// the slot at once: the list in the air then reads the new texture.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn a_slot_written_behind_the_lists_in_the_air() {
+        use crate::descriptor::{View, host::HostHeap};
+        let Some(host) = host() else {
+            return;
+        };
+        const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=1,b0), DescriptorTable(SRV(t0,flags=DESCRIPTORS_VOLATILE)), UAV(u0)"
+cbuffer C : register(b0) { uint at; }
+Texture2D<float4> t : register(t0);
+RWByteAddressBuffer o : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { o.Store(at, (uint)(t.Load(int3(0, 0, 0)).x * 255.0 + 0.5)); }
+"#;
+        let code = compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        // SAFETY: the code, with the root signature in it, lives through the calls.
+        let (root, pso) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            (root, pso)
+        };
+        let slow = Slow::new(host);
+        let answers = host.uav_buffer(256).unwrap();
+        let (held, read) = host.shared_buffer(256).unwrap();
+        // Records the upload of a 4x4 texture of the title's full of `value`.
+        let upload = |list: &HostList, texture: crate::object::This, value: u8| {
+            let before = crate::resource::host_transition(texture, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+            let to = crate::resource::host_resource(texture).unwrap();
+            let (from, data) = host.upload_buffer(1024).unwrap();
+            // SAFETY: the mapping; an open list, live resources; the
+            // footprint is within the buffer.
+            unsafe {
+                std::ptr::write_bytes(data, value, 1024);
+                if let Some((_, before)) = before {
+                    list.list.ResourceBarrier(&[transition(to, D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 4,
+                        Height: 4,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                };
+                list.list.CopyTextureRegion(
+                    &D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(to),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    },
+                    0,
+                    0,
+                    0,
+                    &D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&from),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    },
+                    None,
+                );
+                let after = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                list.list.ResourceBarrier(&[transition(to, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
+                crate::resource::host_transition(texture, after.0 as u32);
+            }
+            list.keep(&from);
+        };
+        // A title heap, so that the slots are written as in a run
+        // (`Shown::show` looks the host heap up among the title's).
+        let mut title: crate::object::This = std::ptr::null_mut();
+        let desc: [u32; 4] = [0, 8, 1, 0];
+        assert_eq!(
+            crate::descriptor::create_heap(std::ptr::null_mut(), desc.as_ptr().cast(), &crate::object::IUNKNOWN, &mut title),
+            crate::object::S_OK
+        );
+        let heap: &'static HostHeap = crate::descriptor::heap(title).host().unwrap();
+        const SLOT: u32 = 1;
+        // Records the slot's texel into answer `at`.
+        let reader = |list: &HostList, at: u32| {
+            // SAFETY: an open list; our pipeline, heap and buffers.
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRoot32BitConstant(0, at * 4, 0);
+                list.list.SetComputeRootDescriptorTable(1, heap.gpu_handle(SLOT));
+                list.list.SetComputeRootUnorderedAccessView(2, answers.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+                list.list.ResourceBarrier(&[transition(&answers, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&held, u64::from(at) * 4, &answers, u64::from(at) * 4, 4);
+            }
+        };
+        for round in 0..8u8 {
+            let behind = round % 4 != 3;
+            let (old, new) = (crate::resource::test_texture(4), crate::resource::test_texture(4));
+            let (was, is) = (round * 2 + 17, round * 2 + 18);
+            let first = host.new_list().unwrap();
+            upload(&first, old, was);
+            first.close();
+            run_and_settle(host, &first);
+            let slot: &'static mut [u32; 4] = Box::leak(Box::new([0; 4]));
+            let handle = slot.as_mut_ptr() as u64;
+            crate::descriptor::record_for_test(handle, View::Shader(old as usize, None));
+            heap.mirror(SLOT, handle, true);
+            assert!(heap.texture_slot_made_from(SLOT, handle));
+            let in_air = host.new_list().unwrap();
+            slow.record(&in_air, 30);
+            reader(&in_air, 0);
+            in_air.close();
+            let number = host.execute_own(&in_air);
+            assert_ne!(number, 0);
+            let bytes = host.new_list().unwrap();
+            upload(&bytes, new, is);
+            bytes.close();
+            assert_ne!(host.execute_unwaited(&bytes), 0);
+            crate::descriptor::record_for_test(handle, View::Shader(new as usize, None));
+            let began = std::time::Instant::now();
+            if behind {
+                let (_, key) = heap.prepare_bake_slot(SLOT, handle).unwrap();
+                let (shown, all) = heap.show_later_than_the_card(&[(SLOT, handle, key)]).unwrap();
+                assert!(all && !shown.is_empty() && heap.bake_slot_published(SLOT, key));
+                assert!(host.behind_the_card(Box::new(move || shown.show())).is_ok());
+            } else {
+                heap.mirror(SLOT, handle, true);
+            }
+            let after = host.new_list().unwrap();
+            reader(&after, 1);
+            after.close();
+            assert_ne!(host.execute_own(&after), 0);
+            let stood = began.elapsed();
+            let still_in_air = crate::host::submissions().1 < number;
+            settle_now(WHY_SYNC);
+            // SAFETY: the mapping; both readers have run.
+            let got = unsafe { std::slice::from_raw_parts(read.cast::<u32>(), 2) };
+            eprintln!(
+                "round {round}, {}: the list in the air read {} (held {was}), the one after {} (new {is}); in the air when sent: {still_in_air}; the thread was away {} us",
+                if behind { "written behind" } else { "written at once" },
+                got[0],
+                got[1],
+                stood.as_micros()
+            );
+            assert_eq!(got[1], u32::from(is));
+            assert!(still_in_air, "the first reader must still be in the air");
+            if behind {
+                assert_eq!(got[0], u32::from(was), "the list in the air must read the old view");
+            } else {
+                assert_ne!(got[0], u32::from(was), "the control must show the fault");
+            }
+        }
+    }
+
+    /// What a point of the queue costs the card when it has nothing else
+    /// to run: from asking to the work starting.
+    #[test]
+    #[ignore = "a measurement; wants a host GPU"]
+    fn a_point_behind_the_card_is_quick() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (told, heard) = std::sync::mpsc::channel();
+        let mut us: Vec<u128> = (0..200)
+            .map(|_| {
+                let (asked, told) = (std::time::Instant::now(), told.clone());
+                assert!(host.behind_the_card(Box::new(move || told.send(asked.elapsed().as_micros()).unwrap())).is_ok());
+                heard.recv().unwrap()
+            })
+            .collect();
+        us.sort_unstable();
+        eprintln!("asked to run, us: median {}, p95 {}, most {}", us[100], us[190], us[199]);
+    }
+
+    /// Runs `list` and waits for it.
+    fn run_and_settle(host: &Host, list: &HostList) {
+        assert_ne!(host.execute_own(list), 0);
+        settle_now(WHY_SYNC);
+    }
+
+    /// A texture bake's upload is not waited for when no slot moves
+    /// (`Host::execute_unwaited`): a list sent after it must read its bytes,
+    /// while it is still in the air.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn a_list_sent_behind_an_unwaited_upload_reads_its_bytes() {
+        let Some(host) = host() else {
+            return;
+        };
+        const BYTES: u64 = 64 << 10;
+        let slow = Slow::new(host);
+        let to = host.uav_buffer(BYTES).unwrap();
+        let (held, read) = host.shared_buffer(BYTES).unwrap();
+        for round in 1..=12u8 {
+            let (from, data) = host.upload_buffer(BYTES).unwrap();
+            // SAFETY: the mapping.
+            unsafe { std::ptr::write_bytes(data, round, BYTES as usize) };
+            let upload = host.new_list().unwrap();
+            slow.record(&upload, 30);
+            // SAFETY: an open list; live buffers (a buffer's state decays between submissions).
+            unsafe { upload.list.CopyBufferRegion(&to, 0, &from, 0, BYTES) };
+            upload.close();
+            let number = host.execute_unwaited(&upload);
+            assert_ne!(number, 0, "the upload must be flown");
+            let reader = host.new_list().unwrap();
+            // SAFETY: as above.
+            unsafe { reader.list.CopyBufferRegion(&held, 0, &to, 0, BYTES) };
+            reader.close();
+            let in_air = crate::host::submissions().1 < number;
+            assert_ne!(host.execute_own(&reader), 0);
+            settle_now(WHY_SYNC);
+            // SAFETY: the mapping; both lists have run.
+            let got = unsafe { std::slice::from_raw_parts(read, BYTES as usize) };
+            assert!(got.iter().all(|&b| b == round), "round {round}: read {} (upload in the air when sent: {in_air})", got[0]);
+            eprintln!("round {round}: upload in the air when the reader was sent: {in_air}");
+        }
+    }
+
     /// A second write to a cold piece in the same frame must be visible in
     /// title memory when the queue's fence is published. Run this same test
     /// in separate processes with VICTORY_COMPARE_HOT=0 and =1. The oracle
@@ -1398,6 +1629,55 @@ mod tests {
         if let Some(said) = host.log_messages() {
             eprintln!("{said}");
         }
+    }
+
+    /// A list writes a constant buffer and binds it next (`host/card_order.rs`): what the card fill gives the read
+    /// is what was written, not what stood there before the list, after a copy of the title's and after a shader's
+    /// write, and the source is left in the state the write left it. Fails with `VICTORY_CARD_FILL_ORDER=0`.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn a_constant_the_list_copied_is_read_after_the_copy() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x9480, true, LEN);
+        const D: usize = 0x10000;
+        const S: usize = 0x20000;
+        title[0..64].fill(2);
+        title[D..D + 64].fill(1);
+        title[S..S + 64].fill(1);
+        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        let list = host.new_list().unwrap();
+        let fill = |from: usize, to: u64| {
+            let (chunk, gpu) = list.card_fill_any(&shadow, (start + from) as u64, 64).expect("a fill");
+            // SAFETY: an open list; the fill's buffer is in the read states, which a copy source is one of.
+            unsafe { list.list.CopyBufferRegion(&out, to, &*chunk, gpu - chunk.GetGPUVirtualAddress(), 64) };
+        };
+        let turn = |before, after| {
+            // SAFETY: an open list and a live buffer.
+            unsafe { list.list.ResourceBarrier(&[transition(&shadow.buffer, before, after)]) };
+        };
+        assert!(list.place_copy(start + D, start, 64));
+        fill(D, 0);
+        // A shader's write: the stand-in's bytes, the declaration, and the state a dispatch promotes the copy to.
+        write(host, &list, &shadow, S, &[7; 64]);
+        shadow.gpu_writes(&list, (start + S) as u64, 64);
+        turn(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        fill(S, 64);
+        turn(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        // SAFETY: the mapping; the copy into it has run.
+        let read = unsafe { std::slice::from_raw_parts(out_data, 128) };
+        assert_eq!([read[0], read[64]], [2, 7]);
+        // (Said with `VICTORY_D3D12_DEBUG=1` in a diagnostics build: the states the copies leave.)
+        assert_eq!(host.log_messages(), None);
     }
 
     /// The compare list follows title copies in the same ExecuteCommandLists:

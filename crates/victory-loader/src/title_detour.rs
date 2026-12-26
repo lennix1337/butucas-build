@@ -154,6 +154,14 @@ pub unsafe fn entry(base: usize, size: usize, hash: &blake3::Hash, key: &str, ho
     unsafe { write_code(at, &new) }
 }
 
+/// Where the title's direct call at `key` (`expect`: its five bytes) goes, as an address: what a hook put there
+/// by [`call`] stands in for.
+pub fn called(base: usize, key: &str) -> Option<usize> {
+    let rva = usize::try_from(title::number(&format!("{key}.rva"))?).ok()?;
+    let [0xE8, a, b, c, d] = title::bytes(&format!("{key}.expect"))?[..] else { return None };
+    (base + rva + 5).checked_add_signed(i32::from_le_bytes([a, b, c, d]) as isize)
+}
+
 /// Points the title's direct call at `key` (`expect`: its five bytes) at `hook`.
 ///
 /// # Safety
@@ -170,4 +178,46 @@ pub unsafe fn call(base: usize, size: usize, hash: &blake3::Hash, key: &str, hoo
     let Some(hop) = crate::fence_park::code_near(at, &far_jump(hook)) else { return false };
     // SAFETY: the five bytes compared above; no title code runs yet.
     branch(0xE8, at, hop).is_some_and(|new| unsafe { write_code(at, &new) })
+}
+
+/// Points a call through a register at `hook`. The bytes at `key` are the instructions that finish its arguments and
+/// then `call qword [rbx]` or `call qword [rbx+imm8]`, five bytes or more in all: the instructions run in a near
+/// block, which then jumps to `hook`, so `hook` returns to the title where the call did and finds the called
+/// function through the registers the call had.
+///
+/// # Safety
+/// As [`entry`]; no branch lands past the first of those bytes, the instructions before the call hold nothing
+/// relative to their own place, and `hook` takes the called function's arguments and finds that function in them.
+pub unsafe fn call_through(base: usize, size: usize, hash: &blake3::Hash, key: &str, hook: usize) -> bool {
+    if !crate::prepare::known_build(hash) {
+        return false;
+    }
+    // SAFETY: the caller's.
+    let Some((at, expect)) = (unsafe { place(base, size, key) }) else { return false };
+    // SAFETY: the bytes compared above; the caller's.
+    unsafe { through(at, &expect, hook) }
+}
+
+/// The write of [`call_through`] on the `expect` bytes at `at`.
+///
+/// # Safety
+/// As [`call_through`], with `expect` standing at `at`.
+unsafe fn through(at: usize, expect: &[u8], hook: usize) -> bool {
+    let call = match expect {
+        [.., 0xFF, 0x13] => 2,
+        [.., 0xFF, 0x53, _] => 3,
+        _ => return false,
+    };
+    if expect.len() < 5 {
+        return false;
+    }
+    let mut block = expect[..expect.len() - call].to_vec();
+    block.extend(far_jump(hook));
+    let Some(block) = crate::fence_park::code_near(at, &block) else { return false };
+    // The new call ends where the old one did, so it returns to the same place.
+    let Some(jump) = branch(0xE8, at + expect.len() - 5, block) else { return false };
+    let mut new = vec![0x90; expect.len() - 5];
+    new.extend(jump);
+    // SAFETY: the caller's; no title code runs yet.
+    unsafe { write_code(at, &new) }
 }

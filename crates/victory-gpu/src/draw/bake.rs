@@ -150,19 +150,101 @@ fn note_bake_sources(frame: u64, n: [u64; BAKE_SOURCE_COUNTS]) {
 /// Free-threaded wrapper around a reusable upload-only [`HostList`] protected
 /// by [`BAKE_UPLOAD`]. D3D12 command allocators, lists, and retained COM
 /// resources are free-threaded when externally synchronized.
-struct BakeList(HostList);
+struct BakeList {
+    list: HostList,
+    /// The flight the list is in, or 0: it may be recorded into.
+    flown: u64,
+    /// Host copies the flight writes, held until it has run.
+    keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
 // SAFETY: accessed exclusively under `BAKE_UPLOAD`'s mutex.
 unsafe impl Send for BakeList {}
 
-/// Serializes synchronous one-shot ped/decoration bake uploads across
-/// concurrent `VICTORY_THIN=1` recording threads and owns the reusable
-/// upload-only host command list.
-static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(None);
+/// Serializes one-shot ped/decoration bake uploads across concurrent
+/// `VICTORY_THIN=1` recording threads and owns the reusable upload-only host
+/// command lists: one, plus one for each upload still in the air.
+static BAKE_UPLOAD: std::sync::Mutex<Vec<BakeList>> = std::sync::Mutex::new(Vec::new());
 
-/// Pending descriptor publications for a synchronous bake upload pass: slots
-/// stay on `neutral()` (or their previous compatible view) until the dedicated
-/// upload list has finished executing on the host GPU.
+/// The upload lists kept with `VICTORY_BAKE_LISTS_GROW=0`: with all of them in the air they are
+/// waited for. With it on (read once) more are made instead, one for each upload still in the air:
+/// the wait was for everything in the line, not for one list (44 waits of 12.5 ms at p50 in 195 s
+/// of records of 24/12, each a list thread standing with the line behind it). Not run in the game.
+const BAKE_LISTS: usize = 8;
+
+/// Lets go what the upload lists whose flights have run held.
+fn recycle_bake_lists(lists: &mut [BakeList]) {
+    let finished = crate::host::submissions().1;
+    for b in lists.iter_mut().filter(|b| b.flown != 0 && b.flown <= finished) {
+        b.list.reset();
+        b.keep.clear();
+        b.flown = 0;
+    }
+}
+
+/// The place in `lists` of one that may be recorded into.
+fn free_bake_list(lists: &mut Vec<BakeList>, gpu: &crate::host::Host) -> Option<usize> {
+    recycle_bake_lists(lists);
+    if let Some(free) = lists.iter().position(|b| b.flown == 0) {
+        return Some(free);
+    }
+    if lists.len() < BAKE_LISTS || crate::toggled!("VICTORY_BAKE_LISTS_GROW") {
+        match gpu.new_list() {
+            Ok(list) => {
+                if lists.len() >= BAKE_LISTS {
+                    crate::tally!("bake.lists_past_the_kept", 1);
+                }
+                lists.push(BakeList { list, flown: 0, keep: Vec::new() });
+                return Some(lists.len() - 1);
+            }
+            Err(e) => tracing::warn!(error = %e, id = "E-GPU-DRAW-HOST-LIST-SYNCHRONOUS-BAKE", "no host list for synchronous bake uploads"),
+        }
+    }
+    if lists.is_empty() {
+        return None;
+    }
+    // All of them in the air: the list thread stands for the whole line.
+    crate::tally!("bake.lists_full", 1);
+    crate::host::settle_for_fence();
+    recycle_bake_lists(lists);
+    lists.iter().position(|b| b.flown == 0)
+}
+
+/// Whether a bake draw waits only where a slot it picks from has to be
+/// pointed elsewhere (`VICTORY_BAKE_WAIT_SOURCES=1`, off): the other slots the
+/// flush and the pass publish with it are then shown when the upload has run,
+/// as those of any list, and the flush settles nothing. It is off because it
+/// relies wholly on [`State::bake_sources`] finding every slot the draw
+/// reads, which the flush's settle and the wait for any moved slot do not,
+/// and a wrong bake stays on a face for the scene. The count
+/// `bake.waited_for_others_only` says what it would save.
+/// (Without use where the slots are written behind the card, [`bake_behind`].)
+fn wait_sources_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_WAIT_SOURCES").is_some_and(|v| v == "1"))
+}
+
+/// Whether a slot a bake has to have pointed elsewhere is written at a point
+/// of the queue behind the lists in the air, with nobody standing for the card
+/// ([`crate::host::Host::behind_the_card`]; `VICTORY_BAKE_BEHIND=0`: the list
+/// thread stands for the card and writes it, as before, which was 5 to 40 ms
+/// at a bake with new textures). The lists sent before read what the slot
+/// held; the bake's list and all after it start when the slot is written,
+/// which is after the upload. Not with a compute queue, whose lists the point
+/// does not hold, nor where the upload itself is waited for.
+fn bake_behind() -> bool {
+    crate::toggled!("VICTORY_BAKE_BEHIND")
+        && crate::host::late()
+        && crate::host::relay()
+        && crate::toggled!("VICTORY_SYNC_FLOWN")
+        && !crate::host::compute_queue_in_use()
+}
+
+/// Pending descriptor publications for a bake's upload pass: slots stay on
+/// `neutral()` (or their previous compatible view) until the dedicated upload
+/// list has finished executing on the host GPU.
 pub(super) struct BakeSync {
+    /// The slots the bake draw picks from ([`State::bring_bake_sources`]).
+    sources: Vec<(u32, u64, u64)>,
     pub(super) publish: Vec<(u32, u64, u64)>,
     pub(super) keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
 }
@@ -196,6 +278,16 @@ impl State {
     /// stand-in (`VICTORY_SHOW_AFTER=1` / `shows_other`) have finished
     /// uploading and flipped to their real descriptors before a one-shot
     /// decoration bake draw samples them.
+    ///
+    /// One settle, for what is in the air when the bake comes: a settle
+    /// sends nothing, so flips of lists not yet submitted stay pending
+    /// however often it is made (they are promoted below), and it holds no
+    /// lock while it waits (`VICTORY_SETTLE_UNLOCKED`), so another would
+    /// wait for whatever was submitted meanwhile, without end; and flips of
+    /// unsubmitted lists alone call for none. A flip whose
+    /// list is submitted during the wait needs none: the wait that follows
+    /// in [`State::early_textures`] lands behind that list, and
+    /// [`State::bring_bake_sources`] publishes its slot after it.
     fn flush_for_bake(
         &self,
         list: &HostList,
@@ -204,20 +296,17 @@ impl State {
     ) {
         static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
         let drained = crate::texture::ahead::drain();
-        let mut settled = false;
-        let mut flipped = 0usize;
-        for _ in 0..4 {
-            let need_settle = host.needs_gpu_settle_for_bake();
-            if need_settle {
-                settled = true;
-                crate::host::settle_for_fence();
-            }
-            flipped += host.texture_views_remade();
-            flipped += host.texture_slots_flip();
-            if !need_settle || !host.needs_gpu_settle_for_bake() {
-                break;
-            }
+        // (Behind the card, the flips in the air are shown with the bake's
+        // own slots; only views to be made again are stood for here.)
+        let settled = match (sync.is_some(), sync.is_some() && bake_behind()) {
+            (_, true) => host.remakes_wait(),
+            (sync, false) => !(sync && wait_sources_only()),
+        } && host.needs_gpu_settle_for_bake();
+        if settled {
+            crate::tally!("bake.settled", 1);
+            crate::host::settle_for_fence();
         }
+        let flipped = host.texture_views_remade() + host.texture_slots_flip();
         let pending = host.take_pending_list_flips();
         let mut promoted = 0usize;
         if !pending.is_empty() {
@@ -320,9 +409,9 @@ impl State {
                 bake_pixel_shaders().iter().chain(bake_geometry_shaders()).any(|h| s.shader.is(h))
             })
         };
-        // `VICTORY_EARLY_QUICK`: nine string compares a stage at every draw,
-        // asked once a pipeline.
-        let by_shader = if crate::toggled_off!("VICTORY_EARLY_QUICK") {
+        // Nine string compares a stage at every graphics draw, asked once a pipeline
+        // (`VICTORY_EARLY_QUICK=0`: at every draw).
+        let by_shader = if crate::toggled!("VICTORY_EARLY_QUICK") {
             *p.bake_shader.get_or_init(by_shader)
         } else {
             by_shader()
@@ -455,6 +544,7 @@ impl State {
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
+            sync.sources.push((index, handle, key));
             let placed = crate::descriptor::host::placed_texture(&view);
             let resource = match placed.as_ref().or(Some(&view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
@@ -504,8 +594,15 @@ impl State {
                 }
                 continue;
             }
-            if shown && crate::texture::unchanged(resource, first) {
+            // A slot with a flip waiting: its upload is on a list already
+            // submitted (during the flush's wait, say), so `readable` would
+            // record none; the bake's own wait lands behind that list.
+            if (shown || host.flip_waits(index, key)) && crate::texture::unchanged(resource, first) {
                 n[2] += 1;
+                if !shown {
+                    sync.keep.extend(crate::resource::host_copy(resource));
+                    sync.publish.push((index, handle, key));
+                }
                 continue;
             }
             // Why it is not what the bake must read: the slot shows
@@ -552,10 +649,12 @@ impl State {
     /// ([`early_budgets`]): once a frame for a few milliseconds, at the
     /// frame's first draw with a view heap set, and with a larger budget
     /// of its own before every draw whose pixel shader is one of the
-    /// title's bake programs. For decoration bakes, uploads run synchronously
-    /// on a dedicated internal command list and descriptors are published only
-    /// after the GPU copy finishes so concurrent `VICTORY_THIN=1` lists can
-    /// never submit a bake draw ahead of its texture uploads.
+    /// title's bake programs. For decoration bakes, uploads go on a dedicated
+    /// internal command list that is sent before this returns, so concurrent
+    /// `VICTORY_THIN=1` lists can never submit a bake draw ahead of its texture
+    /// uploads. A slot pointed elsewhere is published only after the GPU copy
+    /// finishes; with every slot already showing what it will, nothing is
+    /// waited for.
     pub(super) fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = early_budgets();
         if compute || (early_ms == 0 && bake_ms == 0) {
@@ -567,18 +666,21 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        // `VICTORY_EARLY_QUICK` (off, live): the frame's word is read before
-        // it is written. Every draw of the six recording threads wrote it,
-        // and the line moved between their cores; one write a frame is
-        // left. Whoever sees the old frame still swaps, so one thread is
-        // first, as before.
-        let first = if crate::toggled_off!("VICTORY_EARLY_QUICK") {
+        // The frame's word is read before it is written: every graphics draw of the list
+        // threads wrote it, and the line moved between their cores; one write a frame is
+        // left. Whoever sees the old frame still swaps, so one thread is first, as before
+        // (`VICTORY_EARLY_QUICK=0`: swapped at every draw).
+        let first = if crate::toggled!("VICTORY_EARLY_QUICK") {
             FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame
         } else {
             FRAME.swap(frame, Ordering::Relaxed) != frame
         };
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
+            // Once a frame, so what a bake's upload held does not stay until the next bake.
+            if let Ok(mut lists) = BAKE_UPLOAD.try_lock() {
+                recycle_bake_lists(&mut lists);
+            }
         }
         if !is_bake && !(first && early_ms > 0) {
             return;
@@ -597,19 +699,14 @@ impl State {
         };
         if is_bake {
             let began = std::time::Instant::now();
-            let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+            let mut bake_lists = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
             let gpu = crate::host::host();
-            if bake_slot.is_none()
-                && let Some(gpu) = gpu
-            {
-                match gpu.new_list() {
-                    Ok(upload_list) => *bake_slot = Some(BakeList(upload_list)),
-                    Err(e) => tracing::warn!(error = %e, id = "E-GPU-DRAW-HOST-LIST-SYNCHRONOUS-BAKE", "no host list for synchronous bake uploads"),
-                }
-            }
+            let free = gpu.and_then(|gpu| free_bake_list(&mut bake_lists, gpu));
             let exact = bake_exact();
-            if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
-                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+            if let (Some(gpu), Some(free)) = (gpu, free) {
+                let bake = &mut bake_lists[free];
+                let bake_list = &bake.list;
+                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new(), sources: Vec::new() };
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
@@ -646,19 +743,104 @@ impl State {
                     note_bake_sources(frame, n);
                 }
                 crate::texture::BAKING.set(false);
-                if bake_list.has_recorded_work() {
+                let recorded = bake_list.has_recorded_work();
+                let mut flown = 0;
+                if recorded {
                     bake_list.close();
-                    gpu.execute_sync_internal(bake_list);
-                    bake_list.reset();
-                } else if !sync.publish.is_empty() {
-                    crate::host::settle_for_fence();
+                    flown = gpu.execute_unwaited(bake_list);
                 }
-                for (index, handle, key) in sync.publish {
-                    let _ = host.publish_uploaded_slot(index, handle, key);
+                // The upload is on the queue before the bake's list is sent,
+                // which is all that list and those after it need. A slot
+                // pointed elsewhere is another matter: the card reads a
+                // descriptor when it runs, so a list already in the air would
+                // read the new texture before the upload that went behind it.
+                // Only then, or for a view to be made again, is the card
+                // stood for; and for a source whose flip still waits (its
+                // upload went with another list, or was put off here), which
+                // the bake would read on what the slot showed before.
+                // (Looked at after the submission, which may have grown a
+                // host copy.)
+                let moved = |&(index, _, key): &(u32, u64, u64)| !host.bake_slot_published(index, key);
+                let any_moved = sync.publish.iter().any(moved);
+                let sources_moved = sync.sources.iter().any(|source| {
+                    moved(source) && (sync.publish.contains(source) || host.flip_waits(source.0, source.2))
+                });
+                let remakes = host.remakes_wait();
+                let mut wait = remakes || sources_moved || (!wait_sources_only() && any_moved);
+                // The same slots written behind the lists in the air instead,
+                // with those of the flips still waiting; nobody stands.
+                let mut behind = false;
+                let mut shown = None;
+                if bake_behind() && !remakes && (flown != 0 || !recorded) {
+                    let mut wanted: Vec<(u32, u64, u64)> = sync.publish.iter().copied().filter(|p| moved(p)).collect();
+                    wanted.extend(sync.sources.iter().copied().filter(|s| moved(s) && host.flip_waits(s.0, s.2)));
+                    wanted.extend(host.flips_in_the_air().into_iter().filter(|f| moved(f)));
+                    wanted.sort_unstable();
+                    wanted.dedup();
+                    wait = !wanted.is_empty();
+                    if let Some((made, all)) = host.show_later_than_the_card(&wanted) {
+                        if made.is_empty() {
+                            // Nothing to write: written by somebody since, or
+                            // the record is no longer this one.
+                            wait = !all;
+                        } else if all {
+                            let asked = std::time::Instant::now();
+                            let task = Box::new(move || {
+                                made.show();
+                                // (The card's way to the point, and our waking.)
+                                crate::tally!("bake.behind_us", asked.elapsed().as_micros());
+                            });
+                            match gpu.behind_the_card(task) {
+                                Ok(()) => (behind, wait) = (true, false),
+                                Err(task) => shown = Some(task),
+                            }
+                        } else {
+                            shown = Some(Box::new(move || made.show()) as Box<dyn FnOnce() + Send>);
+                        }
+                    }
+                }
+                if wait {
+                    crate::tally!("bake.waited", 1);
+                    if remakes {
+                        crate::tally!("bake.waited_for_remakes", 1);
+                    }
+                    if !remakes && !sources_moved {
+                        crate::tally!("bake.waited_for_others_only", 1);
+                    }
+                    if !recorded {
+                        crate::host::settle_for_fence();
+                    } else if flown != 0 {
+                        gpu.wait_sent();
+                    }
+                } else if behind {
+                    crate::tally!("bake.sent_behind", 1);
+                } else if recorded && flown != 0 {
+                    crate::tally!("bake.sent_unwaited", 1);
+                }
+                // (Slots made aside that could not be left to the queue's
+                // point: the lists in the air have run now.)
+                if let Some(show) = shown {
+                    show();
+                }
+                let after = if flown != 0 { flown } else { crate::host::submissions().0 };
+                // (Behind the card, every slot that moved is noted as shown,
+                // and the others show what they did.)
+                for (index, handle, key) in sync.publish.into_iter().filter(|_| !behind) {
+                    if wait || host.bake_slot_published(index, key) {
+                        let _ = host.publish_uploaded_slot(index, handle, key);
+                    } else {
+                        host.flip_after(after, index, handle, key);
+                    }
                 }
                 host.texture_views_remade();
                 host.texture_slots_flip();
-                drop(sync.keep);
+                if flown != 0 {
+                    bake.flown = flown;
+                    bake.keep = sync.keep;
+                    recycle_bake_lists(&mut bake_lists);
+                } else if recorded {
+                    bake_list.reset();
+                }
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }

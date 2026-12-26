@@ -365,12 +365,16 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     slots: BTreeMap::new(),
 });
 
-fn views() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn views() -> crate::watch::names::Noted<std::sync::RwLockReadGuard<'static, Views>> {
+    use crate::watch::names::{Lock, acquire};
+    acquire(Lock::Views, false, || VIEWS.try_read().ok(), || VIEWS.read().unwrap_or_else(|e| e.into_inner()))
 }
 
-fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn views_mut() -> crate::watch::names::Noted<std::sync::RwLockWriteGuard<'static, Views>> {
+    use crate::watch::names::{Lock, acquire};
+    acquire(Lock::Views, true, || VIEWS.try_write().ok(), || VIEWS.write().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`
@@ -1507,7 +1511,7 @@ fn describe(heap: &ID3D12Heap) -> String {
 /// (committed, read-write, write-watched): a part of it opened.
 unsafe fn private(p: &mut Probe, rig: &mut Rig) {
     const SIZE: usize = 64 * K64;
-    // SAFETY (the whole function): the allocation below, `SIZE` bytes.
+    // SAFETY: probe-only allocation of `SIZE` bytes, checked non-null before use and released after dropping dependent objects.
     unsafe {
         let base = mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
         if base.is_null() {
@@ -1574,8 +1578,7 @@ unsafe fn private(p: &mut Probe, rig: &mut Rig) {
 /// pages: reserved (as it is made today) and committed.
 unsafe fn section(p: &mut Probe, rig: &mut Rig) {
     const SIZE: usize = 32 * K64;
-    // SAFETY (the whole function): the sections, placeholder and views
-    // made below.
+    // SAFETY: probe-only sections, placeholder, and mapped view created below and cleaned up in order.
     unsafe {
         let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
         let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -1650,7 +1653,7 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
     let bytes = mb << 20;
     let shared = || memory().map_or(0, |m| m[3] >> 20);
     let ms = |speed: Option<f64>| speed.map_or("?".to_owned(), |ms| format!("{ms:.1}"));
-    // SAFETY (the whole function): the allocation and the section below.
+    // SAFETY: probe-only allocation and section created below, checked non-null before use, and released after dropping views.
     unsafe {
         let base = mem::VirtualAlloc(std::ptr::null(), bytes, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
         if !base.is_null() {

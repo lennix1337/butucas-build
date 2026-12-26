@@ -58,6 +58,13 @@ const ABOUT_PRELOAD: [&str; 3] = [
     "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
     "A LATER UPDATE OF THIS BUILD MAY NEED A NEW PRELOAD.",
 ];
+/// What is said of the frame pacer while its line is picked: what it costs, and when it stands
+/// down.
+const ABOUT_PACER: [&str; 3] = [
+    "EARLY FRAMES WAIT A BIT. OFF WITH FRAME GEN, REFLEX, V-SYNC.",
+    "DELAY: ABOUT 7 MS, 1 IN 20 OVER 15, AT MOST HALF A FRAME.",
+    "ATRASO: UNS 7 MS, 1 EM 20 PASSA DE 15, NO MAX. MEIO QUADRO.",
+];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 const RIM: u32 = 4;
@@ -87,7 +94,14 @@ fn shown_value(var: &str, value: String) -> String {
         dlss_mode: dlss_mode.as_deref(),
         title_leave_out: victory_core::title::text("menu.leave_out"),
     };
-    victory_policy::project_menu_value(var, value, flags)
+    let value = victory_policy::project_menu_value(var, value, flags);
+    // A factor saved before the unlock existed shows as what runs (`crate::mfg::kept`).
+    if var == "VICTORY_MENU_FRAMEGEN"
+        && let Ok(factor @ 3..) = value.parse::<u32>()
+    {
+        return crate::mfg::kept(factor).to_string();
+    }
+    value
 }
 
 /// A setting: the variable, its name in the menu, the values it takes
@@ -113,6 +127,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_XESS_UI", label: "XESS FG HUD", values: &[("auto", "AUTO"), ("interpolate", "INTERPOLATE")], live: false },
     Item { var: "VICTORY_XESS_DEFER_TAG", label: "XESS DEFERRED TAG (EXPERIMENTAL)", values: &[("0", "OFF"), ("1", "ON")], live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
+    // Steady frame pacing (`crate::pacer`): a finished frame that came early is held to an even beat, which adds delay.
+    // Read once, and the swap chain it needs is made at the start, so a change applies at the next one.
+    Item { var: "VICTORY_FRAME_PACER", label: "SMOOTH FRAMES (ADDS DELAY)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "BOX, LEFT"), ("2", "CLEAR, RIGHT"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // Photos (`photo.rs`: F12, the action below, or the title's photo mode): the PNG is always saved; these add the colour
@@ -262,6 +279,11 @@ fn clear_line() -> Option<String> {
     if making > 0 {
         line.push_str(&format!("  {making} SHADERS"));
     }
+    // `VICTORY_AB_SHADERS`: where the comparison of shader sets stands.
+    #[cfg(feature = "ab")]
+    if let Some(said) = crate::pipeline::ab_shaders::screen() {
+        line.push_str(&format!("  {said}"));
+    }
     Some(line)
 }
 
@@ -300,6 +322,10 @@ fn fps_line() -> Option<String> {
     // for upload, uploads in flight. they are part of this line, so
     // VICTORY_FPS_LINE=0 and the stats panel hide them with it.
     line.push_str(&crate::loading::lines());
+    #[cfg(feature = "ab")]
+    if let Some(said) = crate::pipeline::ab_shaders::screen() {
+        line.push_str(&format!("\n{said}"));
+    }
     Some(line)
 }
 
@@ -471,6 +497,8 @@ pub(super) struct Menu {
     failed: bool,
     /// The control (a place in `BINDS`) waiting for its new key.
     capturing: Option<usize>,
+    /// The frame-generation line was changed and the choice is not noted yet.
+    fg_picked: bool,
 }
 
 /// Lines of the menu: the settings, the keys, then the actions.
@@ -493,7 +521,7 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| shown_value(i.var, get(i.var))).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, clear: None, failed: false, capturing: None }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, clear: None, failed: false, capturing: None, fg_picked: false }
     }
 
     fn open() -> bool {
@@ -535,8 +563,22 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        let about = if self.at == ITEMS.len() + BINDS.len() + PRELOAD { ABOUT_PRELOAD } else { [""; 3] };
-        out.extend(about.iter().map(|l| (*l).to_owned()));
+        let held = ITEMS.get(self.at).filter(|item| item.var == "VICTORY_MENU_FRAMEGEN").and_then(|_| crate::mfg::held());
+        if let Some(why) = held {
+            // Why the card stays at 2x (`mfg.txt`'s line), over the three lines.
+            let text: Vec<char> = format!("HELD AT 2X: {}", why.to_ascii_uppercase()).chars().collect();
+            let mut lines = text.chunks(COLUMNS as usize).map(|c| c.iter().collect::<String>());
+            out.extend((0..3).map(|_| lines.next().unwrap_or_default()));
+        } else if self.at == ITEMS.len() + BINDS.len() + PRELOAD {
+            out.extend(ABOUT_PRELOAD.map(str::to_owned));
+        } else if ITEMS.get(self.at).is_some_and(|item| item.var == "VICTORY_FRAME_PACER") {
+            out.extend(ABOUT_PACER.map(str::to_owned));
+        } else if let Some([times, delay]) = super::pace_thread::menu_lines() {
+            // While frames are paced: the true ready times beside the shown ones.
+            out.extend([times, delay, String::new()]);
+        } else {
+            out.extend([""; 3].map(str::to_owned));
+        }
         out.push(if self.note.is_empty() { if bind_at(self.at).is_some() { "ENTER, THEN THE NEW KEY. LEFT/RIGHT: DEFAULT. SAVED AT ONCE".to_owned() } else { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } } else { self.note.chars().take(COLUMNS as usize).collect() });
         out
     }
@@ -547,12 +589,12 @@ impl Menu {
         let n = item.values.len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
-        // The PS5 Pro profile is the Series X with detail fields of the title folder: without them it is not offered.
+        // The PS5 Pro profile is the Series X with detail fields of the title facts: without them it is not offered.
         if item.var == "VICTORY_MENU_CONSOLE" && !victory_core::title::has("profile.ps5pro.detail") && item.values[next as usize].0 == "ps5-pro" {
             next = (next + step).rem_euclid(n);
         }
         if item.var == "VICTORY_WHITER_SUNLIGHT" && !victory_core::title::has("sunlight.frame") {
-            self.note = "NOT AVAILABLE: THE TITLE FOLDER HAS NO PLACES FOR IT".to_owned();
+            self.note = "NOT AVAILABLE: THE TITLE FACTS HAVE NO PLACES FOR IT".to_owned();
             return;
         }
         let selected = |var| ITEMS.iter().position(|item| item.var == var).map(|j| self.values[j].as_str());
@@ -587,25 +629,34 @@ impl Menu {
             None
         };
         let disabled = reason(item.values[next as usize].0);
-        if disabled.is_some() {
-            // Cycle only through compatible providers, including when every
-            // choice except off is invalid. Other settings stay put.
-            if item.var == "VICTORY_MENU_FRAMEGEN" {
-                for _ in 0..n {
-                    if reason(item.values[next as usize].0).is_none() { break; }
-                    next = (next + step).rem_euclid(n);
+        if item.var == "VICTORY_MENU_FRAMEGEN" {
+            // Cycle only through what can be chosen here: compatible providers,
+            // no XeSS where no settings file is kept, no DLSS factor above what
+            // this card was found to generate (`crate::mfg`). Off always can.
+            let most = crate::mfg::most();
+            let can = |value: &str| {
+                reason(value).is_none()
+                    && !(value.starts_with("xess") && std::env::var_os("VICTORY_MENU_FILE").is_none())
+                    && !most.is_some_and(|most| value.parse::<u32>().is_ok_and(|f| f > most))
+            };
+            for _ in 0..n {
+                if can(item.values[next as usize].0) {
+                    break;
                 }
+                next = (next + step).rem_euclid(n);
             }
-            if reason(item.values[next as usize].0).is_some() {
+            if !can(item.values[next as usize].0) {
                 self.note = disabled.unwrap_or_default().to_owned();
                 return;
             }
-        }
-        if item.var == "VICTORY_MENU_FRAMEGEN" && item.values[next as usize].0.starts_with("xess") && std::env::var_os("VICTORY_MENU_FILE").is_none() {
-            self.note = "CHANGE XESS SETTINGS IN THE LAUNCHER".to_owned();
+        } else if disabled.is_some() {
+            self.note = disabled.unwrap_or_default().to_owned();
             return;
         }
+        let unofficial = item.var == "VICTORY_MENU_FRAMEGEN"
+            && item.values[next as usize].0.parse::<u32>().is_ok_and(|f| victory_policy::gpu::unofficial(crate::mfg::card().arch, f));
         self.values[i] = item.values[next as usize].0.to_owned();
+        self.fg_picked |= item.var == "VICTORY_MENU_FRAMEGEN";
         if is_control(item.var) {
             // kept for the next start now; shown at once unless it is read at start only
             keybinds::set_setting(item.var, Some(&self.values[i]));
@@ -615,9 +666,24 @@ impl Menu {
                 self.apply_live(i);
             }
             self.note.clear();
+            if unofficial {
+                self.note = "UNOFFICIAL: NEEDS A HIGH FRAME RATE, ADDS LATENCY".to_owned();
+            }
         }
         if let Some(reason) = disabled {
             self.note = reason.to_owned();
+        }
+    }
+
+    /// A frame-generation factor picked here counts as chosen
+    /// (`crate::mfg::kept`): the one the menu closes or saves with, not those
+    /// it was cycled through.
+    fn note_framegen(&mut self) {
+        if std::mem::take(&mut self.fg_picked)
+            && let Some(i) = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_FRAMEGEN")
+            && let Ok(factor) = self.values[i].parse()
+        {
+            crate::mfg::chose(factor);
         }
     }
 
@@ -719,6 +785,7 @@ impl Menu {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
+                self.note_framegen();
                 self.note = "SAVED. APPLIES AT THE NEXT START".to_owned();
                 true
             }
@@ -742,8 +809,8 @@ impl Menu {
         let play = play.to_string_lossy().into_owned();
         let args = get("VICTORY_MENU_ARGS");
         // Pass play path and args via env vars instead of interpolating into -Command code.
-        // Only simple whitespace-separated flags/tokens are forwarded (no shell evaluation).
-        let script = "Start-Sleep 3; $p = $env:VICTORY_RESTART_PLAY; $a = @(); if ($env:VICTORY_RESTART_ARGS) { $a = @($env:VICTORY_RESTART_ARGS -split '\\s+' | Where-Object { $_ }) }; & $p @a";
+        // JSON string arrays preserve spaces/quotes; plain tokens fall back to whitespace splitting (no shell evaluation).
+        let script = "Start-Sleep 3; $p = $env:VICTORY_RESTART_PLAY; $a = @(); if ($env:VICTORY_RESTART_ARGS) { if ($env:VICTORY_RESTART_ARGS.StartsWith('[')) { $a = @($env:VICTORY_RESTART_ARGS | ConvertFrom-Json | ForEach-Object { [string]$_ }) } else { $a = @($env:VICTORY_RESTART_ARGS -split '\\s+' | Where-Object { $_ }) } }; & $p @a";
         const CREATE_NEW_CONSOLE: u32 = 0x10;
         let mut cmd = std::process::Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
@@ -756,6 +823,9 @@ impl Menu {
         match cmd.spawn() {
             Ok(_) => {
                 tracing::info!(play, args, preload, "settings menu: restarting");
+                if let Some(last) = super::ON_QUIT.get() {
+                    last();
+                }
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.
@@ -835,6 +905,9 @@ impl Menu {
                 continue;
             }
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
+                if open {
+                    self.note_framegen();
+                }
                 crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
                 self.note.clear();
                 self.changed = true;
@@ -889,7 +962,10 @@ impl Menu {
                         self.note = if keybinds::save() { "ALL KEYS BACK TO DEFAULT".to_owned() } else { "COULD NOT SAVE THE CONTROLS FILE".to_owned() };
                     }
                     5 => self.photo(),
-                    _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
+                    _ => {
+                        self.note_framegen();
+                        crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+                    }
                 },
                 _ => {}
             }
@@ -996,7 +1072,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: vec![String::new(); ITEMS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
+        let mut menu = Menu { values: vec![String::new(); ITEMS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None, fg_picked: false };
         menu.started = menu.values.clone();
         for at in 0..TOTAL {
             menu.at = at;
@@ -1012,8 +1088,8 @@ mod tests {
     }
 
     #[test]
-    fn a_preload_is_explained_only_while_it_is_picked() {
-        let mut menu = Menu { values: vec![String::new(); ITEMS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
+    fn only_the_preload_and_the_pacer_are_explained_each_while_picked() {
+        let mut menu = Menu { values: vec![String::new(); ITEMS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None, fg_picked: false };
         menu.started = menu.values.clone();
         for at in 0..TOTAL {
             menu.at = at;
@@ -1022,13 +1098,17 @@ mod tests {
             let about = &lines[lines.len() - 4..lines.len() - 1];
             if at == ITEMS.len() + BINDS.len() + PRELOAD {
                 assert_eq!(about, ABOUT_PRELOAD);
+            } else if ITEMS.get(at).is_some_and(|item| item.var == "VICTORY_FRAME_PACER") {
+                assert_eq!(about, ABOUT_PACER);
             } else {
                 assert!(about.iter().all(String::is_empty), "{about:?}");
             }
         }
         assert_eq!(ACTIONS[PRELOAD], "PRELOAD SHADERS (RESTARTS THE GAME)");
         assert!(CONFIRM_PRELOAD.len() <= COLUMNS as usize);
-        assert!(ABOUT_PRELOAD.iter().all(|l| l.len() <= COLUMNS as usize));
+        assert!(ABOUT_PRELOAD.iter().chain(&ABOUT_PACER).all(|l| l.len() <= COLUMNS as usize));
+        // Every character of what is said of the pacer has a picture.
+        assert!(ABOUT_PACER.iter().flat_map(|l| l.bytes()).all(|c| c == b'#' || glyph(c) != glyph(b'#')));
     }
 
     #[test]
@@ -1054,7 +1134,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None, fg_picked: false };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -1067,7 +1147,7 @@ mod tests {
 
     #[test]
     fn every_key_name_and_note_has_a_picture() {
-        let mut menu = Menu { values: vec![String::new(); ITEMS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None };
+        let mut menu = Menu { values: vec![String::new(); ITEMS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, clear: None, failed: false, capturing: None, fg_picked: false };
         menu.started = menu.values.clone();
         // each usable key on the longest label, and the note it leaves
         for vk in (0..=0xFF_u8).filter(|&vk| keybinds::usable(vk)) {
@@ -1109,6 +1189,7 @@ mod tests {
             clear: None,
             failed: false,
             capturing: None,
+            fg_picked: false,
         };
         menu.started = menu.values.clone();
         let assert_note_fits = |note: &str| {

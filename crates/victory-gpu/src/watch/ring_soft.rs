@@ -52,7 +52,7 @@ pub(crate) fn ring_noted(ranges: &[(usize, usize)]) {
         for (from, to) in parts {
             for block in from / BLOCK..to.div_ceil(BLOCK) {
                 if block != last {
-                    open_faulted_work(block * BLOCK);
+                    open_faulted_work(block * BLOCK, true);
                     last = block;
                 }
             }
@@ -77,6 +77,44 @@ pub(crate) fn ring_off() {
     }
 }
 
+/// `VICTORY_TABLE_RING_OPEN=0` (on unless 0; read here and at `Guards::rests`): the title's ring of descriptor tables
+/// (`victory_core::r2gap`, the gap in front of R2) is written without write faults. The layer hands that memory out
+/// itself, so it need not learn of the writes by trapping them: when the ring comes into a block, that block and the
+/// next are opened before a table in them is written ([`ring_open`]), and neither is guarded while the ring hands
+/// out of the first. Both are only the conservative answer of the write watch: an open block is told as written at every
+/// asking, to the heap's records round and to the buffer copies alike, until it is guarded again, and from then a
+/// write faults as before.
+///
+/// Why: each block of the ring is written once a turn by all the recording threads at once, and each block had been
+/// guarded since the turn before: 45 faults a frame on the records' guard and 16 on the buffer copy's, 15 ms of the
+/// recording threads, 12 of them in threads that faulted on a block another opened (run set1224-1224-1110).
+///
+/// Hops: the block being filled, the one ahead of it and those that still rest after their opening are told as
+/// written, so each asking compares and copies them again (the two kept open: 128 KiB an asking at most). The heap's
+/// own copy asks and copies none of the ring: its buffer has no tile there (`Shadow::refreshed_from`).
+pub(crate) fn open_table_ring() {
+    victory_core::r2gap::set_opener(ring_open);
+}
+
+const _: () = assert!(victory_core::r2gap::OPEN_BLOCK == BLOCK);
+
+/// Opens what is guarded of `[from, to)`, which the title is about to write (its recording thread, in its table
+/// allocation). No fault: the port 6 line tells its openings and their time apart from the faults' (a claim's wait
+/// in here is in no fault's record).
+fn ring_open(from: usize, to: usize) {
+    if !crate::toggled!("VICTORY_TABLE_RING_OPEN") || !PROTECTED.any(from / BLOCK, to.div_ceil(BLOCK)) {
+        return;
+    }
+    let _span = crate::timeline::span("the table ring's blocks opened");
+    let began = std::time::Instant::now();
+    for block in from / BLOCK..to.div_ceil(BLOCK) {
+        if PROTECTED.any(block, block + 1) && open_faulted_work(block * BLOCK, false).0 != 0 {
+            PORT6.ring_opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    PORT6.ring_open_ns.fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The title is about to write block by block around `at`: as by a fault.
 pub(crate) fn opened_for_writing(at: usize) {
     open_faulted(at);
@@ -94,15 +132,17 @@ pub(super) fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     #[cfg(feature = "diagnostics")]
     {
         let began = std::time::Instant::now();
-        let r = open_faulted_work(at);
+        let r = open_faulted_work(at, true);
         crate::origin::fault(at, began.elapsed().as_nanos() as u64);
         r
     }
     #[cfg(not(feature = "diagnostics"))]
-    open_faulted_work(at)
+    open_faulted_work(at, true)
 }
 
-pub(super) fn open_faulted_work(at: usize) -> (usize, std::time::Duration) {
+/// [`open_faulted`] without its book entry. `fault`: whether a write is being served, which the port 6 line counts
+/// among the faults and their waits (not the ring's openings ahead of the title).
+pub(super) fn open_faulted_work(at: usize, fault: bool) -> (usize, std::time::Duration) {
     let block = at / BLOCK;
     let began = std::time::Instant::now();
     if !port_guard() {
@@ -116,7 +156,9 @@ pub(super) fn open_faulted_work(at: usize) -> (usize, std::time::Duration) {
     }
     let g = guards_shared();
     let waited = began.elapsed();
-    PORT6.fault_wait_ns.fetch_add(waited.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    if fault {
+        PORT6.fault_wait_ns.fetch_add(waited.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut views: Vec<usize> = vec![block];
     loop {
         let _claims = Claims::wait_for(&views);
@@ -143,7 +185,9 @@ pub(super) fn open_faulted_work(at: usize) -> (usize, std::time::Duration) {
         let opened = open_given(&g, at, at + 1, given.as_deref());
         if opened != 0 {
             g.opened(block);
-            PORT6.faults.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if fault {
+                PORT6.faults.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         return (opened, waited);
     }

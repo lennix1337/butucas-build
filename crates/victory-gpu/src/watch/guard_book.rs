@@ -60,8 +60,13 @@ pub(crate) fn asks() -> [u64; 15] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// The guards' lock held alone, and shared: noted for the flight record's names ([`names`]).
+pub(super) type GuardsAlone = names::Noted<std::sync::RwLockWriteGuard<'static, Guards>>;
+pub(super) type GuardsShared = names::Noted<std::sync::RwLockReadGuard<'static, Guards>>;
+
 /// The guards' lock, the wait for it counted.
-pub(super) fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+pub(super) fn guards_timed() -> GuardsAlone {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -71,7 +76,8 @@ pub(super) fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
 }
 
 /// [`guards_shared`], the wait for it counted.
-pub(super) fn guards_timed_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
+#[track_caller]
+pub(super) fn guards_timed_shared() -> GuardsShared {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards_shared();
@@ -351,6 +357,14 @@ impl Guards {
 
     /// Whether `block` is left open for now: the title has just written it.
     pub(super) fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
+        // The block the ring of descriptor tables hands out of is being written, and the one opened ahead of it is
+        // next: a guard on that one between its opening and the ring's arrival would fault every thread there
+        // ([`open_table_ring`]).
+        if victory_core::r2gap::filling().is_some_and(|f| block == f || block == f + 1)
+            && crate::toggled!("VICTORY_TABLE_RING_OPEN")
+        {
+            return true;
+        }
         if rest.is_zero() {
             return false;
         }
@@ -405,18 +419,18 @@ pub(super) static GUARDS: RwLock<Guards> = RwLock::new(Guards {
 });
 
 /// The guards, alone.
-pub(super) fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_write() {
-        return g;
-    }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+#[track_caller]
+pub(super) fn guards() -> GuardsAlone {
+    names::acquire(names::Lock::Guards, true, || GUARDS.try_write().ok(), || {
+        waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    })
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
 /// its claim ([`Claims`]).
-pub(super) fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_read() {
-        return g;
-    }
-    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+#[track_caller]
+pub(super) fn guards_shared() -> GuardsShared {
+    names::acquire(names::Lock::Guards, false, || GUARDS.try_read().ok(), || {
+        waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    })
 }

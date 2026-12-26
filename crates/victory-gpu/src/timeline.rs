@@ -43,8 +43,8 @@ pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, t
 #[cfg(all(windows, not(feature = "diagnostics")))]
 pub struct Span {
     name: &'static str,
-    /// When it began ([`crate::flight::now`]; 0: not recorded).
-    began: u64,
+    /// What the flight recorder holds of its beginning.
+    began: crate::flight::Began,
     phase: crate::freeze::Held,
 }
 

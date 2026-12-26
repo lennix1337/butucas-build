@@ -1,6 +1,7 @@
 //! Lock-free sparse atomic bitset over 64 KiB address-space blocks (`Bits`),
 //! per-block shared-lock claims (`Claims`), and renderer port #6 counters.
 
+use super::names;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -211,17 +212,23 @@ thread_local! {
 }
 
 /// Claims of blocks ([`BUSY`]), let go when dropped.
-pub(super) struct Claims(Vec<usize>);
+pub(super) struct Claims(Vec<usize>, Option<names::Hold>);
 
 impl Claims {
     /// The claims of `blocks` (in order, each once), waited for one after
     /// the other: who waits holds only claims of lower blocks.
+    #[track_caller]
     pub(super) fn wait_for(blocks: &[usize]) -> Claims {
         debug_assert!(blocks.windows(2).all(|w| w[0] < w[1]));
         let mut spun = 0u64;
+        let mut claims = Claims::none();
         for &block in blocks {
             let mut tries = 0u32;
+            let mut waiting = None;
             while !BUSY.try_set(block) {
+                if tries == 0 {
+                    waiting = names::waiting_block(block);
+                }
                 tries += 1;
                 spun += 1;
                 if tries < 64 {
@@ -232,11 +239,25 @@ impl Claims {
                     std::thread::yield_now();
                 }
             }
+            drop(waiting);
+            claims.got(block);
         }
         if spun != 0 {
             PORT6.claim_spins.fetch_add(spun, Ordering::Relaxed);
         }
-        Claims(blocks.to_vec())
+        claims
+    }
+
+    /// `block`'s claim is this one's now.
+    #[track_caller]
+    fn got(&mut self, block: usize) {
+        self.0.push(block);
+        if self.1.is_none() {
+            self.1 = names::held(names::Lock::Claim, true, std::panic::Location::caller());
+        }
+        if let Some(hold) = &self.1 {
+            names::claimed(hold, block);
+        }
     }
 
     /// Sleeps until `block`'s claim is let go (or 2 ms, or its word changed:
@@ -271,10 +292,11 @@ impl Claims {
     }
 
     /// The claim of `block` if it is free; nothing waited for.
+    #[track_caller]
     pub(super) fn try_one(&mut self, block: usize) -> bool {
         let got = BUSY.try_set(block);
         if got {
-            self.0.push(block);
+            self.got(block);
         } else {
             PORT6.claims_missed.fetch_add(1, Ordering::Relaxed);
         }
@@ -282,7 +304,7 @@ impl Claims {
     }
 
     pub(super) fn none() -> Claims {
-        Claims(Vec::new())
+        Claims(Vec::new(), None)
     }
 
     pub(super) fn holds(&self, block: usize) -> bool {
@@ -315,6 +337,8 @@ pub(super) struct Port6Stats {
     pub(super) rested_hot: AtomicU64,
     pub(super) not_asked: AtomicU64,
     pub(super) hot: AtomicU64,
+    pub(super) ring_opened: AtomicU64,
+    pub(super) ring_open_ns: AtomicU64,
 }
 
 impl Port6Stats {
@@ -329,6 +353,8 @@ impl Port6Stats {
             rested_hot: AtomicU64::new(0),
             not_asked: AtomicU64::new(0),
             hot: AtomicU64::new(0),
+            ring_opened: AtomicU64::new(0),
+            ring_open_ns: AtomicU64::new(0),
         }
     }
 }
@@ -347,8 +373,10 @@ pub(crate) fn port_guard_line(frames: f64) {
     let rested_hot = take(&PORT6.rested_hot);
     let not_asked = take(&PORT6.not_asked);
     let hot = take(&PORT6.hot);
+    let ring_opened = take(&PORT6.ring_opened);
+    let ring_open_ns = take(&PORT6.ring_open_ns);
     if !super::port_guard()
-        && [faults, fault_wait_ns, guards, claims_missed, claim_spins, claim_parks, rested_hot, not_asked, hot]
+        && [faults, fault_wait_ns, guards, claims_missed, claim_spins, claim_parks, rested_hot, not_asked, hot, ring_opened, ring_open_ns]
             .iter()
             .all(|&v| v == 0.0)
     {
@@ -357,7 +385,8 @@ pub(crate) fn port_guard_line(frames: f64) {
     tracing::info!(
         "renderer port 6 (VICTORY_PORT_GUARD=1) per frame: faults opened under the shared lock {:.1} ({:.2} ms waiting for it), \
          refreshes' guards done shared {:.1}, blocks left written for want of their claim {:.1}, spins for claims {:.0} (parks {:.1}, VICTORY_CLAIM_PARK); \
-         blocks found hot {:.1}, rests longer for it {:.1} (VICTORY_GUARD_HOT); kernel askings left out for view memory {:.1}",
+         blocks found hot {:.1}, rests longer for it {:.1} (VICTORY_GUARD_HOT); kernel askings left out for view memory {:.1}; \
+         blocks of the table ring opened ahead {:.1}, {:.2} ms of the recording threads in those openings (VICTORY_TABLE_RING_OPEN)",
         faults,
         fault_wait_ns / 1e6,
         guards,
@@ -367,6 +396,8 @@ pub(crate) fn port_guard_line(frames: f64) {
         hot,
         rested_hot,
         not_asked,
+        ring_opened,
+        ring_open_ns / 1e6,
     );
 }
 

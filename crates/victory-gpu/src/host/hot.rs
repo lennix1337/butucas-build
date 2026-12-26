@@ -1,6 +1,7 @@
 //! Tracks 64 KiB pieces written by shaders for experimental learned declarations.
 //!
-//! Every declared span is compared after every submission. Previously the
+//! Every declared span is compared after every submission, but for memory that
+//! was never committed (`crate::lazy::unread`, which notes it as written). An old
 //! COMPARE_HOT shortcut deferred a cold piece's second compare in a frame;
 //! that allowed a queue fence to be published while title memory still held
 //! the old bytes. Recent history cannot prove a shader did not write a piece.
@@ -337,17 +338,38 @@ pub(super) fn declared(shadow: &Shadow, count: u32) {
     let _ = (all, count);
 }
 
+/// Pieces left out of the compare ([`crate::lazy::unread`]): nothing will say
+/// whether shaders write them, so they count as written. It is what keeps a
+/// constant buffer over one filled on the card, not read in the host copy,
+/// which is older ([`super::card_steps::views`]).
+pub(super) fn assumed(shadow: &Shadow, run: std::ops::Range<u32>) {
+    if !named() {
+        return;
+    }
+    let all = pieces(shadow);
+    let now = frame();
+    for piece in run.filter_map(|p| all.get(p as usize)) {
+        stamp(shadow, piece, now);
+    }
+}
+
+/// Notes `piece` as written by shaders in frame `now`; whether it did not count so before.
+fn stamp(shadow: &Shadow, piece: &Piece, now: u32) -> bool {
+    let new = !recently(piece, now);
+    piece.changed.store(now, Relaxed);
+    if new {
+        piece.pages.store(0, Relaxed);
+        shadow.hot_pieces.at.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    new
+}
+
 /// A compare found the piece changed.
 pub(super) fn changed(shadow: &Shadow, piece: u32) {
     if let Some(piece) = shadow.hot_pieces.all.get().and_then(|all| all.get(piece as usize)) {
-        let (now, new) = (frame(), !recently(piece, frame()));
-        piece.changed.store(now, Relaxed);
-        if new {
-            piece.pages.store(0, Relaxed);
-            shadow.hot_pieces.at.store(0, std::sync::atomic::Ordering::SeqCst);
-            if shadow.hot_pieces.since.load(Relaxed) + WATCHED_FRAMES <= now && learned() {
-                MISSED.fetch_add(1, Relaxed);
-            }
+        let now = frame();
+        if stamp(shadow, piece, now) && shadow.hot_pieces.since.load(Relaxed) + WATCHED_FRAMES <= now && learned() {
+            MISSED.fetch_add(1, Relaxed);
         }
         #[cfg(feature = "ab")]
         census::FOUND.fetch_add(1, Relaxed);

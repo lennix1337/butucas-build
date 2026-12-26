@@ -101,6 +101,7 @@ pub(crate) mod packed_draw_proof;
 pub(crate) mod workload_receipt;
 mod memory_pools;
 mod list_scratch;
+mod card_order;
 mod list_keep;
 mod deferred_work;
 mod deferred_reuse;
@@ -111,6 +112,7 @@ mod line;
 mod blocked;
 mod joins;
 mod early_signals;
+mod behind_card;
 mod settle;
 mod late_helper;
 mod relay;
@@ -120,6 +122,8 @@ mod device;
 mod split_stats;
 mod copy_mapped;
 mod meter_window;
+pub(crate) mod mesh_compute;
+mod pace_thread;
 pub(crate) use self::probes::*;
 pub(crate) use self::keep_policy::*;
 pub(crate) use self::retire_queue::*;
@@ -127,7 +131,7 @@ pub(crate) use self::flight_trail::*;
 pub(crate) use self::removal_log::*;
 use self::card_clock::*;
 pub(crate) use self::counters::*;
-pub use self::counters::on_failure;
+pub use self::counters::{on_failure, on_quit};
 pub(crate) use self::lists::*;
 #[cfg(feature = "diagnostics")]
 pub(crate) use self::list_timing::*;
@@ -166,6 +170,97 @@ pub(crate) fn background_work(device: &ID3D12Device, allowed: bool) -> bool {
     };
     // SAFETY: a call on a live device, with no event or cancel token.
     unsafe { device6.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }.is_ok()
+}
+
+/// Waits until the driver has nothing left to compile behind, at most `limit`; `tell` hears the seconds of processor it
+/// took so far, about once a second. For a process whose own work is over: what it still spends is the driver's.
+///
+/// The driver hands out a pipeline's quickly compiled code first and compiles it again behind, on its own threads,
+/// without one draw being needed: the recorded street frame costs the card 21.9 ms with 1,425 pipelines just made and 21.1
+/// some 100 s later, and the better code is kept on disk for the next process of the same path. A process that ends
+/// before takes that work with it. Its threads are raised from idle priority meanwhile ([`hurry_driver`]): a busy
+/// machine would otherwise give them nothing, which reads as quiet here. (Direct3D's own word for it, `COMMIT_RESULTS` with an event, is signalled after 1.4 s
+/// and says nothing of those threads: 22/12, `docs/findings-driver-tiers-2026-12-22.md`.)
+#[cfg(windows)]
+pub(crate) fn wait_driver_quiet(limit: std::time::Duration, mut tell: impl FnMut(f64)) -> bool {
+    use std::time::{Duration, Instant};
+    /// A window of this long with less than a tenth of one processor is quiet; two in a row end the wait.
+    const WINDOW: Duration = Duration::from_millis(1500);
+    let (began, first) = (Instant::now(), process_seconds());
+    let (mut last, mut quiet) = (first, 0);
+    while quiet < 2 {
+        if began.elapsed() >= limit {
+            return false;
+        }
+        hurry_driver();
+        std::thread::sleep(WINDOW);
+        let now = process_seconds();
+        quiet = if now - last < WINDOW.as_secs_f64() * 0.1 { quiet + 1 } else { 0 };
+        last = now;
+        tell(now - first);
+    }
+    true
+}
+
+/// Raises the threads the driver compiles a pipeline again on, better ("D3D Background Thread"), from their idle
+/// priority to the process's own, and says the processor seconds they have used. At idle priority a busy machine gives
+/// them half a processor instead of 3.7 (22/12) or nothing: the work stands, and by processor time it reads as finished.
+#[cfg(windows)]
+pub(crate) fn hurry_driver() -> f64 {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetThreadDescription, OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SET_LIMITED_INFORMATION,
+    };
+    let mut used = 0.0;
+    // SAFETY: a snapshot of our own, walked with a sized entry; every handle is closed here; a name is the system's,
+    // ended by a zero, and freed as it asks; four places for the times.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if all == INVALID_HANDLE_VALUE {
+            return used;
+        }
+        let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut more = Thread32First(all, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == GetCurrentProcessId() {
+                let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    let mut name = std::ptr::null_mut();
+                    if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+                        let length = (0..).take_while(|&i| *name.add(i) != 0).count();
+                        if String::from_utf16_lossy(std::slice::from_raw_parts(name, length)).starts_with("D3D Background Thread") {
+                            SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+                            let mut t = [windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+                            let [made, ended, kernel, user] = &mut t;
+                            if windows_sys::Win32::System::Threading::GetThreadTimes(thread, made, ended, kernel, user) != 0 {
+                                used += [kernel, user].iter().map(|f| (u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)) as f64 / 1e7).sum::<f64>();
+                            }
+                        }
+                        LocalFree(name.cast());
+                    }
+                    CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(all, &mut entry) != 0;
+        }
+        CloseHandle(all);
+    }
+    used
+}
+
+/// Seconds of processor this process has used.
+#[cfg(windows)]
+fn process_seconds() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    let mut t = [FILETIME::default(); 4];
+    let [made, ended, kernel, user] = &mut t;
+    // SAFETY: this process's own handle and four places to write.
+    if unsafe { windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), made, ended, kernel, user) }.is_err() {
+        return 0.0;
+    }
+    [t[2], t[3]].iter().map(|f| (u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)) as f64 / 1e7).sum()
 }
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
@@ -216,6 +311,12 @@ impl Host {
         // SAFETY: this is the live direct-queue submission fence.
         unsafe { self.fence.GetCompletedValue() }
     }
+}
+
+/// Whether lists may go to a compute queue (`VICTORY_ASYNC_COMPUTE`): a point
+/// of the drawing queue does not hold those.
+pub(crate) fn compute_queue_in_use() -> bool {
+    async_compute::tracking()
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -315,6 +416,9 @@ fn create() -> windows::core::Result<Host> {
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
+        // The card's time by command, live (`VICTORY_CARD_PASSES`): the same place, before any list is made.
+        #[cfg(feature = "ab")]
+        crate::replay::passes::from_env(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
@@ -353,6 +457,8 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?,
         };
+        #[cfg(feature = "ab")]
+        crate::replay::passes::queue(&queue, 'd');
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -379,6 +485,7 @@ fn create() -> windows::core::Result<Host> {
             let visible = rebar::visible_bytes(device.GetAdapterLuid());
             tracing::info!(cpu_visible_local_bytes = ?visible, large_local_aperture = ?visible.map(|n| n > 512 << 20), "Vulkan aperture evidence for exact DXGI LUID (not D3D12 GPU_UPLOAD admission)");
         }
+        command_memory::start(&device);
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -617,10 +724,13 @@ use paged::{COMPUTE_PAGED, HOST_PAGED, enqueue_resident, paged_before, resident_
 mod place;
 pub(crate) mod prep;
 pub(crate) mod allocators;
+mod command_memory;
 pub(crate) mod rec;
 pub(crate) mod front_ahead;
 mod refresh;
 mod ram_audit;
+mod owners;
+pub(crate) use self::owners::at_drop as memory_owners_at_drop;
 mod read_backs;
 use read_backs::read_backs;
 mod resident;
@@ -673,8 +783,11 @@ pub(crate) mod async_compute;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
 pub(crate) mod stamps;
-#[cfg(feature = "diagnostics")]
-mod card_time;
+// (`ab` builds: the card's time of each phase of a comparison of shader sets; the lines of its own
+// are a diagnostics build's.)
+#[cfg(feature = "ab")]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) mod card_time;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod card_split;
 mod card_join;
@@ -759,6 +872,8 @@ mod spare {
 
 #[cfg(test)]
 mod refresh_tests;
+#[cfg(test)]
+mod line_bench;
 
 #[cfg(test)]
 mod batch;  // Batch::texture_due lives here; `mod tests` is already taken at the top of this file

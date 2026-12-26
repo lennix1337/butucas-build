@@ -1,14 +1,15 @@
-//! The title facts that features on by default need (`scripts/title-facts.txt`, key names only), against the title folder.
+//! The title facts that features on by default need (`scripts/title-facts.txt`, key names only), against the facts in use.
 //!
-//! A title folder made before a feature existed has no keys for it, and the feature then does nothing without a word
-//! (the lookups in [`crate::title`] answer nothing). This module names such features once, at the start, so a log or a
-//! panel can say what is off and why. The launcher panel reads the same file.
+//! The embedded facts hold every key of the table (a test here holds them to it). A developer's override folder
+//! (`VICTORY_TITLE_DIR`) made before a feature existed has no keys for it, and the feature then does nothing without a
+//! word (the lookups in [`crate::title`] answer nothing). This module names such features once, at the start, so a log
+//! can say what is off and why.
 
 use crate::title;
 
 const TABLE: &str = include_str!("../../../scripts/title-facts.txt");
 
-/// One feature that is on by default and lacks keys in the title folder.
+/// One feature that is on by default and lacks keys in the facts in use.
 pub struct Gap {
     pub id: &'static str,
     pub name: &'static str,
@@ -37,7 +38,7 @@ fn parse(table: &'static str, has: impl Fn(&str) -> bool, env_on: impl Fn(&str) 
         .collect()
 }
 
-/// The features on by default whose keys are not all in the title folder. Without a folder every key is missing.
+/// The features on by default whose keys are not all in the facts in use.
 pub fn gaps() -> Vec<Gap> {
     parse(TABLE, title::has, on)
 }
@@ -59,6 +60,12 @@ mod tests {
         let park = g.iter().find(|g| g.id == "fence_park").unwrap();
         assert_eq!(park.keys, ["fence_park.rva"]);
         assert!(g.iter().all(|g| g.id == "leave_out" || g.id == "fence_park"));
+    }
+
+    #[test]
+    fn the_embedded_facts_leave_no_feature_short() {
+        let short: Vec<_> = parse(TABLE, title::embedded_has, |_| true).into_iter().map(|g| (g.id, g.keys)).collect();
+        assert!(short.is_empty(), "title.toml lacks keys of scripts/title-facts.txt: {short:?}");
     }
 
     #[test]

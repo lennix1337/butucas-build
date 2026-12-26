@@ -37,6 +37,11 @@ impl<T> RetryBudget<T> {
         }
     }
 
+    /// The value, taken out of a list that ends.
+    pub(super) fn take(&mut self) -> Option<T> {
+        self.value.take()
+    }
+
     /// The old recording has finished or never ran; a new one may try again.
     /// A successful allocation stays with the list, as before.
     pub(super) fn reset(&self) {

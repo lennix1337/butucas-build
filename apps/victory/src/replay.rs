@@ -3,8 +3,12 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{Args, ValueEnum};
+use clap::{Args, Parser, ValueEnum};
 use victory_hle::replay::play::{self, Options};
+
+/// Which replay this build is: a hash of the sources that run a frame and time it (`build.rs`). Times of two builds of
+/// one identity can be compared, whatever else differs between them.
+pub(crate) const IDENTITY: &str = env!("VICTORY_REPLAY_IDENTITY");
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Timing {
@@ -49,6 +53,17 @@ pub(crate) struct Replay {
     /// Leave out unordered-access barriers.
     #[arg(long)]
     no_barriers: bool,
+    /// The lists the title meant for its compute queue (queues.txt of a capture)
+    /// run only their barriers: a ceiling of what that queue could hide. The
+    /// picture changes.
+    #[arg(long)]
+    skip_compute_queue: bool,
+    /// The lists the title meant for its compute queue run on a compute queue,
+    /// with the title's own waits for memory values (queues.txt and deps.txt of
+    /// a capture). The copies that stand for the CPU's writes wait for both
+    /// queues. Compare the textures with the one-queue run's.
+    #[arg(long, conflicts_with_all = ["upcopies", "pixel"])]
+    two_queues: bool,
     /// Join barrier calls with no work between them.
     #[arg(long)]
     merge_barriers: bool,
@@ -270,6 +285,118 @@ pub(crate) struct Replay {
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
+    /// Load the frame once and answer requests put into this folder, until a game starts, another has the card or
+    /// there is nothing to do (docs/replay.md "A resident replay"; `lab\pass\pass.py` asks).
+    #[arg(long)]
+    serve: Option<PathBuf>,
+    /// Only say which replay this build is and which driver is here.
+    #[arg(long)]
+    identity: bool,
+    /// Only make the pipelines as recorded and as this folder of shaders changes them (repeatable), wait for the
+    /// driver's better code of them and keep it: nothing of the frame goes to the card. For a resident replay's asker,
+    /// outside the card's line (docs/replay.md "Warmed outside the card's line"). Given before the capture, so that no
+    /// guard takes the process for a replay on the card.
+    #[arg(long, requires = "warm_lock")]
+    warm: Vec<PathBuf>,
+    /// With --warm: the file whose holder alone warms.
+    #[arg(long)]
+    warm_lock: Option<PathBuf>,
+}
+
+impl Replay {
+    /// Whether this asks for the frame to be run and timed, and nothing else: no other mode, and none of the options
+    /// that change the player's own buffers or need a run beside this one (`--skip-clamps`, `--batch-clamps`,
+    /// `--compare`, `--require-shader`).
+    fn runs(&self) -> bool {
+        let r = self;
+        r.dump.is_none() && r.listing.is_none() && r.flow.is_none() && !r.hazards && !r.dispatch_census && !r.ei_census
+            && r.retranslate.is_none() && r.diverge.is_none() && r.diverge_picture.is_none() && r.watch.is_empty()
+            && !r.check_written && !r.upcopies && !r.args_census && r.slots.is_none() && r.images.is_none() && r.pixel.is_empty()
+            && r.serve.is_none() && r.warm_lock.is_none() && !r.identity && !r.skip_clamps && r.batch_clamps == 0 && !r.compare
+            && r.shaders_b.is_none() && r.require_shader.is_empty()
+    }
+}
+
+/// The words of a command line after `replay`.
+#[derive(Parser)]
+#[command(no_binary_name = true)]
+struct Line {
+    #[command(flatten)]
+    replay: Replay,
+}
+
+/// The options of an arm of a resident replay, or of the server's own load.
+fn asked(capture: &std::path::Path, words: &[String]) -> Result<Options> {
+    let line = [capture.as_os_str().to_owned()].into_iter().chain(words.iter().map(Into::into));
+    let r = Line::try_parse_from(line)?.replay;
+    anyhow::ensure!(r.runs() && r.folder == capture, "a resident replay only runs its frame: {words:?}");
+    options(&r)
+}
+
+/// The options the arguments stand for.
+fn options(r: &Replay) -> Result<Options> {
+    let until = match &r.until {
+        Some(text) => Some(
+            text.split_once(':')
+                .and_then(|(l, c)| Some((l.parse().ok()?, c.parse().ok()?)))
+                .with_context(|| format!("--until {text}: not <list>:<command>"))?,
+        ),
+        None => None,
+    };
+    let only = match &r.only {
+        Some(text) => Some(
+            range(text)
+                .with_context(|| format!("--only {text}: not a list or a range of lists (3..7)"))?,
+        ),
+        None => None,
+    };
+    Ok(Options {
+        loops: r.loops.max(1),
+        restore: !r.no_restore,
+        detailed: matches!(r.timing, Timing::Detailed),
+        top: r.top,
+        image: r.image.clone(),
+        buffers: match r.buffers {
+            Buffers::AsRecorded => play::Buffers::AsRecorded,
+            Buffers::Vram => play::Buffers::Card,
+            Buffers::Sysmem => play::Buffers::Pc,
+            Buffers::Gpuup => play::Buffers::GpuUpload,
+        },
+        only_buffers: r.only_buffers.clone(),
+        no_barriers: r.no_barriers,
+        skip_compute_queue: r.skip_compute_queue,
+        two_queues: r.two_queues,
+        merge_barriers: r.merge_barriers,
+        skip_clamps: r.skip_clamps,
+        batch_clamps: r.batch_clamps,
+        skip_hash_passes: r.skip_hash_passes,
+        skip_small_compares: r.skip_small_compares,
+        skip_title_work: r.skip_title_work,
+        compare_oracle: match &r.compare_oracle {
+            Some(file) => {
+                let bytes = std::fs::read(file)?;
+                Some(std::sync::Arc::new(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect()))
+            }
+            None => None,
+        },
+        one_submit: r.one_submit,
+        join: play::join_lists(),
+        index_identity: r.index_identity,
+        merge: !r.no_merge,
+        wait_all: r.wait_all,
+        wait_lists: r.wait_lists,
+        pace: r.pace,
+        awake: r.awake,
+        only,
+        until,
+        skip_shaders: r.skip_shader.clone(),
+        shaders: r.shaders.clone(),
+        shaders_b: r.shaders_b.clone(),
+        require_shaders: r.require_shader.clone(),
+        compare: r.compare,
+        debug: r.debug_layer,
+        breadcrumbs: r.breadcrumbs,
+    })
 }
 
 /// `3..7` (both included) or `5`.
@@ -313,67 +440,20 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
     }
     if let Some(into) = &r.retranslate {
-        return retranslate(&r.folder, into, r.view_limit, r.raw_views, r.index_tables, &r.retranslate_target);
+        return victory_xlate::retranslate(&r.folder, into, r.view_limit, r.raw_views, r.index_tables, &r.retranslate_target);
     }
-    let until = match &r.until {
-        Some(text) => Some(
-            text.split_once(':')
-                .and_then(|(l, c)| Some((l.parse().ok()?, c.parse().ok()?)))
-                .with_context(|| format!("--until {text}: not <list>:<command>"))?,
-        ),
-        None => None,
-    };
-    let only = match &r.only {
-        Some(text) => Some(
-            range(text)
-                .with_context(|| format!("--only {text}: not a list or a range of lists (3..7)"))?,
-        ),
-        None => None,
-    };
-    let options = Options {
-        loops: r.loops.max(1),
-        restore: !r.no_restore,
-        detailed: matches!(r.timing, Timing::Detailed),
-        top: r.top,
-        image: r.image,
-        buffers: match r.buffers {
-            Buffers::AsRecorded => play::Buffers::AsRecorded,
-            Buffers::Vram => play::Buffers::Card,
-            Buffers::Sysmem => play::Buffers::Pc,
-            Buffers::Gpuup => play::Buffers::GpuUpload,
-        },
-        only_buffers: r.only_buffers,
-        no_barriers: r.no_barriers,
-        merge_barriers: r.merge_barriers,
-        skip_clamps: r.skip_clamps,
-        batch_clamps: r.batch_clamps,
-        skip_hash_passes: r.skip_hash_passes,
-        skip_small_compares: r.skip_small_compares,
-        skip_title_work: r.skip_title_work,
-        compare_oracle: match &r.compare_oracle {
-            Some(file) => {
-                let bytes = std::fs::read(file)?;
-                Some(std::sync::Arc::new(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect()))
-            }
-            None => None,
-        },
-        one_submit: r.one_submit,
-        index_identity: r.index_identity,
-        merge: !r.no_merge,
-        wait_all: r.wait_all,
-        wait_lists: r.wait_lists,
-        pace: r.pace,
-        awake: r.awake,
-        only,
-        until,
-        skip_shaders: r.skip_shader,
-        shaders: r.shaders,
-        shaders_b: r.shaders_b,
-        require_shaders: r.require_shader,
-        compare: r.compare,
-        debug: r.debug_layer,
-        breadcrumbs: r.breadcrumbs,
-    };
+    if r.identity {
+        println!("replay = \"{IDENTITY}\"\ndriver = \"{}\"", play::resident::driver()?);
+        return Ok(());
+    }
+    let options = options(&r)?;
+    if let Some(folder) = &r.serve {
+        // The server's command line holds the capture too: the options are of what comes after it.
+        return crate::serve::run(&r.folder, folder, &|words| asked(&r.folder, words.get(1..).unwrap_or(words)));
+    }
+    if let Some(lock) = &r.warm_lock {
+        return crate::serve::warm(&r.folder, &r.warm, lock, &options);
+    }
     if let Some(text) = &r.slots {
         let (list, command) = text
             .split_once(':')
@@ -511,107 +591,6 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if let [(_, before), (_, after)] = &reports[..] {
         println!("{:+.2} ms", after.median_ms() - before.median_ms());
     }
-    Ok(())
-}
-
-/// Translates the capture's shaders into `into`.
-fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32, index_tables: u32, targets: &[String]) -> Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    // --shaders replaces DXIL alone; the recorded signatures and root
-    // constants are not translated anew. A new host word can move the
-    // other host words even when it fits in the original rounded size.
-    anyhow::ensure!(
-        !std::env::var_os("VICTORY_USER_ZERO").is_some_and(|v| v == "1"),
-        "VICTORY_USER_ZERO changes user-data bindings; use a fresh runtime capture with the workaround enabled, not --retranslate"
-    );
-    let mut wanted = play::title_shaders(folder)?;
-    if !targets.is_empty() {
-        let targets = play::exact_shader_hashes(targets)?;
-        for hash in &targets {
-            anyhow::ensure!(wanted.iter().any(|(_, h)| h == hash), "requested title shader {hash} is not in the capture");
-        }
-        wanted.retain(|(_, hash)| targets.contains(hash));
-    }
-    let kept = play::find(folder)?.with_file_name("containers");
-    std::fs::create_dir_all(&kept)?;
-    std::fs::create_dir_all(into)?;
-    let mut missing: std::collections::HashSet<&str> = wanted
-        .iter()
-        .map(|w| w.1.as_str())
-        .filter(|h| !kept.join(format!("{h}.cdxil")).exists())
-        .collect();
-    if !missing.is_empty() {
-        println!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
-        for root in crate::default_paths(Vec::new())? {
-            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
-                let size = entry.metadata().map_or(0, |m| m.len());
-                if missing.is_empty() || !entry.file_type().is_file() || size > crate::shader::MAX_FILE {
-                    continue;
-                }
-                let Ok(data) = std::fs::read(entry.path()) else { continue };
-                for source in crate::shader::sources(&data) {
-                    let Some(bytes) = source.bytes() else { continue };
-                    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-                    if missing.remove(hash.as_str()) {
-                        std::fs::write(kept.join(format!("{hash}.cdxil")), &bytes[..])?;
-                    }
-                }
-            }
-        }
-    }
-    println!("{} containers not found", missing.len());
-    anyhow::ensure!(targets.is_empty() || missing.is_empty(), "requested shader containers not found: {missing:?}");
-    crate::translate::configure_host(64, true);
-    victory_shader::emit::set_view_heap_limit(view_limit);
-    victory_shader::emit::set_raw_views(raw_views);
-    victory_shader::emit::set_index_tables(index_tables);
-    let all: Vec<_> = wanted.iter().collect();
-    // `VICTORY_SHADER_CENSUS=<file>`: one line per translated program, its hash and its
-    // instructions by kind (`emit::census::KINDS`), written after the run.
-    let census = std::sync::Mutex::new(Vec::<String>::new());
-    let origins = std::sync::Mutex::new(Vec::<String>::new());
-    let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let started = std::time::Instant::now();
-    std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
-            s.spawn(|| {
-                while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
-                    match victory_shader::emit::translate(&bytes) {
-                        Ok(t) => {
-                            if let Some(c) = victory_shader::emit::census::take(&t.dxil) {
-                                let mut line = format!("{hash}\t{stage}");
-                                for (name, n) in victory_shader::emit::census::KINDS.iter().zip(c.counts) {
-                                    line.push_str(&format!("\t{name}={n}"));
-                                }
-                                for (name, o) in &c.origins {
-                                    origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("{hash}\t{name}\t{}\t{}\t{}\t{}\t{}", o[0], o[1], o[2], o[3], o[4]));
-                                }
-                                census.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
-                            }
-                            if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {
-                                done.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        Err(e) => println!("{stage} {hash}: {e}"),
-                    }
-                }
-            });
-        }
-    });
-    if let Some(path) = std::env::var_os("VICTORY_SHADER_CENSUS") {
-        let mut lines = census.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-        lines.sort();
-        let mut o = origins.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-        o.sort();
-        let mut by = std::path::PathBuf::from(&path).into_os_string();
-        by.push(".origins");
-        std::fs::write(by, o.join("\n") + "\n")?;
-        std::fs::write(path, lines.join("\n") + "\n")?;
-    }
-    let done = done.into_inner();
-    println!("{} of {} shaders translated, {:.1} s", done, all.len(), started.elapsed().as_secs_f64());
-    anyhow::ensure!(targets.is_empty() || done == all.len(), "not every requested shader was translated and written");
     Ok(())
 }
 

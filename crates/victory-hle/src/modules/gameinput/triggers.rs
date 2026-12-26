@@ -39,9 +39,16 @@ pub(super) fn enabled() -> bool {
     std::env::var("VICTORY_TRIGGER_RUMBLE").map_or(true, |v| v.trim() != "0")
 }
 
+enum Request {
+    /// The levels of an XInput slot.
+    Set(usize, Levels),
+    /// Zero every slot and answer.
+    Stop(Sender<()>),
+}
+
 /// The thread that sets an Xbox pad's four motors.
 pub(super) struct Triggers {
-    requests: Sender<(usize, Levels)>,
+    requests: Sender<Request>,
     /// A WGI gamepad existed when the thread started.
     present: bool,
 }
@@ -70,11 +77,20 @@ impl Triggers {
     /// Queues the levels of XInput slot `slot`; never blocks.
     pub(super) fn rumble(&self, slot: usize, levels: Levels) {
         // A closed channel means the thread is gone: nothing more to do.
-        let _ = self.requests.send((slot, levels));
+        let _ = self.requests.send(Request::Set(slot, levels));
+    }
+
+    /// Stops every motor and waits, for 200 ms at most (a WinRT call may
+    /// block), until the thread has done it.
+    pub(super) fn stop(&self) {
+        let (done, answer) = channel();
+        if self.requests.send(Request::Stop(done)).is_ok() {
+            let _ = answer.recv_timeout(Duration::from_millis(200));
+        }
     }
 }
 
-fn run(queue: Receiver<(usize, Levels)>, ready: Sender<bool>) {
+fn run(queue: Receiver<Request>, ready: Sender<bool>) {
     // SAFETY: plain call; a thread that already has an apartment answers with
     // an error, which is the apartment we then use.
     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
@@ -94,14 +110,19 @@ fn run(queue: Receiver<(usize, Levels)>, ready: Sender<bool>) {
     while let Ok(first) = queue.recv() {
         // Only the latest levels of each slot matter.
         let mut latest: [Option<Levels>; PADS] = [None; PADS];
-        let mut take = |(slot, levels): (usize, Levels)| {
-            if let Some(entry) = latest.get_mut(slot) {
-                *entry = Some(levels);
+        let mut stopped = None;
+        for request in std::iter::once(first).chain(queue.try_iter()) {
+            match request {
+                Request::Set(slot, levels) => {
+                    if let Some(entry) = latest.get_mut(slot) {
+                        *entry = Some(levels);
+                    }
+                }
+                Request::Stop(done) => {
+                    latest = [Some(Levels::default()); PADS];
+                    stopped = Some(done);
+                }
             }
-        };
-        take(first);
-        while let Ok(more) = queue.try_recv() {
-            take(more);
         }
         for (slot, levels) in latest.iter().enumerate() {
             let Some(levels) = *levels else { continue };
@@ -111,6 +132,9 @@ fn run(queue: Receiver<(usize, Levels)>, ready: Sender<bool>) {
                 }
                 set_xinput(slot, levels);
             }
+        }
+        if let Some(done) = stopped {
+            let _ = done.send(());
         }
     }
 }

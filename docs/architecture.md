@@ -27,8 +27,22 @@ Shaders are translated when the title creates a pipeline, from the bytes it
 passes, wherever it loaded them from (executable, archive, memory).
 Converting them ahead of time from files is only a warm-up.
 
-The approved default compatibility inputs are embedded through `victory_core::title`. A complete local pair under
-`VICTORY_TITLE_DIR` or `title` in the data folder overrides the defaults together.
+The approved compatibility inputs (`title.toml`, `bcpack-tables.bin`, the text files of `compat/`) are embedded through
+`victory_core::title`, the one source at run time. For a developer, a complete pair under `VICTORY_TITLE_DIR` overrides both
+together, and the log says which embedded keys it lacks; each text file that folder holds overrides the embedded one. No folder
+is picked up by itself, and the launchers do not pass the variable on.
+
+Embedding `compat/` changes what a package built from the public tree does, with the build recipe unchanged: the player's
+defaults now find the query sites of `rt_sites.toml` (`VICTORY_RT_HOST=1`; the walks that file does not
+list are read from the player's own files, `VICTORY_RT_AUTO=1`) and the two XeSS certificates, which are places
+in the image that the layer reads the camera record and the frame serials from (`VICTORY_XESS_DISPATCH_CAMERA=1`,
+`VICTORY_SLFG_DISPATCH_CAMERA=1` for DLSS frame generation, `VICTORY_XESS_SERIAL=1`). Without a title folder a released
+package did none of this, and no package has run it: try one before a public tag.
+
+Replacement shader programs are packed into the executable at build time from the folder `VICTORY_REPLACE_PACK_DIR` names
+(`crates/victory-gpu/build.rs`, `src/pipeline/replace/pack.rs`): one compressed stream a program, decoded when the program is
+translated. A developer's `VICTORY_SHADER_REPLACE_DIR` is read instead. The log names the pack by the first 16 digits of its
+BLAKE3, and a pipeline's name in the library holds its code's bytes, so another pack does not serve old pipelines.
 
 ## Crates
 

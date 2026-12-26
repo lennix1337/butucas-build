@@ -46,6 +46,13 @@ pub use crate::watch::{
     writing as kernel_will_write,
 };
 
+/// Pages of the card-only pool are about to be committed by a writer of ours,
+/// which faults nowhere (`crate::lazy::unread`).
+#[cfg(windows)]
+pub fn pool_pages_committed() {
+    crate::lazy::unread::pool_committed();
+}
+
 /// Observational pool writer adapter, enabled before any title memory calls.
 #[cfg(windows)]
 pub fn pool_commit_audit_on() -> bool {
@@ -137,6 +144,9 @@ impl TitleMemoryBridge for GpuTitleMemory {
     }
 
     fn on_page_fault_commit(&self, page: usize, commit: impl FnOnce(bool) -> bool) -> bool {
+        // Before anything lands: a flight that left its compare out looks at
+        // this when it lands.
+        crate::lazy::unread::pool_committed();
         let premark = premark_pool_commit_fault(page);
         let lazy_reserved = lazy_is_reserved(page);
         let ok = commit(lazy_reserved);
